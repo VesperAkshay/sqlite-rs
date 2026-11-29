@@ -314,7 +314,13 @@ fn drop_index_rejects_auto_index_and_drop_table_reclaims_it() {
         "sqlite3 CLI required for autoindex fixture"
     );
 
-    // Create DB via SQLite 3.55.0 with TEXT PRIMARY KEY -> real sqlite_autoindex_t_1 (`sql IS NULL`).
+    // Initialize a clean `auto_vacuum = NONE` Format 3 DB before invoking the SQLite CLI
+    // (macOS system `sqlite3` may default new files to `auto_vacuum`, adding a ptrmap page).
+    {
+        let _db = Database::create(&db_path, PageSize::new(4096).unwrap()).unwrap();
+    }
+
+    // Populate via SQLite CLI with TEXT PRIMARY KEY -> real sqlite_autoindex_t_1 (`sql IS NULL`).
     run_sqlite(
         &db_path,
         "CREATE TABLE t (id TEXT PRIMARY KEY, code TEXT NOT NULL); \
