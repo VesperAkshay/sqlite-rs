@@ -31,6 +31,10 @@ pub enum Keyword {
     Desc,
     /// `DISTINCT`
     Distinct,
+    /// `DROP`
+    Drop,
+    /// `EXISTS`
+    Exists,
     /// `EXPLAIN`
     Explain,
     /// `FALSE`
@@ -41,6 +45,8 @@ pub enum Keyword {
     Group,
     /// `HAVING`
     Having,
+    /// `IF`
+    If,
     /// `IN`
     In,
     /// `INDEX`
@@ -413,11 +419,14 @@ fn keyword_from_str(word: &str) -> Option<Keyword> {
         "DELETE" => Some(Keyword::Delete),
         "DESC" => Some(Keyword::Desc),
         "DISTINCT" => Some(Keyword::Distinct),
+        "DROP" => Some(Keyword::Drop),
+        "EXISTS" => Some(Keyword::Exists),
         "EXPLAIN" => Some(Keyword::Explain),
         "FALSE" => Some(Keyword::False),
         "FROM" => Some(Keyword::From),
         "GROUP" => Some(Keyword::Group),
         "HAVING" => Some(Keyword::Having),
+        "IF" => Some(Keyword::If),
         "IN" => Some(Keyword::In),
         "INDEX" => Some(Keyword::Index),
         "INNER" => Some(Keyword::Inner),

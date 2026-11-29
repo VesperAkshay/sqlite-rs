@@ -25,6 +25,20 @@ pub enum Statement {
         /// Original `CREATE [UNIQUE] INDEX` DDL snippet stored in `sqlite_schema.sql`.
         raw_sql: String,
     },
+    /// `DROP TABLE [IF EXISTS] <name>`
+    DropTable {
+        /// Target table name.
+        name: String,
+        /// Whether `IF EXISTS` was specified.
+        if_exists: bool,
+    },
+    /// `DROP INDEX [IF EXISTS] <name>`
+    DropIndex {
+        /// Target index name.
+        name: String,
+        /// Whether `IF EXISTS` was specified.
+        if_exists: bool,
+    },
     /// `INSERT INTO <table> [(columns...)] VALUES (...), ...`
     Insert {
         /// Target table name.

@@ -45,6 +45,10 @@ pub enum SchemaError {
         /// Column name.
         column: String,
     },
+    /// Referenced index does not exist in the catalog.
+    IndexNotFound(String),
+    /// Attempted to drop an auto-index backing a UNIQUE or PRIMARY KEY constraint.
+    AutoIndexCannotBeDropped(String),
 }
 
 impl fmt::Display for SchemaError {
@@ -65,6 +69,13 @@ impl fmt::Display for SchemaError {
             Self::NotNullViolation { table, column } => {
                 write!(f, "NOT NULL constraint failed: {table}.{column}")
             }
+            Self::IndexNotFound(name) => write!(f, "no such index: {name}"),
+            Self::AutoIndexCannotBeDropped(name) => {
+                write!(
+                    f,
+                    "index '{name}' is an auto-index and cannot be dropped manually"
+                )
+            }
         }
     }
 }
@@ -82,7 +93,9 @@ impl std::error::Error for SchemaError {
             | Self::InvalidTableDefinition(_)
             | Self::InvalidIndexDefinition(_)
             | Self::InvalidCatalogRow(_)
-            | Self::NotNullViolation { .. } => None,
+            | Self::NotNullViolation { .. }
+            | Self::IndexNotFound(_)
+            | Self::AutoIndexCannotBeDropped(_) => None,
         }
     }
 }

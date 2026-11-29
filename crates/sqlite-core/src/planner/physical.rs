@@ -57,6 +57,20 @@ pub enum PhysicalPlan {
         /// Original `CREATE [UNIQUE] INDEX` DDL string.
         raw_sql: String,
     },
+    /// Drop a table and dependent indexes by name, freeing all pages onto the freelist.
+    DropTable {
+        /// Target table name.
+        name: String,
+        /// Whether `IF EXISTS` was specified.
+        if_exists: bool,
+    },
+    /// Drop an explicit index by name, freeing all pages onto the freelist.
+    DropIndex {
+        /// Target index name.
+        name: String,
+        /// Whether `IF EXISTS` was specified.
+        if_exists: bool,
+    },
     /// Batch-validated table + index insertion.
     TableInsert(InsertPlan),
     /// Filtered B-tree table + index update.
@@ -239,6 +253,12 @@ impl PhysicalPlanner {
                 columns,
                 raw_sql,
             },
+            LogicalPlan::DropTable { name, if_exists } => {
+                PhysicalPlan::DropTable { name, if_exists }
+            }
+            LogicalPlan::DropIndex { name, if_exists } => {
+                PhysicalPlan::DropIndex { name, if_exists }
+            }
             LogicalPlan::Insert(insert) => PhysicalPlan::TableInsert(insert),
             LogicalPlan::Update(update) => PhysicalPlan::TableUpdate(update),
             LogicalPlan::Delete(delete) => PhysicalPlan::TableDelete(delete),
@@ -440,6 +460,8 @@ pub fn explain_physical_plan(plan: &PhysicalPlan) -> Vec<Vec<Value>> {
         PhysicalPlan::CreateIndex { name, table, .. } => {
             lines.push(format!("CREATE INDEX {name} ON {table}"));
         }
+        PhysicalPlan::DropTable { name, .. } => lines.push(format!("DROP TABLE {name}")),
+        PhysicalPlan::DropIndex { name, .. } => lines.push(format!("DROP INDEX {name}")),
         PhysicalPlan::TableInsert(p) => lines.push(format!("INSERT INTO {}", p.target.schema.name)),
         PhysicalPlan::TableUpdate(p) => lines.push(format!("UPDATE {}", p.schema.name)),
         PhysicalPlan::TableDelete(p) => lines.push(format!("DELETE FROM {}", p.schema.name)),

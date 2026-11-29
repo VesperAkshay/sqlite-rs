@@ -108,3 +108,109 @@ impl std::error::Error for BtreeError {
         }
     }
 }
+
+/// Collects every B-tree and overflow page reachable from `root_page`.
+///
+/// Validates all page references against `2..=page_count` and rejects cycles in
+/// interior nodes or overflow page chains.
+///
+/// # Errors
+/// Returns [`BtreeError`] if any referenced page is out of bounds (`<= 1` or `> page_count`),
+/// forms a cycle, or has a malformed B-tree header/cell.
+pub fn collect_btree_pages<F>(
+    root_page: u32,
+    usable_size: usize,
+    page_count: u32,
+    mut with_page: F,
+) -> Result<Vec<u32>, BtreeError>
+where
+    F: FnMut(u32, &mut dyn FnMut(&[u8]) -> Result<(), BtreeError>) -> Result<(), BtreeError>,
+{
+    if root_page < 2 || root_page > page_count {
+        return Err(BtreeError::InvalidPageReference(root_page));
+    }
+
+    let mut visited = std::collections::HashSet::new();
+    let mut stack = vec![root_page];
+    let mut overflow_heads = Vec::new();
+    let mut collected = Vec::new();
+
+    while let Some(pgno) = stack.pop() {
+        if pgno < 2 || pgno > page_count || !visited.insert(pgno) {
+            return Err(BtreeError::InvalidPageReference(pgno));
+        }
+
+        with_page(pgno, &mut |bytes| {
+            let view = BtreePageView::parse_with_usable(bytes, pgno, usable_size)?;
+            let count = view.cell_count();
+            match view.page_type() {
+                BtreePageType::InteriorTable => {
+                    for i in 0..count {
+                        let (cell, _) = decode_table_interior_cell(view.cell_slice(i)?)?;
+                        stack.push(cell.left_child);
+                    }
+                    let right = view
+                        .rightmost_child()
+                        .ok_or(BtreeError::InvalidPageHeader)?;
+                    stack.push(right);
+                }
+                BtreePageType::LeafTable => {
+                    for i in 0..count {
+                        let (raw, _) =
+                            decode_raw_table_leaf_cell(view.cell_slice(i)?, Some(usable_size))?;
+                        if let Some(first_ovfl) = raw.first_overflow_page {
+                            overflow_heads.push(first_ovfl);
+                        }
+                    }
+                }
+                BtreePageType::InteriorIndex => {
+                    for i in 0..count {
+                        let (raw, _) =
+                            decode_raw_index_cell(view.cell_slice(i)?, true, Some(usable_size))?;
+                        if let Some(left) = raw.left_child {
+                            stack.push(left);
+                        }
+                        if let Some(first_ovfl) = raw.first_overflow_page {
+                            overflow_heads.push(first_ovfl);
+                        }
+                    }
+                    let right = view
+                        .rightmost_child()
+                        .ok_or(BtreeError::InvalidPageHeader)?;
+                    stack.push(right);
+                }
+                BtreePageType::LeafIndex => {
+                    for i in 0..count {
+                        let (raw, _) =
+                            decode_raw_index_cell(view.cell_slice(i)?, false, Some(usable_size))?;
+                        if let Some(first_ovfl) = raw.first_overflow_page {
+                            overflow_heads.push(first_ovfl);
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        collected.push(pgno);
+
+        while let Some(mut ovfl) = overflow_heads.pop() {
+            while ovfl != 0 {
+                if ovfl < 2 || ovfl > page_count || !visited.insert(ovfl) {
+                    return Err(BtreeError::InvalidPageReference(ovfl));
+                }
+                let mut next = 0_u32;
+                with_page(ovfl, &mut |bytes| {
+                    if bytes.len() < 4 {
+                        return Err(BtreeError::InvalidPageReference(ovfl));
+                    }
+                    next = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                    Ok(())
+                })?;
+                collected.push(ovfl);
+                ovfl = next;
+            }
+        }
+    }
+
+    Ok(collected)
+}

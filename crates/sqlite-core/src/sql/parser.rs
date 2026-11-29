@@ -188,6 +188,8 @@ impl Parser<'_> {
         let start_byte = self.current_offset();
         if self.consume_keyword(Keyword::Create) {
             self.parse_create(start_byte)
+        } else if self.consume_keyword(Keyword::Drop) {
+            self.parse_drop()
         } else if self.consume_keyword(Keyword::Insert) {
             self.parse_insert()
         } else if self.consume_keyword(Keyword::Update) {
@@ -237,6 +239,28 @@ impl Parser<'_> {
             return self.parse_create_index(start_byte, false);
         }
         self.parse_create_table(start_byte)
+    }
+
+    fn parse_drop(&mut self) -> Result<Statement, SqlError> {
+        let is_table = if self.consume_keyword(Keyword::Table) {
+            true
+        } else if self.consume_keyword(Keyword::Index) {
+            false
+        } else {
+            return Err(self.error_here("expected TABLE or INDEX after DROP"));
+        };
+        let if_exists = if self.consume_keyword(Keyword::If) {
+            self.expect_keyword(Keyword::Exists)?;
+            true
+        } else {
+            false
+        };
+        let name = self.expect_identifier()?;
+        Ok(if is_table {
+            Statement::DropTable { name, if_exists }
+        } else {
+            Statement::DropIndex { name, if_exists }
+        })
     }
 
     fn parse_create_index(

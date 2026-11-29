@@ -37,6 +37,20 @@ pub enum LogicalPlan {
         /// Original `CREATE [UNIQUE] INDEX` SQL text.
         raw_sql: String,
     },
+    /// Drop an existing table and all dependent indexes, reclaiming all pages onto the freelist.
+    DropTable {
+        /// Target table name.
+        name: String,
+        /// Whether `IF EXISTS` was specified.
+        if_exists: bool,
+    },
+    /// Drop an existing explicit index, reclaiming all its pages onto the freelist.
+    DropIndex {
+        /// Target index name.
+        name: String,
+        /// Whether `IF EXISTS` was specified.
+        if_exists: bool,
+    },
     /// Insert one or more rows into an existing table.
     Insert(InsertPlan),
     /// Update matching rows in an existing table.
@@ -405,6 +419,12 @@ impl PlanBuilder {
                 columns,
                 raw_sql,
             }),
+            Statement::DropTable { name, if_exists } => {
+                Ok(LogicalPlan::DropTable { name, if_exists })
+            }
+            Statement::DropIndex { name, if_exists } => {
+                Ok(LogicalPlan::DropIndex { name, if_exists })
+            }
             Statement::Insert {
                 table,
                 columns,

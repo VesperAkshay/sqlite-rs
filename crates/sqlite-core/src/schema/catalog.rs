@@ -548,6 +548,390 @@ impl Catalog {
         Ok(created.root_page)
     }
 
+    /// Drops a named explicit (non-auto) index from `sqlite_schema`, frees its B-tree pages,
+    /// and removes it from the in-memory catalog.
+    ///
+    /// # Errors
+    /// Returns [`SchemaError::AutoIndexCannotBeDropped`] for auto-indexes (`sql IS NULL`),
+    /// [`SchemaError::IndexNotFound`] when the index does not exist and `if_exists` is `false`,
+    /// or a storage/transaction error if the mutation fails.
+    pub fn drop_index<S: LockableStore + WritablePageStore, J: JournalStore>(
+        &mut self,
+        tx: &mut WriteTransaction<'_, S, J>,
+        name: &str,
+        if_exists: bool,
+    ) -> Result<(), SchemaError> {
+        // Scan sqlite_schema live to detect auto-indexes (`sql IS NULL`).
+        let schema_cells = tx.read_table(PageId::new(SQLITE_SCHEMA_ROOT_PAGE)?)?;
+        for cell in &schema_cells {
+            if cell.values.len() < 5 {
+                continue;
+            }
+            let obj_type = match &cell.values[0] {
+                Value::Text(t) => t.as_str(),
+                _ => continue,
+            };
+            if !obj_type.eq_ignore_ascii_case("index") {
+                continue;
+            }
+            let cell_name = match &cell.values[1] {
+                Value::Text(t) => t.as_str(),
+                _ => continue,
+            };
+            if !cell_name.eq_ignore_ascii_case(name) {
+                continue;
+            }
+            // sql column IS NULL => auto-index
+            if matches!(cell.values[4], Value::Null) {
+                return Err(SchemaError::AutoIndexCannotBeDropped(name.to_owned()));
+            }
+        }
+
+        // Find the index in-memory.
+        let index_pos = self
+            .indexes
+            .iter()
+            .position(|i| i.name.eq_ignore_ascii_case(name));
+
+        let Some(idx_pos) = index_pos else {
+            if if_exists {
+                return Ok(());
+            }
+            if name.to_ascii_lowercase().starts_with("sqlite_autoindex_") {
+                return Err(SchemaError::AutoIndexCannotBeDropped(name.to_owned()));
+            }
+            return Err(SchemaError::IndexNotFound(name.to_owned()));
+        };
+
+        let index = self.indexes[idx_pos].clone();
+
+        // Collect sqlite_schema rowids for this index.
+        let schema_rowids: Vec<i64> = schema_cells
+            .iter()
+            .filter(|cell| {
+                if cell.values.len() < 2 {
+                    return false;
+                }
+                let obj_type = match &cell.values[0] {
+                    Value::Text(t) => t.as_str(),
+                    _ => return false,
+                };
+                let cell_name = match &cell.values[1] {
+                    Value::Text(t) => t.as_str(),
+                    _ => return false,
+                };
+                obj_type.eq_ignore_ascii_case("index") && cell_name.eq_ignore_ascii_case(name)
+            })
+            .map(|c| c.rowid)
+            .collect();
+
+        // Collect sqlite_stat1 rowids for this index.
+        let stat1_rowids: Vec<i64> = if let Some(stat1) = self.get_table(SQLITE_STAT1_TABLE) {
+            let stat1_cells = tx.read_table(stat1.root_page)?;
+            stat1_cells
+                .iter()
+                .filter(|cell| {
+                    // stat1 columns: tbl, idx, stat
+                    if cell.values.len() < 2 {
+                        return false;
+                    }
+                    match &cell.values[1] {
+                        Value::Text(idx_name) => idx_name.eq_ignore_ascii_case(name),
+                        _ => false,
+                    }
+                })
+                .map(|c| c.rowid)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let stat1_root = self.get_table(SQLITE_STAT1_TABLE).map(|t| t.root_page);
+
+        // Build mutation batch.
+        let mut ops: Vec<BtreeMutation> = Vec::new();
+
+        // Free the index B-tree (skip page 1, skip rootpage == 0).
+        if index.root_page.get() > 1 {
+            ops.push(BtreeMutation::FreeTree {
+                root_page: index.root_page,
+            });
+        }
+
+        // Delete sqlite_schema rows.
+        for rowid in schema_rowids {
+            ops.push(BtreeMutation::TableDelete {
+                root_page: PageId::new(SQLITE_SCHEMA_ROOT_PAGE)?,
+                rowid,
+            });
+        }
+
+        // Delete sqlite_stat1 rows.
+        if let Some(stat1_root_page) = stat1_root {
+            for rowid in stat1_rowids {
+                ops.push(BtreeMutation::TableDelete {
+                    root_page: stat1_root_page,
+                    rowid,
+                });
+            }
+        }
+
+        tx.execute_mutations(&ops)?;
+        tx.mark_schema_modified();
+        self.indexes.remove(idx_pos);
+        self.version = self.version.wrapping_add(1);
+        Ok(())
+    }
+
+    /// Drops a named table from `sqlite_schema`, frees its B-tree pages (and all dependent
+    /// indexes), and removes everything from the in-memory catalog.
+    ///
+    /// `sqlite_stat1` may be dropped via this path (clears optimizer statistics).
+    ///
+    /// # Errors
+    /// Returns [`SchemaError::ReservedTableName`] for protected `sqlite_*` names (except
+    /// `sqlite_stat1`), [`SchemaError::TableNotFound`] when the table is absent and
+    /// `if_exists` is `false`, or a storage/transaction error if the mutation fails.
+    #[allow(clippy::too_many_lines)]
+    pub fn drop_table<S: LockableStore + WritablePageStore, J: JournalStore>(
+        &mut self,
+        tx: &mut WriteTransaction<'_, S, J>,
+        name: &str,
+        if_exists: bool,
+    ) -> Result<(), SchemaError> {
+        let name_lower = name.to_ascii_lowercase();
+
+        // sqlite_stat1 is the one sqlite_* table that SQLite explicitly allows dropping.
+        if name_lower == SQLITE_STAT1_TABLE {
+            return self.drop_stat1(tx, name, if_exists);
+        }
+
+        // All other sqlite_* names are reserved.
+        if name_lower.starts_with("sqlite_") {
+            return Err(SchemaError::ReservedTableName(name.to_owned()));
+        }
+
+        // Find table in-memory.
+        let tbl_pos = self
+            .tables
+            .iter()
+            .position(|t| t.name.eq_ignore_ascii_case(name));
+
+        let Some(tbl_pos) = tbl_pos else {
+            if if_exists {
+                return Ok(());
+            }
+            return Err(SchemaError::TableNotFound(name.to_owned()));
+        };
+
+        let table = self.tables[tbl_pos].clone();
+
+        // Scan sqlite_schema live to collect all rowids for this table and its indexes
+        // (including auto-indexes whose sql IS NULL).
+        let schema_cells = tx.read_table(PageId::new(SQLITE_SCHEMA_ROOT_PAGE)?)?;
+
+        // Rowids for the table row itself.
+        let table_schema_rowids: Vec<i64> = schema_cells
+            .iter()
+            .filter(|cell| {
+                if cell.values.len() < 2 {
+                    return false;
+                }
+                let obj_type = match &cell.values[0] {
+                    Value::Text(t) => t.as_str(),
+                    _ => return false,
+                };
+                let cell_name = match &cell.values[1] {
+                    Value::Text(t) => t.as_str(),
+                    _ => return false,
+                };
+                obj_type.eq_ignore_ascii_case("table") && cell_name.eq_ignore_ascii_case(name)
+            })
+            .map(|c| c.rowid)
+            .collect();
+
+        // All index rows (explicit + auto) for this table, with their root pages.
+        let mut dep_index_pages: Vec<PageId> = Vec::new();
+        let mut dep_index_schema_rowids: Vec<i64> = Vec::new();
+        let mut dep_index_names: Vec<String> = Vec::new();
+
+        for cell in &schema_cells {
+            if cell.values.len() < 5 {
+                continue;
+            }
+            let obj_type = match &cell.values[0] {
+                Value::Text(t) => t.as_str(),
+                _ => continue,
+            };
+            if !obj_type.eq_ignore_ascii_case("index") {
+                continue;
+            }
+            let tbl_name = match &cell.values[2] {
+                Value::Text(t) => t.as_str(),
+                _ => continue,
+            };
+            if !tbl_name.eq_ignore_ascii_case(name) {
+                continue;
+            }
+            let Value::Integer(root_raw) = cell.values[3] else {
+                continue;
+            };
+            let idx_name = match &cell.values[1] {
+                Value::Text(t) => t.clone(),
+                _ => continue,
+            };
+            // skip rootpage <= 1 (page 1 is sqlite_schema; 0 means invalid)
+            if root_raw >= 2
+                && let Ok(raw_u32) = u32::try_from(root_raw)
+                && let Ok(pid) = PageId::new(raw_u32)
+            {
+                dep_index_pages.push(pid);
+            }
+            dep_index_schema_rowids.push(cell.rowid);
+            dep_index_names.push(idx_name);
+        }
+
+        // Collect sqlite_stat1 rowids for this table and its indexes.
+        let stat1_root = self.get_table(SQLITE_STAT1_TABLE).map(|t| t.root_page);
+        let stat1_rowids: Vec<i64> = if let Some(stat1_root_page) = stat1_root {
+            let stat1_cells = tx.read_table(stat1_root_page)?;
+            stat1_cells
+                .iter()
+                .filter(|cell| {
+                    if cell.values.is_empty() {
+                        return false;
+                    }
+                    match &cell.values[0] {
+                        Value::Text(tbl) => tbl.eq_ignore_ascii_case(name),
+                        _ => false,
+                    }
+                })
+                .map(|c| c.rowid)
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        // Build mutation batch.
+        let mut ops: Vec<BtreeMutation> = Vec::new();
+
+        // Free table B-tree (skip page 1).
+        if table.root_page.get() > 1 {
+            ops.push(BtreeMutation::FreeTree {
+                root_page: table.root_page,
+            });
+        }
+
+        // Free dependent index B-trees.
+        for pid in &dep_index_pages {
+            if pid.get() > 1 {
+                ops.push(BtreeMutation::FreeTree { root_page: *pid });
+            }
+        }
+
+        // Delete table sqlite_schema row(s).
+        for rowid in &table_schema_rowids {
+            ops.push(BtreeMutation::TableDelete {
+                root_page: PageId::new(SQLITE_SCHEMA_ROOT_PAGE)?,
+                rowid: *rowid,
+            });
+        }
+
+        // Delete dependent index sqlite_schema rows.
+        for rowid in &dep_index_schema_rowids {
+            ops.push(BtreeMutation::TableDelete {
+                root_page: PageId::new(SQLITE_SCHEMA_ROOT_PAGE)?,
+                rowid: *rowid,
+            });
+        }
+
+        // Delete sqlite_stat1 rows.
+        if let Some(stat1_root_page) = stat1_root {
+            for rowid in &stat1_rowids {
+                ops.push(BtreeMutation::TableDelete {
+                    root_page: stat1_root_page,
+                    rowid: *rowid,
+                });
+            }
+        }
+
+        tx.execute_mutations(&ops)?;
+        tx.mark_schema_modified();
+
+        // Update in-memory catalog: remove table and all its indexes (by name).
+        self.tables.remove(tbl_pos);
+        let dep_names_lower: Vec<String> = dep_index_names
+            .iter()
+            .map(|n| n.to_ascii_lowercase())
+            .collect();
+        self.indexes
+            .retain(|i| !dep_names_lower.contains(&i.name.to_ascii_lowercase()));
+        self.version = self.version.wrapping_add(1);
+        Ok(())
+    }
+
+    /// Drops `sqlite_stat1` specifically (the one reserved table SQLite allows dropping).
+    fn drop_stat1<S: LockableStore + WritablePageStore, J: JournalStore>(
+        &mut self,
+        tx: &mut WriteTransaction<'_, S, J>,
+        name: &str,
+        if_exists: bool,
+    ) -> Result<(), SchemaError> {
+        let Some(stat1) = self.get_table(SQLITE_STAT1_TABLE).cloned() else {
+            if if_exists {
+                return Ok(());
+            }
+            return Err(SchemaError::TableNotFound(name.to_owned()));
+        };
+
+        // Collect sqlite_schema rowid for stat1.
+        let schema_cells = tx.read_table(PageId::new(SQLITE_SCHEMA_ROOT_PAGE)?)?;
+        let schema_rowids: Vec<i64> = schema_cells
+            .iter()
+            .filter(|cell| {
+                if cell.values.len() < 2 {
+                    return false;
+                }
+                let obj_type = match &cell.values[0] {
+                    Value::Text(t) => t.as_str(),
+                    _ => return false,
+                };
+                let cell_name = match &cell.values[1] {
+                    Value::Text(t) => t.as_str(),
+                    _ => return false,
+                };
+                obj_type.eq_ignore_ascii_case("table")
+                    && cell_name.eq_ignore_ascii_case(SQLITE_STAT1_TABLE)
+            })
+            .map(|c| c.rowid)
+            .collect();
+
+        let mut ops: Vec<BtreeMutation> = Vec::new();
+
+        // Free stat1 B-tree pages.
+        if stat1.root_page.get() > 1 {
+            ops.push(BtreeMutation::FreeTree {
+                root_page: stat1.root_page,
+            });
+        }
+
+        // Delete sqlite_schema row.
+        for rowid in schema_rowids {
+            ops.push(BtreeMutation::TableDelete {
+                root_page: PageId::new(SQLITE_SCHEMA_ROOT_PAGE)?,
+                rowid,
+            });
+        }
+
+        tx.execute_mutations(&ops)?;
+        tx.mark_schema_modified();
+
+        // Remove stat1 from in-memory catalog.
+        self.tables
+            .retain(|t| !t.name.eq_ignore_ascii_case(SQLITE_STAT1_TABLE));
+        self.version = self.version.wrapping_add(1);
+        Ok(())
+    }
+
     fn resolve_analyze_targets(
         &self,
         target: Option<&str>,

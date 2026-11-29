@@ -1077,6 +1077,24 @@ fn execute_in_tx_ref<S: LockableStore + WritablePageStore, J: JournalStore>(
         PhysicalPlan::TransactionControl(_) => {
             unreachable!("transaction control statements are handled by session runner")
         }
+        PhysicalPlan::DropTable { name, if_exists } => {
+            let prev_version = schema.catalog.version();
+            schema.catalog.drop_table(tx, name, *if_exists)?;
+            if schema.catalog.version() != prev_version {
+                schema.stats = schema.catalog.load_stats_in_tx(tx)?;
+                schema.bump_generation();
+            }
+            Ok(ExecutionResult::Ok)
+        }
+        PhysicalPlan::DropIndex { name, if_exists } => {
+            let prev_version = schema.catalog.version();
+            schema.catalog.drop_index(tx, name, *if_exists)?;
+            if schema.catalog.version() != prev_version {
+                schema.stats = schema.catalog.load_stats_in_tx(tx)?;
+                schema.bump_generation();
+            }
+            Ok(ExecutionResult::Ok)
+        }
     }
 }
 

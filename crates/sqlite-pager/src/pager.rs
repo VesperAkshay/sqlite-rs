@@ -6,10 +6,10 @@ use sqlite_storage::{PageId, PageSize, PageStore, StorageError, WritablePageStor
 use sqlite_types::{
     BtreeError, BtreeScanMetrics, BtreeWorkspace, DatabaseHeader, IndexColumnSpec, IndexRangeBound,
     ScanControl, StreamScanError, TableLeafCell, Value, apply_index_delete, apply_index_insert,
-    apply_table_delete, apply_table_insert, apply_table_update, count_table_btree_with_metrics,
-    insert_table_leaf_cell, lookup_table_row_with_metrics, max_table_rowid, scan_index_btree,
-    scan_table_btree_with_metrics, seek_index_eq, seek_index_range_with_metrics,
-    visit_table_btree_stream,
+    apply_table_delete, apply_table_insert, apply_table_update, collect_btree_pages,
+    count_table_btree_with_metrics, insert_table_leaf_cell, lookup_table_row_with_metrics,
+    max_table_rowid, scan_index_btree, scan_table_btree_with_metrics, seek_index_eq,
+    seek_index_range_with_metrics, visit_table_btree_stream,
 };
 
 /// Error returned by [`Pager::visit_table_stream_with_metrics`].
@@ -70,6 +70,11 @@ pub enum BtreeMutation {
         specs: Vec<IndexColumnSpec>,
         /// Full index record (`[key_cols..., Value::Integer(rowid)]`).
         entry: Vec<Value>,
+    },
+    /// Recursively collect and reclaim all B-tree and overflow pages rooted at `root_page`.
+    FreeTree {
+        /// Root page (`>= 2`) of the table or index B-tree to reclaim onto the freelist.
+        root_page: PageId,
     },
 }
 
@@ -617,6 +622,8 @@ impl<S: PageStore> Pager<S> {
     }
 }
 
+type DirtyPageBatch = Vec<(PageId, Vec<u8>)>;
+
 impl<S: WritablePageStore> Pager<S> {
     /// Acquires an exclusive mutable buffer for `page_id`.
     ///
@@ -813,6 +820,29 @@ impl<S: WritablePageStore> Pager<S> {
         let next_free = initial_logical_count
             .checked_add(1)
             .ok_or(PagerError::InvalidPageId(u32::MAX))?;
+        let page_one = PageId::new(1).map_err(PagerError::Storage)?;
+        let (first_trunk, total_free) = if let Ok(p1) = guard.frame_slice(page_one)
+            && p1.len() >= 40
+        {
+            (
+                u32::from_be_bytes([p1[32], p1[33], p1[34], p1[35]]),
+                u32::from_be_bytes([p1[36], p1[37], p1[38], p1[39]]),
+            )
+        } else {
+            let mut p1 = guard.alloc_buffer(page_len);
+            let res = self.store.read_page(page_one, &mut p1);
+            let pair = if res.is_ok() && p1.len() >= 40 {
+                (
+                    u32::from_be_bytes([p1[32], p1[33], p1[34], p1[35]]),
+                    u32::from_be_bytes([p1[36], p1[37], p1[38], p1[39]]),
+                )
+            } else {
+                (0, 0)
+            };
+            guard.recycle_buffer(p1);
+            res.map_err(PagerError::Storage)?;
+            pair
+        };
 
         let mut ws = PagerBatchWorkspace {
             store: &mut self.store,
@@ -820,9 +850,12 @@ impl<S: WritablePageStore> Pager<S> {
             page_len,
             usable_size,
             next_free,
+            first_trunk,
+            total_free,
             undo: Vec::new(),
             allocated: Vec::new(),
             freed: Vec::new(),
+            reused_freelist: false,
             scratch: Vec::new(),
             deferred_error: None,
         };
@@ -862,6 +895,9 @@ impl<S: WritablePageStore> Pager<S> {
                         specs,
                         entry,
                     } => apply_index_delete(&mut ws, root_page.get(), specs, entry),
+                    BtreeMutation::FreeTree { root_page } => {
+                        apply_free_tree(&mut ws, root_page.get())
+                    }
                 };
                 if let Err(err) = res {
                     if let Some(deferred) = ws.deferred_error.take() {
@@ -875,8 +911,15 @@ impl<S: WritablePageStore> Pager<S> {
                 .next_free
                 .checked_sub(1)
                 .ok_or(PagerError::InvalidPageId(u32::MAX))?;
-            if new_logical_count > initial_logical_count || !ws.freed.is_empty() {
+            if new_logical_count > initial_logical_count
+                || !ws.freed.is_empty()
+                || ws.reused_freelist
+            {
                 let mut p1_buf = ws.take_page_or_pager_err(1)?;
+                if ws.reused_freelist {
+                    p1_buf[32..36].copy_from_slice(&ws.first_trunk.to_be_bytes());
+                    p1_buf[36..40].copy_from_slice(&ws.total_free.to_be_bytes());
+                }
                 patch_header_bytes(&mut p1_buf, new_logical_count, bump_change_counter, false);
                 patched_header = bump_change_counter;
                 if !ws.freed.is_empty() {
@@ -919,9 +962,12 @@ struct PagerBatchWorkspace<'a, S: WritablePageStore> {
     page_len: usize,
     usable_size: usize,
     next_free: u32,
+    first_trunk: u32,
+    total_free: u32,
     undo: Vec<UndoEntry>,
     allocated: Vec<PageId>,
     freed: Vec<u32>,
+    reused_freelist: bool,
     scratch: Vec<u8>,
     deferred_error: Option<PagerError>,
 }
@@ -1004,6 +1050,73 @@ impl<S: WritablePageStore> BtreeWorkspace for PagerBatchWorkspace<'_, S> {
     }
 
     fn allocate_blank(&mut self) -> Result<u32, BtreeError> {
+        let logical_count = self.next_free - 1;
+        let max_leaves_valid =
+            u32::try_from(self.usable_size.saturating_sub(8) / 4).unwrap_or(u32::MAX);
+        let first_trunk = self.first_trunk;
+        let total_free = self.total_free;
+
+        if (total_free == 0) != (first_trunk == 0) || total_free >= logical_count {
+            return Err(BtreeError::InvalidPageReference(first_trunk));
+        }
+
+        if total_free > 0 {
+            if first_trunk < 2 || first_trunk >= self.next_free {
+                return Err(BtreeError::InvalidPageReference(first_trunk));
+            }
+            let (next_trunk, leaf_count, leaf_id) = {
+                let trunk = self.current_page(first_trunk)?;
+                let next_t = u32::from_be_bytes([trunk[0], trunk[1], trunk[2], trunk[3]]);
+                let k = u32::from_be_bytes([trunk[4], trunk[5], trunk[6], trunk[7]]);
+                if k > max_leaves_valid {
+                    return Err(BtreeError::InvalidPageReference(first_trunk));
+                }
+                if k > 0 {
+                    let slot =
+                        8 + usize::try_from(k - 1).map_err(|_| BtreeError::InvalidPageHeader)? * 4;
+                    let popped = u32::from_be_bytes([
+                        trunk[slot],
+                        trunk[slot + 1],
+                        trunk[slot + 2],
+                        trunk[slot + 3],
+                    ]);
+                    (next_t, k, Some(popped))
+                } else {
+                    (next_t, 0, None)
+                }
+            };
+
+            if let Some(popped) = leaf_id {
+                if popped < 2 || popped >= self.next_free || popped == first_trunk {
+                    return Err(BtreeError::InvalidPageReference(popped));
+                }
+                let mut trunk_buf = self.take_page_buf(first_trunk)?;
+                trunk_buf[4..8].copy_from_slice(&(leaf_count - 1).to_be_bytes());
+                self.put_modified(first_trunk, trunk_buf);
+
+                // Record undo/pre-image of `popped` before zeroing for overflow/B-tree reuse.
+                let mut reclaimed = self.take_page_buf(popped)?;
+                reclaimed.fill(0);
+                self.put_modified(popped, reclaimed);
+                self.total_free = total_free - 1;
+                self.reused_freelist = true;
+                return Ok(popped);
+            }
+
+            if next_trunk != 0
+                && (next_trunk < 2 || next_trunk >= self.next_free || next_trunk == first_trunk)
+            {
+                return Err(BtreeError::InvalidPageReference(next_trunk));
+            }
+            let mut reclaimed = self.take_page_buf(first_trunk)?;
+            reclaimed.fill(0);
+            self.put_modified(first_trunk, reclaimed);
+            self.first_trunk = next_trunk;
+            self.total_free = total_free - 1;
+            self.reused_freelist = true;
+            return Ok(first_trunk);
+        }
+
         let page_num = self.next_free;
         let Ok(page_id) = PageId::new(page_num) else {
             return Err(BtreeError::InvalidPageReference(page_num));
@@ -1057,6 +1170,22 @@ fn map_ws_err(
     }
 }
 
+fn apply_free_tree<S: WritablePageStore>(
+    ws: &mut PagerBatchWorkspace<'_, S>,
+    root_page: u32,
+) -> Result<(), BtreeError> {
+    let usable_size = ws.usable_size;
+    let page_count = ws.next_free.saturating_sub(1);
+    let pages = collect_btree_pages(root_page, usable_size, page_count, |pgno, visit| {
+        let bytes = ws.current_page(pgno)?;
+        visit(bytes)
+    })?;
+    for pgno in pages {
+        ws.mark_freed(pgno);
+    }
+    Ok(())
+}
+
 fn append_freelist_pages_ws<S: WritablePageStore>(
     ws: &mut PagerBatchWorkspace<'_, S>,
     p1_buf: &mut [u8],
@@ -1064,10 +1193,56 @@ fn append_freelist_pages_ws<S: WritablePageStore>(
 ) -> Result<(), PagerError> {
     let mut prev_trunk = u32::from_be_bytes([p1_buf[32], p1_buf[33], p1_buf[34], p1_buf[35]]);
     let total_free = u32::from_be_bytes([p1_buf[36], p1_buf[37], p1_buf[38], p1_buf[39]]);
-    let max_leaves = ws.usable_size.saturating_sub(8) / 4;
-    let trunk_group = 1 + max_leaves;
+    let logical_count = ws.next_free.saturating_sub(1);
+    if (total_free == 0) != (prev_trunk == 0) || total_free >= logical_count {
+        return Err(PagerError::Btree(BtreeError::InvalidPageReference(
+            prev_trunk,
+        )));
+    }
 
-    for chunk in freed_pages.chunks(trunk_group) {
+    let max_leaves_valid = ws.usable_size.saturating_sub(8) / 4;
+    let write_cap = (ws.usable_size / 4).saturating_sub(8).max(1);
+    let mut remaining = freed_pages;
+
+    // Fill an existing non-full head trunk page first before turning freed pages into trunks.
+    if prev_trunk != 0 && !remaining.is_empty() {
+        if prev_trunk < 2 || prev_trunk >= ws.next_free {
+            return Err(PagerError::Btree(BtreeError::InvalidPageReference(
+                prev_trunk,
+            )));
+        }
+        let existing_leaves = {
+            let trunk_bytes = ws.current_page(prev_trunk).map_err(PagerError::Btree)?;
+            let cnt = u32::from_be_bytes([
+                trunk_bytes[4],
+                trunk_bytes[5],
+                trunk_bytes[6],
+                trunk_bytes[7],
+            ]);
+            usize::try_from(cnt).map_err(|_| PagerError::InvalidPageId(prev_trunk))?
+        };
+        if existing_leaves > max_leaves_valid {
+            return Err(PagerError::Btree(BtreeError::InvalidPageReference(
+                prev_trunk,
+            )));
+        }
+        if existing_leaves < write_cap {
+            let take = (write_cap - existing_leaves).min(remaining.len());
+            let mut trunk_buf = ws.take_page_or_pager_err(prev_trunk)?;
+            let new_leaves = u32::try_from(existing_leaves + take)
+                .map_err(|_| PagerError::InvalidPageId(prev_trunk))?;
+            trunk_buf[4..8].copy_from_slice(&new_leaves.to_be_bytes());
+            for (idx, &leaf_u32) in remaining[..take].iter().enumerate() {
+                let offset = 8 + (existing_leaves + idx) * 4;
+                trunk_buf[offset..offset + 4].copy_from_slice(&leaf_u32.to_be_bytes());
+            }
+            ws.put_modified(prev_trunk, trunk_buf);
+            remaining = &remaining[take..];
+        }
+    }
+
+    let trunk_group = 1 + write_cap;
+    for chunk in remaining.chunks(trunk_group) {
         let trunk_id_u32 = chunk[0];
         let leaves = &chunk[1..];
         let mut trunk_buf = ws.take_page_or_pager_err(trunk_id_u32)?;
@@ -1115,38 +1290,113 @@ impl<S: WritablePageStore> Pager<S> {
         self.allocate_empty_btree_page(0x0A)
     }
 
+    fn pop_freelist_page_batch(
+        &mut self,
+        p1_buf: &mut [u8],
+        old_count: u32,
+        leaf: Vec<u8>,
+    ) -> Result<(PageId, DirtyPageBatch), PagerError> {
+        let first_trunk = u32::from_be_bytes([p1_buf[32], p1_buf[33], p1_buf[34], p1_buf[35]]);
+        let total_free = u32::from_be_bytes([p1_buf[36], p1_buf[37], p1_buf[38], p1_buf[39]]);
+        if first_trunk < 2 || first_trunk > old_count {
+            return Err(PagerError::Btree(BtreeError::InvalidPageReference(
+                first_trunk,
+            )));
+        }
+        let usable = self.store.usable_size();
+        let trunk_id = PageId::new(first_trunk)?;
+        let mut trunk_buf = self.acquire(trunk_id)?.as_slice().to_vec();
+        let next_trunk =
+            u32::from_be_bytes([trunk_buf[0], trunk_buf[1], trunk_buf[2], trunk_buf[3]]);
+        let leaf_count =
+            u32::from_be_bytes([trunk_buf[4], trunk_buf[5], trunk_buf[6], trunk_buf[7]]);
+        let max_leaves_valid = u32::try_from(usable.saturating_sub(8) / 4).unwrap_or(u32::MAX);
+        if leaf_count > max_leaves_valid {
+            return Err(PagerError::Btree(BtreeError::InvalidPageReference(
+                first_trunk,
+            )));
+        }
+
+        if leaf_count > 0 {
+            let slot = 8 + usize::try_from(leaf_count - 1)
+                .map_err(|_| PagerError::InvalidPageId(first_trunk))?
+                * 4;
+            let popped_u32 = u32::from_be_bytes([
+                trunk_buf[slot],
+                trunk_buf[slot + 1],
+                trunk_buf[slot + 2],
+                trunk_buf[slot + 3],
+            ]);
+            if popped_u32 < 2 || popped_u32 > old_count || popped_u32 == first_trunk {
+                return Err(PagerError::Btree(BtreeError::InvalidPageReference(
+                    popped_u32,
+                )));
+            }
+            let popped_id = PageId::new(popped_u32)?;
+            trunk_buf[4..8].copy_from_slice(&(leaf_count - 1).to_be_bytes());
+            p1_buf[36..40].copy_from_slice(&(total_free - 1).to_be_bytes());
+            return Ok((popped_id, vec![(trunk_id, trunk_buf), (popped_id, leaf)]));
+        }
+
+        if next_trunk != 0
+            && (next_trunk < 2 || next_trunk > old_count || next_trunk == first_trunk)
+        {
+            return Err(PagerError::Btree(BtreeError::InvalidPageReference(
+                next_trunk,
+            )));
+        }
+        p1_buf[32..36].copy_from_slice(&next_trunk.to_be_bytes());
+        p1_buf[36..40].copy_from_slice(&(total_free - 1).to_be_bytes());
+        Ok((trunk_id, vec![(trunk_id, leaf)]))
+    }
+
     fn allocate_empty_btree_page(&mut self, page_type_byte: u8) -> Result<PageId, PagerError> {
         if !self.store.is_writable() {
             return Err(PagerError::Storage(StorageError::ReadOnly));
         }
 
         let old_count = self.page_count();
-        let new_count = old_count
-            .checked_add(1)
-            .ok_or(PagerError::InvalidPageId(u32::MAX))?;
-        let new_id = PageId::new(new_count)?;
         let page_len = self.store.page_size().as_usize();
         let usable = self.store.usable_size();
-
-        let mut leaf = vec![0_u8; page_len];
-        leaf[0] = page_type_byte;
         let content_start = if usable == 65_536 {
             0_u16
         } else {
-            u16::try_from(usable).map_err(|_| PagerError::InvalidPageId(new_count))?
+            u16::try_from(usable).map_err(|_| PagerError::InvalidPageId(old_count))?
         };
+        let mut leaf = vec![0_u8; page_len];
+        leaf[0] = page_type_byte;
         leaf[5..7].copy_from_slice(&content_start.to_be_bytes());
 
         let p1 = PageId::new(1).map_err(PagerError::Storage)?;
         let bump_change_counter = !self.change_counter_updated;
         let mut p1_buf = self.acquire(p1)?.as_slice().to_vec();
+        let first_trunk = u32::from_be_bytes([p1_buf[32], p1_buf[33], p1_buf[34], p1_buf[35]]);
+        let total_free = u32::from_be_bytes([p1_buf[36], p1_buf[37], p1_buf[38], p1_buf[39]]);
+
+        if (total_free == 0) != (first_trunk == 0) || total_free >= old_count {
+            return Err(PagerError::Btree(BtreeError::InvalidPageReference(
+                first_trunk,
+            )));
+        }
+
+        let (new_id, mut dirty_batch, new_count) = if total_free > 0 {
+            let (id, batch) = self.pop_freelist_page_batch(&mut p1_buf, old_count, leaf)?;
+            (id, batch, old_count)
+        } else {
+            let grown = old_count
+                .checked_add(1)
+                .ok_or(PagerError::InvalidPageId(u32::MAX))?;
+            let id = PageId::new(grown)?;
+            (id, vec![(id, leaf)], grown)
+        };
         patch_header_bytes(&mut p1_buf, new_count, bump_change_counter, false);
+        dirty_batch.insert(0, (p1, p1_buf));
 
         let mut guard = self
             .cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.apply_dirty_batch(vec![(p1, p1_buf), (new_id, leaf)], new_count)?;
+        guard.apply_dirty_batch(dirty_batch, new_count)?;
         if bump_change_counter {
             self.change_counter_updated = true;
         }
@@ -1298,7 +1548,8 @@ const fn mutation_root_page(op: &BtreeMutation) -> PageId {
         | BtreeMutation::TableUpdate { root_page, .. }
         | BtreeMutation::TableDelete { root_page, .. }
         | BtreeMutation::IndexInsert { root_page, .. }
-        | BtreeMutation::IndexDelete { root_page, .. } => *root_page,
+        | BtreeMutation::IndexDelete { root_page, .. }
+        | BtreeMutation::FreeTree { root_page } => *root_page,
     }
 }
 

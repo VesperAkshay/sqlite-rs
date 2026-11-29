@@ -676,7 +676,9 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> WriteTransaction<'_,
 
         let page_size = self.manager.pager.page_size().as_usize();
         self.snapshot_pre_image(PageId::new(1).map_err(PagerError::from)?, page_size)?;
-        Ok(self.manager.pager.allocate_table_leaf_page()?)
+        let page = self.manager.pager.allocate_table_leaf_page()?;
+        self.snapshot_dirty_pre_images()?;
+        Ok(page)
     }
 
     /// Allocates a new empty index-leaf (`0x0A`) page inside this transaction.
@@ -691,7 +693,9 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> WriteTransaction<'_,
 
         let page_size = self.manager.pager.page_size().as_usize();
         self.snapshot_pre_image(PageId::new(1).map_err(PagerError::from)?, page_size)?;
-        Ok(self.manager.pager.allocate_index_leaf_page()?)
+        let page = self.manager.pager.allocate_index_leaf_page()?;
+        self.snapshot_dirty_pre_images()?;
+        Ok(page)
     }
 
     /// Executes an atomic multi-tree mutation batch (table + associated indexes) within
@@ -737,6 +741,10 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> WriteTransaction<'_,
                     self.max_rowids.retain(|(page, _)| page != root_page);
                 }
                 BtreeMutation::IndexInsert { .. } | BtreeMutation::IndexDelete { .. } => {}
+                BtreeMutation::FreeTree { root_page } => {
+                    // Remove any cached max-rowid for the freed root page.
+                    self.max_rowids.retain(|(page, _)| page != root_page);
+                }
             }
         }
     }

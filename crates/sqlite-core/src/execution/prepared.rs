@@ -262,7 +262,10 @@ pub(crate) fn validate_preparable_statement(stmt: &Statement) -> Result<(), Engi
             "cannot prepare transaction control statement; use Database::with_transaction or TransactionSession"
                 .to_owned(),
         )),
-        Statement::CreateTable { .. } | Statement::CreateIndex { .. } => {
+        Statement::CreateTable { .. }
+        | Statement::CreateIndex { .. }
+        | Statement::DropTable { .. }
+        | Statement::DropIndex { .. } => {
             if statement_contains_parameter(stmt) {
                 return Err(EngineError::Execution(
                     "DDL statements cannot contain parameter placeholders".to_owned(),
@@ -283,6 +286,8 @@ fn statement_contains_parameter(stmt: &Statement) -> bool {
     match stmt {
         Statement::CreateTable { .. }
         | Statement::CreateIndex { .. }
+        | Statement::DropTable { .. }
+        | Statement::DropIndex { .. }
         | Statement::Begin
         | Statement::Commit
         | Statement::Rollback
