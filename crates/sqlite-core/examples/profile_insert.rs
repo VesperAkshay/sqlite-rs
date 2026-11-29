@@ -390,14 +390,16 @@ fn print_mutation_breakdown(p: &sqlite_core::write_profile::WriteProfileData, to
         p.table_splits
     );
     println!(
-        "  Index B-tree (excl)        : {:7.3} ms ({:5.1}%) | total={:.3} calls={} cmps={} splits={} dec_allocs={}",
+        "  Index B-tree (excl)        : {:7.3} ms ({:5.1}%) | total={:.3} calls={} cmps={} splits={} dec_allocs={} repack_allocs={} repack_bytes={}",
         ns_to_ms(index_excl_ns),
         pct(index_excl_ns),
         ns_to_ms(p.index_btree_total_ns),
         p.index_btree_calls,
         p.index_compare_calls,
         p.index_splits,
-        p.index_decode_alloc_calls
+        p.index_decode_alloc_calls,
+        p.index_repack_allocs,
+        p.index_repack_bytes
     );
     println!(
         "  Pager undo copy            : {:7.3} ms ({:5.1}%) | tbl={:.3} idx={:.3} copies={} bytes={} recycle={:.3}",

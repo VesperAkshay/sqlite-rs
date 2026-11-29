@@ -77,6 +77,10 @@ pub struct WriteProfileData {
     pub index_compare_calls: u64,
     /// Number of full-record `decode_record` allocations during index mutations.
     pub index_decode_alloc_calls: u64,
+    /// Number of temporary repack buffer / span-scratch allocations during index mutations.
+    pub index_repack_allocs: u64,
+    /// Total bytes copied during index leaf/interior defragmentation, repack, and splits.
+    pub index_repack_bytes: u64,
 
     /// Measured time copying page buffers in `PagerBatchWorkspace::record_undo_if_needed`.
     pub undo_copy_ns: u128,

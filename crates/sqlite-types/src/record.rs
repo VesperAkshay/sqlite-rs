@@ -365,6 +365,154 @@ pub fn compare_index_values_to_record_prefix(
     compare_record_columns(target, record_bytes, specs, true)
 }
 
+/// Compares a borrowed [`ValueRef`] slice `target` against a complete local SQLite
+/// record slice using [`RecordScratch`] and [`BorrowedRecord`] without allocating
+/// owned [`Value`]s.
+///
+/// Trailing columns beyond `specs.len()` (including an index `rowid` tie-breaker)
+/// always compare ascending with [`Collation::Binary`](crate::Collation::Binary).
+///
+/// # Errors
+/// Returns [`RecordError`] if the record header, serial types, payload bounds, or
+/// inspected UTF-8 text slices are malformed.
+pub fn compare_index_valuerefs_to_record(
+    target: &[ValueRef<'_>],
+    record_bytes: &[u8],
+    specs: &[IndexColumnSpec],
+    scratch: &mut RecordScratch,
+) -> Result<Ordering, RecordError> {
+    compare_valuerefs_with_borrowed_record(target, record_bytes, specs, false, scratch)
+}
+
+/// Compares `target` against the leading `target.len()` columns of a complete local
+/// SQLite record slice using [`BorrowedRecord`] without allocating owned [`Value`]s.
+///
+/// # Errors
+/// Returns [`RecordError`] if the record header, serial types, payload bounds, or
+/// inspected UTF-8 text slices are malformed.
+pub fn compare_index_valuerefs_to_record_prefix(
+    target: &[ValueRef<'_>],
+    record_bytes: &[u8],
+    specs: &[IndexColumnSpec],
+    scratch: &mut RecordScratch,
+) -> Result<Ordering, RecordError> {
+    compare_valuerefs_with_borrowed_record(target, record_bytes, specs, true, scratch)
+}
+
+/// Compares two complete encoded SQLite index records lazily column-by-column via
+/// [`BorrowedRecord`] without allocating decoded `Vec<Value>`s.
+///
+/// When `prefix_only` is `true`, only the leading `specs.len()` key columns are
+/// compared (returning [`Ordering::Equal`] if all key columns match regardless of
+/// trailing `rowid` tie-breakers). When `prefix_only` is `false`, trailing columns
+/// including `rowid` always compare ascending with [`Collation::Binary`](crate::Collation::Binary).
+///
+/// # Errors
+/// Returns [`RecordError`] if either record header, serial types, payload bounds, or
+/// inspected UTF-8 text slices are malformed.
+pub fn compare_index_records(
+    lhs_record: &[u8],
+    rhs_record: &[u8],
+    specs: &[IndexColumnSpec],
+    prefix_only: bool,
+    lhs_scratch: &mut RecordScratch,
+    rhs_scratch: &mut RecordScratch,
+) -> Result<Ordering, RecordError> {
+    let mut col = 0_usize;
+    let limit = if prefix_only { specs.len() } else { usize::MAX };
+    lhs_scratch.parse(lhs_record, Some(0))?;
+    rhs_scratch.parse(rhs_record, Some(0))?;
+
+    while col < limit {
+        let lhs_rec = lhs_scratch.extend_to(lhs_record, Some(col + 1))?;
+        let rhs_rec = rhs_scratch.extend_to(rhs_record, Some(col + 1))?;
+        let lhs_col = lhs_rec.get_column(col)?;
+        let rhs_col = rhs_rec.get_column(col)?;
+        match (lhs_col, rhs_col) {
+            (Some(lv), Some(rv)) => {
+                // Only leading key columns in 0..specs.len() honor DESC/collation;
+                // trailing rowid tie-breakers use default (Binary, ascending).
+                let spec = specs.get(col).copied().unwrap_or_default();
+                let mut ord = lv.sqlite_cmp_collation(rv, spec.collation);
+                if spec.descending {
+                    ord = ord.reverse();
+                }
+                if ord != Ordering::Equal {
+                    return Ok(ord);
+                }
+                col += 1;
+            }
+            (Some(_), None) => return Ok(Ordering::Greater),
+            (None, Some(_)) => return Ok(Ordering::Less),
+            (None, None) => return Ok(Ordering::Equal),
+        }
+    }
+
+    Ok(Ordering::Equal)
+}
+
+/// Checks via [`BorrowedRecord`] whether any of the leading `key_len` columns of
+/// an encoded SQLite index record is `NULL`, without allocating owned [`Value`]s.
+///
+/// # Errors
+/// Returns [`RecordError`] if the record header, serial types, or bounds are malformed.
+pub fn record_has_null_prefix(
+    record_bytes: &[u8],
+    key_len: usize,
+    scratch: &mut RecordScratch,
+) -> Result<bool, RecordError> {
+    let rec = scratch.parse(record_bytes, Some(key_len))?;
+    for col in 0..key_len {
+        match rec.get_column(col)? {
+            Some(ValueRef::Null) => return Ok(true),
+            Some(_) => {}
+            None => return Ok(false),
+        }
+    }
+    Ok(false)
+}
+
+fn compare_valuerefs_with_borrowed_record(
+    target: &[ValueRef<'_>],
+    record_bytes: &[u8],
+    specs: &[IndexColumnSpec],
+    prefix_only: bool,
+    scratch: &mut RecordScratch,
+) -> Result<Ordering, RecordError> {
+    scratch.parse(record_bytes, Some(0))?;
+    let cmp_len = if prefix_only {
+        target.len().min(specs.len())
+    } else {
+        target.len()
+    };
+
+    for (col, target_val) in target.iter().take(cmp_len).enumerate() {
+        let rec = scratch.extend_to(record_bytes, Some(col + 1))?;
+        let Some(cell_val) = rec.get_column(col)? else {
+            return Ok(Ordering::Greater);
+        };
+        let spec = specs.get(col).copied().unwrap_or_default();
+        let mut ord = target_val.sqlite_cmp_collation(cell_val, spec.collation);
+        if spec.descending {
+            ord = ord.reverse();
+        }
+        if ord != Ordering::Equal {
+            return Ok(ord);
+        }
+    }
+
+    if prefix_only {
+        return Ok(Ordering::Equal);
+    }
+
+    let rec = scratch.extend_to(record_bytes, Some(cmp_len + 1))?;
+    if rec.get_column(cmp_len)?.is_some() {
+        Ok(Ordering::Less)
+    } else {
+        Ok(Ordering::Equal)
+    }
+}
+
 fn compare_record_columns(
     target: &[Value],
     record_bytes: &[u8],
@@ -958,6 +1106,106 @@ mod tests {
             scratch.parse(&trailing, None).unwrap_err(),
             RecordError::TrailingBytes
         );
+    }
+
+    #[test]
+    fn borrowed_record_index_comparators_match_sqlite_semantics() {
+        use crate::Collation;
+
+        let specs = [
+            IndexColumnSpec {
+                collation: Collation::NoCase,
+                descending: true,
+            },
+            IndexColumnSpec {
+                collation: Collation::Rtrim,
+                descending: false,
+            },
+        ];
+        let mut lhs_scratch = RecordScratch::new();
+        let mut rhs_scratch = RecordScratch::new();
+
+        // Key cols equal under NoCase/Rtrim, trailing rowid at col 2 MUST compare ASC.
+        let r_a = encode_record(&[
+            Value::Text("alpha".into()),
+            Value::Text("tag  ".into()),
+            Value::Integer(10),
+        ])
+        .unwrap();
+        let r_b = encode_record(&[
+            Value::Text("ALPHA".into()),
+            Value::Text("tag".into()),
+            Value::Integer(25),
+        ])
+        .unwrap();
+
+        assert_eq!(
+            compare_index_records(
+                &r_a,
+                &r_b,
+                &specs,
+                false,
+                &mut lhs_scratch,
+                &mut rhs_scratch
+            )
+            .unwrap(),
+            Ordering::Less
+        );
+        assert_eq!(
+            compare_index_records(&r_a, &r_b, &specs, true, &mut lhs_scratch, &mut rhs_scratch)
+                .unwrap(),
+            Ordering::Equal
+        );
+
+        let refs = [
+            ValueRef::Text("ALPHA"),
+            ValueRef::Text("tag "),
+            ValueRef::Integer(10),
+        ];
+        assert_eq!(
+            compare_index_valuerefs_to_record(&refs, &r_b, &specs, &mut rhs_scratch).unwrap(),
+            Ordering::Less
+        );
+        assert_eq!(
+            compare_index_valuerefs_to_record_prefix(&refs[..2], &r_b, &specs, &mut rhs_scratch,)
+                .unwrap(),
+            Ordering::Equal
+        );
+
+        // INTEGER vs REAL precision boundary (2^53 vs 2^53 + 1) and NULL prefix check.
+        let p53 = 9_007_199_254_740_992_i64;
+        let rec_p53_int = encode_record(&[Value::Integer(p53), Value::Integer(1)]).unwrap();
+        let rec_p53_plus1 = encode_record(&[Value::Integer(p53 + 1), Value::Integer(2)]).unwrap();
+        let ref_p53_real = [
+            ValueRef::Real(9_007_199_254_740_992.0_f64),
+            ValueRef::Integer(1),
+        ];
+        let one_col = [IndexColumnSpec::default()];
+        assert_eq!(
+            compare_index_valuerefs_to_record(
+                &ref_p53_real,
+                &rec_p53_int,
+                &one_col,
+                &mut rhs_scratch
+            )
+            .unwrap(),
+            Ordering::Equal
+        );
+        assert_eq!(
+            compare_index_valuerefs_to_record(
+                &ref_p53_real,
+                &rec_p53_plus1,
+                &one_col,
+                &mut rhs_scratch,
+            )
+            .unwrap(),
+            Ordering::Less
+        );
+
+        let with_null =
+            encode_record(&[Value::Text("k".into()), Value::Null, Value::Integer(1)]).unwrap();
+        assert!(record_has_null_prefix(&with_null, 2, &mut lhs_scratch).unwrap());
+        assert!(!record_has_null_prefix(&r_a, 2, &mut lhs_scratch).unwrap());
     }
 }
 
