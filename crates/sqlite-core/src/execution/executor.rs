@@ -259,7 +259,19 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
     /// Returns [`EngineError`] if lexing/parsing fails, the input does not contain a single
     /// preparable statement, or schema/plan validation fails.
     pub fn prepare(&mut self, sql: &str) -> Result<PreparedStatement, EngineError> {
+        #[cfg(feature = "write-profile")]
+        let prepare_started = std::time::Instant::now();
+        #[cfg(feature = "write-profile")]
+        let parse_started = std::time::Instant::now();
         let parsed = parse_statement_for_prepare(sql)?;
+        #[cfg(feature = "write-profile")]
+        {
+            let parse_ns = parse_started.elapsed().as_nanos();
+            sqlite_types::write_profile::with_write_profile_mut(|p| {
+                p.parse_ns += parse_ns;
+                p.parse_calls += 1;
+            });
+        }
         validate_preparable_statement(&parsed.statement)?;
         let mut stmt = PreparedStatement::new(
             self.db_id,
@@ -275,6 +287,14 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
             ensure_compiled_plan(&mut stmt, schema, None)?;
             Ok::<(), EngineError>(())
         })?;
+        #[cfg(feature = "write-profile")]
+        {
+            let prepare_ns = prepare_started.elapsed().as_nanos();
+            sqlite_types::write_profile::with_write_profile_mut(|p| {
+                p.prepare_ns += prepare_ns;
+                p.prepare_calls += 1;
+            });
+        }
         Ok(stmt)
     }
 
@@ -321,14 +341,25 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
                     ..
                 } = stmt;
                 let plan = ensure_compiled_parts(statement, cached, &self.schema, None)?;
-                execute_in_tx_ref(
+                #[cfg(feature = "write-profile")]
+                let exec_started = std::time::Instant::now();
+                let res = execute_in_tx_ref(
                     &mut tx,
                     &mut self.schema,
                     &mut self.last_execution_stats,
                     plan,
                     &mut ops,
                     params,
-                )
+                );
+                #[cfg(feature = "write-profile")]
+                {
+                    let exec_ns = exec_started.elapsed().as_nanos();
+                    sqlite_types::write_profile::with_write_profile_mut(|p| {
+                        p.exec_stmt_ns += exec_ns;
+                        p.exec_stmt_calls += 1;
+                    });
+                }
+                res
             })();
             match init_res {
                 Ok(res) => match tx.commit() {
@@ -459,7 +490,17 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
     /// Returns [`EngineError`] if parsing, planning, or execution fails, or if a `BEGIN` block
     /// is left open without `COMMIT` or `ROLLBACK`.
     pub fn execute(&mut self, sql: &str) -> Result<Vec<ExecutionResult>, EngineError> {
+        #[cfg(feature = "write-profile")]
+        let parse_started = std::time::Instant::now();
         let statements = parse_statements(sql)?;
+        #[cfg(feature = "write-profile")]
+        {
+            let parse_ns = parse_started.elapsed().as_nanos();
+            sqlite_types::write_profile::with_write_profile_mut(|p| {
+                p.parse_ns += parse_ns;
+                p.parse_calls += 1;
+            });
+        }
         let mut results = Vec::with_capacity(statements.len());
         let mut iter = statements.into_iter();
 
@@ -559,10 +600,20 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
             let mut tx = self.tx_manager.begin()?;
             let init_res: Result<ExecutionResult, EngineError> = (|| {
                 self.schema.refresh_in_tx(&tx)?;
+                #[cfg(feature = "write-profile")]
+                let plan_started = std::time::Instant::now();
                 let plan = PhysicalPlanner::plan_with_stats(
                     PlanBuilder::build(stmt, &self.schema.catalog)?,
                     &self.schema.stats,
                 );
+                #[cfg(feature = "write-profile")]
+                {
+                    let plan_ns = plan_started.elapsed().as_nanos();
+                    sqlite_types::write_profile::with_write_profile_mut(|p| {
+                        p.plan_ns += plan_ns;
+                        p.plan_calls += 1;
+                    });
+                }
                 execute_in_tx_ref(
                     &mut tx,
                     &mut self.schema,
@@ -645,6 +696,8 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
                     }
                 }
 
+                #[cfg(feature = "write-profile")]
+                let plan_started = std::time::Instant::now();
                 let logical = match PlanBuilder::build(inner_stmt, &self.schema.catalog) {
                     Ok(plan) => plan,
                     Err(err) => {
@@ -652,7 +705,16 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
                         break;
                     }
                 };
-                match PhysicalPlanner::plan_with_stats(logical, &self.schema.stats) {
+                let physical = PhysicalPlanner::plan_with_stats(logical, &self.schema.stats);
+                #[cfg(feature = "write-profile")]
+                {
+                    let plan_ns = plan_started.elapsed().as_nanos();
+                    sqlite_types::write_profile::with_write_profile_mut(|p| {
+                        p.plan_ns += plan_ns;
+                        p.plan_calls += 1;
+                    });
+                }
+                match physical {
                     PhysicalPlan::TransactionControl(TxControlOp::Begin) => {
                         end = BlockEnd::Failed(EngineError::Execution(
                             "cannot start a transaction within an active transaction".to_owned(),
@@ -864,12 +926,24 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> TransactionSession<'
     /// # Errors
     /// Returns [`EngineError`] if the transaction is closed, parsing fails, or planning fails.
     pub fn prepare(&mut self, sql: &str) -> Result<PreparedStatement, EngineError> {
+        #[cfg(feature = "write-profile")]
+        let prepare_started = std::time::Instant::now();
         if !self.is_active() {
             return Err(EngineError::Execution(
                 "transaction already closed".to_owned(),
             ));
         }
+        #[cfg(feature = "write-profile")]
+        let parse_started = std::time::Instant::now();
         let parsed = parse_statement_for_prepare(sql)?;
+        #[cfg(feature = "write-profile")]
+        {
+            let parse_ns = parse_started.elapsed().as_nanos();
+            sqlite_types::write_profile::with_write_profile_mut(|p| {
+                p.parse_ns += parse_ns;
+                p.parse_calls += 1;
+            });
+        }
         validate_preparable_statement(&parsed.statement)?;
         let mut stmt = PreparedStatement::new(
             self.db_id,
@@ -879,6 +953,14 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> TransactionSession<'
             None,
         );
         ensure_compiled_plan(&mut stmt, self.schema, Some(&mut self.insert_cache))?;
+        #[cfg(feature = "write-profile")]
+        {
+            let prepare_ns = prepare_started.elapsed().as_nanos();
+            sqlite_types::write_profile::with_write_profile_mut(|p| {
+                p.prepare_ns += prepare_ns;
+                p.prepare_calls += 1;
+            });
+        }
         Ok(stmt)
     }
 
@@ -908,14 +990,25 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> TransactionSession<'
         } = stmt;
         let plan =
             ensure_compiled_parts(statement, cached, self.schema, Some(&mut self.insert_cache))?;
-        execute_in_tx_ref(
+        #[cfg(feature = "write-profile")]
+        let exec_started = std::time::Instant::now();
+        let res = execute_in_tx_ref(
             tx,
             self.schema,
             self.last_execution_stats,
             plan,
             &mut self.insert_ops,
             params,
-        )
+        );
+        #[cfg(feature = "write-profile")]
+        {
+            let exec_ns = exec_started.elapsed().as_nanos();
+            sqlite_types::write_profile::with_write_profile_mut(|p| {
+                p.exec_stmt_ns += exec_ns;
+                p.exec_stmt_calls += 1;
+            });
+        }
+        res
     }
 
     /// Executes a prepared `SELECT` (or `EXPLAIN QUERY PLAN`) inside this write transaction.
@@ -953,7 +1046,17 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> TransactionSession<'
     /// Returns [`EngineError`] on parse, plan, schema, or storage errors, or if the transaction
     /// was already committed or rolled back.
     pub fn execute(&mut self, sql: &str) -> Result<Vec<ExecutionResult>, EngineError> {
+        #[cfg(feature = "write-profile")]
+        let parse_started = std::time::Instant::now();
         let statements = parse_statements(sql)?;
+        #[cfg(feature = "write-profile")]
+        {
+            let parse_ns = parse_started.elapsed().as_nanos();
+            sqlite_types::write_profile::with_write_profile_mut(|p| {
+                p.parse_ns += parse_ns;
+                p.parse_calls += 1;
+            });
+        }
         let mut results = Vec::with_capacity(statements.len());
         for stmt in statements {
             if let Statement::Insert {
@@ -978,10 +1081,20 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> TransactionSession<'
                 continue;
             }
 
+            #[cfg(feature = "write-profile")]
+            let plan_started = std::time::Instant::now();
             let physical = PhysicalPlanner::plan_with_stats(
                 PlanBuilder::build(stmt, &self.schema.catalog)?,
                 &self.schema.stats,
             );
+            #[cfg(feature = "write-profile")]
+            {
+                let plan_ns = plan_started.elapsed().as_nanos();
+                sqlite_types::write_profile::with_write_profile_mut(|p| {
+                    p.plan_ns += plan_ns;
+                    p.plan_calls += 1;
+                });
+            }
             let outcome = match physical {
                 PhysicalPlan::TransactionControl(TxControlOp::Begin) => {
                     return Err(EngineError::Execution(
@@ -1047,6 +1160,8 @@ fn ensure_compiled_parts<'a>(
     let stamp = schema.stamp();
     let is_fresh = cached.as_ref().is_some_and(|entry| entry.stamp == stamp);
     if !is_fresh {
+        #[cfg(feature = "write-profile")]
+        let plan_started = std::time::Instant::now();
         let physical = if let (
             Statement::Insert {
                 table,
@@ -1066,6 +1181,14 @@ fn ensure_compiled_parts<'a>(
             let logical = PlanBuilder::build(statement.clone(), &schema.catalog)?;
             PhysicalPlanner::plan_with_stats(logical, &schema.stats)
         };
+        #[cfg(feature = "write-profile")]
+        {
+            let plan_ns = plan_started.elapsed().as_nanos();
+            sqlite_types::write_profile::with_write_profile_mut(|p| {
+                p.plan_ns += plan_ns;
+                p.plan_calls += 1;
+            });
+        }
         *cached = Some(CompiledPreparedPlan { stamp, physical });
     }
     Ok(&cached.as_ref().expect("compiled plan populated").physical)
@@ -1219,8 +1342,18 @@ fn try_execute_cached_insert<S: LockableStore + WritablePageStore, J: JournalSto
     columns: Option<&[String]>,
     values: &[Vec<Expr>],
 ) -> Result<usize, EngineError> {
+    #[cfg(feature = "write-profile")]
+    let plan_started = std::time::Instant::now();
     let target = insert_cache.get_or_resolve(table, columns, catalog)?;
     validate_insert_values(&target, values)?;
+    #[cfg(feature = "write-profile")]
+    {
+        let plan_ns = plan_started.elapsed().as_nanos();
+        sqlite_types::write_profile::with_write_profile_mut(|p| {
+            p.plan_ns += plan_ns;
+            p.plan_calls += 1;
+        });
+    }
     execute_insert_direct(tx, &target, values, insert_ops)
 }
 
@@ -1279,6 +1412,8 @@ where
     J: JournalStore,
     F: FnMut(usize) -> Result<Vec<Value>, EngineError>,
 {
+    #[cfg(feature = "write-profile")]
+    let prep_started = std::time::Instant::now();
     ops.clear();
     let needed_ops = row_count * (1 + target.indexes.len());
     if ops.capacity() < needed_ops {
@@ -1352,6 +1487,13 @@ where
         }
     }
 
+    #[cfg(feature = "write-profile")]
+    {
+        let prep_ns = prep_started.elapsed().as_nanos();
+        sqlite_types::write_profile::with_write_profile_mut(|p| {
+            p.row_prep_ns += prep_ns;
+        });
+    }
     tx.execute_mutations(ops)?;
     ops.clear();
     Ok(row_count)
@@ -1393,6 +1535,8 @@ fn execute_update<S: LockableStore + WritablePageStore, J: JournalStore>(
     plan: &UpdatePlan,
     params: &[Value],
 ) -> Result<usize, EngineError> {
+    #[cfg(feature = "write-profile")]
+    let prep_started = std::time::Instant::now();
     let existing = tx.read_table(plan.schema.root_page)?;
     let mut all_rowids: HashSet<i64> = existing.iter().map(|c| c.rowid).collect();
     let rowid_alias_idx = plan.schema.rowid_alias_index();
@@ -1463,6 +1607,13 @@ fn execute_update<S: LockableStore + WritablePageStore, J: JournalStore>(
 
     let updated_count = staged.len();
     let ops = build_update_ops(plan, &staged);
+    #[cfg(feature = "write-profile")]
+    {
+        let prep_ns = prep_started.elapsed().as_nanos();
+        sqlite_types::write_profile::with_write_profile_mut(|p| {
+            p.row_prep_ns += prep_ns;
+        });
+    }
     tx.execute_mutations(&ops)?;
     Ok(updated_count)
 }
@@ -1525,6 +1676,8 @@ fn execute_delete<S: LockableStore + WritablePageStore, J: JournalStore>(
     plan: &DeletePlan,
     params: &[Value],
 ) -> Result<usize, EngineError> {
+    #[cfg(feature = "write-profile")]
+    let prep_started = std::time::Instant::now();
     let existing = tx.read_table(plan.schema.root_page)?;
     let mut ops = Vec::new();
     let mut deleted = 0usize;
@@ -1551,6 +1704,13 @@ fn execute_delete<S: LockableStore + WritablePageStore, J: JournalStore>(
         deleted += 1;
     }
 
+    #[cfg(feature = "write-profile")]
+    {
+        let prep_ns = prep_started.elapsed().as_nanos();
+        sqlite_types::write_profile::with_write_profile_mut(|p| {
+            p.row_prep_ns += prep_ns;
+        });
+    }
     tx.execute_mutations(&ops)?;
     Ok(deleted)
 }

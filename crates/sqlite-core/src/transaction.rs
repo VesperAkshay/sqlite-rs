@@ -1126,6 +1126,7 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> WriteTransaction<'_,
         self.commit_inner()
     }
 
+    #[allow(clippy::too_many_lines)]
     fn commit_inner(&mut self) -> Result<TransactionState, TransactionError> {
         if self.state != TransactionState::Active {
             return Err(TransactionError::NotActive(self.state));
@@ -1141,9 +1142,14 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> WriteTransaction<'_,
         }
 
         let page_size_usize = self.manager.pager.page_size().as_usize();
+        #[cfg(feature = "write-profile")]
+        let commit_started = Instant::now();
+
         let page_one = PageId::new(1).map_err(PagerError::from)?;
         self.snapshot_pre_image(page_one, page_size_usize)?;
 
+        #[cfg(feature = "write-profile")]
+        let lock_started = Instant::now();
         let timeout = self.manager.busy_timeout;
         let deadline = Instant::now() + timeout;
         self.manager
@@ -1154,6 +1160,8 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> WriteTransaction<'_,
             LockLevel::Exclusive,
             deadline.saturating_duration_since(Instant::now()),
         )?;
+        #[cfg(feature = "write-profile")]
+        let lock_ns = lock_started.elapsed().as_nanos();
 
         let page_size = self.manager.pager.page_size().get();
         let initial_header = encode_journal_header(&JournalHeader {
@@ -1165,19 +1173,38 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> WriteTransaction<'_,
         })?;
 
         // Phase 1: Write initial journal header (nRec = 0) and pre-image records, then sync.
+        #[cfg(feature = "write-profile")]
+        let jwrite1_started = Instant::now();
         self.manager.journal.create_with_header(&initial_header)?;
+        let initial_len = u64::try_from(initial_header.len()).unwrap_or(0);
         self.manager.io_stats.journal_writes += 1;
-        self.manager.io_stats.journal_bytes += u64::try_from(initial_header.len()).unwrap_or(0);
+        self.manager.io_stats.journal_bytes += initial_len;
+        #[cfg(feature = "write-profile")]
+        let mut profiled_journal_bytes = initial_len;
         for (&page_id, orig_bytes) in &self.pre_images {
             let rec = encode_journal_record(page_id, orig_bytes, self.nonce);
             self.manager.journal.append(&rec)?;
+            let rec_len = u64::try_from(rec.len()).unwrap_or(0);
             self.manager.io_stats.journal_writes += 1;
-            self.manager.io_stats.journal_bytes += u64::try_from(rec.len()).unwrap_or(0);
+            self.manager.io_stats.journal_bytes += rec_len;
+            #[cfg(feature = "write-profile")]
+            {
+                profiled_journal_bytes += rec_len;
+            }
         }
+        #[cfg(feature = "write-profile")]
+        let jwrite1_ns = jwrite1_started.elapsed().as_nanos();
+
+        #[cfg(feature = "write-profile")]
+        let jsync1_started = Instant::now();
         self.manager.journal.sync()?;
         self.manager.io_stats.journal_syncs += 1;
+        #[cfg(feature = "write-profile")]
+        let jsync1_ns = jsync1_started.elapsed().as_nanos();
 
         // Phase 2: Finalize nRec in journal header and sync -> journal is now hot.
+        #[cfg(feature = "write-profile")]
+        let jwrite2_started = Instant::now();
         let record_count =
             u32::try_from(self.pre_images.len()).map_err(|_| JournalError::InvalidHeader)?;
         let final_header = encode_journal_header(&JournalHeader {
@@ -1188,10 +1215,22 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> WriteTransaction<'_,
             page_size,
         })?;
         self.manager.journal.write_at_start(&final_header)?;
+        let final_len = u64::try_from(final_header.len()).unwrap_or(0);
         self.manager.io_stats.journal_writes += 1;
-        self.manager.io_stats.journal_bytes += u64::try_from(final_header.len()).unwrap_or(0);
+        self.manager.io_stats.journal_bytes += final_len;
+        #[cfg(feature = "write-profile")]
+        {
+            profiled_journal_bytes += final_len;
+        }
+        #[cfg(feature = "write-profile")]
+        let jwrite2_ns = jwrite2_started.elapsed().as_nanos();
+
+        #[cfg(feature = "write-profile")]
+        let jsync2_started = Instant::now();
         self.manager.journal.sync()?;
         self.manager.io_stats.journal_syncs += 1;
+        #[cfg(feature = "write-profile")]
+        let jsync2_ns = jsync2_started.elapsed().as_nanos();
         self.hot_journal_active = true;
 
         // Phase 3: Write and sync all dirty database pages (plus updated Page 1 header).
@@ -1203,11 +1242,28 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> WriteTransaction<'_,
         self.manager.io_stats.commits += 1;
 
         // Phase 4: Delete rollback journal (commit complete), record snapshot, and unlock.
+        #[cfg(feature = "write-profile")]
+        let remove_started = Instant::now();
         self.manager.journal.remove()?;
         self.hot_journal_active = false;
         let snapshot_res = self.manager.pager.record_committed_snapshot();
         let _ = self.manager.pager.store_mut().release_lock();
         snapshot_res?;
+        #[cfg(feature = "write-profile")]
+        {
+            let remove_ns = remove_started.elapsed().as_nanos();
+            let total_ns = commit_started.elapsed().as_nanos();
+            sqlite_types::write_profile::with_write_profile_mut(|p| {
+                p.commit_total_ns += total_ns;
+                p.commit_lock_ns += lock_ns;
+                p.journal_write_ns += jwrite1_ns + jwrite2_ns;
+                p.journal_sync1_ns += jsync1_ns;
+                p.journal_sync2_ns += jsync2_ns;
+                p.journal_bytes_written += profiled_journal_bytes;
+                p.journal_sync_calls += 2;
+                p.journal_remove_unlock_ns += remove_ns;
+            });
+        }
         self.state = TransactionState::Committed;
         Ok(TransactionState::Committed)
     }

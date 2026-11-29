@@ -899,6 +899,23 @@ impl<S: WritablePageStore> Pager<S> {
                 if root_page.get() >= ws.next_free {
                     return Err(PagerError::PageOutOfRange(root_page));
                 }
+                #[cfg(feature = "write-profile")]
+                let op_t0 = std::time::Instant::now();
+                #[cfg(feature = "write-profile")]
+                let ctx_kind = match op {
+                    BtreeMutation::TableInsert { .. }
+                    | BtreeMutation::TableUpdate { .. }
+                    | BtreeMutation::TableDelete { .. } => {
+                        crate::write_profile::MutStageContext::TableBtree
+                    }
+                    BtreeMutation::IndexInsert { .. } | BtreeMutation::IndexDelete { .. } => {
+                        crate::write_profile::MutStageContext::IndexBtree
+                    }
+                    BtreeMutation::FreeTree { .. } => crate::write_profile::MutStageContext::Other,
+                };
+                #[cfg(feature = "write-profile")]
+                crate::write_profile::with_write_profile_mut(|p| p.mut_context = ctx_kind);
+
                 let res = match op {
                     BtreeMutation::TableInsert {
                         root_page,
@@ -931,6 +948,23 @@ impl<S: WritablePageStore> Pager<S> {
                         apply_free_tree(&mut ws, root_page.get())
                     }
                 };
+
+                #[cfg(feature = "write-profile")]
+                crate::write_profile::with_write_profile_mut(|p| {
+                    let ns = op_t0.elapsed().as_nanos();
+                    match ctx_kind {
+                        crate::write_profile::MutStageContext::TableBtree => {
+                            p.table_btree_total_ns += ns;
+                            p.table_btree_calls += 1;
+                        }
+                        crate::write_profile::MutStageContext::IndexBtree => {
+                            p.index_btree_total_ns += ns;
+                            p.index_btree_calls += 1;
+                        }
+                        crate::write_profile::MutStageContext::Other => {}
+                    }
+                    p.mut_context = crate::write_profile::MutStageContext::Other;
+                });
                 if let Err(err) = res {
                     if let Some(deferred) = ws.deferred_error.take() {
                         return Err(deferred);
@@ -972,6 +1006,8 @@ impl<S: WritablePageStore> Pager<S> {
             return Err(err);
         }
 
+        #[cfg(feature = "write-profile")]
+        let recycle_t0 = std::time::Instant::now();
         let undo = std::mem::take(&mut ws.undo);
         for entry in undo {
             if !entry.was_dirty {
@@ -979,6 +1015,10 @@ impl<S: WritablePageStore> Pager<S> {
             }
             ws.cache.recycle_buffer(entry.prev_bytes);
         }
+        #[cfg(feature = "write-profile")]
+        crate::write_profile::with_write_profile_mut(|p| {
+            p.undo_recycle_ns += recycle_t0.elapsed().as_nanos();
+        });
         drop(guard);
         if patched_header {
             self.change_counter_updated = true;
@@ -1029,6 +1069,8 @@ impl<S: WritablePageStore> PagerBatchWorkspace<'_, S> {
         {
             return Ok(());
         }
+        #[cfg(feature = "write-profile")]
+        let undo_t0 = std::time::Instant::now();
         let mut prev_bytes = self.cache.alloc_buffer(self.page_len);
         prev_bytes.copy_from_slice(self.cache.frame_slice(page_id)?);
         self.undo.push(UndoEntry {
@@ -1036,6 +1078,11 @@ impl<S: WritablePageStore> PagerBatchWorkspace<'_, S> {
             was_dirty,
             prev_bytes,
         });
+        #[cfg(feature = "write-profile")]
+        crate::write_profile::record_undo_copy(
+            undo_t0.elapsed().as_nanos(),
+            u64::try_from(self.page_len).unwrap_or(0),
+        );
         Ok(())
     }
 
@@ -1531,7 +1578,13 @@ impl<S: WritablePageStore> Pager<S> {
 
         let stored_count = self.store.page_count();
         if logical_count > stored_count {
+            #[cfg(feature = "write-profile")]
+            let alloc_t0 = std::time::Instant::now();
             self.store.allocate_pages(logical_count - stored_count)?;
+            #[cfg(feature = "write-profile")]
+            crate::write_profile::with_write_profile_mut(|p| {
+                p.db_alloc_ns += alloc_t0.elapsed().as_nanos();
+            });
         }
 
         let p1 = PageId::new(1).map_err(PagerError::Storage)?;
@@ -1559,6 +1612,8 @@ impl<S: WritablePageStore> Pager<S> {
             }
         }
 
+        #[cfg(feature = "write-profile")]
+        let db_write_t0 = std::time::Instant::now();
         let mut flushed_ids = Vec::with_capacity(dirty.len());
         for (page_id, data) in &dirty {
             self.store.write_page(*page_id, data)?;
@@ -1569,8 +1624,34 @@ impl<S: WritablePageStore> Pager<S> {
             self.store.write_page(p1, p1_buf)?;
             extra_written = 1;
         }
+        #[cfg(feature = "write-profile")]
+        crate::write_profile::with_write_profile_mut(|p| {
+            p.db_write_ns += db_write_t0.elapsed().as_nanos();
+            p.dirty_pages_total += u64::try_from(dirty.len()).unwrap_or(0);
+            p.db_write_calls += u64::try_from(flushed_ids.len() + extra_written).unwrap_or(0);
+            let mut runs = 0_u64;
+            let mut prev_id: Option<u32> = None;
+            for (page_id, _) in &dirty {
+                let cur = page_id.get();
+                if prev_id.is_none_or(|prev| prev + 1 != cur) {
+                    runs += 1;
+                }
+                prev_id = Some(cur);
+            }
+            if extra_written > 0 {
+                runs += 1;
+            }
+            p.contiguous_page_runs += runs;
+        });
 
+        #[cfg(feature = "write-profile")]
+        let db_sync_t0 = std::time::Instant::now();
         self.store.sync()?;
+        #[cfg(feature = "write-profile")]
+        crate::write_profile::with_write_profile_mut(|p| {
+            p.db_sync_ns += db_sync_t0.elapsed().as_nanos();
+            p.db_sync_calls += 1;
+        });
 
         let mut guard = self
             .cache

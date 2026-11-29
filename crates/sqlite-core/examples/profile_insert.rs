@@ -1,279 +1,524 @@
-//! Read-only `--release` stage profiler for `batch_insert_2000`.
-#![forbid(unsafe_code)]
+//! Write-path profiler and baseline harness for `sqlite-rs` (Milestone N3.3).
+//!
+//! Run uninstrumented for official release baseline timings:
+//! ```sh
+//! cargo run --locked --offline --release -p sqlite-core --example profile_insert
+//! ```
+//!
+//! Run with compile-time phase instrumentation:
+//! ```sh
+//! cargo run --locked --offline --release -p sqlite-core --features write-profile --example profile_insert
+//! ```
 
-use std::fmt::Write as _;
+#![allow(clippy::cast_precision_loss)]
+
 use std::fs;
-use std::time::Instant;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
-use sqlite_core::planner::{InsertPlanCache, PhysicalPlanner, PlanBuilder, validate_insert_values};
-use sqlite_core::sql::{Statement, parse_statements};
 use sqlite_core::{
-    BtreeMutation, Database, DatabaseFile, FileJournalStore, PageId, PageSize, TransactionManager,
-    Value,
+    Database, DatabaseFile, ExecutionResult, FileJournalStore, PageSize, TransactionIoStats,
 };
 
+type BenchDb = Database<DatabaseFile, FileJournalStore>;
+
+const ROW_COUNT: i64 = 2_000;
+const MUTATE_CUTOFF: i64 = 500;
 const WARMUP_RUNS: usize = 2;
 const MEASURED_RUNS: usize = 7;
 
-fn percentile_sorted(sorted: &[f64], num: usize, den: usize) -> f64 {
-    if sorted.is_empty() {
-        return 0.0;
-    }
-    let idx = ((sorted.len() - 1) * num) / den;
-    sorted[idx]
+#[derive(Clone)]
+struct RunSample {
+    wall_ns: u128,
+    io: TransactionIoStats,
+    #[cfg(feature = "write-profile")]
+    profile: sqlite_core::write_profile::WriteProfileData,
 }
 
-fn median_and_p95(mut samples: Vec<f64>) -> (f64, f64) {
-    samples.sort_by(f64::total_cmp);
-    (
-        percentile_sorted(&samples, 50, 100),
-        percentile_sorted(&samples, 95, 100),
+#[derive(Clone, Copy)]
+#[allow(clippy::enum_variant_names)]
+enum WorkloadKind {
+    AdhocBatch2000_2Idx,
+    PreparedBatch2000_2Idx,
+    PreparedInsert2000_0Idx,
+    PreparedInsert2000_1Idx,
+    PreparedInsert2000_2Idx,
+    PreparedUpdate500_2Idx,
+    PreparedDelete500_2Idx,
+}
+
+impl WorkloadKind {
+    const ALL: [Self; 7] = [
+        Self::AdhocBatch2000_2Idx,
+        Self::PreparedBatch2000_2Idx,
+        Self::PreparedInsert2000_0Idx,
+        Self::PreparedInsert2000_1Idx,
+        Self::PreparedInsert2000_2Idx,
+        Self::PreparedUpdate500_2Idx,
+        Self::PreparedDelete500_2Idx,
+    ];
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::AdhocBatch2000_2Idx => "batch_insert_2000",
+            Self::PreparedBatch2000_2Idx => "prepared_batch_insert_2000",
+            Self::PreparedInsert2000_0Idx => "prepared_insert_2000_0idx",
+            Self::PreparedInsert2000_1Idx => "prepared_insert_2000_1idx",
+            Self::PreparedInsert2000_2Idx => "prepared_insert_2000_2idx",
+            Self::PreparedUpdate500_2Idx => "prepared_update_500_indexed",
+            Self::PreparedDelete500_2Idx => "prepared_delete_500_indexed",
+        }
+    }
+
+    const fn index_count(self) -> usize {
+        match self {
+            Self::PreparedInsert2000_0Idx => 0,
+            Self::PreparedInsert2000_1Idx => 1,
+            Self::AdhocBatch2000_2Idx
+            | Self::PreparedBatch2000_2Idx
+            | Self::PreparedInsert2000_2Idx
+            | Self::PreparedUpdate500_2Idx
+            | Self::PreparedDelete500_2Idx => 2,
+        }
+    }
+}
+
+struct TempDbDir {
+    dir: PathBuf,
+    db_path: PathBuf,
+}
+
+impl TempDbDir {
+    fn new(tag: &str, iter: usize) -> Self {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "sqlite_rs_n33_{tag}_{}_{}_{}",
+            std::process::id(),
+            iter,
+            nanos
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let db_path = dir.join("bench.db");
+        Self { dir, db_path }
+    }
+}
+
+impl Drop for TempDbDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn setup_items_schema(db: &mut BenchDb, index_count: usize) {
+    db.execute(
+        "CREATE TABLE items (
+            id INTEGER PRIMARY KEY,
+            category_id INTEGER NOT NULL,
+            score INTEGER NOT NULL,
+            name TEXT NOT NULL
+        );",
     )
+    .expect("create items table");
+    if index_count >= 1 {
+        db.execute("CREATE INDEX idx_items_cat_score ON items (category_id, score);")
+            .expect("create idx_items_cat_score");
+    }
+    if index_count >= 2 {
+        db.execute("CREATE INDEX idx_items_name ON items (name);")
+            .expect("create idx_items_name");
+    }
 }
 
-#[allow(clippy::too_many_lines)]
-fn main() {
-    let dir = std::env::temp_dir().join(format!("sqlite_rs_prof_{}", std::process::id()));
-    fs::create_dir_all(&dir).expect("create dir");
-
-    let schema = "\
-        CREATE TABLE categories (id INTEGER PRIMARY KEY, code TEXT, weight INTEGER);\
-        CREATE TABLE items (id INTEGER PRIMARY KEY, cat_id INTEGER, k INTEGER, val REAL, label TEXT);\
-        CREATE INDEX idx_cat_code ON categories(code);\
-        CREATE INDEX idx_items_k ON items(k);\
-        CREATE INDEX idx_items_cat ON items(cat_id);";
-
-    let mut insert_dml = String::from("BEGIN;\n");
-    for i in 1..=2000_i64 {
-        let cat = (i % 25) + 1;
-        let k = (i * 37) % 1000;
-        let val = f64::from(i32::try_from(i % 500).expect("fit")) * 1.5;
-        writeln!(
-            insert_dml,
-            "INSERT INTO items VALUES ({i}, {cat}, {k}, {val:.1}, 'item_{i}');"
-        )
-        .expect("write");
-    }
-    insert_dml.push_str("COMMIT;");
-
-    let mut e2e_samples = Vec::with_capacity(MEASURED_RUNS);
-    let mut parse_samples = Vec::with_capacity(MEASURED_RUNS);
-    let mut plan_samples = Vec::with_capacity(MEASURED_RUNS);
-    let mut max_rowid_samples = Vec::with_capacity(MEASURED_RUNS);
-    let mut mut_samples = Vec::with_capacity(MEASURED_RUNS);
-    let mut table_only_samples = Vec::with_capacity(MEASURED_RUNS);
-    let mut commit_samples = Vec::with_capacity(MEASURED_RUNS);
-
-    for run_idx in 0..(WARMUP_RUNS + MEASURED_RUNS) {
-        let db_path = dir.join(format!("prof_{run_idx}.db"));
-        let _ = fs::remove_file(&db_path);
-        let mut db =
-            Database::create(&db_path, PageSize::new(4096).expect("4096")).expect("create");
-        db.execute(schema).expect("schema");
-        let t_e2e = Instant::now();
-        db.execute(&insert_dml).expect("e2e insert");
-        let e2e_ms = t_e2e.elapsed().as_secs_f64() * 1000.0;
-        let catalog = db.catalog().clone();
-        let db_stats = db.stats().clone();
-        drop(db);
-        let _ = fs::remove_file(&db_path);
-
-        let t_parse = Instant::now();
-        let stmts = parse_statements(&insert_dml).expect("parse");
-        let parse_ms = t_parse.elapsed().as_secs_f64() * 1000.0;
-
-        let t_plan = Instant::now();
-        let mut insert_cache = InsertPlanCache::new();
-        for s in stmts {
-            if let Statement::Insert {
-                table,
-                columns,
-                values,
-            } = s
-            {
-                let target = insert_cache
-                    .get_or_resolve(&table, columns.as_deref(), &catalog)
-                    .expect("cached insert target");
-                validate_insert_values(&target, &values).expect("validate insert");
-            } else {
-                let logical = PlanBuilder::build(s, &catalog).expect("build");
-                let _phys = PhysicalPlanner::plan_with_stats(logical, &db_stats);
-            }
+fn seed_2000_rows(db: &mut BenchDb) {
+    let mut stmt = db
+        .prepare("INSERT INTO items (id, category_id, score, name) VALUES (?1, ?2, ?3, ?4);")
+        .expect("prepare seed insert");
+    db.with_transaction(|tx| {
+        for i in 1..=ROW_COUNT {
+            let cat = (i % 20) + 1;
+            let score = (i * 37) % 1000;
+            let name = format!("item_{i:04}");
+            stmt.bind(1, i)?;
+            stmt.bind(2, cat)?;
+            stmt.bind(3, score)?;
+            stmt.bind(4, name.as_str())?;
+            stmt.reset();
+            let res = tx.execute_prepared(&mut stmt)?;
+            assert!(matches!(res, ExecutionResult::RowsAffected(1)));
         }
-        let plan_ms = t_plan.elapsed().as_secs_f64() * 1000.0;
+        Ok(())
+    })
+    .expect("commit seed");
+    db.execute("ANALYZE;").expect("analyze seed");
+}
 
-        let (max_rowid_ns, mut_ns, commit_ms) = profile_tx_stages(&dir, run_idx, schema, &catalog);
-        let table_only_ns = profile_table_only(
-            &dir,
-            run_idx,
-            schema,
-            catalog.get_table("items").expect("items").root_page,
+fn build_adhoc_batch_sql() -> String {
+    use std::fmt::Write;
+    let mut sql = String::with_capacity(200_000);
+    sql.push_str("BEGIN;\n");
+    for i in 1..=ROW_COUNT {
+        let cat = (i % 20) + 1;
+        let score = (i * 37) % 1000;
+        let _ = writeln!(
+            sql,
+            "INSERT INTO items (id, category_id, score, name) VALUES ({i}, {cat}, {score}, 'item_{i:04}');"
         );
+    }
+    sql.push_str("COMMIT;\n");
+    sql
+}
 
-        if run_idx >= WARMUP_RUNS {
-            e2e_samples.push(e2e_ms);
-            parse_samples.push(parse_ms);
-            plan_samples.push(plan_ms);
-            max_rowid_samples.push(u128_ns_to_ms(max_rowid_ns));
-            mut_samples.push(u128_ns_to_ms(mut_ns));
-            table_only_samples.push(u128_ns_to_ms(table_only_ns));
-            commit_samples.push(commit_ms);
+fn run_adhoc_insert(db: &mut BenchDb, batch_sql: &str) {
+    let out = db.execute(batch_sql).expect("adhoc batch insert");
+    assert_eq!(out.len(), usize::try_from(ROW_COUNT).unwrap_or(0) + 2);
+}
+
+fn run_prepared_insert(db: &mut BenchDb) {
+    let mut stmt = db
+        .prepare("INSERT INTO items (id, category_id, score, name) VALUES (?1, ?2, ?3, ?4);")
+        .expect("prepare insert");
+    db.with_transaction(|tx| {
+        let mut name_buf = String::with_capacity(16);
+        for i in 1..=ROW_COUNT {
+            use std::fmt::Write;
+            name_buf.clear();
+            let _ = write!(name_buf, "item_{i:04}");
+            let cat = (i % 20) + 1;
+            let score = (i * 37) % 1000;
+            stmt.bind(1, i)?;
+            stmt.bind(2, cat)?;
+            stmt.bind(3, score)?;
+            stmt.bind(4, name_buf.as_str())?;
+            stmt.reset();
+            let res = tx.execute_prepared(&mut stmt)?;
+            assert!(matches!(res, ExecutionResult::RowsAffected(1)));
         }
-    }
-
-    let (e2e_med, e2e_p95) = median_and_p95(e2e_samples);
-    let (parse_med, parse_p95) = median_and_p95(parse_samples);
-    let (plan_med, plan_p95) = median_and_p95(plan_samples);
-    let (rowid_med, rowid_p95) = median_and_p95(max_rowid_samples);
-    let (mut_med, mut_p95) = median_and_p95(mut_samples);
-    let (tbl_med, tbl_p95) = median_and_p95(table_only_samples);
-    let (commit_med, commit_p95) = median_and_p95(commit_samples);
-
-    println!("profile_insert (n={MEASURED_RUNS}, warmup={WARMUP_RUNS}, fresh DB per sample):");
-    println!(
-        "batch_insert_2000 end-to-end           : median {e2e_med:.3} ms | p95 {e2e_p95:.3} ms"
-    );
-    println!(
-        "  1. SQL parse (2002 stmts)            : median {parse_med:.3} ms | p95 {parse_p95:.3} ms"
-    );
-    println!(
-        "  2. Logical + physical plan           : median {plan_med:.3} ms | p95 {plan_p95:.3} ms"
-    );
-    println!(
-        "  3. max_table_rowid x2000             : median {rowid_med:.3} ms | p95 {rowid_p95:.3} ms"
-    );
-    println!(
-        "  4. tx.execute_mutations(tbl+2idx) x2000: median {mut_med:.3} ms | p95 {mut_p95:.3} ms"
-    );
-    println!(
-        "     (table-only x2000 baseline        : median {tbl_med:.3} ms | p95 {tbl_p95:.3} ms)"
-    );
-    println!(
-        "  5. tx.commit (journal+sync+db)       : median {commit_med:.3} ms | p95 {commit_p95:.3} ms"
-    );
-
-    let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    })
+    .expect("commit insert tx");
 }
 
-fn profile_tx_stages(
-    dir: &std::path::Path,
-    run_idx: usize,
-    schema: &str,
-    catalog: &sqlite_core::schema::Catalog,
-) -> (u128, u128, f64) {
-    let db_path2 = dir.join(format!("prof2_{run_idx}.db"));
-    let _ = fs::remove_file(&db_path2);
-    {
-        let mut db2 =
-            Database::create(&db_path2, PageSize::new(4096).expect("4096")).expect("create");
-        db2.execute(schema).expect("schema");
+fn run_prepared_update(db: &mut BenchDb) {
+    let mut stmt = db
+        .prepare("UPDATE items SET score = score + ?1 WHERE id <= ?2;")
+        .expect("prepare update");
+    stmt.bind(1, 1_000_i64).expect("bind delta");
+    stmt.bind(2, MUTATE_CUTOFF).expect("bind cutoff");
+    stmt.reset();
+    db.with_transaction(|tx| {
+        let res = tx.execute_prepared(&mut stmt)?;
+        assert!(matches!(res, ExecutionResult::RowsAffected(500)));
+        Ok(())
+    })
+    .expect("commit update tx");
+}
+
+fn run_prepared_delete(db: &mut BenchDb) {
+    let mut stmt = db
+        .prepare("DELETE FROM items WHERE id <= ?1;")
+        .expect("prepare delete");
+    stmt.bind(1, MUTATE_CUTOFF).expect("bind cutoff");
+    stmt.reset();
+    db.with_transaction(|tx| {
+        let res = tx.execute_prepared(&mut stmt)?;
+        assert!(matches!(res, ExecutionResult::RowsAffected(500)));
+        Ok(())
+    })
+    .expect("commit delete tx");
+}
+
+fn run_single_sample(kind: WorkloadKind, iter: usize, adhoc_sql: &str) -> RunSample {
+    let tmp = TempDbDir::new(kind.name(), iter);
+    let page_size = PageSize::new(4096).expect("valid page size");
+    let mut db = Database::create(&tmp.db_path, page_size).expect("create temp db");
+    setup_items_schema(&mut db, kind.index_count());
+    if matches!(
+        kind,
+        WorkloadKind::PreparedUpdate500_2Idx | WorkloadKind::PreparedDelete500_2Idx
+    ) {
+        seed_2000_rows(&mut db);
     }
-    let items_schema = catalog.get_table("items").expect("items").clone();
-    let indexes = catalog.indexes_for_table("items");
 
-    let store = DatabaseFile::open_read_write(&db_path2).expect("rw");
-    let journal = FileJournalStore::for_database(&db_path2);
-    let mut tm = TransactionManager::open(store, journal, 64).expect("tm");
-    let mut tx = tm.begin().expect("begin");
+    let io_before = db.io_stats();
+    #[cfg(feature = "write-profile")]
+    sqlite_core::write_profile::reset_write_profile();
 
-    let mut max_rowid_ns = 0_u128;
-    let mut mut_ns = 0_u128;
-    for i in 1..=2000_i64 {
-        let cat = (i % 25) + 1;
-        let k = (i * 37) % 1000;
-        let val = f64::from(i32::try_from(i % 500).expect("fit")) * 1.5;
-        let row = vec![
-            Value::Null,
-            Value::Integer(cat),
-            Value::Integer(k),
-            Value::Real(val),
-            Value::Text(format!("item_{i}")),
-        ];
-        let full_row = vec![
-            Value::Integer(i),
-            row[1].clone(),
-            row[2].clone(),
-            row[3].clone(),
-            row[4].clone(),
-        ];
-        let mut ops = Vec::with_capacity(1 + indexes.len());
-        ops.push(BtreeMutation::TableInsert {
-            root_page: items_schema.root_page,
-            rowid: i,
-            values: row,
-        });
-        for idx in &indexes {
-            ops.push(BtreeMutation::IndexInsert {
-                root_page: idx.root_page,
-                specs: idx.specs(),
-                unique: idx.unique,
-                entry: idx.build_entry(&full_row, i),
-            });
+    let started = Instant::now();
+    match kind {
+        WorkloadKind::AdhocBatch2000_2Idx => run_adhoc_insert(&mut db, adhoc_sql),
+        WorkloadKind::PreparedBatch2000_2Idx
+        | WorkloadKind::PreparedInsert2000_0Idx
+        | WorkloadKind::PreparedInsert2000_1Idx
+        | WorkloadKind::PreparedInsert2000_2Idx => run_prepared_insert(&mut db),
+        WorkloadKind::PreparedUpdate500_2Idx => run_prepared_update(&mut db),
+        WorkloadKind::PreparedDelete500_2Idx => run_prepared_delete(&mut db),
+    }
+    let wall_ns = started.elapsed().as_nanos();
+    let io_after = db.io_stats();
+    #[cfg(feature = "write-profile")]
+    let profile = sqlite_core::write_profile::snapshot_write_profile();
+
+    let io = TransactionIoStats {
+        commits: io_after.commits - io_before.commits,
+        journal_writes: io_after.journal_writes - io_before.journal_writes,
+        journal_bytes: io_after.journal_bytes - io_before.journal_bytes,
+        journal_syncs: io_after.journal_syncs - io_before.journal_syncs,
+        db_pages_written: io_after.db_pages_written - io_before.db_pages_written,
+        db_syncs: io_after.db_syncs - io_before.db_syncs,
+    };
+
+    RunSample {
+        wall_ns,
+        io,
+        #[cfg(feature = "write-profile")]
+        profile,
+    }
+}
+
+fn ns_to_ms(ns: u128) -> f64 {
+    (ns as f64) / 1_000_000.0
+}
+
+fn median_sample(mut samples: Vec<RunSample>) -> (RunSample, u128, u128) {
+    samples.sort_by_key(|s| s.wall_ns);
+    let len = samples.len();
+    let mid = len / 2;
+    let p95_idx = ((len * 95).div_ceil(100)).saturating_sub(1).min(len - 1);
+    let p95_ns = samples[p95_idx].wall_ns;
+    let min_ns = samples[0].wall_ns;
+    let med = samples.swap_remove(mid);
+    (med, min_ns, p95_ns)
+}
+
+#[cfg(feature = "write-profile")]
+fn print_commit_breakdown(
+    p: &sqlite_core::write_profile::WriteProfileData,
+    io: &TransactionIoStats,
+    total_ns: u128,
+) {
+    let pct = |v: u128| -> f64 {
+        if total_ns == 0 {
+            0.0
+        } else {
+            (v as f64) * 100.0 / (total_ns as f64)
         }
+    };
+    let db_flush_sum = p.db_alloc_ns + p.db_write_ns + p.db_sync_ns;
+    let commit_known = p.commit_lock_ns
+        + p.journal_write_ns
+        + p.journal_sync1_ns
+        + p.journal_sync2_ns
+        + db_flush_sum
+        + p.journal_remove_unlock_ns;
+    let commit_other_ns = p.commit_total_ns.saturating_sub(commit_known);
 
-        let t0 = Instant::now();
-        let _ = tx
-            .max_table_rowid(items_schema.root_page)
-            .expect("max rowid");
-        max_rowid_ns += t0.elapsed().as_nanos();
-
-        let t1 = Instant::now();
-        tx.execute_mutations(&ops).expect("exec mutations");
-        mut_ns += t1.elapsed().as_nanos();
-    }
-
-    let t_commit = Instant::now();
-    tx.commit().expect("commit");
-    let commit_ms = t_commit.elapsed().as_secs_f64() * 1000.0;
-    drop(tm);
-    let _ = fs::remove_file(&db_path2);
-    (max_rowid_ns, mut_ns, commit_ms)
+    println!(
+        "  Commit total               : {:7.3} ms ({:5.1}%) | lock={:.3} j_wr={:.3} j_sync1={:.3} j_sync2={:.3}",
+        ns_to_ms(p.commit_total_ns),
+        pct(p.commit_total_ns),
+        ns_to_ms(p.commit_lock_ns),
+        ns_to_ms(p.journal_write_ns),
+        ns_to_ms(p.journal_sync1_ns),
+        ns_to_ms(p.journal_sync2_ns)
+    );
+    println!(
+        "    Commit Phase 3/4         : db_alloc={:.3} db_write={:.3} db_sync={:.3} j_rm_unlk={:.3} other={:.3}",
+        ns_to_ms(p.db_alloc_ns),
+        ns_to_ms(p.db_write_ns),
+        ns_to_ms(p.db_sync_ns),
+        ns_to_ms(p.journal_remove_unlock_ns),
+        ns_to_ms(commit_other_ns)
+    );
+    println!(
+        "    Page/I/O telemetry       : dirty_pages={} write_calls={} contig_runs={} db_syncs={} j_bytes={} j_syncs={}",
+        p.dirty_pages_total,
+        p.db_write_calls,
+        p.contiguous_page_runs,
+        p.db_sync_calls,
+        io.journal_bytes,
+        io.journal_syncs
+    );
 }
 
-fn profile_table_only(
-    dir: &std::path::Path,
-    run_idx: usize,
-    schema: &str,
-    root_page: PageId,
-) -> u128 {
-    let db_path3 = dir.join(format!("prof3_{run_idx}.db"));
-    let _ = fs::remove_file(&db_path3);
-    {
-        let mut db3 =
-            Database::create(&db_path3, PageSize::new(4096).expect("4096")).expect("create");
-        db3.execute(schema).expect("schema");
-    }
-    let store3 = DatabaseFile::open_read_write(&db_path3).expect("rw3");
-    let journal3 = FileJournalStore::for_database(&db_path3);
-    let mut tm3 = TransactionManager::open(store3, journal3, 64).expect("tm3");
-    let mut tx3 = tm3.begin().expect("begin3");
-    let mut table_only_ns = 0_u128;
-    for i in 1..=2000_i64 {
-        let cat = (i % 25) + 1;
-        let k = (i * 37) % 1000;
-        let val = f64::from(i32::try_from(i % 500).expect("fit")) * 1.5;
-        let ops = [BtreeMutation::TableInsert {
-            root_page: PageId::new(root_page.get()).expect("p"),
-            rowid: i,
-            values: vec![
-                Value::Null,
-                Value::Integer(cat),
-                Value::Integer(k),
-                Value::Real(val),
-                Value::Text(format!("item_{i}")),
-            ],
-        }];
-        let t = Instant::now();
-        tx3.execute_mutations(&ops).expect("table only");
-        table_only_ns += t.elapsed().as_nanos();
-    }
-    tx3.commit().expect("commit3");
-    drop(tm3);
-    let _ = fs::remove_file(&db_path3);
-    table_only_ns
+#[cfg(feature = "write-profile")]
+fn print_mutation_breakdown(p: &sqlite_core::write_profile::WriteProfileData, total_ns: u128) {
+    let pct = |v: u128| -> f64 {
+        if total_ns == 0 {
+            0.0
+        } else {
+            (v as f64) * 100.0 / (total_ns as f64)
+        }
+    };
+    let table_excl_ns = p
+        .table_btree_total_ns
+        .saturating_sub(p.record_encode_table_ns)
+        .saturating_sub(p.undo_in_table_ns);
+    let index_excl_ns = p
+        .index_btree_total_ns
+        .saturating_sub(p.record_encode_index_ns)
+        .saturating_sub(p.undo_in_index_ns);
+    let residual_record_ns = p
+        .record_encode_ns
+        .saturating_sub(p.record_encode_table_ns)
+        .saturating_sub(p.record_encode_index_ns);
+
+    println!(
+        "  Row prep / pre-mut scan    : {:7.3} ms ({:5.1}%) | exec_stmt_total={:.3} (calls={})",
+        ns_to_ms(p.row_prep_ns),
+        pct(p.row_prep_ns),
+        ns_to_ms(p.exec_stmt_ns),
+        p.exec_stmt_calls
+    );
+    println!(
+        "  Record encode (all)        : {:7.3} ms ({:5.1}%) | tbl={:.3} idx={:.3} other={:.3} calls={} bytes={}",
+        ns_to_ms(p.record_encode_ns),
+        pct(p.record_encode_ns),
+        ns_to_ms(p.record_encode_table_ns),
+        ns_to_ms(p.record_encode_index_ns),
+        ns_to_ms(residual_record_ns),
+        p.record_encode_calls,
+        p.record_encode_bytes
+    );
+    println!(
+        "  Table B-tree (excl)        : {:7.3} ms ({:5.1}%) | total={:.3} calls={} splits={}",
+        ns_to_ms(table_excl_ns),
+        pct(table_excl_ns),
+        ns_to_ms(p.table_btree_total_ns),
+        p.table_btree_calls,
+        p.table_splits
+    );
+    println!(
+        "  Index B-tree (excl)        : {:7.3} ms ({:5.1}%) | total={:.3} calls={} cmps={} splits={} dec_allocs={}",
+        ns_to_ms(index_excl_ns),
+        pct(index_excl_ns),
+        ns_to_ms(p.index_btree_total_ns),
+        p.index_btree_calls,
+        p.index_compare_calls,
+        p.index_splits,
+        p.index_decode_alloc_calls
+    );
+    println!(
+        "  Pager undo copy            : {:7.3} ms ({:5.1}%) | tbl={:.3} idx={:.3} copies={} bytes={} recycle={:.3}",
+        ns_to_ms(p.undo_copy_ns),
+        pct(p.undo_copy_ns),
+        ns_to_ms(p.undo_in_table_ns),
+        ns_to_ms(p.undo_in_index_ns),
+        p.undo_copy_count,
+        p.undo_bytes_copied,
+        ns_to_ms(p.undo_recycle_ns)
+    );
 }
 
-#[allow(clippy::cast_precision_loss)]
-fn u128_ns_to_ms(ns: u128) -> f64 {
-    ns as f64 / 1_000_000.0
+#[cfg(feature = "write-profile")]
+fn print_profile_breakdown(kind: WorkloadKind, sample: &RunSample, min_ns: u128, p95_ns: u128) {
+    let p = &sample.profile;
+    let total_ns = sample.wall_ns;
+    let pct = |v: u128| -> f64 {
+        if total_ns == 0 {
+            0.0
+        } else {
+            (v as f64) * 100.0 / (total_ns as f64)
+        }
+    };
+
+    // Note: in `prepare()`, `prepare_ns` includes `parse_ns` and `plan_ns`, whereas in ad-hoc
+    // `execute()`, `parse_ns` + `plan_ns` are non-overlapping with `prepare_ns = 0`.
+    let sql_fe_dedup_ns = if p.prepare_ns > 0 {
+        p.prepare_ns + p.bind_ns + p.reset_ns
+    } else {
+        p.parse_ns + p.plan_ns + p.bind_ns + p.reset_ns
+    };
+    let residual_record_ns = p
+        .record_encode_ns
+        .saturating_sub(p.record_encode_table_ns)
+        .saturating_sub(p.record_encode_index_ns);
+    let residual_undo_ns = p
+        .undo_copy_ns
+        .saturating_sub(p.undo_in_table_ns)
+        .saturating_sub(p.undo_in_index_ns);
+
+    let accounted_mut_exec_ns = p.row_prep_ns
+        + p.table_btree_total_ns
+        + p.index_btree_total_ns
+        + p.undo_recycle_ns
+        + residual_record_ns
+        + residual_undo_ns;
+    let accounted_total_ns = sql_fe_dedup_ns + accounted_mut_exec_ns + p.commit_total_ns;
+    let unattributed_ns = total_ns.saturating_sub(accounted_total_ns);
+
+    println!("\n=== [write-profile] {} ===", kind.name());
+    println!(
+        "  wall: median={:.3} ms  min={:.3} ms  p95={:.3} ms",
+        ns_to_ms(total_ns),
+        ns_to_ms(min_ns),
+        ns_to_ms(p95_ns)
+    );
+    println!(
+        "  SQL front-end (dedup)      : {:7.3} ms ({:5.1}%) | prepare={:.3} parse={:.3} plan={:.3} bind={:.3} reset={:.3}",
+        ns_to_ms(sql_fe_dedup_ns),
+        pct(sql_fe_dedup_ns),
+        ns_to_ms(p.prepare_ns),
+        ns_to_ms(p.parse_ns),
+        ns_to_ms(p.plan_ns),
+        ns_to_ms(p.bind_ns),
+        ns_to_ms(p.reset_ns)
+    );
+    print_mutation_breakdown(p, total_ns);
+    print_commit_breakdown(p, &sample.io, total_ns);
+    println!(
+        "  Unattributed loop/API      : {:7.3} ms ({:5.1}%)",
+        ns_to_ms(unattributed_ns),
+        pct(unattributed_ns)
+    );
+}
+
+fn main() {
+    let mode = if cfg!(feature = "write-profile") {
+        "instrumented (write-profile)"
+    } else {
+        "uninstrumented (default features)"
+    };
+    println!("sqlite-rs Write-Path Profiler — N3.3 Baseline");
+    println!("mode={mode}, warmup={WARMUP_RUNS}, measured={MEASURED_RUNS}, fresh_db_per_run=true");
+    println!("Note: release build required for baseline accuracy.\n");
+
+    let adhoc_sql = build_adhoc_batch_sql();
+
+    println!(
+        "{:<28} {:>9} {:>9} {:>9} {:>8} {:>9} {:>9}",
+        "Workload", "Median ms", "Min ms", "P95 ms", "DBPages", "JBytes", "JSyncs"
+    );
+    println!("{}", "-".repeat(88));
+
+    let mut medians = Vec::new();
+    for kind in WorkloadKind::ALL {
+        for w in 0..WARMUP_RUNS {
+            let _ = run_single_sample(kind, w, &adhoc_sql);
+        }
+        let mut samples = Vec::with_capacity(MEASURED_RUNS);
+        for r in 0..MEASURED_RUNS {
+            samples.push(run_single_sample(kind, WARMUP_RUNS + r, &adhoc_sql));
+        }
+        let (med, min_ns, p95_ns) = median_sample(samples);
+        println!(
+            "{:<28} {:>9.3} {:>9.3} {:>9.3} {:>8} {:>9} {:>9}",
+            kind.name(),
+            ns_to_ms(med.wall_ns),
+            ns_to_ms(min_ns),
+            ns_to_ms(p95_ns),
+            med.io.db_pages_written,
+            med.io.journal_bytes,
+            med.io.journal_syncs
+        );
+        medians.push((kind, med, min_ns, p95_ns));
+    }
+
+    #[cfg(feature = "write-profile")]
+    for (kind, med, min_ns, p95_ns) in &medians {
+        print_profile_breakdown(*kind, med, *min_ns, *p95_ns);
+    }
+
+    let _ = Duration::ZERO;
 }

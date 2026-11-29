@@ -183,6 +183,8 @@ impl PreparedStatement {
     /// # Errors
     /// Returns [`EngineError::Execution`] if `index == 0` or `index > self.parameter_count()`.
     pub fn bind(&mut self, index: usize, value: impl ToSql) -> Result<&mut Self, EngineError> {
+        #[cfg(feature = "write-profile")]
+        let started = std::time::Instant::now();
         if index == 0 || index > self.params.len() {
             return Err(EngineError::Execution(format!(
                 "parameter index {index} out of range (valid 1..={})",
@@ -190,6 +192,14 @@ impl PreparedStatement {
             )));
         }
         self.params[index - 1] = value.to_sql();
+        #[cfg(feature = "write-profile")]
+        {
+            let elapsed = started.elapsed().as_nanos();
+            sqlite_types::write_profile::with_write_profile_mut(|p| {
+                p.bind_ns += elapsed;
+                p.bind_calls += 1;
+            });
+        }
         Ok(self)
     }
 
@@ -198,12 +208,22 @@ impl PreparedStatement {
     /// # Errors
     /// Returns [`EngineError::Execution`] if `name` is not present in the prepared statement.
     pub fn bind_named(&mut self, name: &str, value: impl ToSql) -> Result<&mut Self, EngineError> {
+        #[cfg(feature = "write-profile")]
+        let started = std::time::Instant::now();
         let Some(index) = self.parameter_index(name) else {
             return Err(EngineError::Execution(format!(
                 "unknown named parameter '{name}'"
             )));
         };
         self.params[index - 1] = value.to_sql();
+        #[cfg(feature = "write-profile")]
+        {
+            let elapsed = started.elapsed().as_nanos();
+            sqlite_types::write_profile::with_write_profile_mut(|p| {
+                p.bind_ns += elapsed;
+                p.bind_calls += 1;
+            });
+        }
         Ok(self)
     }
 
@@ -212,6 +232,8 @@ impl PreparedStatement {
     /// # Errors
     /// Returns [`EngineError::Execution`] if `values.len() != self.parameter_count()`.
     pub fn bind_all(&mut self, values: &[&dyn ToSql]) -> Result<&mut Self, EngineError> {
+        #[cfg(feature = "write-profile")]
+        let started = std::time::Instant::now();
         if values.len() != self.params.len() {
             return Err(EngineError::Execution(format!(
                 "expected {} parameter values, got {}",
@@ -222,6 +244,14 @@ impl PreparedStatement {
         for (slot, val) in self.params.iter_mut().zip(values) {
             *slot = val.to_sql();
         }
+        #[cfg(feature = "write-profile")]
+        {
+            let elapsed = started.elapsed().as_nanos();
+            sqlite_types::write_profile::with_write_profile_mut(|p| {
+                p.bind_ns += elapsed;
+                p.bind_calls += 1;
+            });
+        }
         Ok(self)
     }
 
@@ -230,6 +260,8 @@ impl PreparedStatement {
     /// # Errors
     /// Returns [`EngineError::Execution`] if `values.len() != self.parameter_count()`.
     pub fn bind_values(&mut self, values: &[Value]) -> Result<&mut Self, EngineError> {
+        #[cfg(feature = "write-profile")]
+        let started = std::time::Instant::now();
         if values.len() != self.params.len() {
             return Err(EngineError::Execution(format!(
                 "expected {} parameter values, got {}",
@@ -238,6 +270,14 @@ impl PreparedStatement {
             )));
         }
         self.params.clone_from_slice(values);
+        #[cfg(feature = "write-profile")]
+        {
+            let elapsed = started.elapsed().as_nanos();
+            sqlite_types::write_profile::with_write_profile_mut(|p| {
+                p.bind_ns += elapsed;
+                p.bind_calls += 1;
+            });
+        }
         Ok(self)
     }
 
@@ -247,7 +287,17 @@ impl PreparedStatement {
     }
 
     /// Resets execution state so the statement is ready to re-execute while preserving bound values.
-    pub fn reset(&mut self) {}
+    pub fn reset(&mut self) {
+        #[cfg(feature = "write-profile")]
+        {
+            let started = std::time::Instant::now();
+            let elapsed = started.elapsed().as_nanos();
+            sqlite_types::write_profile::with_write_profile_mut(|p| {
+                p.reset_ns += elapsed;
+                p.reset_calls += 1;
+            });
+        }
+    }
 
     /// Returns the current bound parameter values slice (`Value::Null` for unbound slots).
     #[must_use]

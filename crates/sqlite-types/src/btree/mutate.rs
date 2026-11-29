@@ -529,6 +529,9 @@ fn write_or_split_leaf(
         return Ok(());
     }
 
+    #[cfg(feature = "write-profile")]
+    crate::write_profile::with_write_profile_mut(|p| p.table_splits += 1);
+
     let split_idx = find_table_leaf_split_index(&cells, usable_size, 0)?;
     let right_cells = cells.split_off(split_idx);
     let left_cells = cells;

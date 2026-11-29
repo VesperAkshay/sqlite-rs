@@ -21,3 +21,5 @@ The harness executes warmup iterations, measures repeated trials to compute **me
   - [v0.1.0 Milestone K baseline](baseline-v0.1.0.md)
   - [Milestone L optimization baseline](baseline-milestone-l.md)
   - [Milestone M release baseline](baseline-milestone-m.md)
+
+- [N3.3 Write-Path Profiling & Immutable Baseline (`0.3.0-dev`)](baseline-n3.3-write-path.md) — opt-in `write-profile` phase breakdown, 0/1/2 secondary-index insert scaling, indexed update/delete profiling, and C API comparison against SQLite 3.55.0 (`sqlite_c_bench.c`).

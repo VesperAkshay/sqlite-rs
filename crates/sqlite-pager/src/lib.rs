@@ -16,3 +16,5 @@ pub use pager::{
     BtreeMutation, CacheValidationOutcome, DatabaseVersionSnapshot, Pager, PagerStreamError,
 };
 pub use sqlite_types::BtreeScanMetrics;
+#[cfg(feature = "write-profile")]
+pub use sqlite_types::write_profile;

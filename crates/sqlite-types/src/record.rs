@@ -213,6 +213,11 @@ pub fn encoded_record_size(values: &[Value]) -> Result<usize, RecordError> {
 /// # Errors
 /// Returns [`RecordError::LengthOverflow`] if any value's serial type or record size overflows.
 pub fn append_record_into(values: &[Value], output: &mut Vec<u8>) -> Result<(), RecordError> {
+    #[cfg(feature = "write-profile")]
+    let t0 = std::time::Instant::now();
+    #[cfg(feature = "write-profile")]
+    let start_len = output.len();
+
     let (header_size, payload_len) = measure_record(values)?;
     let total_size = header_size
         .checked_add(payload_len)
@@ -243,6 +248,11 @@ pub fn append_record_into(values: &[Value], output: &mut Vec<u8>) -> Result<(), 
         }
     }
 
+    #[cfg(feature = "write-profile")]
+    crate::write_profile::record_encode(
+        t0.elapsed().as_nanos(),
+        u64::try_from(output.len().saturating_sub(start_len)).unwrap_or(0),
+    );
     Ok(())
 }
 

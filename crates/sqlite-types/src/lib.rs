@@ -5,6 +5,8 @@ mod btree;
 mod database;
 mod record;
 mod value;
+#[cfg(feature = "write-profile")]
+pub mod write_profile;
 
 pub use btree::{
     BtreeError, BtreePage, BtreePageType, BtreePageView, BtreeScanMetrics, BtreeWorkspace,

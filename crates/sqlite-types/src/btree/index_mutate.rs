@@ -213,6 +213,9 @@ fn probe_local_index_cell(
     specs: &[IndexColumnSpec],
     prefix_only: bool,
 ) -> Result<CellProbe, BtreeError> {
+    #[cfg(feature = "write-profile")]
+    crate::write_profile::with_write_profile_mut(|p| p.index_compare_calls += 1);
+
     let cell_slice = page_bytes
         .get(usize::from(pointer)..)
         .ok_or(BtreeError::InvalidCellPointer(pointer))?;
@@ -572,6 +575,9 @@ fn write_or_split_index_leaf(
         staged.put_modified(leaf_page, leaf_buf);
         return Ok(());
     }
+
+    #[cfg(feature = "write-profile")]
+    crate::write_profile::with_write_profile_mut(|p| p.index_splits += 1);
 
     // Move middle cell up to parent InteriorIndex (`[..split_idx]`, `promoted`, `[split_idx+1..]`).
     let split_idx = find_index_leaf_split_index(&bodies, usable_size)?;
@@ -1182,6 +1188,9 @@ fn decode_staged_index_body(
     staged: &mut dyn BtreeWorkspace,
     body: &[u8],
 ) -> Result<Vec<Value>, BtreeError> {
+    #[cfg(feature = "write-profile")]
+    crate::write_profile::with_write_profile_mut(|p| p.index_decode_alloc_calls += 1);
+
     let usable_size = staged.usable_size();
     let (raw, _) = decode_raw_index_cell(body, false, Some(usable_size))?;
     match raw.first_overflow_page {

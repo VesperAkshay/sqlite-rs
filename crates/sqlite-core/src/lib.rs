@@ -27,6 +27,8 @@ pub use sqlite_storage::{
     DatabaseFile, LockLevel, LockableStore, MemoryPageStore, PageId, PageSize, PageStore,
     StorageError, WritablePageStore,
 };
+#[cfg(feature = "write-profile")]
+pub use sqlite_types::write_profile;
 pub use sqlite_types::{ErrorCode, TableLeafCell, Value};
 pub use transaction::{
     TransactionError, TransactionIoStats, TransactionManager, TransactionState, WriteTransaction,
