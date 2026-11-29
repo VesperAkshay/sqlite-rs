@@ -4,14 +4,14 @@ version = 4
 
 [[package]]
 name = "sqlite-cli"
-version = "0.2.0-dev"
+version = "0.2.0"
 dependencies = [
  "sqlite-core",
 ]
 
 [[package]]
 name = "sqlite-core"
-version = "0.2.0-dev"
+version = "0.2.0"
 dependencies = [
  "sqlite-journal",
  "sqlite-pager",
@@ -21,7 +21,7 @@ dependencies = [
 
 [[package]]
 name = "sqlite-journal"
-version = "0.2.0-dev"
+version = "0.2.0"
 dependencies = [
  "sqlite-storage",
  "sqlite-types",
@@ -29,7 +29,7 @@ dependencies = [
 
 [[package]]
 name = "sqlite-pager"
-version = "0.2.0-dev"
+version = "0.2.0"
 dependencies = [
  "sqlite-storage",
  "sqlite-types",
@@ -37,11 +37,11 @@ dependencies = [
 
 [[package]]
 name = "sqlite-storage"
-version = "0.2.0-dev"
+version = "0.2.0"
 dependencies = [
  "sqlite-types",
 ]
 
 [[package]]
 name = "sqlite-types"
-version = "0.2.0-dev"
+version = "0.2.0"
