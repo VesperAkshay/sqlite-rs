@@ -1,0 +1,16 @@
+[package]
+name = "sqlite-storage"
+description = "Random-access SQLite page stores and 5-state OS/in-memory locking for sqlite-rs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+keywords.workspace = true
+categories = ["database-implementations"]
+
+[dependencies]
+sqlite-types = { path = "../sqlite-types" }
+
+[lints]
+workspace = true

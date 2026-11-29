@@ -1,0 +1,954 @@
+//! SQLite record serialization and varint encoding.
+
+use std::cmp::Ordering;
+
+use crate::{IndexColumnSpec, Value, ValueRef};
+
+/// Errors returned by record encoding and decoding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecordError {
+    /// Input ended before a complete value could be read.
+    UnexpectedEof,
+    /// Record header size is invalid.
+    InvalidHeaderSize,
+    /// Serial type 10 or 11 is reserved.
+    ReservedSerialType(u64),
+    /// Length or size cannot be represented.
+    LengthOverflow,
+    /// Text payload is not valid UTF-8.
+    InvalidUtf8,
+    /// Record contains bytes beyond its declared values.
+    TrailingBytes,
+}
+
+impl std::fmt::Display for RecordError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnexpectedEof => f.write_str("unexpected end of record input"),
+            Self::InvalidHeaderSize => f.write_str("invalid record header size"),
+            Self::ReservedSerialType(serial) => {
+                write!(f, "reserved SQLite serial type: {serial}")
+            }
+            Self::LengthOverflow => f.write_str("record length or size overflow"),
+            Self::InvalidUtf8 => f.write_str("invalid UTF-8 in record text payload"),
+            Self::TrailingBytes => f.write_str("unexpected trailing bytes in record payload"),
+        }
+    }
+}
+
+impl std::error::Error for RecordError {}
+
+/// Returns the encoded byte length of `value` as a SQLite varint (`1..=9`).
+#[must_use]
+pub const fn varint_len(value: u64) -> usize {
+    if value > 0x00FF_FFFF_FFFF_FFFF {
+        return 9;
+    }
+
+    let mut bytes_needed = 1;
+    while bytes_needed < 8 && value > ((1_u64 << (bytes_needed * 7)) - 1) {
+        bytes_needed += 1;
+    }
+    bytes_needed
+}
+
+/// Appends `value` in SQLite's 1–9 byte varint format directly onto `output`.
+pub fn encode_varint_into(value: u64, output: &mut Vec<u8>) {
+    // SQLite's 9-byte varint stores bits 63..8 across 8 7-bit groups (MSB set),
+    // followed by the full low byte (bits 7..0) in the 9th byte.
+    if value > 0x00FF_FFFF_FFFF_FFFF {
+        let top = value >> 8;
+        for shift in (0..8).rev() {
+            let byte = ((top >> (shift * 7)) & 0x7F) as u8;
+            output.push(byte | 0x80);
+        }
+        output.push((value & 0xFF) as u8);
+        return;
+    }
+
+    let bytes_needed = varint_len(value);
+    for index in 0..bytes_needed {
+        let shift = (bytes_needed - index - 1) * 7;
+        let mut byte = ((value >> shift) & 0x7F) as u8;
+        if index + 1 != bytes_needed {
+            byte |= 0x80;
+        }
+        output.push(byte);
+    }
+}
+
+/// Encodes an unsigned integer using SQLite's 1–9 byte varint format.
+#[must_use]
+pub fn encode_varint(value: u64) -> Vec<u8> {
+    let mut output = Vec::with_capacity(varint_len(value));
+    encode_varint_into(value, &mut output);
+    output
+}
+
+/// Decodes an SQLite varint.
+///
+/// Returns the decoded value and number of bytes consumed.
+///
+/// # Errors
+///
+/// Returns [`RecordError::UnexpectedEof`] if `input` is empty or ends before the
+/// varint terminates.
+pub fn decode_varint(input: &[u8]) -> Result<(u64, usize), RecordError> {
+    if input.is_empty() {
+        return Err(RecordError::UnexpectedEof);
+    }
+
+    let mut value = 0_u64;
+
+    for index in 0..8 {
+        let byte = *input.get(index).ok_or(RecordError::UnexpectedEof)?;
+
+        value = (value << 7) | u64::from(byte & 0x7F);
+
+        if byte & 0x80 == 0 {
+            return Ok((value, index + 1));
+        }
+    }
+
+    let ninth = *input.get(8).ok_or(RecordError::UnexpectedEof)?;
+
+    value = (value << 8) | u64::from(ninth);
+
+    Ok((value, 9))
+}
+
+fn serial_type_and_payload_len(value: &Value) -> Result<(u64, usize), RecordError> {
+    match value {
+        Value::Null => Ok((0, 0)),
+
+        Value::Integer(0) => Ok((8, 0)),
+        Value::Integer(1) => Ok((9, 0)),
+
+        Value::Integer(v) if i8::try_from(*v).is_ok() => Ok((1, 1)),
+        Value::Integer(v) if i16::try_from(*v).is_ok() => Ok((2, 2)),
+        Value::Integer(v) if (-8_388_608..=8_388_607).contains(v) => Ok((3, 3)),
+        Value::Integer(v) if i32::try_from(*v).is_ok() => Ok((4, 4)),
+        Value::Integer(v) if (-140_737_488_355_328..=140_737_488_355_327).contains(v) => Ok((5, 6)),
+        Value::Integer(_) => Ok((6, 8)),
+
+        Value::Real(_) => Ok((7, 8)),
+
+        Value::Blob(bytes) => {
+            let length = u64::try_from(bytes.len()).map_err(|_| RecordError::LengthOverflow)?;
+            let serial = length
+                .checked_mul(2)
+                .and_then(|n| n.checked_add(12))
+                .ok_or(RecordError::LengthOverflow)?;
+            Ok((serial, bytes.len()))
+        }
+
+        Value::Text(text) => {
+            let length = u64::try_from(text.len()).map_err(|_| RecordError::LengthOverflow)?;
+            let serial = length
+                .checked_mul(2)
+                .and_then(|n| n.checked_add(13))
+                .ok_or(RecordError::LengthOverflow)?;
+            Ok((serial, text.len()))
+        }
+    }
+}
+
+/// Returns the SQLite serial type for a value.
+///
+/// # Errors
+///
+/// Returns [`RecordError::LengthOverflow`] if a text or blob length cannot be
+/// represented as a SQLite serial type.
+pub fn serial_type(value: &Value) -> Result<u64, RecordError> {
+    serial_type_and_payload_len(value).map(|(serial, _)| serial)
+}
+
+fn measure_record(values: &[Value]) -> Result<(usize, usize), RecordError> {
+    let mut header_body_len = 0_usize;
+    let mut payload_len = 0_usize;
+
+    for value in values {
+        let (serial, value_len) = serial_type_and_payload_len(value)?;
+        header_body_len = header_body_len
+            .checked_add(varint_len(serial))
+            .ok_or(RecordError::LengthOverflow)?;
+        payload_len = payload_len
+            .checked_add(value_len)
+            .ok_or(RecordError::LengthOverflow)?;
+    }
+
+    // Header size includes the varint that stores the header size itself.
+    let mut header_size = header_body_len
+        .checked_add(1)
+        .ok_or(RecordError::LengthOverflow)?;
+
+    loop {
+        let header_u64 = u64::try_from(header_size).map_err(|_| RecordError::LengthOverflow)?;
+        let new_size = header_body_len
+            .checked_add(varint_len(header_u64))
+            .ok_or(RecordError::LengthOverflow)?;
+        if new_size == header_size {
+            break;
+        }
+        header_size = new_size;
+    }
+
+    Ok((header_size, payload_len))
+}
+
+/// Returns the exact encoded byte length of `values` in SQLite record format without allocating.
+///
+/// # Errors
+/// Returns [`RecordError::LengthOverflow`] if any serial type or the total size overflows.
+pub fn encoded_record_size(values: &[Value]) -> Result<usize, RecordError> {
+    let (header_size, payload_len) = measure_record(values)?;
+    header_size
+        .checked_add(payload_len)
+        .ok_or(RecordError::LengthOverflow)
+}
+
+/// Appends the two-pass SQLite record encoding of `values` directly onto `output` without
+/// intermediate allocations.
+///
+/// # Errors
+/// Returns [`RecordError::LengthOverflow`] if any value's serial type or record size overflows.
+pub fn append_record_into(values: &[Value], output: &mut Vec<u8>) -> Result<(), RecordError> {
+    let (header_size, payload_len) = measure_record(values)?;
+    let total_size = header_size
+        .checked_add(payload_len)
+        .ok_or(RecordError::LengthOverflow)?;
+    output.reserve(total_size);
+
+    let header_u64 = u64::try_from(header_size).map_err(|_| RecordError::LengthOverflow)?;
+    encode_varint_into(header_u64, output);
+
+    for value in values {
+        let (serial, _) = serial_type_and_payload_len(value)?;
+        encode_varint_into(serial, output);
+    }
+
+    for value in values {
+        match value {
+            Value::Null => {}
+            Value::Integer(val) => {
+                let (_, width) = serial_type_and_payload_len(value)?;
+                if width > 0 {
+                    let bytes = val.to_be_bytes();
+                    output.extend_from_slice(&bytes[8 - width..]);
+                }
+            }
+            Value::Real(val) => output.extend_from_slice(&val.to_be_bytes()),
+            Value::Text(text) => output.extend_from_slice(text.as_bytes()),
+            Value::Blob(bytes) => output.extend_from_slice(bytes),
+        }
+    }
+
+    Ok(())
+}
+
+/// Encodes `values` into SQLite record format inside `output` using a two-pass flat-buffer
+/// encoder (`output` is cleared and reused with zero intermediate `Vec` allocations).
+///
+/// # Errors
+/// Returns [`RecordError::LengthOverflow`] if any value's serial type or record size overflows.
+pub fn encode_record_into(values: &[Value], output: &mut Vec<u8>) -> Result<(), RecordError> {
+    output.clear();
+    append_record_into(values, output)
+}
+
+/// Encodes a record containing SQLite values.
+///
+/// The output contains:
+/// - Header-size varint
+/// - One serial-type varint per value
+/// - The value payloads
+///
+/// # Errors
+///
+/// Returns [`RecordError::LengthOverflow`] if any value's serial type or the
+/// resulting header size overflows `u64`.
+pub fn encode_record(values: &[Value]) -> Result<Vec<u8>, RecordError> {
+    let mut output = Vec::new();
+    encode_record_into(values, &mut output)?;
+    Ok(output)
+}
+
+/// Decodes an SQLite record into values.
+///
+/// # Errors
+///
+/// Returns an error if the input is truncated ([`RecordError::UnexpectedEof`]),
+/// the header size is invalid ([`RecordError::InvalidHeaderSize`]), a length
+/// overflows `usize` ([`RecordError::LengthOverflow`]), a reserved serial type
+/// is encountered ([`RecordError::ReservedSerialType`]), a text payload is
+/// not valid UTF-8 ([`RecordError::InvalidUtf8`]), or trailing bytes remain
+/// after the declared values ([`RecordError::TrailingBytes`]).
+pub fn decode_record(input: &[u8]) -> Result<Vec<Value>, RecordError> {
+    let (header_size, header_varint_size) = decode_varint(input)?;
+
+    let header_size = usize::try_from(header_size).map_err(|_| RecordError::LengthOverflow)?;
+
+    if header_size < header_varint_size || header_size > input.len() {
+        return Err(RecordError::InvalidHeaderSize);
+    }
+
+    let mut header_cursor = header_varint_size;
+    let mut serial_types = Vec::new();
+
+    while header_cursor < header_size {
+        let (serial, consumed) = decode_varint(&input[header_cursor..header_size])?;
+        serial_types.push(serial);
+        header_cursor += consumed;
+    }
+
+    if header_cursor != header_size {
+        return Err(RecordError::InvalidHeaderSize);
+    }
+
+    let mut payload_cursor = header_size;
+    let mut values = Vec::with_capacity(serial_types.len());
+
+    for serial in serial_types {
+        let value = decode_value(serial, input, &mut payload_cursor)?;
+        values.push(value);
+    }
+
+    if payload_cursor != input.len() {
+        return Err(RecordError::TrailingBytes);
+    }
+
+    Ok(values)
+}
+
+/// Compares a search key slice `target` against a complete local SQLite record slice
+/// column-by-column without allocating a decoded `Vec<Value>`, stopping at the first
+/// differing column.
+///
+/// Algorithmic reference: SQLite 3.55.0 `src/vdbeaux.c` (`vdbeRecordCompareDebug` /
+/// `sqlite3VdbeSerialGet`), delegating column ordering to [`ValueRef::sqlite_cmp_collation`].
+///
+/// # Errors
+/// Returns [`RecordError`] if the record header, serial types, payload bounds, or
+/// inspected UTF-8 text slices are malformed.
+pub fn compare_index_values_to_record(
+    target: &[Value],
+    record_bytes: &[u8],
+    specs: &[IndexColumnSpec],
+) -> Result<Ordering, RecordError> {
+    compare_record_columns(target, record_bytes, specs, false)
+}
+
+/// Compares `target` against the leading `target.len()` columns of a complete local
+/// SQLite record slice without allocating a decoded `Vec<Value>`.
+///
+/// Returns [`Ordering::Equal`] when all `target.len()` columns match (even when the
+/// record stores additional trailing columns such as an index `rowid` tie-breaker).
+///
+/// # Errors
+/// Returns [`RecordError`] if the record header, serial types, payload bounds, or
+/// inspected UTF-8 text slices are malformed.
+pub fn compare_index_values_to_record_prefix(
+    target: &[Value],
+    record_bytes: &[u8],
+    specs: &[IndexColumnSpec],
+) -> Result<Ordering, RecordError> {
+    compare_record_columns(target, record_bytes, specs, true)
+}
+
+fn compare_record_columns(
+    target: &[Value],
+    record_bytes: &[u8],
+    specs: &[IndexColumnSpec],
+    prefix_only: bool,
+) -> Result<Ordering, RecordError> {
+    let (header_size, header_varint_size) = decode_varint(record_bytes)?;
+    let header_size = usize::try_from(header_size).map_err(|_| RecordError::LengthOverflow)?;
+    if header_size < header_varint_size || header_size > record_bytes.len() {
+        return Err(RecordError::InvalidHeaderSize);
+    }
+
+    let mut header_cursor = header_varint_size;
+    let mut payload_cursor = header_size;
+    let mut col = 0_usize;
+
+    while header_cursor < header_size && col < target.len() {
+        let (serial, consumed) = decode_varint(&record_bytes[header_cursor..header_size])?;
+        header_cursor += consumed;
+
+        let cell_val = decode_value_ref(serial, record_bytes, &mut payload_cursor)?;
+        let spec = specs.get(col).copied().unwrap_or_default();
+        let mut ord = target[col]
+            .as_ref()
+            .sqlite_cmp_collation(cell_val, spec.collation);
+        if spec.descending {
+            ord = ord.reverse();
+        }
+        if ord != Ordering::Equal {
+            return Ok(ord);
+        }
+        col += 1;
+    }
+
+    if col < target.len() {
+        if payload_cursor != record_bytes.len() {
+            return Err(RecordError::TrailingBytes);
+        }
+        return Ok(Ordering::Greater);
+    }
+
+    if header_cursor == header_size {
+        if payload_cursor != record_bytes.len() {
+            return Err(RecordError::TrailingBytes);
+        }
+        return Ok(Ordering::Equal);
+    }
+
+    Ok(if prefix_only {
+        Ordering::Equal
+    } else {
+        Ordering::Less
+    })
+}
+
+/// Reusable scratch buffer for [`BorrowedRecord`] header column descriptors.
+///
+/// Scanning loops can reuse a single [`RecordScratch`] across every visited row
+/// so lazy column access performs zero per-row header allocations.
+#[derive(Debug, Default, Clone)]
+pub struct RecordScratch {
+    columns: Vec<(u64, usize)>,
+    header_cursor: usize,
+    header_size: usize,
+    payload_cursor: usize,
+    complete: bool,
+}
+
+impl RecordScratch {
+    /// Creates an empty [`RecordScratch`].
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            columns: Vec::new(),
+            header_cursor: 0,
+            header_size: 0,
+            payload_cursor: 0,
+            complete: false,
+        }
+    }
+
+    /// Initializes this scratch buffer from `input` and parses up to `max_cols` header columns
+    /// (`None` parses the entire header and verifies trailing payload bounds).
+    ///
+    /// # Errors
+    /// Returns [`RecordError`] if the header varints, serial types, or inspected payload bounds
+    /// are malformed.
+    pub fn parse<'buf>(
+        &mut self,
+        input: &'buf [u8],
+        max_cols: Option<usize>,
+    ) -> Result<BorrowedRecord<'buf, '_>, RecordError> {
+        self.columns.clear();
+        let (header_size, header_varint_size) = decode_varint(input)?;
+        let header_size = usize::try_from(header_size).map_err(|_| RecordError::LengthOverflow)?;
+        if header_size < header_varint_size || header_size > input.len() {
+            return Err(RecordError::InvalidHeaderSize);
+        }
+        self.header_cursor = header_varint_size;
+        self.header_size = header_size;
+        self.payload_cursor = header_size;
+        self.complete = false;
+        self.extend_to(input, max_cols)?;
+        Ok(BorrowedRecord {
+            input,
+            columns: &self.columns,
+            complete: self.complete,
+        })
+    }
+
+    /// Resumes parsing header descriptors up to `max_cols` (`None` parses to the end of header)
+    /// without re-parsing previously parsed columns.
+    ///
+    /// # Errors
+    /// Returns [`RecordError`] if newly parsed header varints or payload bounds are malformed.
+    pub fn extend_to<'buf>(
+        &mut self,
+        input: &'buf [u8],
+        max_cols: Option<usize>,
+    ) -> Result<BorrowedRecord<'buf, '_>, RecordError> {
+        while !self.complete
+            && self.header_cursor < self.header_size
+            && max_cols.is_none_or(|limit| self.columns.len() < limit)
+        {
+            let (serial, consumed) = decode_varint(&input[self.header_cursor..self.header_size])?;
+            self.header_cursor += consumed;
+            let val_len = serial_value_len(serial)?;
+            let end = self
+                .payload_cursor
+                .checked_add(val_len)
+                .ok_or(RecordError::LengthOverflow)?;
+            if end > input.len() {
+                return Err(RecordError::UnexpectedEof);
+            }
+            self.columns.push((serial, self.payload_cursor));
+            self.payload_cursor = end;
+        }
+        if !self.complete && self.header_cursor == self.header_size {
+            if self.payload_cursor != input.len() {
+                return Err(RecordError::TrailingBytes);
+            }
+            self.complete = true;
+        }
+        Ok(BorrowedRecord {
+            input,
+            columns: &self.columns,
+            complete: self.complete,
+        })
+    }
+}
+
+/// Borrowed view over a SQLite record buffer with lazy per-column [`ValueRef`] decoding.
+#[derive(Debug, Clone, Copy)]
+pub struct BorrowedRecord<'buf, 'scratch> {
+    input: &'buf [u8],
+    columns: &'scratch [(u64, usize)],
+    complete: bool,
+}
+
+impl<'buf> BorrowedRecord<'buf, '_> {
+    /// Returns the number of columns parsed into the header descriptor slice.
+    #[must_use]
+    pub const fn parsed_column_count(&self) -> usize {
+        self.columns.len()
+    }
+
+    /// Returns `true` when the entire record header has been parsed.
+    #[must_use]
+    pub const fn is_complete(&self) -> bool {
+        self.complete
+    }
+
+    /// Lazily decodes column `col_idx` directly into a borrowed [`ValueRef`].
+    ///
+    /// If the full header was parsed and `col_idx >= parsed_column_count()`, returns
+    /// [`ValueRef::Null`] (matching SQLite's short-record `NULL` / schema-tail semantics).
+    ///
+    /// # Errors
+    /// Returns [`RecordError`] if the payload bytes or UTF-8 text are malformed, or if `col_idx`
+    /// lies beyond a partially parsed header prefix.
+    pub fn column(&self, col_idx: usize) -> Result<ValueRef<'buf>, RecordError> {
+        if let Some(&(serial, offset)) = self.columns.get(col_idx) {
+            let mut cursor = offset;
+            return decode_value_ref(serial, self.input, &mut cursor);
+        }
+        if self.complete {
+            Ok(ValueRef::Null)
+        } else {
+            Err(RecordError::InvalidHeaderSize)
+        }
+    }
+}
+
+fn serial_value_len(serial: u64) -> Result<usize, RecordError> {
+    match serial {
+        0 | 8 | 9 => Ok(0),
+        1 => Ok(1),
+        2 => Ok(2),
+        3 => Ok(3),
+        4 => Ok(4),
+        5 => Ok(6),
+        6 | 7 => Ok(8),
+        10 | 11 => Err(RecordError::ReservedSerialType(serial)),
+        value => {
+            let len = (value - 12 - (value & 1)) / 2;
+            match usize::try_from(len) {
+                Ok(n) => Ok(n),
+                Err(_) => Err(RecordError::LengthOverflow),
+            }
+        }
+    }
+}
+
+fn decode_value(serial: u64, input: &[u8], cursor: &mut usize) -> Result<Value, RecordError> {
+    decode_value_ref(serial, input, cursor).map(ValueRef::to_owned)
+}
+
+/// Decodes a single SQLite record value at `cursor` into a borrowed [`ValueRef`].
+///
+/// # Errors
+/// Returns [`RecordError`] if `serial` is reserved, `input` ends early, or `TEXT` is not valid UTF-8.
+pub fn decode_value_ref<'a>(
+    serial: u64,
+    input: &'a [u8],
+    cursor: &mut usize,
+) -> Result<ValueRef<'a>, RecordError> {
+    match serial {
+        0 => Ok(ValueRef::Null),
+
+        1 => Ok(ValueRef::Integer(read_signed(input, cursor, 1)?)),
+        2 => Ok(ValueRef::Integer(read_signed(input, cursor, 2)?)),
+        3 => Ok(ValueRef::Integer(read_signed(input, cursor, 3)?)),
+        4 => Ok(ValueRef::Integer(read_signed(input, cursor, 4)?)),
+        5 => Ok(ValueRef::Integer(read_signed(input, cursor, 6)?)),
+        6 => Ok(ValueRef::Integer(read_signed(input, cursor, 8)?)),
+
+        7 => {
+            let bytes = take(input, cursor, 8)?;
+            let array: [u8; 8] = bytes.try_into().map_err(|_| RecordError::UnexpectedEof)?;
+
+            Ok(ValueRef::Real(f64::from_be_bytes(array)))
+        }
+
+        8 => Ok(ValueRef::Integer(0)),
+        9 => Ok(ValueRef::Integer(1)),
+
+        10 | 11 => Err(RecordError::ReservedSerialType(serial)),
+
+        value if value >= 12 => {
+            let is_text = value % 2 == 1;
+
+            let length = if is_text {
+                (value - 13) / 2
+            } else {
+                (value - 12) / 2
+            };
+
+            let length = usize::try_from(length).map_err(|_| RecordError::LengthOverflow)?;
+
+            let bytes = take(input, cursor, length)?;
+
+            if is_text {
+                let text = std::str::from_utf8(bytes).map_err(|_| RecordError::InvalidUtf8)?;
+
+                Ok(ValueRef::Text(text))
+            } else {
+                Ok(ValueRef::Blob(bytes))
+            }
+        }
+
+        _ => Err(RecordError::ReservedSerialType(serial)),
+    }
+}
+
+fn take<'a>(input: &'a [u8], cursor: &mut usize, length: usize) -> Result<&'a [u8], RecordError> {
+    let end = cursor
+        .checked_add(length)
+        .ok_or(RecordError::LengthOverflow)?;
+
+    let bytes = input.get(*cursor..end).ok_or(RecordError::UnexpectedEof)?;
+
+    *cursor = end;
+
+    Ok(bytes)
+}
+
+fn read_signed(input: &[u8], cursor: &mut usize, width: usize) -> Result<i64, RecordError> {
+    let bytes = take(input, cursor, width)?;
+
+    let mut value = 0_u64;
+
+    for byte in bytes {
+        value = (value << 8) | u64::from(*byte);
+    }
+
+    let bits = width * 8;
+
+    if bits < 64 && value & (1_u64 << (bits - 1)) != 0 {
+        value |= u64::MAX << bits;
+    }
+
+    Ok(value.cast_signed())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn varint_round_trips() {
+        let values = [
+            0,
+            1,
+            127,
+            128,
+            16_383,
+            16_384,
+            1_000_000,
+            0x00FF_FFFF_FFFF_FFFF,
+            0x0100_0000_0000_0000,
+            i64::MAX.cast_unsigned(),
+            (-20_i64).cast_unsigned(),
+            u64::MAX,
+        ];
+
+        for value in values {
+            let encoded = encode_varint(value);
+            let (decoded, consumed) = decode_varint(&encoded).unwrap();
+
+            assert_eq!(decoded, value);
+            assert_eq!(consumed, encoded.len());
+        }
+    }
+
+    #[test]
+    fn integer_serial_types_are_correct() {
+        assert_eq!(serial_type(&Value::Null).unwrap(), 0);
+        assert_eq!(serial_type(&Value::Integer(0)).unwrap(), 8);
+        assert_eq!(serial_type(&Value::Integer(1)).unwrap(), 9);
+        assert_eq!(serial_type(&Value::Integer(100)).unwrap(), 1);
+        assert_eq!(serial_type(&Value::Integer(30_000)).unwrap(), 2);
+        assert_eq!(serial_type(&Value::Integer(2_000_000)).unwrap(), 3);
+        assert_eq!(serial_type(&Value::Integer(1_i64 << 40)).unwrap(), 5);
+    }
+
+    #[test]
+    fn record_round_trip_all_storage_classes() {
+        let values = vec![
+            Value::Null,
+            Value::Integer(0),
+            Value::Integer(1),
+            Value::Integer(-100),
+            Value::Integer(30_000),
+            Value::Integer(2_000_000),
+            Value::Integer(1_i64 << 40),
+            Value::Real(std::f64::consts::PI),
+            Value::Text("SQLite Rust".into()),
+            Value::Blob(vec![0, 1, 2, 255]),
+        ];
+
+        let encoded = encode_record(&values).unwrap();
+        let decoded = decode_record(&encoded).unwrap();
+
+        assert_eq!(decoded, values);
+    }
+
+    #[test]
+    fn empty_record_round_trips() {
+        let encoded = encode_record(&[]).unwrap();
+        assert_eq!(decode_record(&encoded).unwrap(), Vec::<Value>::new());
+    }
+
+    #[test]
+    fn malformed_record_is_rejected() {
+        assert_eq!(decode_record(&[]), Err(RecordError::UnexpectedEof));
+    }
+
+    #[test]
+    fn text_and_blob_serial_types_are_correct() {
+        assert_eq!(serial_type(&Value::Blob(vec![1, 2])).unwrap(), 16);
+        assert_eq!(serial_type(&Value::Text("ab".into())).unwrap(), 17);
+    }
+
+    #[test]
+    fn matches_sqlite_reference_record_bytes() {
+        use crate::Value;
+
+        let values = [
+            Value::Null,
+            Value::Integer(0),
+            Value::Integer(1),
+            Value::Real(1.5),
+            Value::Text("SQLite".to_owned()),
+        ];
+
+        let actual = encode_record(&values).expect("record encoding should succeed");
+
+        let expected = [
+            0x06, 0x00, 0x08, 0x09, 0x07, 0x19, 0x3F, 0xF8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x53, 0x51, 0x4C, 0x69, 0x74, 0x65,
+        ];
+
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn record_comparator_matches_decoded_index_key_semantics() {
+        use crate::{Collation, compare_index_keys};
+
+        let specs = [
+            IndexColumnSpec {
+                collation: Collation::NoCase,
+                descending: true,
+            },
+            IndexColumnSpec {
+                collation: Collation::Rtrim,
+                descending: false,
+            },
+            IndexColumnSpec {
+                collation: Collation::Binary,
+                descending: false,
+            },
+        ];
+
+        let samples = vec![
+            vec![
+                Value::Null,
+                Value::Text("abc".into()),
+                Value::Integer(1),
+                Value::Integer(10),
+            ],
+            vec![
+                Value::Null,
+                Value::Text("abc   ".into()),
+                Value::Integer(1),
+                Value::Integer(20),
+            ],
+            vec![
+                Value::Integer(9_007_199_254_740_993),
+                Value::Text("x".into()),
+                Value::Blob(vec![1, 2]),
+                Value::Integer(1),
+            ],
+            vec![
+                Value::Real(9_007_199_254_740_992.0),
+                Value::Text("x".into()),
+                Value::Blob(vec![1, 2]),
+                Value::Integer(2),
+            ],
+            vec![
+                Value::Text("alpha ".into()),
+                Value::Text("Beta  ".into()),
+                Value::Integer(5),
+                Value::Integer(3),
+            ],
+            vec![
+                Value::Text("ALPHA ".into()),
+                Value::Text("Beta".into()),
+                Value::Integer(5),
+                Value::Integer(4),
+            ],
+        ];
+
+        for left in &samples {
+            for right in &samples {
+                let encoded_right = encode_record(right).expect("encode record");
+                let expected = compare_index_keys(left, right, &specs);
+                let actual =
+                    compare_index_values_to_record(left, &encoded_right, &specs).expect("compare");
+                assert_eq!(actual, expected, "mismatch for {left:?} vs {right:?}");
+
+                let expected_prefix =
+                    compare_index_keys(&left[..specs.len()], &right[..specs.len()], &specs);
+                let actual_prefix = compare_index_values_to_record_prefix(
+                    &left[..specs.len()],
+                    &encoded_right,
+                    &specs,
+                )
+                .expect("prefix compare");
+                assert_eq!(
+                    actual_prefix, expected_prefix,
+                    "prefix mismatch for {left:?} vs {right:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn encode_record_into_handles_varint_header_rollover_and_buffer_reuse() {
+        // 126 columns of NULL (serial type 0 = 1 byte each):
+        // header_body_len = 126 => header_size = 126 + 1 = 127 (1-byte varint 0x7F).
+        let cols_126 = vec![Value::Null; 126];
+        let mut buf = vec![0xFF; 32];
+        encode_record_into(&cols_126, &mut buf).expect("encode 126 cols");
+        assert_eq!(buf.len(), 127);
+        assert_eq!(buf[0], 0x7F);
+        assert_eq!(decode_record(&buf).expect("decode 126"), cols_126);
+
+        // 127 columns of NULL (header_body_len = 127):
+        // 127 + 1 = 128 forces a 2-byte header-size varint, so header_size becomes 127 + 2 = 129 (0x81 0x01).
+        let cols_127 = vec![Value::Null; 127];
+        encode_record_into(&cols_127, &mut buf).expect("encode 127 cols");
+        assert_eq!(buf.len(), 129);
+        assert_eq!(&buf[0..2], &[0x81, 0x01]);
+        assert_eq!(decode_record(&buf).expect("decode 127"), cols_127);
+
+        // Reuse the same buffer with mixed payload types and verify round-trip + equality with encode_record.
+        let mixed = vec![
+            Value::Null,
+            Value::Integer(0),
+            Value::Integer(1),
+            Value::Integer(-42),
+            Value::Integer(i64::MAX),
+            Value::Real(3.25),
+            Value::Text("hello".to_owned()),
+            Value::Blob(vec![1, 2, 3, 4]),
+        ];
+        encode_record_into(&mixed, &mut buf).expect("encode mixed");
+        assert_eq!(buf, encode_record(&mixed).expect("wrapper"));
+        assert_eq!(decode_record(&buf).expect("decode mixed"), mixed);
+    }
+
+    #[test]
+    fn borrowed_record_scratch_supports_prefix_short_records_and_malformed_bounds() {
+        let mut scratch = RecordScratch::new();
+        let row = vec![
+            Value::Null,
+            Value::Integer(42),
+            Value::Text("wide_col".to_owned()),
+            Value::Blob(vec![1, 2, 3, 4]),
+        ];
+        let encoded = encode_record(&row).expect("encode");
+
+        // Partial prefix stops at column 2 without parsing trailing columns.
+        {
+            let partial = scratch.parse(&encoded, Some(2)).expect("partial parse");
+            assert_eq!(partial.parsed_column_count(), 2);
+            assert!(!partial.is_complete());
+            assert_eq!(partial.column(0).unwrap(), ValueRef::Null);
+            assert_eq!(partial.column(1).unwrap(), ValueRef::Integer(42));
+            assert_eq!(partial.column(2), Err(RecordError::InvalidHeaderSize));
+        }
+
+        // Extend parses remaining columns cleanly using the same scratch buffer.
+        let extended = scratch.extend_to(&encoded, Some(4)).expect("extend parse");
+        assert!(extended.is_complete());
+        assert_eq!(extended.column(2).unwrap(), ValueRef::Text("wide_col"));
+        assert_eq!(extended.column(3).unwrap(), ValueRef::Blob(&[1, 2, 3, 4]));
+        // Short-record tail beyond schema-stored columns returns Null when header is complete.
+        assert_eq!(extended.column(4).unwrap(), ValueRef::Null);
+
+        // Malformed cases: bad header size, reserved serial types 10/11, truncated payload,
+        // invalid UTF-8, trailing bytes.
+        assert_eq!(
+            scratch.parse(&[0x00], None).unwrap_err(),
+            RecordError::InvalidHeaderSize
+        );
+        assert_eq!(
+            scratch.parse(&[0x02, 10], None).unwrap_err(),
+            RecordError::ReservedSerialType(10)
+        );
+        assert_eq!(
+            scratch.parse(&[0x02, 11], None).unwrap_err(),
+            RecordError::ReservedSerialType(11)
+        );
+        assert_eq!(
+            scratch.parse(&[0x02, 4, 0x00], None).unwrap_err(),
+            RecordError::UnexpectedEof
+        );
+        let bad_utf8 = [0x02, 17, 0xFF, 0xFE];
+        let parsed_bad = scratch.parse(&bad_utf8, None).expect("header valid");
+        assert_eq!(parsed_bad.column(0), Err(RecordError::InvalidUtf8));
+
+        let mut trailing = encoded.clone();
+        trailing.push(0x99);
+        assert_eq!(
+            scratch.parse(&trailing, None).unwrap_err(),
+            RecordError::TrailingBytes
+        );
+    }
+}
+
+#[test]
+fn signed_64_bit_integer_round_trips() {
+    let values = vec![
+        Value::Integer(i64::MIN),
+        Value::Integer(i64::MAX),
+        Value::Integer(-1),
+        Value::Integer(0),
+        Value::Integer(1),
+    ];
+
+    let encoded = encode_record(&values).unwrap();
+    let decoded = decode_record(&encoded).unwrap();
+
+    assert_eq!(decoded, values);
+}

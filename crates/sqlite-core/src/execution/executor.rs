@@ -1,0 +1,2315 @@
+//! Top-level SQL execution engine integrating parser, catalog, planners, and transactions.
+
+use std::cell::Cell;
+use std::collections::HashSet;
+use std::path::Path;
+
+use sqlite_journal::{FileJournalStore, JournalStore, MemoryJournalStore};
+use sqlite_pager::{BtreeMutation, BtreeScanMetrics, CacheStats, Pager, PagerStreamError};
+use sqlite_storage::{
+    DatabaseFile, LockableStore, MemoryPageStore, PageId, PageSize, PageStore, WritablePageStore,
+};
+use sqlite_types::{
+    IndexColumnSpec, IndexRangeBound, RecordScratch, ScanControl, TableLeafCell, Value,
+};
+
+use crate::execution::aggregate::{
+    StreamingAggregator, compute_aggregate_needed_cols, deduplicate_rows, eval_aggregate,
+    sort_entries,
+};
+use crate::execution::expression::{
+    AggregateBinding, LazyTableRow, collect_expr_required_cols, eval_bound_expr,
+    eval_bound_expr_ref, eval_expr, is_truthy, is_truthy_ref, max_record_cols_needed,
+    resolve_bound_column_index,
+};
+use crate::execution::scan::{materialize_row, materialize_row_owned};
+use crate::execution::{EngineError, ExecutionResult, ExecutionStats, QueryResult};
+use crate::planner::{
+    DeletePlan, InsertPlan, InsertPlanCache, PhysicalOperator, PhysicalPlan, PhysicalPlanner,
+    PlanBuilder, ProjectedColumn, RangeBoundExpr, ResolvedInsertTarget, TxControlOp, UpdatePlan,
+    explain_physical_plan, validate_insert_values,
+};
+use crate::schema::table::apply_value_affinity;
+use crate::schema::{BoundColumn, Catalog, DatabaseStats, IndexSchema, SchemaError, TableSchema};
+use crate::sql::{Expr, JoinType, OrderByItem, Statement, parse_statements};
+use crate::transaction::{TransactionManager, WriteTransaction};
+
+const DEFAULT_CACHE_CAPACITY: usize = 64;
+
+/// Embedded SQL database engine owning storage, journaling, transaction, and schema state.
+pub struct Database<S: LockableStore, J> {
+    tx_manager: TransactionManager<S, J>,
+    catalog: Catalog,
+    stats: DatabaseStats,
+    loaded_schema_cookie: Option<[u8; 4]>,
+    last_execution_stats: ExecutionStats,
+}
+
+impl Database<DatabaseFile, FileJournalStore> {
+    /// Creates a new empty SQLite database file on disk and opens it.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] if the file already exists or initialization fails.
+    pub fn create<P: AsRef<Path>>(path: P, page_size: PageSize) -> Result<Self, EngineError> {
+        let path_ref = path.as_ref();
+        let store = DatabaseFile::create(path_ref, page_size)?;
+        let journal = FileJournalStore::for_database(path_ref);
+        Self::from_parts(store, journal, DEFAULT_CACHE_CAPACITY)
+    }
+
+    /// Opens an existing SQLite database file on disk, recovering any hot journal first.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] if the database cannot be opened or its schema cannot be loaded.
+    pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, EngineError> {
+        let path_ref = path.as_ref();
+        let store = DatabaseFile::open_read_write(path_ref)?;
+        let journal = FileJournalStore::for_database(path_ref);
+        Self::from_parts(store, journal, DEFAULT_CACHE_CAPACITY)
+    }
+
+    /// Opens an existing SQLite database file on disk in read-only mode without modifying it.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] if the database cannot be opened or a hot journal requires write recovery.
+    pub fn open_read_only<P: AsRef<Path>>(path: P) -> Result<Self, EngineError> {
+        let path_ref = path.as_ref();
+        let store = DatabaseFile::open(path_ref)?;
+        let journal = FileJournalStore::for_database(path_ref);
+        Self::from_parts(store, journal, DEFAULT_CACHE_CAPACITY)
+    }
+
+    /// Opens an existing database file in read-write mode, or creates a new one if absent.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] if opening or creating the database fails.
+    pub fn open_or_create<P: AsRef<Path>>(
+        path: P,
+        page_size: PageSize,
+    ) -> Result<Self, EngineError> {
+        let path_ref = path.as_ref();
+        if path_ref.exists() {
+            Self::open(path_ref)
+        } else {
+            Self::create(path_ref, page_size)
+        }
+    }
+}
+
+impl Database<MemoryPageStore, MemoryJournalStore> {
+    /// Creates an empty in-memory SQLite database.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] if initialization fails.
+    pub fn open_memory(page_size: PageSize) -> Result<Self, EngineError> {
+        let store = MemoryPageStore::new_empty(page_size)?;
+        let journal = MemoryJournalStore::new();
+        Self::from_parts(store, journal, DEFAULT_CACHE_CAPACITY)
+    }
+}
+
+impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
+    /// Constructs a [`Database`] from explicit storage, journal, and pager capacity.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] if opening the transaction manager or loading `sqlite_schema` fails.
+    pub fn from_parts(store: S, journal: J, cache_capacity: usize) -> Result<Self, EngineError> {
+        let mut tx_manager = TransactionManager::open(store, journal, cache_capacity)?;
+        let catalog = Catalog::load(&mut tx_manager)?;
+        let stats = catalog.load_stats(&mut tx_manager)?;
+        let loaded_schema_cookie = tx_manager.pager().current_schema_cookie();
+        Ok(Self {
+            tx_manager,
+            catalog,
+            stats,
+            loaded_schema_cookie,
+            last_execution_stats: ExecutionStats::default(),
+        })
+    }
+
+    /// Returns `true` if the database was opened in writable mode (`false` for read-only).
+    #[must_use]
+    pub fn is_writable(&self) -> bool {
+        self.tx_manager.is_writable()
+    }
+
+    /// Configures how long lock acquisition waits when another handle holds a conflicting lock.
+    pub fn set_busy_timeout(&mut self, timeout: std::time::Duration) {
+        self.tx_manager.set_busy_timeout(timeout);
+    }
+
+    /// Returns the currently loaded [`Catalog`].
+    #[must_use]
+    pub fn catalog(&self) -> &Catalog {
+        &self.catalog
+    }
+
+    /// Returns collected optimizer statistics loaded from `sqlite_stat1`.
+    #[must_use]
+    pub const fn stats(&self) -> &DatabaseStats {
+        &self.stats
+    }
+
+    /// Returns runtime execution metrics collected during the most recent `SELECT` query.
+    #[must_use]
+    pub const fn last_execution_stats(&self) -> &ExecutionStats {
+        &self.last_execution_stats
+    }
+
+    /// Returns cumulative rollback-journal and storage page-write telemetry for this database handle.
+    #[must_use]
+    pub const fn io_stats(&self) -> crate::transaction::TransactionIoStats {
+        self.tx_manager.io_stats()
+    }
+
+    /// Returns cumulative page-cache statistics for this database handle.
+    #[must_use]
+    pub fn cache_stats(&self) -> CacheStats {
+        self.tx_manager.pager().stats()
+    }
+
+    /// Borrows the underlying [`Pager`] for read-only cache/snapshot inspection.
+    #[must_use]
+    pub const fn pager(&self) -> &Pager<S> {
+        self.tx_manager.pager()
+    }
+
+    /// Parses and executes one or more semicolon-separated SQL statements.
+    ///
+    /// When no explicit `BEGIN` transaction is open, each DML/DDL statement executes in an
+    /// autocommitted write transaction. When `BEGIN` is issued inside `sql`, subsequent statements
+    /// share that write transaction until `COMMIT` or `ROLLBACK` in the same call.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] if parsing, planning, or execution fails, or if a `BEGIN` block
+    /// is left open without `COMMIT` or `ROLLBACK`.
+    pub fn execute(&mut self, sql: &str) -> Result<Vec<ExecutionResult>, EngineError> {
+        let statements = parse_statements(sql)?;
+        let mut results = Vec::with_capacity(statements.len());
+        let mut iter = statements.into_iter();
+
+        while let Some(stmt) = iter.next() {
+            match stmt {
+                Statement::Begin => {
+                    results.push(ExecutionResult::Ok);
+                    self.execute_explicit_block(&mut iter, &mut results)?;
+                }
+                Statement::Commit => {
+                    return Err(EngineError::Execution(
+                        "cannot COMMIT: no transaction is active".to_owned(),
+                    ));
+                }
+                Statement::Rollback => {
+                    return Err(EngineError::Execution(
+                        "cannot ROLLBACK: no transaction is active".to_owned(),
+                    ));
+                }
+                Statement::Select(_) | Statement::ExplainQueryPlan(_) => {
+                    let catalog = &mut self.catalog;
+                    let stats = &mut self.stats;
+                    let loaded_cookie = &mut self.loaded_schema_cookie;
+                    let tx_manager = &mut self.tx_manager;
+                    let (outcome, exec_stats) =
+                        tx_manager.with_shared_read_validated(|pager, validation| {
+                            if validation.schema_cookie != *loaded_cookie || loaded_cookie.is_none()
+                            {
+                                *catalog = Catalog::load_from_pager(pager)?;
+                                *stats = catalog.load_stats_from_pager(pager)?;
+                                *loaded_cookie = validation.schema_cookie;
+                            }
+                            let physical = PhysicalPlanner::plan_with_stats(
+                                PlanBuilder::build(stmt, catalog)?,
+                                stats,
+                            );
+                            match physical {
+                                PhysicalPlan::Query(op) => {
+                                    let (query, exec_stats) =
+                                        run_query_with_metrics(&op, &mut &*pager)?;
+                                    Ok((ExecutionResult::Query(query), Some(exec_stats)))
+                                }
+                                PhysicalPlan::ExplainQueryPlan(inner) => Ok((
+                                    ExecutionResult::Query(QueryResult {
+                                        columns: vec!["detail".to_owned()],
+                                        rows: explain_physical_plan(&inner),
+                                    }),
+                                    None,
+                                )),
+                                _ => Err(EngineError::Execution(
+                                    "unexpected non-query plan during shared read".to_owned(),
+                                )),
+                            }
+                        })?;
+                    if let Some(exec_stats) = exec_stats {
+                        self.last_execution_stats = exec_stats;
+                    }
+                    results.push(outcome);
+                }
+                write_stmt => {
+                    let outcome = self.execute_autocommit_write(write_stmt)?;
+                    results.push(outcome);
+                }
+            }
+        }
+
+        Ok(results)
+    }
+
+    fn execute_autocommit_write(
+        &mut self,
+        stmt: Statement,
+    ) -> Result<ExecutionResult, EngineError> {
+        let outcome = {
+            let mut tx = self.tx_manager.begin()?;
+            let init_res: Result<ExecutionResult, EngineError> = (|| {
+                let tx_cookie = tx.current_schema_cookie();
+                if tx_cookie != self.loaded_schema_cookie || self.loaded_schema_cookie.is_none() {
+                    self.catalog = Catalog::load_in_tx(&tx)?;
+                    self.stats = self.catalog.load_stats_in_tx(&tx)?;
+                    self.loaded_schema_cookie = tx_cookie;
+                }
+                let plan = PhysicalPlanner::plan_with_stats(
+                    PlanBuilder::build(stmt, &self.catalog)?,
+                    &self.stats,
+                );
+                execute_in_tx(
+                    &mut tx,
+                    &mut self.catalog,
+                    &mut self.stats,
+                    &mut self.last_execution_stats,
+                    plan,
+                )
+            })();
+            match init_res {
+                Ok(res) => match tx.commit() {
+                    Ok(_) => Ok(res),
+                    Err(err) => Err(err.into()),
+                },
+                Err(err) => {
+                    let _ = tx.rollback();
+                    Err(err)
+                }
+            }
+        };
+        if outcome.is_ok() {
+            self.loaded_schema_cookie = self.tx_manager.pager().current_schema_cookie();
+        } else {
+            let _ = self.reload_catalog();
+        }
+        outcome
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn execute_explicit_block<I>(
+        &mut self,
+        iter: &mut I,
+        results: &mut Vec<ExecutionResult>,
+    ) -> Result<(), EngineError>
+    where
+        I: Iterator<Item = crate::sql::Statement>,
+    {
+        enum BlockEnd {
+            Committed,
+            RolledBack,
+            Unterminated,
+            Failed(EngineError),
+        }
+
+        let outcome = {
+            let mut active = Some(self.tx_manager.begin()?);
+            {
+                let tx = active.as_ref().expect("transaction active before loop");
+                let tx_cookie = tx.current_schema_cookie();
+                if tx_cookie != self.loaded_schema_cookie || self.loaded_schema_cookie.is_none() {
+                    self.catalog = Catalog::load_in_tx(tx)?;
+                    self.stats = self.catalog.load_stats_in_tx(tx)?;
+                    self.loaded_schema_cookie = tx_cookie;
+                }
+            }
+            let mut end = BlockEnd::Unterminated;
+            let mut insert_cache = InsertPlanCache::new();
+            let mut insert_ops = Vec::new();
+
+            for inner_stmt in iter {
+                if let Statement::Insert {
+                    table,
+                    columns,
+                    values,
+                } = inner_stmt
+                {
+                    let tx = active.as_mut().expect("transaction active in loop");
+                    match try_execute_cached_insert(
+                        tx,
+                        &self.catalog,
+                        &mut insert_cache,
+                        &mut insert_ops,
+                        &table,
+                        columns.as_deref(),
+                        &values,
+                    ) {
+                        Ok(inserted) => {
+                            results.push(ExecutionResult::RowsAffected(inserted));
+                            continue;
+                        }
+                        Err(err) => {
+                            end = BlockEnd::Failed(err);
+                            break;
+                        }
+                    }
+                }
+
+                let logical = match PlanBuilder::build(inner_stmt, &self.catalog) {
+                    Ok(plan) => plan,
+                    Err(err) => {
+                        end = BlockEnd::Failed(err.into());
+                        break;
+                    }
+                };
+                match PhysicalPlanner::plan_with_stats(logical, &self.stats) {
+                    PhysicalPlan::TransactionControl(TxControlOp::Begin) => {
+                        end = BlockEnd::Failed(EngineError::Execution(
+                            "cannot start a transaction within an active transaction".to_owned(),
+                        ));
+                        break;
+                    }
+                    PhysicalPlan::TransactionControl(TxControlOp::Commit) => {
+                        let tx = active.take().expect("transaction active in loop");
+                        end = match tx.commit() {
+                            Ok(_) => {
+                                results.push(ExecutionResult::Ok);
+                                BlockEnd::Committed
+                            }
+                            Err(err) => BlockEnd::Failed(err.into()),
+                        };
+                        break;
+                    }
+                    PhysicalPlan::TransactionControl(TxControlOp::Rollback) => {
+                        let tx = active.take().expect("transaction active in loop");
+                        end = match tx.rollback() {
+                            Ok(_) => {
+                                results.push(ExecutionResult::Ok);
+                                BlockEnd::RolledBack
+                            }
+                            Err(err) => BlockEnd::Failed(err.into()),
+                        };
+                        break;
+                    }
+                    other => {
+                        let tx = active.as_mut().expect("transaction active in loop");
+                        match execute_in_tx(
+                            tx,
+                            &mut self.catalog,
+                            &mut self.stats,
+                            &mut self.last_execution_stats,
+                            other,
+                        ) {
+                            Ok(res) => results.push(res),
+                            Err(err) => {
+                                end = BlockEnd::Failed(err);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some(tx) = active.take() {
+                let _ = tx.rollback();
+            }
+            end
+        };
+
+        match outcome {
+            BlockEnd::Committed => {
+                self.loaded_schema_cookie = self.tx_manager.pager().current_schema_cookie();
+                Ok(())
+            }
+            BlockEnd::RolledBack => self.reload_catalog(),
+            BlockEnd::Unterminated => {
+                let _ = self.reload_catalog();
+                Err(EngineError::Execution(
+                    "unterminated BEGIN transaction in execute(); add COMMIT or ROLLBACK"
+                        .to_owned(),
+                ))
+            }
+            BlockEnd::Failed(err) => {
+                let _ = self.reload_catalog();
+                Err(err)
+            }
+        }
+    }
+
+    fn reload_catalog(&mut self) -> Result<(), EngineError> {
+        self.catalog = Catalog::load(&mut self.tx_manager)?;
+        self.stats = self.catalog.load_stats(&mut self.tx_manager)?;
+        self.loaded_schema_cookie = self.tx_manager.pager().current_schema_cookie();
+        Ok(())
+    }
+
+    /// Executes a single `SELECT` query and returns its [`QueryResult`].
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] if parsing, planning, or execution fails, or if `sql` does not
+    /// execute exactly one `SELECT` statement.
+    pub fn query(&mut self, sql: &str) -> Result<QueryResult, EngineError> {
+        let mut outcomes = self.execute(sql)?;
+        if outcomes.len() != 1 {
+            return Err(EngineError::Execution(format!(
+                "expected 1 statement in query(), got {}",
+                outcomes.len()
+            )));
+        }
+        match outcomes.remove(0) {
+            ExecutionResult::Query(result) => Ok(result),
+            _ => Err(EngineError::Execution(
+                "query() requires a SELECT statement".to_owned(),
+            )),
+        }
+    }
+
+    /// Executes a single `SELECT` query and returns both its [`QueryResult`] and [`ExecutionStats`].
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] if parsing, planning, or execution fails, or if `sql` does not
+    /// execute exactly one `SELECT` statement.
+    pub fn query_with_stats(
+        &mut self,
+        sql: &str,
+    ) -> Result<(QueryResult, ExecutionStats), EngineError> {
+        let result = self.query(sql)?;
+        Ok((result, self.last_execution_stats))
+    }
+
+    /// Runs a Rust closure inside an explicit write transaction across multiple `.execute()` calls.
+    ///
+    /// Commits automatically when `f` returns `Ok` unless the closure already ended the
+    /// transaction via `COMMIT` or `ROLLBACK`. Rolls back automatically on `Err`.
+    ///
+    /// A failing SQL statement executed through [`TransactionSession::execute`] leaves prior
+    /// statements within the session intact (matching SQLite's statement-level abort semantics)
+    /// unless the closure itself returns `Err` or calls `ROLLBACK`.
+    ///
+    /// # Errors
+    /// Propagates any error from starting, executing, committing, or rolling back the transaction.
+    pub fn with_transaction<F, T>(&mut self, f: F) -> Result<T, EngineError>
+    where
+        F: FnOnce(&mut TransactionSession<'_, S, J>) -> Result<T, EngineError>,
+    {
+        let (result, needs_reload) = {
+            let tx = self.tx_manager.begin()?;
+            let tx_cookie = tx.current_schema_cookie();
+            if tx_cookie != self.loaded_schema_cookie || self.loaded_schema_cookie.is_none() {
+                self.catalog = Catalog::load_in_tx(&tx)?;
+                self.stats = self.catalog.load_stats_in_tx(&tx)?;
+                self.loaded_schema_cookie = tx_cookie;
+            }
+            let mut session = TransactionSession {
+                tx: Some(tx),
+                catalog: &mut self.catalog,
+                stats: &mut self.stats,
+                last_execution_stats: &mut self.last_execution_stats,
+                insert_cache: InsertPlanCache::new(),
+                insert_ops: Vec::new(),
+                rolled_back: false,
+            };
+            match f(&mut session) {
+                Ok(val) => {
+                    let mut reload = session.rolled_back;
+                    let res = if let Some(active) = session.tx.take() {
+                        match active.commit() {
+                            Ok(_) => Ok(val),
+                            Err(err) => {
+                                reload = true;
+                                Err(err.into())
+                            }
+                        }
+                    } else {
+                        Ok(val)
+                    };
+                    (res, reload)
+                }
+                Err(err) => {
+                    if let Some(active) = session.tx.take() {
+                        let _ = active.rollback();
+                    }
+                    (Err(err), true)
+                }
+            }
+        };
+
+        if needs_reload {
+            let _ = self.reload_catalog();
+        } else if result.is_ok() {
+            self.loaded_schema_cookie = self.tx_manager.pager().current_schema_cookie();
+        }
+        result
+    }
+}
+
+/// Interactive session holding an explicit write transaction over a [`Database`].
+pub struct TransactionSession<'tx, S: LockableStore + WritablePageStore, J: JournalStore> {
+    tx: Option<WriteTransaction<'tx, S, J>>,
+    catalog: &'tx mut Catalog,
+    stats: &'tx mut DatabaseStats,
+    last_execution_stats: &'tx mut ExecutionStats,
+    insert_cache: InsertPlanCache,
+    insert_ops: Vec<BtreeMutation>,
+    rolled_back: bool,
+}
+
+impl<S: LockableStore + WritablePageStore, J: JournalStore> TransactionSession<'_, S, J> {
+    /// Returns `true` if this write transaction is still open (not yet committed or rolled back).
+    #[must_use]
+    pub const fn is_active(&self) -> bool {
+        self.tx.is_some()
+    }
+
+    /// Returns the currently loaded [`Catalog`] including uncommitted DDL in this transaction.
+    #[must_use]
+    pub fn catalog(&self) -> &Catalog {
+        self.catalog
+    }
+
+    /// Returns collected optimizer statistics in this transaction.
+    #[must_use]
+    pub fn stats(&self) -> &DatabaseStats {
+        self.stats
+    }
+
+    /// Returns runtime execution metrics collected during the most recent query in this session.
+    #[must_use]
+    pub fn last_execution_stats(&self) -> &ExecutionStats {
+        self.last_execution_stats
+    }
+
+    /// Executes one or more SQL statements within this write transaction.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] on parse, plan, schema, or storage errors, or if the transaction
+    /// was already committed or rolled back.
+    pub fn execute(&mut self, sql: &str) -> Result<Vec<ExecutionResult>, EngineError> {
+        let statements = parse_statements(sql)?;
+        let mut results = Vec::with_capacity(statements.len());
+        for stmt in statements {
+            if let Statement::Insert {
+                table,
+                columns,
+                values,
+            } = stmt
+            {
+                let tx = self.tx.as_mut().ok_or_else(|| {
+                    EngineError::Execution("transaction already closed".to_owned())
+                })?;
+                let inserted = try_execute_cached_insert(
+                    tx,
+                    self.catalog,
+                    &mut self.insert_cache,
+                    &mut self.insert_ops,
+                    &table,
+                    columns.as_deref(),
+                    &values,
+                )?;
+                results.push(ExecutionResult::RowsAffected(inserted));
+                continue;
+            }
+
+            let physical = PhysicalPlanner::plan_with_stats(
+                PlanBuilder::build(stmt, self.catalog)?,
+                self.stats,
+            );
+            let outcome = match physical {
+                PhysicalPlan::TransactionControl(TxControlOp::Begin) => {
+                    return Err(EngineError::Execution(
+                        "cannot start a transaction within an active transaction".to_owned(),
+                    ));
+                }
+                PhysicalPlan::TransactionControl(TxControlOp::Commit) => {
+                    let tx = self.tx.take().ok_or_else(|| {
+                        EngineError::Execution("transaction already closed".to_owned())
+                    })?;
+                    self.insert_cache.clear();
+                    self.insert_ops.clear();
+                    tx.commit()?;
+                    ExecutionResult::Ok
+                }
+                PhysicalPlan::TransactionControl(TxControlOp::Rollback) => {
+                    let tx = self.tx.take().ok_or_else(|| {
+                        EngineError::Execution("transaction already closed".to_owned())
+                    })?;
+                    self.rolled_back = true;
+                    self.insert_cache.clear();
+                    self.insert_ops.clear();
+                    tx.rollback()?;
+                    ExecutionResult::Ok
+                }
+                other => {
+                    let tx = self.tx.as_mut().ok_or_else(|| {
+                        EngineError::Execution("transaction already closed".to_owned())
+                    })?;
+                    execute_in_tx(
+                        tx,
+                        self.catalog,
+                        self.stats,
+                        self.last_execution_stats,
+                        other,
+                    )?
+                }
+            };
+            results.push(outcome);
+        }
+        Ok(results)
+    }
+}
+
+fn execute_in_tx<S: LockableStore + WritablePageStore, J: JournalStore>(
+    tx: &mut WriteTransaction<'_, S, J>,
+    catalog: &mut Catalog,
+    stats: &mut DatabaseStats,
+    exec_stats: &mut ExecutionStats,
+    plan: PhysicalPlan,
+) -> Result<ExecutionResult, EngineError> {
+    match plan {
+        PhysicalPlan::CreateTable {
+            name,
+            columns,
+            raw_sql,
+        } => {
+            catalog.create_table(tx, name, columns, raw_sql)?;
+            Ok(ExecutionResult::Ok)
+        }
+        PhysicalPlan::CreateIndex {
+            name,
+            table,
+            unique,
+            columns,
+            raw_sql,
+        } => {
+            catalog.create_index(tx, name, &table, unique, columns, raw_sql)?;
+            Ok(ExecutionResult::Ok)
+        }
+        PhysicalPlan::Analyze { target } => {
+            *stats = catalog.analyze(tx, target.as_deref())?;
+            Ok(ExecutionResult::Ok)
+        }
+        PhysicalPlan::TableInsert(insert) => {
+            let inserted = execute_insert(tx, &insert)?;
+            Ok(ExecutionResult::RowsAffected(inserted))
+        }
+        PhysicalPlan::TableUpdate(update) => {
+            let updated = execute_update(tx, &update)?;
+            Ok(ExecutionResult::RowsAffected(updated))
+        }
+        PhysicalPlan::TableDelete(delete) => {
+            let deleted = execute_delete(tx, &delete)?;
+            Ok(ExecutionResult::RowsAffected(deleted))
+        }
+        PhysicalPlan::Query(op) => {
+            let mut reader = &*tx;
+            let (query, run_stats) = run_query_with_metrics(&op, &mut reader)?;
+            *exec_stats = run_stats;
+            Ok(ExecutionResult::Query(query))
+        }
+        PhysicalPlan::ExplainQueryPlan(inner) => Ok(ExecutionResult::Query(QueryResult {
+            columns: vec!["detail".to_owned()],
+            rows: explain_physical_plan(&inner),
+        })),
+        PhysicalPlan::TransactionControl(_) => {
+            unreachable!("transaction control statements are handled by session runner")
+        }
+    }
+}
+
+fn try_execute_cached_insert<S: LockableStore + WritablePageStore, J: JournalStore>(
+    tx: &mut WriteTransaction<'_, S, J>,
+    catalog: &Catalog,
+    insert_cache: &mut InsertPlanCache,
+    insert_ops: &mut Vec<BtreeMutation>,
+    table: &str,
+    columns: Option<&[String]>,
+    values: &[Vec<Expr>],
+) -> Result<usize, EngineError> {
+    let target = insert_cache.get_or_resolve(table, columns, catalog)?;
+    validate_insert_values(&target, values)?;
+    execute_insert_direct(tx, &target, values, insert_ops)
+}
+
+fn execute_insert<S: LockableStore + WritablePageStore, J: JournalStore>(
+    tx: &mut WriteTransaction<'_, S, J>,
+    plan: &InsertPlan,
+) -> Result<usize, EngineError> {
+    let mut ops = Vec::with_capacity(plan.rows.len() * (1 + plan.target.indexes.len()));
+    let schema = &plan.target.schema;
+    execute_insert_rows(tx, &plan.target, plan.rows.len(), &mut ops, |row_idx| {
+        let row_exprs = &plan.rows[row_idx];
+        let mut coerced = Vec::with_capacity(schema.columns.len());
+        for (col, maybe_expr) in schema.columns.iter().zip(row_exprs) {
+            let raw_val = match maybe_expr {
+                Some(expr) => eval_expr(expr, &schema.columns, &[], &[])?,
+                None => Value::Null,
+            };
+            coerced.push(col.apply_affinity(raw_val));
+        }
+        Ok(coerced)
+    })
+}
+
+fn execute_insert_direct<S: LockableStore + WritablePageStore, J: JournalStore>(
+    tx: &mut WriteTransaction<'_, S, J>,
+    target: &ResolvedInsertTarget,
+    rows: &[Vec<Expr>],
+    ops: &mut Vec<BtreeMutation>,
+) -> Result<usize, EngineError> {
+    let schema = &target.schema;
+    let ncols = schema.columns.len();
+    execute_insert_rows(tx, target, rows.len(), ops, |row_idx| {
+        let row_exprs = &rows[row_idx];
+        let mut coerced = vec![Value::Null; ncols];
+        for (&col_idx, expr) in target.column_mapping.iter().zip(row_exprs) {
+            let raw_val = eval_expr(expr, &schema.columns, &[], &[])?;
+            coerced[col_idx] = schema.columns[col_idx].apply_affinity(raw_val);
+        }
+        Ok(coerced)
+    })
+}
+
+fn execute_insert_rows<S, J, F>(
+    tx: &mut WriteTransaction<'_, S, J>,
+    target: &ResolvedInsertTarget,
+    row_count: usize,
+    ops: &mut Vec<BtreeMutation>,
+    mut eval_row: F,
+) -> Result<usize, EngineError>
+where
+    S: LockableStore + WritablePageStore,
+    J: JournalStore,
+    F: FnMut(usize) -> Result<Vec<Value>, EngineError>,
+{
+    ops.clear();
+    let needed_ops = row_count * (1 + target.indexes.len());
+    if ops.capacity() < needed_ops {
+        ops.reserve(needed_ops - ops.capacity());
+    }
+
+    let highest_existing = tx.max_table_rowid(target.schema.root_page)?;
+    let mut next_auto_rowid = highest_existing.unwrap_or(0).checked_add(1);
+    let mut batch_rowids = if row_count > 1 {
+        Some(HashSet::with_capacity(row_count))
+    } else {
+        None
+    };
+
+    for row_idx in 0..row_count {
+        let mut coerced = eval_row(row_idx)?;
+        let rowid = resolve_insert_rowid(
+            &target.schema,
+            target.rowid_alias_idx,
+            &mut coerced,
+            &mut next_auto_rowid,
+        )?;
+        if let Some(ref mut seen) = batch_rowids
+            && !seen.insert(rowid)
+        {
+            return Err(EngineError::Execution(format!(
+                "UNIQUE constraint failed: duplicate primary key rowid {rowid}"
+            )));
+        }
+        if highest_existing.is_some_and(|m| rowid <= m)
+            && tx
+                .lookup_table_row(target.schema.root_page, rowid)?
+                .is_some()
+        {
+            return Err(EngineError::Execution(format!(
+                "UNIQUE constraint failed: duplicate primary key rowid {rowid}"
+            )));
+        }
+
+        validate_not_null(&target.schema, target.rowid_alias_idx, &coerced)?;
+
+        if target.indexes.is_empty() {
+            ops.push(BtreeMutation::TableInsert {
+                root_page: target.schema.root_page,
+                rowid,
+                values: coerced,
+            });
+        } else {
+            let table_op_idx = ops.len();
+            ops.push(BtreeMutation::TableInsert {
+                root_page: target.schema.root_page,
+                rowid,
+                values: Vec::new(),
+            });
+            for index in &target.indexes {
+                ops.push(BtreeMutation::IndexInsert {
+                    root_page: index.schema.root_page,
+                    specs: index.specs.clone(),
+                    unique: index.schema.unique,
+                    entry: build_index_entry_without_row_clone(
+                        &index.schema,
+                        &coerced,
+                        target.rowid_alias_idx,
+                        rowid,
+                    ),
+                });
+            }
+            if let BtreeMutation::TableInsert { values, .. } = &mut ops[table_op_idx] {
+                *values = coerced;
+            }
+        }
+    }
+
+    tx.execute_mutations(ops)?;
+    ops.clear();
+    Ok(row_count)
+}
+
+fn build_index_entry_without_row_clone(
+    index: &IndexSchema,
+    table_values: &[Value],
+    rowid_alias_idx: Option<usize>,
+    rowid: i64,
+) -> Vec<Value> {
+    let mut entry = Vec::with_capacity(index.columns.len() + 1);
+    for col in &index.columns {
+        if Some(col.column_index) == rowid_alias_idx {
+            entry.push(Value::Integer(rowid));
+        } else {
+            entry.push(
+                table_values
+                    .get(col.column_index)
+                    .cloned()
+                    .unwrap_or(Value::Null),
+            );
+        }
+    }
+    entry.push(Value::Integer(rowid));
+    entry
+}
+
+struct PendingUpdate {
+    old_rowid: i64,
+    new_rowid: i64,
+    old_full_row: Vec<Value>,
+    new_full_row: Vec<Value>,
+    table_values: Vec<Value>,
+}
+
+fn execute_update<S: LockableStore + WritablePageStore, J: JournalStore>(
+    tx: &mut WriteTransaction<'_, S, J>,
+    plan: &UpdatePlan,
+) -> Result<usize, EngineError> {
+    let existing = tx.read_table(plan.schema.root_page)?;
+    let mut all_rowids: HashSet<i64> = existing.iter().map(|c| c.rowid).collect();
+    let rowid_alias_idx = plan.schema.rowid_alias_index();
+
+    let mut staged = Vec::new();
+    for cell in &existing {
+        let old_row = materialize_row(&plan.schema, cell);
+        if let Some(ref predicate) = plan.filter {
+            let cond = eval_expr(predicate, &plan.schema.columns, &old_row, &[])?;
+            if !is_truthy(&cond) {
+                continue;
+            }
+        }
+
+        let mut updated = old_row.clone();
+        for (col_idx, expr) in &plan.assignments {
+            let raw = eval_expr(expr, &plan.schema.columns, &old_row, &[])?;
+            updated[*col_idx] = plan.schema.columns[*col_idx].apply_affinity(raw);
+        }
+
+        let new_full_row = updated.clone();
+        let new_rowid = if let Some(alias_idx) = rowid_alias_idx {
+            match updated[alias_idx] {
+                Value::Integer(id) => {
+                    updated[alias_idx] = Value::Null;
+                    id
+                }
+                Value::Null => {
+                    return Err(SchemaError::NotNullViolation {
+                        table: plan.schema.name.clone(),
+                        column: plan.schema.columns[alias_idx].name.clone(),
+                    }
+                    .into());
+                }
+                _ => {
+                    return Err(EngineError::Execution(format!(
+                        "datatype mismatch for INTEGER PRIMARY KEY column '{}'",
+                        plan.schema.columns[alias_idx].name
+                    )));
+                }
+            }
+        } else {
+            cell.rowid
+        };
+
+        validate_not_null(&plan.schema, rowid_alias_idx, &updated)?;
+        staged.push(PendingUpdate {
+            old_rowid: cell.rowid,
+            new_rowid,
+            old_full_row: old_row,
+            new_full_row,
+            table_values: updated,
+        });
+    }
+
+    for item in &staged {
+        all_rowids.remove(&item.old_rowid);
+    }
+    for item in &staged {
+        if !all_rowids.insert(item.new_rowid) {
+            return Err(EngineError::Execution(format!(
+                "UNIQUE constraint failed: duplicate primary key rowid {}",
+                item.new_rowid
+            )));
+        }
+    }
+
+    let updated_count = staged.len();
+    let ops = build_update_ops(plan, &staged);
+    tx.execute_mutations(&ops)?;
+    Ok(updated_count)
+}
+
+fn build_update_ops(plan: &UpdatePlan, staged: &[PendingUpdate]) -> Vec<BtreeMutation> {
+    let mut ops = Vec::with_capacity(staged.len() * (1 + 2 * plan.indexes.len()));
+
+    // Remove obsolete index entries first so unique-key swaps across rows execute cleanly.
+    for item in staged {
+        for index in &plan.indexes {
+            ops.push(BtreeMutation::IndexDelete {
+                root_page: index.root_page,
+                specs: index.specs(),
+                entry: index.build_entry(&item.old_full_row, item.old_rowid),
+            });
+        }
+    }
+
+    for item in staged {
+        if item.old_rowid != item.new_rowid {
+            ops.push(BtreeMutation::TableDelete {
+                root_page: plan.schema.root_page,
+                rowid: item.old_rowid,
+            });
+        }
+    }
+    for item in staged {
+        if item.old_rowid == item.new_rowid {
+            ops.push(BtreeMutation::TableUpdate {
+                root_page: plan.schema.root_page,
+                old_rowid: item.old_rowid,
+                new_rowid: item.new_rowid,
+                values: item.table_values.clone(),
+            });
+        } else {
+            ops.push(BtreeMutation::TableInsert {
+                root_page: plan.schema.root_page,
+                rowid: item.new_rowid,
+                values: item.table_values.clone(),
+            });
+        }
+    }
+
+    for item in staged {
+        for index in &plan.indexes {
+            ops.push(BtreeMutation::IndexInsert {
+                root_page: index.root_page,
+                specs: index.specs(),
+                unique: index.unique,
+                entry: index.build_entry(&item.new_full_row, item.new_rowid),
+            });
+        }
+    }
+
+    ops
+}
+
+fn execute_delete<S: LockableStore + WritablePageStore, J: JournalStore>(
+    tx: &mut WriteTransaction<'_, S, J>,
+    plan: &DeletePlan,
+) -> Result<usize, EngineError> {
+    let existing = tx.read_table(plan.schema.root_page)?;
+    let mut ops = Vec::new();
+    let mut deleted = 0usize;
+
+    for cell in &existing {
+        let row = materialize_row(&plan.schema, cell);
+        if let Some(ref predicate) = plan.filter {
+            let cond = eval_expr(predicate, &plan.schema.columns, &row, &[])?;
+            if !is_truthy(&cond) {
+                continue;
+            }
+        }
+        ops.push(BtreeMutation::TableDelete {
+            root_page: plan.schema.root_page,
+            rowid: cell.rowid,
+        });
+        for index in &plan.indexes {
+            ops.push(BtreeMutation::IndexDelete {
+                root_page: index.root_page,
+                specs: index.specs(),
+                entry: index.build_entry(&row, cell.rowid),
+            });
+        }
+        deleted += 1;
+    }
+
+    tx.execute_mutations(&ops)?;
+    Ok(deleted)
+}
+
+fn validate_not_null(
+    schema: &TableSchema,
+    rowid_alias_idx: Option<usize>,
+    values: &[Value],
+) -> Result<(), EngineError> {
+    for (idx, (col, val)) in schema.columns.iter().zip(values).enumerate() {
+        if col.not_null && Some(idx) != rowid_alias_idx && matches!(val, Value::Null) {
+            return Err(SchemaError::NotNullViolation {
+                table: schema.name.clone(),
+                column: col.name.clone(),
+            }
+            .into());
+        }
+    }
+    Ok(())
+}
+
+fn resolve_insert_rowid(
+    schema: &TableSchema,
+    rowid_alias_idx: Option<usize>,
+    record_values: &mut [Value],
+    next_auto_rowid: &mut Option<i64>,
+) -> Result<i64, EngineError> {
+    if let Some(alias_idx) = rowid_alias_idx {
+        match &record_values[alias_idx] {
+            Value::Null => {
+                let rowid = next_auto_rowid.ok_or_else(|| {
+                    EngineError::Execution("table rowid space exhausted".to_owned())
+                })?;
+                *next_auto_rowid = rowid.checked_add(1);
+                Ok(rowid)
+            }
+            Value::Integer(explicit) => {
+                let rowid = *explicit;
+                if next_auto_rowid.is_some_and(|next| rowid >= next) {
+                    *next_auto_rowid = rowid.checked_add(1);
+                }
+                // SQLite stores NULL in the record slot of an INTEGER PRIMARY KEY column.
+                record_values[alias_idx] = Value::Null;
+                Ok(rowid)
+            }
+            _ => Err(EngineError::Execution(format!(
+                "datatype mismatch for INTEGER PRIMARY KEY column '{}'",
+                schema.columns[alias_idx].name
+            ))),
+        }
+    } else {
+        let rowid = next_auto_rowid
+            .ok_or_else(|| EngineError::Execution("table rowid space exhausted".to_owned()))?;
+        *next_auto_rowid = rowid.checked_add(1);
+        Ok(rowid)
+    }
+}
+
+fn accumulate_btree_metrics(stats: &mut ExecutionStats, m: BtreeScanMetrics) {
+    stats.table_pages_visited = stats
+        .table_pages_visited
+        .saturating_add(m.table_pages_visited);
+    stats.index_pages_visited = stats
+        .index_pages_visited
+        .saturating_add(m.index_pages_visited);
+    stats.overflow_pages_read = stats
+        .overflow_pages_read
+        .saturating_add(m.overflow_pages_read);
+    stats.rows_examined = stats.rows_examined.saturating_add(m.rows_examined);
+}
+
+struct IndexSeekRequest<'a> {
+    root_page: PageId,
+    specs: &'a [IndexColumnSpec],
+    eq_prefix: &'a [Value],
+    range_lower: Option<&'a IndexRangeBound>,
+    range_upper: Option<&'a IndexRangeBound>,
+    reverse: bool,
+}
+
+type StreamRowVisitor<'a> = &'a mut dyn FnMut(i64, &[u8]) -> Result<ScanControl, EngineError>;
+
+trait QueryReader {
+    fn cache_stats(&self) -> CacheStats;
+    fn read_table_with_metrics(
+        &mut self,
+        root_page: PageId,
+        stats: &mut ExecutionStats,
+    ) -> Result<Vec<TableLeafCell>, EngineError>;
+    fn count_table_rows_with_metrics(
+        &mut self,
+        root_page: PageId,
+        stats: &mut ExecutionStats,
+    ) -> Result<u64, EngineError>;
+    fn visit_table_stream_with_metrics(
+        &mut self,
+        root_page: PageId,
+        stats: &mut ExecutionStats,
+        on_row: StreamRowVisitor<'_>,
+    ) -> Result<(), EngineError>;
+    fn lookup_table_row_with_metrics(
+        &mut self,
+        root_page: PageId,
+        rowid: i64,
+        stats: &mut ExecutionStats,
+    ) -> Result<Option<TableLeafCell>, EngineError>;
+    fn seek_index_range_with_metrics(
+        &mut self,
+        req: IndexSeekRequest<'_>,
+        stats: &mut ExecutionStats,
+    ) -> Result<Vec<Vec<Value>>, EngineError>;
+}
+
+impl<S: PageStore> QueryReader for &Pager<S> {
+    fn cache_stats(&self) -> CacheStats {
+        Pager::stats(self)
+    }
+
+    fn read_table_with_metrics(
+        &mut self,
+        root_page: PageId,
+        stats: &mut ExecutionStats,
+    ) -> Result<Vec<TableLeafCell>, EngineError> {
+        let (rows, m) = Pager::read_table_with_metrics(self, root_page)
+            .map_err(crate::transaction::TransactionError::from)?;
+        accumulate_btree_metrics(stats, m);
+        Ok(rows)
+    }
+
+    fn count_table_rows_with_metrics(
+        &mut self,
+        root_page: PageId,
+        stats: &mut ExecutionStats,
+    ) -> Result<u64, EngineError> {
+        let (count, m) = Pager::count_table_rows_with_metrics(self, root_page)
+            .map_err(crate::transaction::TransactionError::from)?;
+        accumulate_btree_metrics(stats, m);
+        Ok(count)
+    }
+
+    fn visit_table_stream_with_metrics(
+        &mut self,
+        root_page: PageId,
+        stats: &mut ExecutionStats,
+        on_row: StreamRowVisitor<'_>,
+    ) -> Result<(), EngineError> {
+        let m = Pager::visit_table_stream_with_metrics(self, root_page, |rowid, payload| {
+            on_row(rowid, payload)
+        })
+        .map_err(|err| match err {
+            PagerStreamError::Pager(p) => {
+                EngineError::from(crate::transaction::TransactionError::from(p))
+            }
+            PagerStreamError::Callback(e) => e,
+        })?;
+        accumulate_btree_metrics(stats, m);
+        Ok(())
+    }
+
+    fn lookup_table_row_with_metrics(
+        &mut self,
+        root_page: PageId,
+        rowid: i64,
+        stats: &mut ExecutionStats,
+    ) -> Result<Option<TableLeafCell>, EngineError> {
+        let (cell, m) = Pager::lookup_table_row_with_metrics(self, root_page, rowid)
+            .map_err(crate::transaction::TransactionError::from)?;
+        accumulate_btree_metrics(stats, m);
+        Ok(cell)
+    }
+
+    fn seek_index_range_with_metrics(
+        &mut self,
+        req: IndexSeekRequest<'_>,
+        stats: &mut ExecutionStats,
+    ) -> Result<Vec<Vec<Value>>, EngineError> {
+        let (entries, m) = Pager::seek_index_range_with_metrics(
+            self,
+            req.root_page,
+            req.specs,
+            req.eq_prefix,
+            req.range_lower,
+            req.range_upper,
+            req.reverse,
+        )
+        .map_err(crate::transaction::TransactionError::from)?;
+        accumulate_btree_metrics(stats, m);
+        Ok(entries)
+    }
+}
+
+impl<S: LockableStore + WritablePageStore, J: JournalStore> QueryReader
+    for &WriteTransaction<'_, S, J>
+{
+    fn cache_stats(&self) -> CacheStats {
+        WriteTransaction::cache_stats(self)
+    }
+
+    fn read_table_with_metrics(
+        &mut self,
+        root_page: PageId,
+        stats: &mut ExecutionStats,
+    ) -> Result<Vec<TableLeafCell>, EngineError> {
+        let (rows, m) = WriteTransaction::read_table_with_metrics(self, root_page)?;
+        accumulate_btree_metrics(stats, m);
+        Ok(rows)
+    }
+
+    fn count_table_rows_with_metrics(
+        &mut self,
+        root_page: PageId,
+        stats: &mut ExecutionStats,
+    ) -> Result<u64, EngineError> {
+        let (count, m) = WriteTransaction::count_table_rows_with_metrics(self, root_page)?;
+        accumulate_btree_metrics(stats, m);
+        Ok(count)
+    }
+
+    fn visit_table_stream_with_metrics(
+        &mut self,
+        root_page: PageId,
+        stats: &mut ExecutionStats,
+        on_row: StreamRowVisitor<'_>,
+    ) -> Result<(), EngineError> {
+        let m =
+            WriteTransaction::visit_table_stream_with_metrics(self, root_page, |rowid, payload| {
+                on_row(rowid, payload)
+            })
+            .map_err(|err| match err {
+                PagerStreamError::Pager(p) => {
+                    EngineError::from(crate::transaction::TransactionError::from(p))
+                }
+                PagerStreamError::Callback(e) => e,
+            })?;
+        accumulate_btree_metrics(stats, m);
+        Ok(())
+    }
+
+    fn lookup_table_row_with_metrics(
+        &mut self,
+        root_page: PageId,
+        rowid: i64,
+        stats: &mut ExecutionStats,
+    ) -> Result<Option<TableLeafCell>, EngineError> {
+        let (cell, m) = WriteTransaction::lookup_table_row_with_metrics(self, root_page, rowid)?;
+        accumulate_btree_metrics(stats, m);
+        Ok(cell)
+    }
+
+    fn seek_index_range_with_metrics(
+        &mut self,
+        req: IndexSeekRequest<'_>,
+        stats: &mut ExecutionStats,
+    ) -> Result<Vec<Vec<Value>>, EngineError> {
+        let (entries, m) = WriteTransaction::seek_index_range_with_metrics(
+            self,
+            req.root_page,
+            req.specs,
+            req.eq_prefix,
+            req.range_lower,
+            req.range_upper,
+            req.reverse,
+        )?;
+        accumulate_btree_metrics(stats, m);
+        Ok(entries)
+    }
+}
+
+fn run_query_with_metrics<R: QueryReader>(
+    op: &PhysicalOperator,
+    reader: &mut R,
+) -> Result<(QueryResult, ExecutionStats), EngineError> {
+    let before = reader.cache_stats();
+    let mut stats = ExecutionStats::default();
+    let result = eval_physical_query(op, reader, &mut stats)?;
+    let after = reader.cache_stats();
+    stats.cache_hits = after.hits.saturating_sub(before.hits);
+    stats.cache_misses = after.misses.saturating_sub(before.misses);
+    stats.rows_returned = u64::try_from(result.rows.len()).unwrap_or(u64::MAX);
+    Ok((result, stats))
+}
+
+fn eval_physical_query<R: QueryReader>(
+    op: &PhysicalOperator,
+    reader: &mut R,
+    stats: &mut ExecutionStats,
+) -> Result<QueryResult, EngineError> {
+    match op {
+        PhysicalOperator::Limit {
+            input,
+            limit,
+            offset,
+        } => eval_limit_operator(input, limit, offset.as_ref(), reader, stats),
+        PhysicalOperator::Projection {
+            input,
+            row_columns,
+            columns,
+        } => {
+            if let Some((schema, filter)) = unwrap_table_scan_with_filter(input) {
+                return eval_streaming_projection(
+                    schema,
+                    filter,
+                    row_columns,
+                    columns,
+                    None,
+                    reader,
+                    stats,
+                );
+            }
+            eval_projection(eval_row_stream(input, reader, stats)?, row_columns, columns)
+        }
+        PhysicalOperator::Sort {
+            input,
+            row_columns,
+            order_by,
+            projections,
+        } => {
+            if let Some((schema, filter)) = unwrap_table_scan_with_filter(input) {
+                return eval_streaming_sort(
+                    schema,
+                    filter,
+                    row_columns,
+                    order_by,
+                    projections,
+                    reader,
+                    stats,
+                );
+            }
+            eval_sort(
+                eval_row_stream(input, reader, stats)?,
+                row_columns,
+                order_by,
+                projections,
+                stats,
+            )
+        }
+        PhysicalOperator::Aggregate {
+            input,
+            row_columns,
+            group_by,
+            aggregates,
+            having,
+            projections,
+            order_by,
+        } => {
+            if let Some((schema, filter)) = unwrap_table_scan_with_filter(input) {
+                return eval_streaming_aggregate(
+                    schema,
+                    filter,
+                    row_columns,
+                    group_by,
+                    aggregates,
+                    having.as_ref(),
+                    projections,
+                    order_by,
+                    reader,
+                    stats,
+                );
+            }
+            let rows = eval_row_stream(input, reader, stats)?;
+            eval_aggregate(
+                &rows,
+                row_columns,
+                group_by,
+                aggregates,
+                having.as_ref(),
+                projections,
+                order_by,
+                stats,
+            )
+        }
+        PhysicalOperator::Distinct { input } => {
+            let mut result = eval_physical_query(input, reader, stats)?;
+            result.rows = deduplicate_rows(result.rows);
+            Ok(result)
+        }
+        PhysicalOperator::TableScan { .. }
+        | PhysicalOperator::IndexRangeScan { .. }
+        | PhysicalOperator::NestedLoopJoin { .. }
+        | PhysicalOperator::IndexNestedLoopJoin { .. }
+        | PhysicalOperator::Filter { .. } => {
+            unreachable!(
+                "scan, join, and filter operators always feed Projection, Sort, or Aggregate"
+            )
+        }
+    }
+}
+
+fn eval_limit_operator<R: QueryReader>(
+    input: &PhysicalOperator,
+    limit: &Expr,
+    offset: Option<&Expr>,
+    reader: &mut R,
+    stats: &mut ExecutionStats,
+) -> Result<QueryResult, EngineError> {
+    if let PhysicalOperator::Projection {
+        input: proj_input,
+        row_columns,
+        columns,
+    } = input
+        && let Some((schema, filter)) = unwrap_table_scan_with_filter(proj_input)
+    {
+        let skip = match offset {
+            Some(expr) => eval_limit_int(expr, "OFFSET")?.max(0),
+            None => 0,
+        };
+        let take_limit = eval_limit_int(limit, "LIMIT")?;
+        return eval_streaming_projection(
+            schema,
+            filter,
+            row_columns,
+            columns,
+            Some((
+                usize::try_from(skip).unwrap_or(usize::MAX),
+                (take_limit >= 0).then(|| usize::try_from(take_limit).unwrap_or(usize::MAX)),
+            )),
+            reader,
+            stats,
+        );
+    }
+    let result = eval_physical_query(input, reader, stats)?;
+    apply_limit(result, limit, offset)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_filtered_record<'buf, 'scratch>(
+    scratch: &'scratch mut RecordScratch,
+    payload: &'buf [u8],
+    rowid: i64,
+    rowid_alias: Option<usize>,
+    row_columns: &[BoundColumn],
+    filter: Option<&Expr>,
+    filter_max_cols: usize,
+    all_max_cols: usize,
+    decoded_cell: &Cell<u64>,
+) -> Result<Option<sqlite_types::BorrowedRecord<'buf, 'scratch>>, EngineError> {
+    if let Some(pred) = filter {
+        let rec = scratch
+            .parse(payload, Some(filter_max_cols))
+            .map_err(|e| EngineError::Execution(format!("corrupt record header: {e}")))?;
+        let lazy = LazyTableRow::new(rowid, rowid_alias, rec, decoded_cell);
+        let cond = eval_bound_expr_ref(pred, row_columns, &lazy, &[], &[])?;
+        if !is_truthy_ref(cond.as_ref()) {
+            return Ok(None);
+        }
+        scratch
+            .extend_to(payload, Some(all_max_cols))
+            .map(Some)
+            .map_err(|e| EngineError::Execution(format!("corrupt record header: {e}")))
+    } else {
+        scratch
+            .parse(payload, Some(all_max_cols))
+            .map(Some)
+            .map_err(|e| EngineError::Execution(format!("corrupt record header: {e}")))
+    }
+}
+
+fn unwrap_table_scan_with_filter(op: &PhysicalOperator) -> Option<(&TableSchema, Option<&Expr>)> {
+    match op {
+        PhysicalOperator::TableScan { schema } => Some((schema, None)),
+        PhysicalOperator::Filter {
+            input, predicate, ..
+        } => match input.as_ref() {
+            PhysicalOperator::TableScan { schema } => Some((schema, Some(predicate))),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn expr_has_column_ref(expr: &Expr) -> bool {
+    match expr {
+        Expr::Literal(_) | Expr::Function { .. } => false,
+        Expr::Column { .. } => true,
+        Expr::Unary { expr, .. } => expr_has_column_ref(expr),
+        Expr::Binary { left, right, .. } => expr_has_column_ref(left) || expr_has_column_ref(right),
+        Expr::Between {
+            expr, low, high, ..
+        } => expr_has_column_ref(expr) || expr_has_column_ref(low) || expr_has_column_ref(high),
+    }
+}
+
+fn is_plain_count_all(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Function {
+            name,
+            wildcard: true,
+            distinct: false,
+            ..
+        } if name.eq_ignore_ascii_case("COUNT")
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_streaming_projection<R: QueryReader>(
+    schema: &TableSchema,
+    filter: Option<&Expr>,
+    row_columns: &[BoundColumn],
+    columns: &[ProjectedColumn],
+    limit_window: Option<(usize, Option<usize>)>,
+    reader: &mut R,
+    stats: &mut ExecutionStats,
+) -> Result<QueryResult, EngineError> {
+    let headers: Vec<String> = columns.iter().map(|c| c.name.clone()).collect();
+    let rowid_alias = schema.rowid_alias_index();
+
+    let mut filter_needed = vec![false; row_columns.len()];
+    if let Some(pred) = filter {
+        collect_expr_required_cols(pred, row_columns, &mut filter_needed)?;
+    }
+    let filter_max_cols = max_record_cols_needed(&filter_needed, rowid_alias);
+
+    let mut all_needed = filter_needed;
+    for proj in columns {
+        collect_expr_required_cols(&proj.expr, row_columns, &mut all_needed)?;
+    }
+    let all_max_cols = max_record_cols_needed(&all_needed, rowid_alias);
+
+    let mut rows = Vec::new();
+    let mut skipped = 0_usize;
+    let (skip_target, take_limit) = limit_window.unwrap_or((0, None));
+    let mut scratch = RecordScratch::new();
+    let decoded_cell = Cell::new(0_u64);
+    let mut owned_allocs = 0_u64;
+
+    let mut on_row = |rowid: i64, payload: &[u8]| -> Result<ScanControl, EngineError> {
+        let Some(record) = parse_filtered_record(
+            &mut scratch,
+            payload,
+            rowid,
+            rowid_alias,
+            row_columns,
+            filter,
+            filter_max_cols,
+            all_max_cols,
+            &decoded_cell,
+        )?
+        else {
+            return Ok(ScanControl::Continue);
+        };
+
+        if skipped < skip_target {
+            skipped += 1;
+            return Ok(ScanControl::Continue);
+        }
+
+        let lazy = LazyTableRow::new(rowid, rowid_alias, record, &decoded_cell);
+        let mut projected = Vec::with_capacity(columns.len());
+        for proj in columns {
+            let val = eval_bound_expr_ref(&proj.expr, row_columns, &lazy, &[], &[])?;
+            projected.push(val.into_owned_counted(&mut owned_allocs));
+        }
+        rows.push(projected);
+
+        if let Some(limit_n) = take_limit
+            && rows.len() >= limit_n
+        {
+            return Ok(ScanControl::Stop);
+        }
+        Ok(ScanControl::Continue)
+    };
+    reader.visit_table_stream_with_metrics(schema.root_page, stats, &mut on_row)?;
+
+    stats.values_decoded = stats.values_decoded.saturating_add(decoded_cell.get());
+    stats.owned_values_allocated = stats.owned_values_allocated.saturating_add(owned_allocs);
+    Ok(QueryResult {
+        columns: headers,
+        rows,
+    })
+}
+
+fn collect_cols_with_aliases(
+    expr: &Expr,
+    row_columns: &[BoundColumn],
+    aliases: &[&str],
+    needed: &mut [bool],
+) -> Result<(), EngineError> {
+    match expr {
+        Expr::Literal(_) => Ok(()),
+        Expr::Column { table, name } => {
+            if table.is_none() && aliases.iter().any(|a| a.eq_ignore_ascii_case(name)) {
+                return Ok(());
+            }
+            let idx = resolve_bound_column_index(table.as_deref(), name, row_columns)?;
+            if let Some(slot) = needed.get_mut(idx) {
+                *slot = true;
+            }
+            Ok(())
+        }
+        Expr::Unary { expr, .. } => collect_cols_with_aliases(expr, row_columns, aliases, needed),
+        Expr::Binary { left, right, .. } => {
+            collect_cols_with_aliases(left, row_columns, aliases, needed)?;
+            collect_cols_with_aliases(right, row_columns, aliases, needed)
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            collect_cols_with_aliases(expr, row_columns, aliases, needed)?;
+            collect_cols_with_aliases(low, row_columns, aliases, needed)?;
+            collect_cols_with_aliases(high, row_columns, aliases, needed)
+        }
+        Expr::Function { args, .. } => {
+            for arg in args {
+                collect_cols_with_aliases(arg, row_columns, aliases, needed)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_streaming_sort<R: QueryReader>(
+    schema: &TableSchema,
+    filter: Option<&Expr>,
+    row_columns: &[BoundColumn],
+    order_by: &[OrderByItem],
+    projections: &[ProjectedColumn],
+    reader: &mut R,
+    stats: &mut ExecutionStats,
+) -> Result<QueryResult, EngineError> {
+    let headers: Vec<String> = projections.iter().map(|c| c.name.clone()).collect();
+    let alias_names: Vec<&str> = projections.iter().map(|p| p.name.as_str()).collect();
+    let rowid_alias = schema.rowid_alias_index();
+
+    let mut filter_needed = vec![false; row_columns.len()];
+    if let Some(pred) = filter {
+        collect_expr_required_cols(pred, row_columns, &mut filter_needed)?;
+    }
+    let filter_max_cols = max_record_cols_needed(&filter_needed, rowid_alias);
+
+    let mut all_needed = filter_needed;
+    for proj in projections {
+        collect_expr_required_cols(&proj.expr, row_columns, &mut all_needed)?;
+    }
+    for item in order_by {
+        collect_cols_with_aliases(&item.expr, row_columns, &alias_names, &mut all_needed)?;
+    }
+    let all_max_cols = max_record_cols_needed(&all_needed, rowid_alias);
+
+    let mut entries = Vec::new();
+    let mut scratch = RecordScratch::new();
+    let decoded_cell = Cell::new(0_u64);
+    let mut owned_allocs = 0_u64;
+
+    let mut on_row = |rowid: i64, payload: &[u8]| -> Result<ScanControl, EngineError> {
+        let Some(record) = parse_filtered_record(
+            &mut scratch,
+            payload,
+            rowid,
+            rowid_alias,
+            row_columns,
+            filter,
+            filter_max_cols,
+            all_max_cols,
+            &decoded_cell,
+        )?
+        else {
+            return Ok(ScanControl::Continue);
+        };
+
+        let lazy = LazyTableRow::new(rowid, rowid_alias, record, &decoded_cell);
+        let mut projected = Vec::with_capacity(projections.len());
+        for proj in projections {
+            let val = eval_bound_expr_ref(&proj.expr, row_columns, &lazy, &[], &[])?;
+            projected.push(val.into_owned_counted(&mut owned_allocs));
+        }
+        let aliases: Vec<(&str, &Value)> = projections
+            .iter()
+            .zip(&projected)
+            .map(|(p, val)| (p.name.as_str(), val))
+            .collect();
+        let mut sort_keys = Vec::with_capacity(order_by.len());
+        for item in order_by {
+            let val = eval_bound_expr_ref(&item.expr, row_columns, &lazy, &aliases, &[])?;
+            sort_keys.push(val.into_owned_counted(&mut owned_allocs));
+        }
+        entries.push((projected, sort_keys));
+        Ok(ScanControl::Continue)
+    };
+    reader.visit_table_stream_with_metrics(schema.root_page, stats, &mut on_row)?;
+
+    stats.values_decoded = stats.values_decoded.saturating_add(decoded_cell.get());
+    stats.owned_values_allocated = stats.owned_values_allocated.saturating_add(owned_allocs);
+    sort_entries(&mut entries, order_by, stats);
+
+    let rows = entries.into_iter().map(|(row, _)| row).collect();
+    Ok(QueryResult {
+        columns: headers,
+        rows,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_streaming_aggregate<R: QueryReader>(
+    schema: &TableSchema,
+    filter: Option<&Expr>,
+    row_columns: &[BoundColumn],
+    group_by: &[Expr],
+    aggregates: &[Expr],
+    having: Option<&Expr>,
+    projections: &[ProjectedColumn],
+    order_by: &[OrderByItem],
+    reader: &mut R,
+    stats: &mut ExecutionStats,
+) -> Result<QueryResult, EngineError> {
+    if filter.is_none()
+        && group_by.is_empty()
+        && having.is_none()
+        && order_by.is_empty()
+        && !aggregates.is_empty()
+        && aggregates.iter().all(is_plain_count_all)
+        && !projections.iter().any(|p| expr_has_column_ref(&p.expr))
+    {
+        let total = reader.count_table_rows_with_metrics(schema.root_page, stats)?;
+        let count_val = Value::Integer(i64::try_from(total).unwrap_or(i64::MAX));
+        let bindings: Vec<AggregateBinding<'_>> = aggregates
+            .iter()
+            .map(|expr| AggregateBinding {
+                expr,
+                value: &count_val,
+            })
+            .collect();
+        let headers: Vec<String> = projections.iter().map(|c| c.name.clone()).collect();
+        let mut row = Vec::with_capacity(projections.len());
+        for proj in projections {
+            row.push(eval_bound_expr(
+                &proj.expr,
+                row_columns,
+                &[],
+                &[],
+                &bindings,
+            )?);
+        }
+        return Ok(QueryResult {
+            columns: headers,
+            rows: vec![row],
+        });
+    }
+
+    let rowid_alias = schema.rowid_alias_index();
+    let mut filter_needed = vec![false; row_columns.len()];
+    if let Some(pred) = filter {
+        collect_expr_required_cols(pred, row_columns, &mut filter_needed)?;
+    }
+    let filter_max_cols = max_record_cols_needed(&filter_needed, rowid_alias);
+
+    let agg_needed = compute_aggregate_needed_cols(
+        row_columns,
+        group_by,
+        aggregates,
+        having,
+        projections,
+        order_by,
+    )?;
+    let mut all_needed = filter_needed;
+    for (slot, &flag) in all_needed.iter_mut().zip(&agg_needed) {
+        *slot |= flag;
+    }
+    let all_max_cols = max_record_cols_needed(&all_needed, rowid_alias);
+
+    let mut aggregator = StreamingAggregator::new(
+        row_columns,
+        group_by,
+        aggregates,
+        having,
+        projections,
+        order_by,
+    )?;
+    let mut scratch = RecordScratch::new();
+    let decoded_cell = Cell::new(0_u64);
+    let mut owned_allocs = 0_u64;
+
+    let mut on_row = |rowid: i64, payload: &[u8]| -> Result<ScanControl, EngineError> {
+        let Some(record) = parse_filtered_record(
+            &mut scratch,
+            payload,
+            rowid,
+            rowid_alias,
+            row_columns,
+            filter,
+            filter_max_cols,
+            all_max_cols,
+            &decoded_cell,
+        )?
+        else {
+            return Ok(ScanControl::Continue);
+        };
+
+        let lazy = LazyTableRow::new(rowid, rowid_alias, record, &decoded_cell);
+        aggregator.step_row(&lazy, &mut owned_allocs)?;
+        Ok(ScanControl::Continue)
+    };
+    reader.visit_table_stream_with_metrics(schema.root_page, stats, &mut on_row)?;
+
+    stats.values_decoded = stats.values_decoded.saturating_add(decoded_cell.get());
+    stats.owned_values_allocated = stats.owned_values_allocated.saturating_add(owned_allocs);
+    aggregator.finalize(having, projections, order_by, stats)
+}
+
+fn apply_limit(
+    mut result: QueryResult,
+    limit: &Expr,
+    offset: Option<&Expr>,
+) -> Result<QueryResult, EngineError> {
+    let skip = match offset {
+        Some(expr) => eval_limit_int(expr, "OFFSET")?.max(0),
+        None => 0,
+    };
+    let take_limit = eval_limit_int(limit, "LIMIT")?;
+    let skip_usize = usize::try_from(skip).unwrap_or(usize::MAX);
+    let mut iter = result.rows.into_iter().skip(skip_usize);
+    result.rows = if take_limit < 0 {
+        iter.collect()
+    } else {
+        let count = usize::try_from(take_limit).unwrap_or(usize::MAX);
+        iter.by_ref().take(count).collect()
+    };
+    Ok(result)
+}
+
+fn eval_projection(
+    source_rows: Vec<Vec<Value>>,
+    row_columns: &[BoundColumn],
+    columns: &[crate::planner::ProjectedColumn],
+) -> Result<QueryResult, EngineError> {
+    let headers: Vec<String> = columns.iter().map(|c| c.name.clone()).collect();
+    let mut rows = Vec::with_capacity(source_rows.len());
+    for row in source_rows {
+        let mut projected = Vec::with_capacity(columns.len());
+        for proj in columns {
+            projected.push(eval_bound_expr(&proj.expr, row_columns, &row, &[], &[])?);
+        }
+        rows.push(projected);
+    }
+    Ok(QueryResult {
+        columns: headers,
+        rows,
+    })
+}
+
+fn eval_sort(
+    source_rows: Vec<Vec<Value>>,
+    row_columns: &[BoundColumn],
+    order_by: &[crate::sql::OrderByItem],
+    projections: &[crate::planner::ProjectedColumn],
+    stats: &mut ExecutionStats,
+) -> Result<QueryResult, EngineError> {
+    let headers: Vec<String> = projections.iter().map(|c| c.name.clone()).collect();
+    let mut entries = Vec::with_capacity(source_rows.len());
+
+    for row in source_rows {
+        let mut projected = Vec::with_capacity(projections.len());
+        for proj in projections {
+            projected.push(eval_bound_expr(&proj.expr, row_columns, &row, &[], &[])?);
+        }
+        let aliases: Vec<(&str, &Value)> = projections
+            .iter()
+            .zip(&projected)
+            .map(|(p, val)| (p.name.as_str(), val))
+            .collect();
+        let mut sort_keys = Vec::with_capacity(order_by.len());
+        for item in order_by {
+            sort_keys.push(eval_bound_expr(
+                &item.expr,
+                row_columns,
+                &row,
+                &aliases,
+                &[],
+            )?);
+        }
+        entries.push((projected, sort_keys));
+    }
+
+    sort_entries(&mut entries, order_by, stats);
+
+    let rows = entries.into_iter().map(|(row, _)| row).collect();
+    Ok(QueryResult {
+        columns: headers,
+        rows,
+    })
+}
+
+#[allow(clippy::too_many_lines)]
+fn eval_row_stream<R: QueryReader>(
+    op: &PhysicalOperator,
+    reader: &mut R,
+    stats: &mut ExecutionStats,
+) -> Result<Vec<Vec<Value>>, EngineError> {
+    match op {
+        PhysicalOperator::TableScan { schema } => {
+            let cells = reader.read_table_with_metrics(schema.root_page, stats)?;
+            stats.rows_materialized = stats
+                .rows_materialized
+                .saturating_add(u64::try_from(cells.len()).unwrap_or(u64::MAX));
+            for cell in &cells {
+                stats.values_decoded = stats
+                    .values_decoded
+                    .saturating_add(u64::try_from(cell.values.len()).unwrap_or(u64::MAX));
+                for v in &cell.values {
+                    if matches!(v, Value::Text(_) | Value::Blob(_)) {
+                        stats.owned_values_allocated =
+                            stats.owned_values_allocated.saturating_add(1);
+                    }
+                }
+            }
+            Ok(cells
+                .into_iter()
+                .map(|cell| materialize_row_owned(schema, cell))
+                .collect())
+        }
+        PhysicalOperator::IndexRangeScan {
+            schema,
+            index,
+            eq_prefix,
+            range_lower,
+            range_upper,
+            reverse,
+            covering,
+        } => eval_index_range_scan(
+            schema,
+            index,
+            eq_prefix,
+            range_lower.as_ref(),
+            range_upper.as_ref(),
+            *reverse,
+            *covering,
+            reader,
+            stats,
+        ),
+        PhysicalOperator::NestedLoopJoin {
+            left,
+            right,
+            join_type,
+            left_columns,
+            right_columns,
+            on,
+        } => eval_nested_loop_join(
+            left,
+            right,
+            *join_type,
+            left_columns,
+            right_columns,
+            on.as_ref(),
+            reader,
+            stats,
+        ),
+        PhysicalOperator::IndexNestedLoopJoin {
+            left,
+            left_columns,
+            right_schema,
+            right_index,
+            right_columns,
+            join_type,
+            lookup_keys,
+            covering,
+            residual_on,
+            ..
+        } => eval_index_nested_loop_join(
+            left,
+            left_columns,
+            right_schema,
+            right_index.as_ref(),
+            right_columns,
+            *join_type,
+            lookup_keys,
+            *covering,
+            residual_on.as_ref(),
+            reader,
+            stats,
+        ),
+        PhysicalOperator::Filter {
+            input,
+            row_columns,
+            predicate,
+        } => {
+            let mut rows = eval_row_stream(input, reader, stats)?;
+            let mut write_idx = 0usize;
+            for read_idx in 0..rows.len() {
+                let cond = eval_bound_expr(predicate, row_columns, &rows[read_idx], &[], &[])?;
+                if is_truthy(&cond) {
+                    if write_idx != read_idx {
+                        rows.swap(write_idx, read_idx);
+                    }
+                    write_idx += 1;
+                }
+            }
+            rows.truncate(write_idx);
+            Ok(rows)
+        }
+        other => Err(EngineError::Execution(format!(
+            "unexpected operator in row stream: {other:?}"
+        ))),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_nested_loop_join<R: QueryReader>(
+    left: &PhysicalOperator,
+    right: &PhysicalOperator,
+    join_type: JoinType,
+    left_columns: &[BoundColumn],
+    right_columns: &[BoundColumn],
+    on: Option<&Expr>,
+    reader: &mut R,
+    stats: &mut ExecutionStats,
+) -> Result<Vec<Vec<Value>>, EngineError> {
+    let left_rows = eval_row_stream(left, reader, stats)?;
+    let right_rows = eval_row_stream(right, reader, stats)?;
+    let mut joined_cols = left_columns.to_vec();
+    joined_cols.extend(right_columns.iter().cloned());
+
+    let mut out = Vec::new();
+    for lrow in &left_rows {
+        let mut matched = false;
+        for rrow in &right_rows {
+            let mut combined = Vec::with_capacity(lrow.len() + rrow.len());
+            combined.extend_from_slice(lrow);
+            combined.extend_from_slice(rrow);
+
+            let ok = match on {
+                Some(pred) => is_truthy(&eval_bound_expr(pred, &joined_cols, &combined, &[], &[])?),
+                None => true,
+            };
+            if ok {
+                out.push(combined);
+                matched = true;
+            }
+        }
+        if join_type == JoinType::Left && !matched {
+            let mut combined = Vec::with_capacity(lrow.len() + right_columns.len());
+            combined.extend_from_slice(lrow);
+            combined.resize(lrow.len() + right_columns.len(), Value::Null);
+            out.push(combined);
+        }
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_index_nested_loop_join<R: QueryReader>(
+    left: &PhysicalOperator,
+    left_columns: &[BoundColumn],
+    right_schema: &TableSchema,
+    right_index: Option<&crate::schema::IndexSchema>,
+    right_columns: &[BoundColumn],
+    join_type: JoinType,
+    lookup_keys: &[(Expr, usize)],
+    covering: bool,
+    residual_on: Option<&Expr>,
+    reader: &mut R,
+    stats: &mut ExecutionStats,
+) -> Result<Vec<Vec<Value>>, EngineError> {
+    let left_rows = eval_row_stream(left, reader, stats)?;
+    let mut joined_cols = left_columns.to_vec();
+    joined_cols.extend(right_columns.iter().cloned());
+    let mut out = Vec::new();
+
+    for lrow in &left_rows {
+        let mut probe_vals = Vec::with_capacity(lookup_keys.len());
+        let mut has_null = false;
+        for (outer_expr, right_col_idx) in lookup_keys {
+            let raw = eval_bound_expr(outer_expr, left_columns, lrow, &[], &[])?;
+            if matches!(raw, Value::Null) {
+                has_null = true;
+                break;
+            }
+            let aff = right_schema.columns[*right_col_idx].affinity;
+            probe_vals.push(apply_value_affinity(aff, raw));
+        }
+
+        let mut right_candidates = Vec::new();
+        if !has_null {
+            match right_index {
+                Some(index) => {
+                    let specs = index.specs();
+                    let entries = reader.seek_index_range_with_metrics(
+                        IndexSeekRequest {
+                            root_page: index.root_page,
+                            specs: &specs,
+                            eq_prefix: &probe_vals,
+                            range_lower: None,
+                            range_upper: None,
+                            reverse: false,
+                        },
+                        stats,
+                    )?;
+                    for entry in &entries {
+                        if let Some(rrow) = materialize_index_entry(
+                            right_schema,
+                            index,
+                            entry,
+                            covering,
+                            reader,
+                            stats,
+                        )? {
+                            right_candidates.push(rrow);
+                        }
+                    }
+                }
+                None => {
+                    if let Some(Value::Integer(rowid)) = probe_vals.first()
+                        && let Some(cell) = reader.lookup_table_row_with_metrics(
+                            right_schema.root_page,
+                            *rowid,
+                            stats,
+                        )?
+                    {
+                        right_candidates.push(materialize_row(right_schema, &cell));
+                    }
+                }
+            }
+        }
+
+        let mut matched = false;
+        for rrow in right_candidates {
+            let mut combined = Vec::with_capacity(lrow.len() + rrow.len());
+            combined.extend_from_slice(lrow);
+            combined.extend_from_slice(&rrow);
+            let ok = match residual_on {
+                Some(pred) => is_truthy(&eval_bound_expr(pred, &joined_cols, &combined, &[], &[])?),
+                None => true,
+            };
+            if ok {
+                out.push(combined);
+                matched = true;
+            }
+        }
+
+        if join_type == JoinType::Left && !matched {
+            let mut combined = Vec::with_capacity(lrow.len() + right_columns.len());
+            combined.extend_from_slice(lrow);
+            combined.resize(lrow.len() + right_columns.len(), Value::Null);
+            out.push(combined);
+        }
+    }
+
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_index_range_scan<R: QueryReader>(
+    schema: &TableSchema,
+    index: &crate::schema::IndexSchema,
+    eq_prefix: &[Expr],
+    range_lower: Option<&RangeBoundExpr>,
+    range_upper: Option<&RangeBoundExpr>,
+    reverse: bool,
+    covering: bool,
+    reader: &mut R,
+    stats: &mut ExecutionStats,
+) -> Result<Vec<Vec<Value>>, EngineError> {
+    let mut eq_vals = Vec::with_capacity(eq_prefix.len());
+    for (idx, expr) in eq_prefix.iter().enumerate() {
+        let raw = eval_expr(expr, &[], &[], &[])?;
+        if matches!(raw, Value::Null) {
+            return Ok(Vec::new());
+        }
+        let col = &schema.columns[index.columns[idx].column_index];
+        eq_vals.push(apply_value_affinity(col.affinity, raw));
+    }
+
+    let range_col_affinity = if eq_prefix.len() < index.columns.len() {
+        Some(schema.columns[index.columns[eq_prefix.len()].column_index].affinity)
+    } else {
+        None
+    };
+
+    let lower_bound = if let Some(bound) = range_lower {
+        let raw = eval_expr(&bound.expr, &[], &[], &[])?;
+        if matches!(raw, Value::Null) {
+            return Ok(Vec::new());
+        }
+        let coerced = range_col_affinity.map_or(raw.clone(), |aff| apply_value_affinity(aff, raw));
+        Some(IndexRangeBound {
+            value: coerced,
+            inclusive: bound.inclusive,
+        })
+    } else {
+        None
+    };
+
+    let upper_bound = if let Some(bound) = range_upper {
+        let raw = eval_expr(&bound.expr, &[], &[], &[])?;
+        if matches!(raw, Value::Null) {
+            return Ok(Vec::new());
+        }
+        let coerced = range_col_affinity.map_or(raw.clone(), |aff| apply_value_affinity(aff, raw));
+        Some(IndexRangeBound {
+            value: coerced,
+            inclusive: bound.inclusive,
+        })
+    } else {
+        None
+    };
+
+    let specs = index.specs();
+    let entries = reader.seek_index_range_with_metrics(
+        IndexSeekRequest {
+            root_page: index.root_page,
+            specs: &specs,
+            eq_prefix: &eq_vals,
+            range_lower: lower_bound.as_ref(),
+            range_upper: upper_bound.as_ref(),
+            reverse,
+        },
+        stats,
+    )?;
+
+    let mut rows = Vec::with_capacity(entries.len());
+    for entry in entries {
+        if let Some(row) = materialize_index_entry(schema, index, &entry, covering, reader, stats)?
+        {
+            rows.push(row);
+        }
+    }
+    Ok(rows)
+}
+
+fn materialize_index_entry<R: QueryReader>(
+    schema: &TableSchema,
+    index: &crate::schema::IndexSchema,
+    entry: &[Value],
+    covering: bool,
+    reader: &mut R,
+    stats: &mut ExecutionStats,
+) -> Result<Option<Vec<Value>>, EngineError> {
+    if covering {
+        let mut row = vec![Value::Null; schema.columns.len()];
+        for (pos, idx_col) in index.columns.iter().enumerate() {
+            if let Some(val) = entry.get(pos) {
+                row[idx_col.column_index] = val.clone();
+            }
+        }
+        if let Some(alias_idx) = schema.rowid_alias_index()
+            && let Some(Value::Integer(rowid)) = entry.last()
+        {
+            row[alias_idx] = Value::Integer(*rowid);
+        }
+        Ok(Some(row))
+    } else if let Some(Value::Integer(rowid)) = entry.last() {
+        Ok(reader
+            .lookup_table_row_with_metrics(schema.root_page, *rowid, stats)?
+            .map(|cell| materialize_row(schema, &cell)))
+    } else {
+        Ok(None)
+    }
+}
+
+fn eval_limit_int(expr: &Expr, clause: &str) -> Result<i64, EngineError> {
+    match eval_expr(expr, &[], &[], &[])? {
+        Value::Integer(n) => Ok(n),
+        Value::Text(s) => s
+            .trim()
+            .parse::<i64>()
+            .map_err(|_| EngineError::Execution(format!("datatype mismatch in {clause} clause"))),
+        _ => Err(EngineError::Execution(format!(
+            "datatype mismatch in {clause} clause"
+        ))),
+    }
+}

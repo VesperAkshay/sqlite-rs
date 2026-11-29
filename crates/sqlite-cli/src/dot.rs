@@ -1,0 +1,311 @@
+//! Dot-command parsing and execution against engine catalog and statistics.
+
+use std::fmt::Write as _;
+use std::path::PathBuf;
+
+use sqlite_core::ExecutionStats;
+use sqlite_core::schema::{Catalog, DatabaseStats};
+
+use crate::format::{BlobMode, OutputMode, format_execution_stats};
+
+/// Parsed CLI dot command (lines starting with `.`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DotCommand {
+    /// `.help`
+    Help,
+    /// `.tables [pattern]`
+    Tables(Option<String>),
+    /// `.schema [table]`
+    Schema(Option<String>),
+    /// `.indexes [table]`
+    Indexes(Option<String>),
+    /// `.mode [mode]`
+    Mode(Option<OutputMode>),
+    /// `.headers on|off`
+    Headers(bool),
+    /// `.nullvalue [text]`
+    NullValue(Option<String>),
+    /// `.blobmode [hex|base64|utf8|summary]`
+    BlobMode(Option<BlobMode>),
+    /// `.stats [on|off]`
+    Stats(Option<bool>),
+    /// `.history`
+    History,
+    /// `.read <path>`
+    Read(PathBuf),
+    /// `.quit` or `.exit`
+    Quit,
+}
+
+/// Parses a single line starting with `.` into a [`DotCommand`].
+///
+/// # Errors
+/// Returns an error string when the dot command is unknown or has invalid arguments.
+pub fn parse_dot_command(line: &str) -> Result<DotCommand, String> {
+    let parts = split_dot_args(line.trim())?;
+    let Some((cmd, args)) = parts.split_first() else {
+        return Err("empty dot command".to_owned());
+    };
+    match cmd.to_ascii_lowercase().as_str() {
+        ".help" => {
+            ensure_max_args(cmd, args, 0)?;
+            Ok(DotCommand::Help)
+        }
+        ".tables" => {
+            ensure_max_args(cmd, args, 1)?;
+            Ok(DotCommand::Tables(args.first().cloned()))
+        }
+        ".schema" => {
+            ensure_max_args(cmd, args, 1)?;
+            Ok(DotCommand::Schema(args.first().cloned()))
+        }
+        ".indexes" => {
+            ensure_max_args(cmd, args, 1)?;
+            Ok(DotCommand::Indexes(args.first().cloned()))
+        }
+        ".mode" => {
+            ensure_max_args(cmd, args, 1)?;
+            let mode = match args.first() {
+                Some(name) => Some(OutputMode::parse(name)?),
+                None => None,
+            };
+            Ok(DotCommand::Mode(mode))
+        }
+        ".headers" => {
+            if args.len() != 1 {
+                return Err("usage: .headers on|off".to_owned());
+            }
+            let flag = parse_on_off(&args[0])?;
+            Ok(DotCommand::Headers(flag))
+        }
+        ".nullvalue" => {
+            ensure_max_args(cmd, args, 1)?;
+            Ok(DotCommand::NullValue(args.first().cloned()))
+        }
+        ".blobmode" => {
+            ensure_max_args(cmd, args, 1)?;
+            let mode = match args.first() {
+                Some(name) => Some(BlobMode::parse(name)?),
+                None => None,
+            };
+            Ok(DotCommand::BlobMode(mode))
+        }
+        ".stats" => {
+            ensure_max_args(cmd, args, 1)?;
+            let flag = match args.first() {
+                Some(val) => Some(parse_on_off(val)?),
+                None => None,
+            };
+            Ok(DotCommand::Stats(flag))
+        }
+        ".history" => {
+            ensure_max_args(cmd, args, 0)?;
+            Ok(DotCommand::History)
+        }
+        ".read" => {
+            if args.len() != 1 {
+                return Err("usage: .read FILE".to_owned());
+            }
+            Ok(DotCommand::Read(PathBuf::from(&args[0])))
+        }
+        ".quit" | ".exit" => {
+            ensure_max_args(cmd, args, 0)?;
+            Ok(DotCommand::Quit)
+        }
+        other => Err(format!(
+            "unknown command '{other}'; type '.help' for available commands"
+        )),
+    }
+}
+
+/// Renders help text for all CLI dot commands.
+#[must_use]
+pub fn help_text() -> String {
+    [
+        ".blobmode [MODE]       Set or show BLOB format (hex, base64, utf8, summary)",
+        ".headers on|off        Turn display of column headers on or off",
+        ".help                  Show this help message",
+        ".history               Show executed SQL and dot commands from this session",
+        ".indexes [TABLE]       Show names and columns of indexes",
+        ".mode [MODE]           Set output mode (table, column, csv, json, list)",
+        ".nullvalue [STRING]    Use STRING for NULL values in non-JSON modes",
+        ".quit | .exit          Exit this program",
+        ".read FILE             Execute SQL and dot commands from FILE",
+        ".schema [TABLE]        Show the CREATE statements matching TABLE",
+        ".stats [on|off]        Show execution/optimizer stats or toggle auto-display",
+        ".tables [PATTERN]      List names of tables matching optional substring",
+    ]
+    .join("\n")
+}
+
+/// Formats `.tables [pattern]` from [`Catalog`].
+#[must_use]
+pub fn format_tables(catalog: &Catalog, pattern: Option<&str>) -> String {
+    let needle = pattern.map(str::to_ascii_lowercase);
+    let mut names: Vec<&str> = catalog
+        .tables()
+        .iter()
+        .map(|t| t.name.as_str())
+        .filter(|name| {
+            needle
+                .as_ref()
+                .is_none_or(|p| name.to_ascii_lowercase().contains(p))
+        })
+        .collect();
+    names.sort_by_key(|a| a.to_ascii_lowercase());
+    names.join("\n")
+}
+
+/// Formats `.schema [table]` from [`Catalog`].
+#[must_use]
+pub fn format_schema(catalog: &Catalog, table_filter: Option<&str>) -> String {
+    let mut statements = Vec::new();
+    for table in catalog.tables() {
+        if let Some(target) = table_filter
+            && !table.name.eq_ignore_ascii_case(target)
+        {
+            continue;
+        }
+        statements.push(format!("{};", table.raw_sql));
+        for index in catalog.indexes_for_table(&table.name) {
+            statements.push(format!("{};", index.raw_sql));
+        }
+    }
+    statements.join("\n")
+}
+
+/// Formats `.indexes [table]` from [`Catalog`].
+#[must_use]
+pub fn format_indexes(catalog: &Catalog, table_filter: Option<&str>) -> String {
+    let mut lines = Vec::new();
+    for idx in catalog.indexes() {
+        if let Some(target) = table_filter
+            && !idx.table_name.eq_ignore_ascii_case(target)
+        {
+            continue;
+        }
+        let unique_tag = if idx.unique { "UNIQUE " } else { "" };
+        let cols: Vec<String> = match catalog.get_table(&idx.table_name) {
+            Some(table) => idx
+                .columns
+                .iter()
+                .map(|c| {
+                    let name = table
+                        .columns
+                        .get(c.column_index)
+                        .map_or("?", |col| col.name.as_str());
+                    if c.descending {
+                        format!("{name} DESC")
+                    } else {
+                        name.to_owned()
+                    }
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+        lines.push(format!(
+            "{} ({}on {}({}))",
+            idx.name,
+            unique_tag,
+            idx.table_name,
+            cols.join(", ")
+        ));
+    }
+    lines.join("\n")
+}
+
+/// Formats `.stats` summary using last query metrics and loaded `sqlite_stat1` metadata.
+#[must_use]
+pub fn format_stats_summary(
+    catalog: &Catalog,
+    db_stats: &DatabaseStats,
+    exec_stats: &ExecutionStats,
+) -> String {
+    let mut out = format_execution_stats(exec_stats);
+    let mut has_analyzed = false;
+    for table in catalog.tables() {
+        if let Some(ts) = db_stats.table(&table.name) {
+            if !has_analyzed {
+                out.push_str("\nAnalyzer statistics:");
+                has_analyzed = true;
+            }
+            let _ = write!(
+                out,
+                "\n  table {}: rows={}, est_pages={}",
+                table.name, ts.row_count, ts.page_count
+            );
+            for idx in catalog.indexes_for_table(&table.name) {
+                if let Some(ist) = db_stats.index(&table.name, &idx.name) {
+                    let counts: Vec<String> = ist.stat1_counts.iter().map(u64::to_string).collect();
+                    let _ = write!(
+                        out,
+                        "\n    index {}: stat1='{}'",
+                        idx.name,
+                        counts.join(" ")
+                    );
+                }
+            }
+        }
+    }
+    out
+}
+
+fn ensure_max_args(cmd: &str, args: &[String], max: usize) -> Result<(), String> {
+    if args.len() > max {
+        Err(format!("too many arguments for {cmd}"))
+    } else {
+        Ok(())
+    }
+}
+
+fn parse_on_off(arg: &str) -> Result<bool, String> {
+    match arg.to_ascii_lowercase().as_str() {
+        "on" | "1" | "true" | "yes" => Ok(true),
+        "off" | "0" | "false" | "no" => Ok(false),
+        other => Err(format!("expected 'on' or 'off', got '{other}'")),
+    }
+}
+
+fn split_dot_args(line: &str) -> Result<Vec<String>, String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut has_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = line.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if let Some(q) = quote {
+            if ch == '\\'
+                && let Some(&next) = chars.peek()
+            {
+                current.push(next);
+                chars.next();
+                continue;
+            }
+            if ch == q {
+                quote = None;
+            } else {
+                current.push(ch);
+            }
+        } else if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+            has_token = true;
+        } else if ch.is_ascii_whitespace() {
+            if has_token {
+                args.push(std::mem::take(&mut current));
+                has_token = false;
+            }
+        } else {
+            current.push(ch);
+            has_token = true;
+        }
+    }
+
+    if quote.is_some() {
+        return Err("unterminated quoted argument in dot command".to_owned());
+    }
+    if has_token {
+        args.push(current);
+    }
+    Ok(args)
+}

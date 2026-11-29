@@ -1,0 +1,907 @@
+//! Grouping, SQLite aggregate accumulators, `HAVING` evaluation, and `DISTINCT`.
+
+use std::cmp::Ordering;
+use std::collections::BTreeSet;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+
+use sqlite_types::{Value, ValueRef};
+
+use crate::execution::expression::{
+    AggregateBinding, BorrowedRowAccess, EvalVal, Numeric, eval_bound_expr, eval_bound_expr_ref,
+    int_to_f64, is_truthy, resolve_bound_column_index, value_ref_to_numeric,
+};
+use crate::execution::{EngineError, ExecutionStats, QueryResult};
+use crate::planner::ProjectedColumn;
+use crate::schema::BoundColumn;
+use crate::schema::table::real_to_exact_i64;
+use crate::sql::{Expr, OrderByItem, SortDirection};
+
+#[derive(Clone)]
+struct SqliteGroupKey(Vec<Value>);
+
+impl PartialEq for SqliteGroupKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for SqliteGroupKey {}
+
+impl PartialOrd for SqliteGroupKey {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for SqliteGroupKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        for (a, b) in self.0.iter().zip(&other.0) {
+            let cmp = a.sqlite_cmp(b);
+            if cmp != Ordering::Equal {
+                return cmp;
+            }
+        }
+        self.0.len().cmp(&other.0.len())
+    }
+}
+
+#[derive(Clone)]
+enum GroupKey {
+    Single(Value),
+    Multi(Vec<Value>),
+}
+
+impl GroupKey {
+    fn as_slice(&self) -> &[Value] {
+        match self {
+            Self::Single(v) => std::slice::from_ref(v),
+            Self::Multi(vs) => vs.as_slice(),
+        }
+    }
+
+    fn matches_refs(&self, refs: &[EvalVal<'_>]) -> bool {
+        let a_slice = self.as_slice();
+        if a_slice.len() != refs.len() {
+            return false;
+        }
+        a_slice.iter().zip(refs).all(|(owned, candidate)| {
+            owned
+                .as_ref()
+                .sqlite_cmp_collation(candidate.as_ref(), sqlite_types::Collation::Binary)
+                == Ordering::Equal
+        })
+    }
+
+    fn from_refs(refs: Vec<EvalVal<'_>>, owned_allocs: &mut u64) -> Self {
+        if refs.len() == 1 {
+            let v = refs
+                .into_iter()
+                .next()
+                .expect("single group key")
+                .into_owned_counted(owned_allocs);
+            Self::Single(v)
+        } else {
+            let vals = refs
+                .into_iter()
+                .map(|r| r.into_owned_counted(owned_allocs))
+                .collect();
+            Self::Multi(vals)
+        }
+    }
+}
+
+fn hash_value_ref(val: ValueRef<'_>, hasher: &mut impl Hasher) {
+    match val {
+        ValueRef::Null => 0_u8.hash(hasher),
+        ValueRef::Integer(i) => {
+            1_u8.hash(hasher);
+            i.hash(hasher);
+        }
+        ValueRef::Real(f) => {
+            if !f.is_nan()
+                && (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&f)
+                && let Some(i) = real_to_exact_i64(f)
+            {
+                1_u8.hash(hasher);
+                i.hash(hasher);
+            } else if f.is_nan() {
+                2_u8.hash(hasher);
+                0_u64.hash(hasher);
+            } else {
+                2_u8.hash(hasher);
+                f.to_bits().hash(hasher);
+            }
+        }
+        ValueRef::Text(s) => {
+            3_u8.hash(hasher);
+            s.as_bytes().hash(hasher);
+        }
+        ValueRef::Blob(b) => {
+            4_u8.hash(hasher);
+            b.hash(hasher);
+        }
+    }
+}
+
+fn hash_key_refs(refs: &[EvalVal<'_>]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    for r in refs {
+        hash_value_ref(r.as_ref(), &mut hasher);
+    }
+    hasher.finish()
+}
+
+#[derive(Clone, Copy)]
+enum ArgSource {
+    Wildcard,
+    Column(usize),
+    General,
+}
+
+enum Accumulator {
+    CountAll(u64),
+    CountExpr {
+        count: u64,
+        distinct_seen: Option<Vec<Value>>,
+    },
+    SumOrAvg {
+        is_avg: bool,
+        has_value: bool,
+        int_sum: i64,
+        int_overflowed: bool,
+        float_sum: f64,
+        float_mode: bool,
+        count: u64,
+        distinct_seen: Option<Vec<Value>>,
+    },
+    MinMax {
+        is_max: bool,
+        best: Option<Value>,
+    },
+}
+
+impl Accumulator {
+    fn from_expr(expr: &Expr) -> Result<Self, EngineError> {
+        let Expr::Function {
+            name,
+            wildcard,
+            distinct,
+            ..
+        } = expr
+        else {
+            return Err(EngineError::Execution(format!(
+                "expected aggregate function, found {expr:?}"
+            )));
+        };
+        let distinct_seen = if *distinct { Some(Vec::new()) } else { None };
+        match name.to_ascii_uppercase().as_str() {
+            "COUNT" if *wildcard => Ok(Self::CountAll(0)),
+            "COUNT" => Ok(Self::CountExpr {
+                count: 0,
+                distinct_seen,
+            }),
+            "SUM" => Ok(Self::SumOrAvg {
+                is_avg: false,
+                has_value: false,
+                int_sum: 0,
+                int_overflowed: false,
+                float_sum: 0.0,
+                float_mode: false,
+                count: 0,
+                distinct_seen,
+            }),
+            "AVG" => Ok(Self::SumOrAvg {
+                is_avg: true,
+                has_value: false,
+                int_sum: 0,
+                int_overflowed: false,
+                float_sum: 0.0,
+                float_mode: false,
+                count: 0,
+                distinct_seen,
+            }),
+            "MIN" => Ok(Self::MinMax {
+                is_max: false,
+                best: None,
+            }),
+            "MAX" => Ok(Self::MinMax {
+                is_max: true,
+                best: None,
+            }),
+            other => Err(EngineError::Execution(format!(
+                "unsupported aggregate function: {other}"
+            ))),
+        }
+    }
+
+    fn step_fast<'a, R: BorrowedRowAccess<'a>>(
+        &mut self,
+        expr: &'a Expr,
+        arg_source: ArgSource,
+        row_columns: &[BoundColumn],
+        row: &R,
+        owned_allocs: &mut u64,
+    ) -> Result<(), EngineError> {
+        if let Self::CountAll(n) = self {
+            *n = n.saturating_add(1);
+            return Ok(());
+        }
+        match arg_source {
+            ArgSource::Wildcard => Ok(()),
+            ArgSource::Column(col_idx) => {
+                let val = row.col_ref(col_idx)?;
+                self.step_borrowed(val, owned_allocs);
+                Ok(())
+            }
+            ArgSource::General => {
+                let Expr::Function { args, .. } = expr else {
+                    return Ok(());
+                };
+                let val = eval_bound_expr_ref(&args[0], row_columns, row, &[], &[])?;
+                self.step_borrowed(val.as_ref(), owned_allocs);
+                Ok(())
+            }
+        }
+    }
+
+    fn step_borrowed(&mut self, val: ValueRef<'_>, owned_allocs: &mut u64) {
+        if matches!(val, ValueRef::Null) {
+            return;
+        }
+
+        match self {
+            Self::CountAll(_) => unreachable!("handled above"),
+            Self::CountExpr {
+                count,
+                distinct_seen,
+            } => {
+                if !is_seen_distinct(distinct_seen.as_mut(), val, owned_allocs) {
+                    *count = count.saturating_add(1);
+                }
+            }
+            Self::SumOrAvg {
+                has_value,
+                int_sum,
+                int_overflowed,
+                float_sum,
+                float_mode,
+                count,
+                distinct_seen,
+                ..
+            } => {
+                if is_seen_distinct(distinct_seen.as_mut(), val, owned_allocs) {
+                    return;
+                }
+                *has_value = true;
+                *count = count.saturating_add(1);
+                let agg_num = match val {
+                    ValueRef::Text(s) => match value_ref_to_numeric(val) {
+                        Numeric::Int(i) if s.trim().parse::<i64>().is_ok() => Numeric::Int(i),
+                        Numeric::Int(_) => Numeric::Float(0.0),
+                        Numeric::Float(f) => Numeric::Float(f),
+                    },
+                    ValueRef::Blob(b) => {
+                        let f = std::str::from_utf8(b)
+                            .ok()
+                            .and_then(|s| s.trim().parse::<f64>().ok())
+                            .unwrap_or(0.0);
+                        Numeric::Float(f)
+                    }
+                    _ => value_ref_to_numeric(val),
+                };
+                match agg_num {
+                    Numeric::Int(i) => {
+                        *float_sum += int_to_f64(i);
+                        if !*float_mode && !*int_overflowed {
+                            if let Some(next) = int_sum.checked_add(i) {
+                                *int_sum = next;
+                            } else {
+                                *int_overflowed = true;
+                            }
+                        }
+                    }
+                    Numeric::Float(f) => {
+                        *float_mode = true;
+                        *float_sum += f;
+                    }
+                }
+            }
+            Self::MinMax { is_max, best } => match best {
+                None => {
+                    if matches!(val, ValueRef::Text(_) | ValueRef::Blob(_)) {
+                        *owned_allocs = owned_allocs.saturating_add(1);
+                    }
+                    *best = Some(val.to_owned());
+                }
+                Some(curr) => {
+                    let cmp =
+                        val.sqlite_cmp_collation(curr.as_ref(), sqlite_types::Collation::Binary);
+                    let replace = if *is_max {
+                        cmp == Ordering::Greater
+                    } else {
+                        cmp == Ordering::Less
+                    };
+                    if replace {
+                        if matches!(val, ValueRef::Text(_) | ValueRef::Blob(_)) {
+                            *owned_allocs = owned_allocs.saturating_add(1);
+                        }
+                        *curr = val.to_owned();
+                    }
+                }
+            },
+        }
+    }
+
+    fn finalize(self) -> Result<Value, EngineError> {
+        match self {
+            Self::CountAll(n) | Self::CountExpr { count: n, .. } => {
+                Ok(Value::Integer(i64::try_from(n).unwrap_or(i64::MAX)))
+            }
+            Self::SumOrAvg {
+                is_avg,
+                has_value,
+                int_sum,
+                int_overflowed,
+                float_sum,
+                float_mode,
+                count,
+                ..
+            } => {
+                if !has_value {
+                    return Ok(Value::Null);
+                }
+                if is_avg {
+                    #[allow(clippy::cast_precision_loss)]
+                    let denom = count as f64;
+                    Ok(Value::Real(float_sum / denom))
+                } else if float_mode {
+                    Ok(Value::Real(float_sum))
+                } else if int_overflowed {
+                    Err(EngineError::Execution("integer overflow".to_owned()))
+                } else {
+                    Ok(Value::Integer(int_sum))
+                }
+            }
+            Self::MinMax { best, .. } => Ok(best.unwrap_or(Value::Null)),
+        }
+    }
+}
+
+fn is_seen_distinct(
+    seen: Option<&mut Vec<Value>>,
+    val: ValueRef<'_>,
+    owned_allocs: &mut u64,
+) -> bool {
+    let Some(list) = seen else {
+        return false;
+    };
+    if list.iter().any(|existing| {
+        existing
+            .as_ref()
+            .sqlite_cmp_collation(val, sqlite_types::Collation::Binary)
+            == Ordering::Equal
+    }) {
+        return true;
+    }
+    if matches!(val, ValueRef::Text(_) | ValueRef::Blob(_)) {
+        *owned_allocs = owned_allocs.saturating_add(1);
+    }
+    list.push(val.to_owned());
+    false
+}
+
+struct GroupBucket {
+    key: GroupKey,
+    hash: u64,
+    sample_row: Vec<Value>,
+    accumulators: Vec<Accumulator>,
+}
+
+struct BorrowedGroupTable {
+    slots: Vec<Option<usize>>,
+}
+
+impl BorrowedGroupTable {
+    const fn new() -> Self {
+        Self { slots: Vec::new() }
+    }
+
+    fn grow(&mut self, buckets: &[GroupBucket]) {
+        let next_cap = if self.slots.is_empty() {
+            32
+        } else {
+            self.slots.len() * 2
+        };
+        let mut new_slots = vec![None; next_cap];
+        let mask = next_cap - 1;
+        for (idx, bucket) in buckets.iter().enumerate() {
+            let mut pos = usize::try_from(bucket.hash).unwrap_or(0) & mask;
+            while new_slots[pos].is_some() {
+                pos = (pos + 1) & mask;
+            }
+            new_slots[pos] = Some(idx);
+        }
+        self.slots = new_slots;
+    }
+
+    fn find(&self, buckets: &[GroupBucket], hash: u64, refs: &[EvalVal<'_>]) -> Option<usize> {
+        if self.slots.is_empty() {
+            return None;
+        }
+        let mask = self.slots.len() - 1;
+        let mut pos = usize::try_from(hash).unwrap_or(0) & mask;
+        while let Some(bucket_idx) = self.slots[pos] {
+            let bucket = &buckets[bucket_idx];
+            if bucket.hash == hash && bucket.key.matches_refs(refs) {
+                return Some(bucket_idx);
+            }
+            pos = (pos + 1) & mask;
+        }
+        None
+    }
+
+    fn insert(&mut self, buckets: &[GroupBucket], bucket_idx: usize) {
+        if (buckets.len() + 1) * 4 >= self.slots.len() * 3 {
+            self.grow(buckets);
+            return;
+        }
+        let mask = self.slots.len() - 1;
+        let mut pos = usize::try_from(buckets[bucket_idx].hash).unwrap_or(0) & mask;
+        while self.slots[pos].is_some() {
+            pos = (pos + 1) & mask;
+        }
+        self.slots[pos] = Some(bucket_idx);
+    }
+}
+
+fn resolve_expr_col(
+    expr: &Expr,
+    row_columns: &[BoundColumn],
+) -> Result<Option<usize>, EngineError> {
+    match expr {
+        Expr::Column { table, name } => Ok(Some(resolve_bound_column_index(
+            table.as_deref(),
+            name,
+            row_columns,
+        )?)),
+        _ => Ok(None),
+    }
+}
+
+fn resolve_agg_sources(
+    aggregates: &[Expr],
+    row_columns: &[BoundColumn],
+) -> Result<Vec<ArgSource>, EngineError> {
+    let mut sources = Vec::with_capacity(aggregates.len());
+    for expr in aggregates {
+        if let Expr::Function {
+            wildcard: false,
+            args,
+            ..
+        } = expr
+        {
+            if let Some(idx) = resolve_expr_col(&args[0], row_columns)? {
+                sources.push(ArgSource::Column(idx));
+            } else {
+                sources.push(ArgSource::General);
+            }
+        } else {
+            sources.push(ArgSource::Wildcard);
+        }
+    }
+    Ok(sources)
+}
+
+fn collect_non_agg_cols(
+    expr: &Expr,
+    row_columns: &[BoundColumn],
+    aliases: &[&str],
+    needed: &mut [bool],
+) -> Result<(), EngineError> {
+    match expr {
+        Expr::Literal(_) | Expr::Function { .. } => Ok(()),
+        Expr::Column { table, name } => {
+            if table.is_none() && aliases.iter().any(|a| a.eq_ignore_ascii_case(name)) {
+                return Ok(());
+            }
+            let idx = resolve_bound_column_index(table.as_deref(), name, row_columns)?;
+            if let Some(slot) = needed.get_mut(idx) {
+                *slot = true;
+            }
+            Ok(())
+        }
+        Expr::Unary { expr, .. } => collect_non_agg_cols(expr, row_columns, aliases, needed),
+        Expr::Binary { left, right, .. } => {
+            collect_non_agg_cols(left, row_columns, aliases, needed)?;
+            collect_non_agg_cols(right, row_columns, aliases, needed)
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            collect_non_agg_cols(expr, row_columns, aliases, needed)?;
+            collect_non_agg_cols(low, row_columns, aliases, needed)?;
+            collect_non_agg_cols(high, row_columns, aliases, needed)
+        }
+    }
+}
+
+fn materialize_sample_row<'a, R: BorrowedRowAccess<'a>>(
+    row: &R,
+    total_cols: usize,
+    sample_cols: &[usize],
+    owned_allocs: &mut u64,
+) -> Result<Vec<Value>, EngineError> {
+    if sample_cols.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = vec![Value::Null; total_cols];
+    for &idx in sample_cols {
+        let vr = row.col_ref(idx)?;
+        if matches!(vr, ValueRef::Text(_) | ValueRef::Blob(_)) {
+            *owned_allocs = owned_allocs.saturating_add(1);
+        }
+        out[idx] = vr.to_owned();
+    }
+    Ok(out)
+}
+
+/// Computes the union of columns needed during streaming aggregation (group keys,
+/// aggregate arguments, and any post-aggregate non-aggregated column references).
+pub(crate) fn compute_aggregate_needed_cols(
+    row_columns: &[BoundColumn],
+    group_by: &[Expr],
+    aggregates: &[Expr],
+    having: Option<&Expr>,
+    projections: &[ProjectedColumn],
+    order_by: &[OrderByItem],
+) -> Result<Vec<bool>, EngineError> {
+    use crate::execution::expression::collect_expr_required_cols;
+
+    let mut needed = vec![false; row_columns.len()];
+    for gb in group_by {
+        collect_expr_required_cols(gb, row_columns, &mut needed)?;
+    }
+    for agg in aggregates {
+        collect_expr_required_cols(agg, row_columns, &mut needed)?;
+    }
+    let alias_names: Vec<&str> = projections.iter().map(|p| p.name.as_str()).collect();
+    for proj in projections {
+        collect_non_agg_cols(&proj.expr, row_columns, &[], &mut needed)?;
+    }
+    if let Some(h) = having {
+        collect_non_agg_cols(h, row_columns, &alias_names, &mut needed)?;
+    }
+    for item in order_by {
+        collect_non_agg_cols(&item.expr, row_columns, &alias_names, &mut needed)?;
+    }
+    Ok(needed)
+}
+
+/// Streaming group-by and aggregate evaluator that feeds borrowed rows directly into
+/// accumulators without materializing an intermediate `Vec<Vec<Value>>` table.
+pub(crate) struct StreamingAggregator<'a> {
+    row_columns: &'a [BoundColumn],
+    group_by: &'a [Expr],
+    aggregates: &'a [Expr],
+    agg_sources: Vec<ArgSource>,
+    gb_cols: Vec<Option<usize>>,
+    sample_cols: Vec<usize>,
+    buckets: Vec<GroupBucket>,
+    scalar_accs: Option<Vec<Accumulator>>,
+    scalar_sample: Option<Vec<Value>>,
+    group_table: BorrowedGroupTable,
+}
+
+impl<'a> StreamingAggregator<'a> {
+    pub(crate) fn new(
+        row_columns: &'a [BoundColumn],
+        group_by: &'a [Expr],
+        aggregates: &'a [Expr],
+        having: Option<&Expr>,
+        projections: &[ProjectedColumn],
+        order_by: &[OrderByItem],
+    ) -> Result<Self, EngineError> {
+        let agg_sources = resolve_agg_sources(aggregates, row_columns)?;
+        let mut gb_cols = Vec::with_capacity(group_by.len());
+        for gb in group_by {
+            gb_cols.push(resolve_expr_col(gb, row_columns)?);
+        }
+
+        let mut sample_mask = vec![false; row_columns.len()];
+        let alias_names: Vec<&str> = projections.iter().map(|p| p.name.as_str()).collect();
+        for proj in projections {
+            collect_non_agg_cols(&proj.expr, row_columns, &[], &mut sample_mask)?;
+        }
+        if let Some(h) = having {
+            collect_non_agg_cols(h, row_columns, &alias_names, &mut sample_mask)?;
+        }
+        for item in order_by {
+            collect_non_agg_cols(&item.expr, row_columns, &alias_names, &mut sample_mask)?;
+        }
+        let sample_cols: Vec<usize> = sample_mask
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, &flag)| flag.then_some(idx))
+            .collect();
+
+        let scalar_accs = if group_by.is_empty() {
+            Some(init_accumulators(aggregates)?)
+        } else {
+            None
+        };
+
+        Ok(Self {
+            row_columns,
+            group_by,
+            aggregates,
+            agg_sources,
+            gb_cols,
+            sample_cols,
+            buckets: Vec::new(),
+            scalar_accs,
+            scalar_sample: None,
+            group_table: BorrowedGroupTable::new(),
+        })
+    }
+
+    pub(crate) fn step_row<'r, R: BorrowedRowAccess<'r>>(
+        &mut self,
+        row: &R,
+        owned_allocs: &mut u64,
+    ) -> Result<(), EngineError>
+    where
+        'a: 'r,
+    {
+        if let Some(accs) = &mut self.scalar_accs {
+            for ((acc, expr), &src) in accs.iter_mut().zip(self.aggregates).zip(&self.agg_sources) {
+                acc.step_fast(expr, src, self.row_columns, row, owned_allocs)?;
+            }
+            if self.scalar_sample.is_none() && !self.sample_cols.is_empty() {
+                self.scalar_sample = Some(materialize_sample_row(
+                    row,
+                    self.row_columns.len(),
+                    &self.sample_cols,
+                    owned_allocs,
+                )?);
+            }
+            return Ok(());
+        }
+
+        if self.group_by.len() == 1 {
+            let val = match self.gb_cols[0] {
+                Some(idx) => EvalVal::Borrowed(row.col_ref(idx)?),
+                None => eval_bound_expr_ref(&self.group_by[0], self.row_columns, row, &[], &[])?,
+            };
+            let key_slice = std::slice::from_ref(&val);
+            let hash = hash_key_refs(key_slice);
+            let bucket_idx =
+                if let Some(idx) = self.group_table.find(&self.buckets, hash, key_slice) {
+                    idx
+                } else {
+                    let owned_key = GroupKey::Single(val.into_owned_counted(owned_allocs));
+                    let sample_row = materialize_sample_row(
+                        row,
+                        self.row_columns.len(),
+                        &self.sample_cols,
+                        owned_allocs,
+                    )?;
+                    let idx = self.buckets.len();
+                    self.buckets.push(GroupBucket {
+                        key: owned_key,
+                        hash,
+                        sample_row,
+                        accumulators: init_accumulators(self.aggregates)?,
+                    });
+                    self.group_table.insert(&self.buckets, idx);
+                    idx
+                };
+            let bucket = &mut self.buckets[bucket_idx];
+            for ((acc, expr), &src) in bucket
+                .accumulators
+                .iter_mut()
+                .zip(self.aggregates)
+                .zip(&self.agg_sources)
+            {
+                acc.step_fast(expr, src, self.row_columns, row, owned_allocs)?;
+            }
+            return Ok(());
+        }
+
+        let mut key_vals = Vec::with_capacity(self.group_by.len());
+        for (gb, col_idx) in self.group_by.iter().zip(&self.gb_cols) {
+            let val = match col_idx {
+                Some(idx) => EvalVal::Borrowed(row.col_ref(*idx)?),
+                None => eval_bound_expr_ref(gb, self.row_columns, row, &[], &[])?,
+            };
+            key_vals.push(val);
+        }
+        let hash = hash_key_refs(&key_vals);
+        let bucket_idx = if let Some(idx) = self.group_table.find(&self.buckets, hash, &key_vals) {
+            idx
+        } else {
+            let owned_key = GroupKey::from_refs(key_vals, owned_allocs);
+            let sample_row = materialize_sample_row(
+                row,
+                self.row_columns.len(),
+                &self.sample_cols,
+                owned_allocs,
+            )?;
+            let idx = self.buckets.len();
+            self.buckets.push(GroupBucket {
+                key: owned_key,
+                hash,
+                sample_row,
+                accumulators: init_accumulators(self.aggregates)?,
+            });
+            self.group_table.insert(&self.buckets, idx);
+            idx
+        };
+        let bucket = &mut self.buckets[bucket_idx];
+        for ((acc, expr), &src) in bucket
+            .accumulators
+            .iter_mut()
+            .zip(self.aggregates)
+            .zip(&self.agg_sources)
+        {
+            acc.step_fast(expr, src, self.row_columns, row, owned_allocs)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finalize(
+        mut self,
+        having: Option<&Expr>,
+        projections: &[ProjectedColumn],
+        order_by: &[OrderByItem],
+        stats: &mut ExecutionStats,
+    ) -> Result<QueryResult, EngineError> {
+        let headers: Vec<String> = projections.iter().map(|c| c.name.clone()).collect();
+        let buckets = if let Some(accs) = self.scalar_accs.take() {
+            let sample_row = if let Some(sample) = self.scalar_sample.take() {
+                sample
+            } else if self.sample_cols.is_empty() {
+                Vec::new()
+            } else {
+                vec![Value::Null; self.row_columns.len()]
+            };
+            vec![GroupBucket {
+                key: GroupKey::Multi(Vec::new()),
+                hash: 0,
+                sample_row,
+                accumulators: accs,
+            }]
+        } else {
+            self.buckets
+        };
+
+        let mut entries: Vec<(Vec<Value>, Vec<Value>)> = Vec::with_capacity(buckets.len());
+        for bucket in buckets {
+            let agg_vals: Vec<Value> = bucket
+                .accumulators
+                .into_iter()
+                .map(Accumulator::finalize)
+                .collect::<Result<Vec<_>, _>>()?;
+            let bindings: Vec<AggregateBinding<'_>> = self
+                .aggregates
+                .iter()
+                .zip(&agg_vals)
+                .map(|(expr, value)| AggregateBinding { expr, value })
+                .collect();
+
+            let mut projected = Vec::with_capacity(projections.len());
+            for proj in projections {
+                projected.push(eval_bound_expr(
+                    &proj.expr,
+                    self.row_columns,
+                    &bucket.sample_row,
+                    &[],
+                    &bindings,
+                )?);
+            }
+
+            let aliases: Vec<(&str, &Value)> = projections
+                .iter()
+                .zip(&projected)
+                .map(|(p, val)| (p.name.as_str(), val))
+                .collect();
+
+            if let Some(having_expr) = having {
+                let cond = eval_bound_expr(
+                    having_expr,
+                    self.row_columns,
+                    &bucket.sample_row,
+                    &aliases,
+                    &bindings,
+                )?;
+                if !is_truthy(&cond) {
+                    continue;
+                }
+            }
+
+            let mut sort_keys = Vec::with_capacity(order_by.len());
+            for item in order_by {
+                sort_keys.push(eval_bound_expr(
+                    &item.expr,
+                    self.row_columns,
+                    &bucket.sample_row,
+                    &aliases,
+                    &bindings,
+                )?);
+            }
+            entries.push((projected, sort_keys));
+        }
+
+        if !order_by.is_empty() {
+            sort_entries(&mut entries, order_by, stats);
+        }
+
+        Ok(QueryResult {
+            columns: headers,
+            rows: entries.into_iter().map(|(r, _)| r).collect(),
+        })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn eval_aggregate(
+    source_rows: &[Vec<Value>],
+    row_columns: &[BoundColumn],
+    group_by: &[Expr],
+    aggregates: &[Expr],
+    having: Option<&Expr>,
+    projections: &[ProjectedColumn],
+    order_by: &[OrderByItem],
+    stats: &mut ExecutionStats,
+) -> Result<QueryResult, EngineError> {
+    let mut agg = StreamingAggregator::new(
+        row_columns,
+        group_by,
+        aggregates,
+        having,
+        projections,
+        order_by,
+    )?;
+    for row in source_rows {
+        let slice = row.as_slice();
+        agg.step_row(&slice, &mut stats.owned_values_allocated)?;
+    }
+    agg.finalize(having, projections, order_by, stats)
+}
+
+fn init_accumulators(aggregates: &[Expr]) -> Result<Vec<Accumulator>, EngineError> {
+    aggregates.iter().map(Accumulator::from_expr).collect()
+}
+
+pub(crate) fn sort_entries(
+    entries: &mut [(Vec<Value>, Vec<Value>)],
+    order_by: &[OrderByItem],
+    stats: &mut ExecutionStats,
+) {
+    let mut comparisons = 0u64;
+    entries.sort_by(|(_, keys_a), (_, keys_b)| {
+        comparisons = comparisons.saturating_add(1);
+        for (idx, item) in order_by.iter().enumerate() {
+            let cmp = match item.direction {
+                SortDirection::Asc => keys_a[idx].sqlite_cmp(&keys_b[idx]),
+                SortDirection::Desc => keys_b[idx].sqlite_cmp(&keys_a[idx]),
+            };
+            if cmp != Ordering::Equal {
+                return cmp;
+            }
+        }
+        Ordering::Equal
+    });
+    stats.sort_comparisons = stats.sort_comparisons.saturating_add(comparisons);
+}
+
+pub(crate) fn deduplicate_rows(rows: Vec<Vec<Value>>) -> Vec<Vec<Value>> {
+    let mut seen: BTreeSet<SqliteGroupKey> = BTreeSet::new();
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        if seen.insert(SqliteGroupKey(row.clone())) {
+            out.push(row);
+        }
+    }
+    out
+}

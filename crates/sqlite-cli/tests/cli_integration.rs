@@ -1,0 +1,557 @@
+//! End-to-end integration and subprocess tests for `sqlite-cli`.
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use sqlite_cli::run_with_io;
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "sqlite_rs_cli_test_{prefix}_{}_{}",
+            std::process::id(),
+            id
+        ));
+        fs::create_dir_all(&dir).expect("create temp test directory");
+        Self { path: dir }
+    }
+
+    fn child(&self, name: &str) -> PathBuf {
+        self.path.join(name)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn cli_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_sqlite-rs")
+}
+
+fn run_in_process(
+    args: &[&str],
+    input: &str,
+    interactive: bool,
+) -> Result<(String, String), (sqlite_cli::CliError, String, String)> {
+    let mut cursor = Cursor::new(input.as_bytes().to_vec());
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    match run_with_io(args, &mut cursor, &mut out, &mut err, interactive) {
+        Ok(()) => Ok((
+            String::from_utf8_lossy(&out).into_owned(),
+            String::from_utf8_lossy(&err).into_owned(),
+        )),
+        Err(e) => Err((
+            e,
+            String::from_utf8_lossy(&out).into_owned(),
+            String::from_utf8_lossy(&err).into_owned(),
+        )),
+    }
+}
+
+fn run_cli_piped(args: &[&str], stdin_data: &str) -> (i32, String, String) {
+    let mut child = Command::new(cli_bin())
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn sqlite-cli subprocess");
+
+    if let Some(mut stdin) = child.stdin.take() {
+        use std::io::Write as _;
+        stdin
+            .write_all(stdin_data.as_bytes())
+            .expect("write piped stdin");
+    }
+
+    let output = child
+        .wait_with_output()
+        .expect("wait for sqlite-cli subprocess");
+    (
+        output.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+fn normalize_newlines(s: &str) -> String {
+    s.replace("\r\n", "\n")
+}
+
+#[test]
+fn disk_open_or_create_persistence_and_memory_mode() {
+    let dir = TempDir::new("persist");
+    let db_path = dir.child("app.db");
+    let db_str = db_path.to_str().expect("utf-8 temp path");
+
+    let (code, out, err) = run_cli_piped(
+        &[
+            db_str,
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT); INSERT INTO items VALUES (1, 'alpha'), (2, 'beta');",
+        ],
+        "",
+    );
+    assert_eq!(code, 0, "stderr: {err}");
+    assert!(out.is_empty(), "expected no stdout for DDL/DML, got: {out}");
+    assert!(db_path.exists(), "database file should be created");
+
+    let (code, out, err) = run_cli_piped(
+        &[
+            "--mode",
+            "list",
+            db_str,
+            "SELECT id, name FROM items ORDER BY id;",
+        ],
+        "",
+    );
+    assert_eq!(code, 0, "stderr: {err}");
+    assert_eq!(normalize_newlines(&out), "id|name\n1|alpha\n2|beta\n");
+
+    let (code, mem_out, mem_err) = run_cli_piped(
+        &[
+            "--mode",
+            "csv",
+            ":memory:",
+            "CREATE TABLE m(x INT); INSERT INTO m VALUES (42); SELECT x FROM m;",
+        ],
+        "",
+    );
+    assert_eq!(code, 0, "stderr: {mem_err}");
+    assert_eq!(normalize_newlines(&mem_out), "x\n42\n");
+}
+
+#[test]
+fn readonly_allows_reads_blocks_writes_and_preserves_bytes() {
+    let dir = TempDir::new("readonly");
+    let db_path = dir.child("ro.db");
+    let db_str = db_path.to_str().expect("utf-8 temp path");
+
+    let (code, _, err) = run_cli_piped(
+        &[
+            db_str,
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'one');",
+        ],
+        "",
+    );
+    assert_eq!(code, 0, "stderr: {err}");
+    let original_bytes = fs::read(&db_path).expect("read original db bytes");
+
+    let (code, out, err) = run_cli_piped(
+        &[
+            "--readonly",
+            "--mode",
+            "list",
+            db_str,
+            ".tables",
+            "SELECT * FROM t;",
+        ],
+        "",
+    );
+    assert_eq!(code, 0, "stderr: {err}");
+    assert!(out.contains("t\n"));
+    assert!(out.contains("id|v\n1|one\n"));
+
+    let (code, _, err) = run_cli_piped(
+        &["--readonly", db_str, "INSERT INTO t VALUES (2, 'two');"],
+        "",
+    );
+    assert_ne!(code, 0, "expected write in --readonly mode to fail");
+    assert!(
+        err.to_lowercase().contains("read") || err.contains("Error:"),
+        "expected read-only error message, got: {err}"
+    );
+
+    let after_bytes = fs::read(&db_path).expect("read db bytes after readonly calls");
+    assert_eq!(
+        original_bytes, after_bytes,
+        "readonly calls must not modify database bytes"
+    );
+
+    let missing = dir.child("does_not_exist.db");
+    let (code, _, _) = run_cli_piped(
+        &[
+            "--readonly",
+            missing.to_str().expect("utf-8 path"),
+            "SELECT 1;",
+        ],
+        "",
+    );
+    assert_ne!(code, 0, "readonly on missing file must fail");
+}
+
+#[test]
+fn output_modes_and_header_toggles() {
+    let setup = "CREATE TABLE sample (id INT, label TEXT, score REAL); \
+                 INSERT INTO sample VALUES (1, 'a,b', 1.5), (2, NULL, 2.0);";
+    let query = "SELECT id, label, score FROM sample ORDER BY id;";
+
+    let (table_out, _) = run_in_process(&[":memory:", "--mode", "table", setup, query], "", false)
+        .expect("table mode");
+    let table_out = normalize_newlines(&table_out);
+    assert!(table_out.contains("+----+-------+-------+"));
+    assert!(table_out.contains("| id | label | score |"));
+    assert!(table_out.contains("| 1  | a,b   | 1.5   |"));
+    assert!(table_out.contains("| 2  | NULL  | 2.0   |"));
+
+    let (col_out, _) = run_in_process(&[":memory:", "--mode", "column", setup, query], "", false)
+        .expect("column mode");
+    let col_out = normalize_newlines(&col_out);
+    assert!(col_out.contains("id  label  score\n--  -----  -----\n"));
+    assert!(col_out.contains("1   a,b    1.5"));
+
+    let (csv_out, _) =
+        run_in_process(&[":memory:", "--mode", "csv", setup, query], "", false).expect("csv mode");
+    assert_eq!(
+        normalize_newlines(&csv_out),
+        "id,label,score\n1,\"a,b\",1.5\n2,,2.0\n"
+    );
+
+    let (json_out, _) = run_in_process(&[":memory:", "--mode", "json", setup, query], "", false)
+        .expect("json mode");
+    let json_out = normalize_newlines(&json_out);
+    assert_eq!(
+        json_out,
+        "[{\"id\":1,\"label\":\"a,b\",\"score\":1.5},{\"id\":2,\"label\":null,\"score\":2.0}]\n"
+    );
+
+    let (list_no_hdr, _) = run_in_process(
+        &[
+            ":memory:",
+            "--mode",
+            "list",
+            "--headers",
+            "off",
+            setup,
+            query,
+        ],
+        "",
+        false,
+    )
+    .expect("list mode without headers");
+    assert_eq!(normalize_newlines(&list_no_hdr), "1|a,b|1.5\n2||2.0\n");
+
+    let dot_toggle_input = "\
+        CREATE TABLE p (k INT, v TEXT);\n\
+        INSERT INTO p VALUES (7, 'x');\n\
+        .mode list\n\
+        .headers off\n\
+        SELECT k, v FROM p;\n\
+        .headers on\n\
+        SELECT k, v FROM p;\n\
+    ";
+    let (dot_out, dot_err) =
+        run_in_process(&[":memory:"], dot_toggle_input, false).expect("dot header toggle");
+    assert_eq!(dot_err, "");
+    assert_eq!(normalize_newlines(&dot_out), "7|x\nk|v\n7|x\n");
+}
+
+#[test]
+fn dot_commands_explain_and_stats_work_end_to_end() {
+    let dir = TempDir::new("dots");
+    let helper_sql = dir.child("seed.sql");
+    fs::write(
+        &helper_sql,
+        "CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT);\n\
+         CREATE INDEX idx_users_email ON users(email);\n\
+         INSERT INTO users VALUES (1, 'a@example.com'), (2, 'b@example.com');\n\
+         ANALYZE;\n",
+    )
+    .expect("write helper sql");
+
+    let script = format!(
+        ".help\n\
+         .read \"{}\"\n\
+         .tables\n\
+         .tables user\n\
+         .schema users\n\
+         .indexes users\n\
+         .mode list\n\
+         .mode\n\
+         .stats\n\
+         .stats on\n\
+         EXPLAIN QUERY PLAN SELECT id FROM users WHERE email = 'b@example.com';\n\
+         SELECT id FROM users WHERE email = 'b@example.com';\n\
+         .quit\n\
+         SELECT 999;\n",
+        helper_sql.to_string_lossy().replace('\\', "\\\\")
+    );
+
+    let (out, err) = run_in_process(&[":memory:"], &script, false).expect("dot commands");
+    let out = normalize_newlines(&out);
+    assert!(err.is_empty(), "unexpected stderr: {err}");
+    assert!(out.contains(".tables [PATTERN]"));
+    assert!(out.contains("users\n"));
+    assert!(out.contains("CREATE TABLE users"));
+    assert!(out.contains("idx_users_email (on users(email))"));
+    assert!(out.contains("current output mode: list"));
+    assert!(out.contains("table users: rows=2"));
+    assert!(out.contains("index idx_users_email: stat1='2 1'"));
+    assert!(out.contains("SCAN TABLE users"));
+    assert!(out.contains("Execution metrics:"));
+    assert!(out.contains("rows_returned       : 1"));
+    assert!(out.contains("id\n2\n"));
+    assert!(
+        !out.contains("999"),
+        ".quit must stop execution immediately"
+    );
+}
+
+#[test]
+fn interactive_multiline_and_cross_line_transactions() {
+    let dir = TempDir::new("repl_tx");
+    let db_path = dir.child("tx.db");
+    let db_str = db_path.to_str().expect("utf-8 path");
+
+    let repl_input = "\
+CREATE TABLE accounts (
+    id INTEGER PRIMARY KEY,
+    owner TEXT
+);
+.mode list
+BEGIN;
+INSERT INTO accounts VALUES (1, 'alice');
+.tables
+COMMIT;
+BEGIN;
+INSERT INTO accounts VALUES (2, 'bob');
+ROLLBACK;
+SELECT nonexistent_col FROM accounts;
+SELECT id, owner FROM accounts ORDER BY id;
+.exit
+";
+
+    let (out, err) = run_in_process(&[db_str], repl_input, true).expect("interactive REPL session");
+    let out = normalize_newlines(&out);
+    let err = normalize_newlines(&err);
+
+    assert!(out.contains("sqlite-rs> "), "missing primary prompt: {out}");
+    assert!(
+        out.contains("   ...> "),
+        "missing continuation prompt: {out}"
+    );
+    assert!(
+        out.contains("sqlite-rs*> "),
+        "missing transaction prompt: {out}"
+    );
+    assert!(
+        out.contains("accounts\n"),
+        "expected .tables inside tx: {out}"
+    );
+    assert!(
+        err.contains("Error:"),
+        "expected interactive SQL error printed to stderr: {err}"
+    );
+    assert!(
+        out.contains("id|owner\n1|alice\n"),
+        "expected committed row only, got: {out}"
+    );
+    assert!(
+        !out.contains("bob"),
+        "rolled-back row must not appear in SELECT output: {out}"
+    );
+
+    // Reopen db and verify committed state persisted cleanly.
+    let (verify_out, _) = run_in_process(
+        &[
+            "--mode",
+            "list",
+            db_str,
+            "SELECT id, owner FROM accounts ORDER BY id;",
+        ],
+        "",
+        false,
+    )
+    .expect("verify persisted tx");
+    assert_eq!(normalize_newlines(&verify_out), "id|owner\n1|alice\n");
+}
+
+#[test]
+fn subprocess_batch_file_piped_stdin_and_exit_codes() {
+    let dir = TempDir::new("subprocess");
+    let db_path = dir.child("batch.db");
+    let script_path = dir.child("batch.sql");
+    let err_script_path = dir.child("bad.sql");
+
+    fs::write(
+        &script_path,
+        "CREATE TABLE logs (id INTEGER PRIMARY KEY, msg TEXT);\n\
+         INSERT INTO logs VALUES (10, 'boot'), (20, 'ready');\n\
+         .mode json\n\
+         SELECT id, msg FROM logs ORDER BY id;\n",
+    )
+    .expect("write batch script");
+
+    let (code, out, err) = run_cli_piped(
+        &[
+            "-f",
+            script_path.to_str().expect("utf-8 path"),
+            db_path.to_str().expect("utf-8 path"),
+        ],
+        "",
+    );
+    assert_eq!(code, 0, "stderr: {err}");
+    assert_eq!(
+        normalize_newlines(&out),
+        "[{\"id\":10,\"msg\":\"boot\"},{\"id\":20,\"msg\":\"ready\"}]\n"
+    );
+
+    // Piped stdin against existing database file.
+    let (code, out, err) = run_cli_piped(
+        &["--mode", "list", db_path.to_str().expect("utf-8 path")],
+        "SELECT COUNT(*) AS n FROM logs;\n",
+    );
+    assert_eq!(code, 0, "stderr: {err}");
+    assert_eq!(normalize_newlines(&out), "n\n2\n");
+
+    // Batch error in -f must return non-zero exit code.
+    fs::write(&err_script_path, "SELECT * FROM no_such_table;\n").expect("write bad script");
+    let (code, _, err) = run_cli_piped(
+        &[
+            "-f",
+            err_script_path.to_str().expect("utf-8 path"),
+            ":memory:",
+        ],
+        "",
+    );
+    assert_ne!(code, 0, "expected non-zero exit code on batch SQL error");
+    assert!(err.contains("Error:"), "expected stderr error, got: {err}");
+
+    // Unknown CLI option and unknown dot command in batch must return non-zero.
+    let (code, _, _) = run_cli_piped(&["--bogus-flag"], "");
+    assert_ne!(code, 0, "unknown flag must return non-zero exit code");
+
+    let (code, _, err) = run_cli_piped(&[":memory:"], ".unknown_cmd\n");
+    assert_ne!(code, 0, "unknown dot command in batch must return non-zero");
+    assert!(err.contains("Error:"), "stderr: {err}");
+}
+
+#[test]
+fn help_and_version_flags_work() {
+    let (code, out, err) = run_cli_piped(&["--help"], "");
+    assert_eq!(code, 0, "stderr: {err}");
+    assert!(out.contains("Usage: sqlite-rs"));
+
+    let (code, out, err) = run_cli_piped(&["--version"], "");
+    assert_eq!(code, 0, "stderr: {err}");
+    assert_eq!(out.trim(), "sqlite-rs 0.1.0");
+
+    // Sanity-check that existing Path reference stays clean.
+    assert!(Path::new(cli_bin()).exists());
+}
+
+#[test]
+fn nullvalue_blobmode_history_and_sql_diagnostics() {
+    let (out, err) = run_in_process(
+        &[
+            ":memory:",
+            "--mode",
+            "list",
+            "--nullvalue",
+            "<N/A>",
+            "CREATE TABLE items (x TEXT, y INT); INSERT INTO items VALUES (NULL, 7); SELECT x, y FROM items;",
+        ],
+        "",
+        false,
+    )
+    .expect("nullvalue flag");
+    assert_eq!(err, "");
+    assert_eq!(normalize_newlines(&out), "x|y\n<N/A>|7\n");
+
+    let repl = "\
+.mode list
+.nullvalue \"(nil)\"
+.blobmode base64
+.blobmode
+CREATE TABLE t (a TEXT, b INT);
+INSERT INTO t VALUES (NULL, 5);
+SELECT a, b FROM t;
+.nullvalue \"\"
+SELECT a, b FROM t;
+SELECT 1 +
+  FROM broken;
+.history
+.quit
+";
+    let (out, err) = run_in_process(&[":memory:"], repl, true).expect("repl usability");
+    let out = normalize_newlines(&out);
+    let err = normalize_newlines(&err);
+
+    assert!(out.contains("current blob mode: base64"), "out: {out}");
+    assert!(out.contains("(nil)|5"), "out: {out}");
+    assert!(out.contains("|5"), "empty nullvalue failed: {out}");
+    assert!(out.contains("   1  .mode list"), "history missing: {out}");
+    assert!(
+        err.contains("SQL syntax error at line 2, column") && err.contains('^'),
+        "expected line/column caret diagnostic in stderr: {err}"
+    );
+}
+
+#[test]
+fn blob_mode_rendering_variants() {
+    use sqlite_cli::{BlobMode, OutputMode, RenderOptions, format_query_result_with};
+    use sqlite_core::{QueryResult, Value};
+
+    let result = QueryResult {
+        columns: vec!["k".to_owned(), "raw".to_owned()],
+        rows: vec![vec![Value::Null, Value::Blob(b"hello".to_vec())]],
+    };
+
+    let hex = format_query_result_with(
+        &result,
+        OutputMode::List,
+        &RenderOptions {
+            headers: false,
+            null_value: Some("NIL".to_owned()),
+            blob_mode: BlobMode::Hex,
+        },
+    );
+    assert_eq!(hex, "NIL|X'68656C6C6F'");
+
+    let b64 = format_query_result_with(
+        &result,
+        OutputMode::List,
+        &RenderOptions {
+            headers: false,
+            null_value: None,
+            blob_mode: BlobMode::Base64,
+        },
+    );
+    assert_eq!(b64, "|aGVsbG8=");
+
+    let utf8 = format_query_result_with(
+        &result,
+        OutputMode::List,
+        &RenderOptions {
+            headers: false,
+            null_value: None,
+            blob_mode: BlobMode::Utf8,
+        },
+    );
+    assert_eq!(utf8, "|hello");
+
+    let summary = format_query_result_with(
+        &result,
+        OutputMode::Json,
+        &RenderOptions {
+            headers: false,
+            null_value: None,
+            blob_mode: BlobMode::Summary,
+        },
+    );
+    assert_eq!(summary, "[{\"k\":null,\"raw\":\"<blob 5 bytes>\"}]");
+}

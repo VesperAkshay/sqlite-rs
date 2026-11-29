@@ -1,0 +1,106 @@
+//! Schema catalog and table metadata backed by `sqlite_schema`.
+
+pub mod catalog;
+pub mod stats;
+pub mod table;
+
+use std::fmt;
+
+use sqlite_storage::StorageError;
+
+use crate::sql::SqlError;
+use crate::transaction::TransactionError;
+
+pub use catalog::Catalog;
+pub use stats::{DatabaseStats, IndexStats, SQLITE_STAT1_SQL, SQLITE_STAT1_TABLE, TableStats};
+pub use table::{BoundColumn, ColumnSchema, IndexColumnSchema, IndexSchema, TableSchema};
+
+/// Errors returned while loading or mutating schema metadata.
+#[derive(Debug)]
+pub enum SchemaError {
+    /// Failed to parse a schema DDL statement.
+    Sql(SqlError),
+    /// Underlying storage error (such as invalid page id).
+    Storage(StorageError),
+    /// Transaction or pager error while reading/writing `sqlite_schema`.
+    Transaction(TransactionError),
+    /// Attempted to create a table whose name already exists.
+    TableAlreadyExists(String),
+    /// Attempted to create an index whose name already exists.
+    IndexAlreadyExists(String),
+    /// Referenced table does not exist in the catalog.
+    TableNotFound(String),
+    /// Attempted to create a reserved internal object name.
+    ReservedTableName(String),
+    /// Malformed or unsupported `CREATE TABLE` definition.
+    InvalidTableDefinition(String),
+    /// Malformed or unsupported `CREATE INDEX` definition.
+    InvalidIndexDefinition(String),
+    /// Malformed row encountered while scanning `sqlite_schema`.
+    InvalidCatalogRow(String),
+    /// Row failed a `NOT NULL` column constraint.
+    NotNullViolation {
+        /// Table name.
+        table: String,
+        /// Column name.
+        column: String,
+    },
+}
+
+impl fmt::Display for SchemaError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Sql(err) => write!(f, "schema SQL error: {err}"),
+            Self::Storage(err) => write!(f, "schema storage error: {err}"),
+            Self::Transaction(err) => write!(f, "schema transaction error: {err}"),
+            Self::TableAlreadyExists(name) => write!(f, "table '{name}' already exists"),
+            Self::IndexAlreadyExists(name) => write!(f, "index '{name}' already exists"),
+            Self::TableNotFound(name) => write!(f, "no such table: {name}"),
+            Self::ReservedTableName(name) => {
+                write!(f, "object name reserved for internal use: {name}")
+            }
+            Self::InvalidTableDefinition(msg) => write!(f, "invalid table definition: {msg}"),
+            Self::InvalidIndexDefinition(msg) => write!(f, "invalid index definition: {msg}"),
+            Self::InvalidCatalogRow(msg) => write!(f, "invalid sqlite_schema row: {msg}"),
+            Self::NotNullViolation { table, column } => {
+                write!(f, "NOT NULL constraint failed: {table}.{column}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for SchemaError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Sql(err) => Some(err),
+            Self::Storage(err) => Some(err),
+            Self::Transaction(err) => Some(err),
+            Self::TableAlreadyExists(_)
+            | Self::IndexAlreadyExists(_)
+            | Self::TableNotFound(_)
+            | Self::ReservedTableName(_)
+            | Self::InvalidTableDefinition(_)
+            | Self::InvalidIndexDefinition(_)
+            | Self::InvalidCatalogRow(_)
+            | Self::NotNullViolation { .. } => None,
+        }
+    }
+}
+
+impl From<SqlError> for SchemaError {
+    fn from(value: SqlError) -> Self {
+        Self::Sql(value)
+    }
+}
+
+impl From<StorageError> for SchemaError {
+    fn from(value: StorageError) -> Self {
+        Self::Storage(value)
+    }
+}
+
+impl From<TransactionError> for SchemaError {
+    fn from(value: TransactionError) -> Self {
+        Self::Transaction(value)
+    }
+}

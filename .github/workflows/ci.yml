@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fmt:
+    name: Format check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --all -- --check
+
+  check-test:
+    name: Clippy & tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Install sqlite3 oracle (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update && sudo apt-get install -y sqlite3
+          sqlite3 --version
+      - name: Locate sqlite3 oracle (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          which sqlite3 || brew install sqlite
+          sqlite3 --version
+      - name: Verify sqlite3 oracle (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (Test-Path "upstream/sqlite-build/sqlite3.exe") {
+            echo "Found bundled upstream/sqlite-build/sqlite3.exe"
+            & "upstream/sqlite-build/sqlite3.exe" --version
+          } elseif (Get-Command sqlite3 -ErrorAction SilentlyContinue) {
+            echo "Found sqlite3 on PATH"
+            sqlite3 --version
+          } else {
+            choco install sqlite -y --no-progress
+            $chocoBin = "C:\ProgramData\chocolatey\bin"
+            if (Test-Path "$chocoBin\sqlite3.exe") {
+              "$chocoBin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+              & "$chocoBin\sqlite3.exe" --version
+            } else {
+              sqlite3 --version
+            }
+          }
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace
+      - run: cargo run --locked --release -p sqlite-core --example basic_usage
+      - run: cargo build --locked --release --bin sqlite-rs
+      - name: Verify release binary and fresh install
+        shell: bash
+        run: |
+          ./target/release/sqlite-rs --version
+          ./target/release/sqlite-rs :memory: "CREATE TABLE ci_ok(id INTEGER PRIMARY KEY); INSERT INTO ci_ok VALUES (1); SELECT * FROM ci_ok;"

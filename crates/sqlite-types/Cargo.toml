@@ -1,0 +1,13 @@
+[package]
+name = "sqlite-types"
+description = "SQLite Format 3 headers, records, varints, collations, and B-tree page/cell primitives"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+keywords.workspace = true
+categories = ["database-implementations"]
+
+[lints]
+workspace = true

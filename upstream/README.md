@@ -1,0 +1,1 @@
+Place the pinned SQLite source checkout here as `upstream/sqlite`. Record the exact commit in `UPSTREAM_REVISION`. The current environment could not reach GitHub, so no upstream source is vendored in this initial scaffold.

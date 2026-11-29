@@ -1,0 +1,110 @@
+//! SQLite B-tree page, cell, and traversal primitives.
+
+mod cell;
+mod cursor;
+mod index_mutate;
+mod mutate;
+mod page;
+
+use crate::RecordError;
+
+pub use cell::{
+    RawIndexCell, RawTableLeafCell, TableInteriorCell, TableLeafCell, decode_raw_index_cell,
+    decode_raw_table_leaf_cell, decode_table_interior_cell, decode_table_leaf_cell,
+    encode_index_record, index_local_payload_size, insert_table_leaf_cell, local_payload_size,
+};
+pub use cursor::{
+    BtreeScanMetrics, IndexRangeBound, ScanControl, StreamScanError, TableScanEntry,
+    count_table_btree_with_metrics, lookup_table_row, lookup_table_row_with_metrics,
+    max_table_rowid, scan_index_btree, scan_index_btree_with_metrics, scan_table_btree,
+    scan_table_btree_with_metrics, seek_index_eq, seek_index_range, seek_index_range_with_metrics,
+    visit_table_btree_stream,
+};
+pub use index_mutate::{
+    apply_index_delete, apply_index_insert, plan_index_delete, plan_index_insert,
+};
+pub use mutate::{
+    BtreeWorkspace, BtreeWritePlan, apply_table_delete, apply_table_insert, apply_table_update,
+    plan_table_delete, plan_table_insert, plan_table_update,
+};
+pub use page::{BtreePage, BtreePageType, BtreePageView, decode_btree_page};
+
+/// Errors returned while decoding a B-tree page, cell, or tree structure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BtreeError {
+    /// A record or varint could not be decoded.
+    Record(RecordError),
+
+    /// The payload size cannot be represented or its end offset overflows.
+    PayloadLengthOverflow,
+
+    /// The page type byte is not a supported B-tree page type.
+    InvalidPageType(u8),
+
+    /// The page header or cell pointer array is truncated or inconsistent.
+    InvalidPageHeader,
+
+    /// A cell pointer lies outside the valid page content area.
+    InvalidCellPointer(u16),
+
+    /// A freeblock offset or length is invalid or forms a cycle.
+    InvalidFreeblock(u16),
+
+    /// Encountered a B-tree page type that is invalid for the operation.
+    UnexpectedPageType(BtreePageType),
+
+    /// A B-tree or overflow chain contains a cycle or invalid page pointer.
+    InvalidPageReference(u32),
+
+    /// A table-leaf page does not have enough contiguous free space for the cell.
+    PageFull,
+
+    /// Attempted to insert a rowid that already exists on the page.
+    DuplicateRowid(i64),
+
+    /// Attempted to update or delete a rowid that does not exist in the table.
+    RowidNotFound(i64),
+
+    /// Attempted to insert a key that violates a UNIQUE index constraint.
+    UniqueConstraintFailed,
+
+    /// Attempted to delete an index entry that does not exist in the index B-tree.
+    IndexEntryNotFound,
+}
+
+impl From<RecordError> for BtreeError {
+    fn from(error: RecordError) -> Self {
+        Self::Record(error)
+    }
+}
+
+impl std::fmt::Display for BtreeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Record(err) => write!(f, "record error: {err}"),
+            Self::PayloadLengthOverflow => f.write_str("cell payload length overflow"),
+            Self::InvalidPageType(byte) => write!(f, "invalid B-tree page type: 0x{byte:02X}"),
+            Self::InvalidPageHeader => f.write_str("invalid or truncated B-tree page header"),
+            Self::InvalidCellPointer(ptr) => write!(f, "invalid B-tree cell pointer: {ptr}"),
+            Self::InvalidFreeblock(offset) => write!(f, "invalid B-tree freeblock at {offset}"),
+            Self::UnexpectedPageType(kind) => write!(f, "unexpected B-tree page type: {kind:?}"),
+            Self::InvalidPageReference(page) => {
+                write!(f, "invalid or cyclic B-tree page reference: {page}")
+            }
+            Self::PageFull => f.write_str("B-tree page does not have enough free space"),
+            Self::DuplicateRowid(rowid) => write!(f, "duplicate rowid {rowid} on B-tree page"),
+            Self::RowidNotFound(rowid) => write!(f, "rowid {rowid} not found in B-tree"),
+            Self::UniqueConstraintFailed => f.write_str("UNIQUE constraint failed"),
+            Self::IndexEntryNotFound => f.write_str("index entry not found in B-tree"),
+        }
+    }
+}
+
+impl std::error::Error for BtreeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Record(err) => Some(err),
+            _ => None,
+        }
+    }
+}

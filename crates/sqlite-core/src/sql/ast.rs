@@ -1,0 +1,292 @@
+//! SQL Abstract Syntax Tree types.
+
+/// A parsed top-level SQL statement.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Statement {
+    /// `CREATE TABLE <name> (<columns...>)`
+    CreateTable {
+        /// Table name.
+        name: String,
+        /// Declared columns.
+        columns: Vec<ColumnDef>,
+        /// Original `CREATE TABLE` DDL snippet stored in `sqlite_schema.sql`.
+        raw_sql: String,
+    },
+    /// `CREATE [UNIQUE] INDEX <name> ON <table> (<columns...>)`
+    CreateIndex {
+        /// Index name.
+        name: String,
+        /// Target table name.
+        table: String,
+        /// Whether `UNIQUE` constraint enforcement was declared.
+        unique: bool,
+        /// Ordered indexed key columns.
+        columns: Vec<IndexColumnDef>,
+        /// Original `CREATE [UNIQUE] INDEX` DDL snippet stored in `sqlite_schema.sql`.
+        raw_sql: String,
+    },
+    /// `INSERT INTO <table> [(columns...)] VALUES (...), ...`
+    Insert {
+        /// Target table name.
+        table: String,
+        /// Optional explicit target column list.
+        columns: Option<Vec<String>>,
+        /// Row value expressions.
+        values: Vec<Vec<Expr>>,
+    },
+    /// `UPDATE <table> SET col = expr, ... [WHERE <expr>]`
+    Update {
+        /// Target table name.
+        table: String,
+        /// Column assignments `(column_name, value_expr)`.
+        assignments: Vec<(String, Expr)>,
+        /// Optional `WHERE` predicate.
+        filter: Option<Expr>,
+    },
+    /// `DELETE FROM <table> [WHERE <expr>]`
+    Delete {
+        /// Target table name.
+        table: String,
+        /// Optional `WHERE` predicate.
+        filter: Option<Expr>,
+    },
+    /// `SELECT [DISTINCT] <items> FROM <table> [JOIN ...] [WHERE <expr>] [GROUP BY ...] [HAVING <expr>] [ORDER BY ...] [LIMIT <expr> [OFFSET <expr>]]`
+    Select(Box<SelectStatement>),
+    /// `BEGIN [TRANSACTION]`
+    Begin,
+    /// `COMMIT [TRANSACTION]`
+    Commit,
+    /// `ROLLBACK [TRANSACTION]`
+    Rollback,
+    /// `EXPLAIN QUERY PLAN <statement>`
+    ExplainQueryPlan(Box<Statement>),
+    /// `ANALYZE [table_or_index]`
+    Analyze {
+        /// Optional target table or index name (`None` = entire database).
+        target: Option<String>,
+    },
+}
+
+/// Single indexed column specification inside a `CREATE INDEX` statement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexColumnDef {
+    /// Column name on the target table.
+    pub column: String,
+    /// Optional collation name (`BINARY`, `NOCASE`, `RTRIM`).
+    pub collation: Option<String>,
+    /// Sort direction (`ASC` default, or `DESC`).
+    pub direction: SortDirection,
+}
+
+/// Column definition inside a `CREATE TABLE` statement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColumnDef {
+    /// Column name.
+    pub name: String,
+    /// Declared type string (e.g. `"INTEGER"`, `"TEXT"`), empty if omitted.
+    pub data_type: String,
+    /// Whether `PRIMARY KEY` was specified on this column.
+    pub primary_key: bool,
+    /// Whether `NOT NULL` was specified on this column.
+    pub not_null: bool,
+}
+
+/// Parsed body of a `SELECT` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SelectStatement {
+    /// Whether `DISTINCT` duplicate elimination is active.
+    pub distinct: bool,
+    /// Projected columns or wildcards.
+    pub columns: Vec<SelectItem>,
+    /// Primary `FROM` table reference.
+    pub from: TableRef,
+    /// Optional `JOIN` clauses.
+    pub joins: Vec<JoinClause>,
+    /// Optional `WHERE` predicate.
+    pub filter: Option<Expr>,
+    /// Optional `GROUP BY` expressions.
+    pub group_by: Vec<Expr>,
+    /// Optional `HAVING` post-aggregation predicate.
+    pub having: Option<Expr>,
+    /// Optional `ORDER BY` sort keys.
+    pub order_by: Vec<OrderByItem>,
+    /// Optional `LIMIT` row count expression.
+    pub limit: Option<Expr>,
+    /// Optional `OFFSET` row skip expression.
+    pub offset: Option<Expr>,
+}
+
+/// Table reference with optional alias in a `FROM` or `JOIN` clause.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableRef {
+    /// Catalog table name.
+    pub name: String,
+    /// Optional correlation alias (e.g., `d` in `departments d`).
+    pub alias: Option<String>,
+}
+
+/// Supported SQL join variants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinType {
+    /// `INNER JOIN` (or bare `JOIN`).
+    Inner,
+    /// `LEFT [OUTER] JOIN`.
+    Left,
+}
+
+/// Single `JOIN` clause attached to a `SELECT` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct JoinClause {
+    /// Join flavor (`Inner` or `Left`).
+    pub join_type: JoinType,
+    /// Joined right-hand table reference.
+    pub table: TableRef,
+    /// Optional `ON` join predicate.
+    pub on: Option<Expr>,
+}
+
+/// Projection item inside a `SELECT` list.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SelectItem {
+    /// `SELECT *` or `SELECT table.*`
+    Wildcard {
+        /// Optional table/alias qualifier (`None` = `*`, `Some(t)` = `t.*`).
+        table: Option<String>,
+    },
+    /// Expression with optional `AS alias`.
+    Expr {
+        /// Expression to evaluate.
+        expr: Expr,
+        /// Optional output column alias.
+        alias: Option<String>,
+    },
+}
+
+/// Sort direction for `ORDER BY`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortDirection {
+    /// Ascending order (`ASC`, default).
+    Asc,
+    /// Descending order (`DESC`).
+    Desc,
+}
+
+/// Single `ORDER BY` clause term.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OrderByItem {
+    /// Expression to sort by.
+    pub expr: Expr,
+    /// Sort direction.
+    pub direction: SortDirection,
+}
+
+/// SQL expression AST node.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Expr {
+    /// Literal constant (`NULL`, integer, float, or text).
+    Literal(Literal),
+    /// Unqualified or qualified column reference (`col` or `table.col`).
+    Column {
+        /// Optional table qualifier.
+        table: Option<String>,
+        /// Column name.
+        name: String,
+    },
+    /// Function or aggregate invocation (e.g. `COUNT(*)`, `COUNT(DISTINCT col)`, `AVG(x)`).
+    Function {
+        /// Function name (e.g., `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`).
+        name: String,
+        /// Argument expressions (`empty` when `wildcard` is `true`).
+        args: Vec<Expr>,
+        /// `true` for `COUNT(*)`.
+        wildcard: bool,
+        /// `true` when `DISTINCT` modifier was supplied inside arguments.
+        distinct: bool,
+    },
+    /// Unary prefix/postfix expression.
+    Unary {
+        /// Unary operator.
+        op: UnaryOp,
+        /// Operand expression.
+        expr: Box<Expr>,
+    },
+    /// Binary expression.
+    Binary {
+        /// Left operand.
+        left: Box<Expr>,
+        /// Binary operator.
+        op: BinaryOp,
+        /// Right operand.
+        right: Box<Expr>,
+    },
+    /// `[NOT] BETWEEN low AND high`
+    Between {
+        /// Subject expression.
+        expr: Box<Expr>,
+        /// Lower bound expression.
+        low: Box<Expr>,
+        /// Upper bound expression.
+        high: Box<Expr>,
+        /// `true` for `NOT BETWEEN`, `false` for `BETWEEN`.
+        negated: bool,
+    },
+}
+
+/// Literal value inside an SQL expression.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Literal {
+    /// `NULL`
+    Null,
+    /// Signed 64-bit integer literal.
+    Integer(i64),
+    /// IEEE-754 floating-point literal.
+    Real(f64),
+    /// UTF-8 string literal.
+    Text(String),
+}
+
+/// Unary SQL operators.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnaryOp {
+    /// Arithmetic negation (`-x`).
+    Negate,
+    /// Logical negation (`NOT x`).
+    Not,
+    /// `x IS NULL`
+    IsNull,
+    /// `x IS NOT NULL`
+    IsNotNull,
+}
+
+/// Binary SQL operators.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinaryOp {
+    /// `=`
+    Eq,
+    /// `!=` or `<>`
+    Neq,
+    /// `<`
+    Lt,
+    /// `<=`
+    Lte,
+    /// `>`
+    Gt,
+    /// `>=`
+    Gte,
+    /// `IS` (null-safe equality)
+    Is,
+    /// `IS NOT` (null-safe inequality)
+    IsNot,
+    /// `AND`
+    And,
+    /// `OR`
+    Or,
+    /// `+`
+    Add,
+    /// `-`
+    Sub,
+    /// `*`
+    Mul,
+    /// `/`
+    Div,
+}

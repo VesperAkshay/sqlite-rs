@@ -1,0 +1,77 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release-artifacts:
+    name: Build (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive: sqlite-rs-${{ github.ref_name }}-x86_64-unknown-linux-gnu.tar.gz
+            bin: sqlite-rs
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            archive: sqlite-rs-${{ github.ref_name }}-aarch64-apple-darwin.tar.gz
+            bin: sqlite-rs
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: sqlite-rs-${{ github.ref_name }}-x86_64-pc-windows-msvc.zip
+            bin: sqlite-rs.exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - run: cargo build --locked --release --target ${{ matrix.target }} --bin sqlite-rs
+      - name: Package release archive & SHA-256 (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          "target/${{ matrix.target }}/release/${{ matrix.bin }}" --version
+          mkdir -p dist staging
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "staging/${{ matrix.bin }}"
+          cp README.md LICENSE NOTICE.md staging/
+          tar -C staging -czf "dist/${{ matrix.archive }}" .
+          (cd dist && sha256sum "${{ matrix.archive }}" > "${{ matrix.archive }}.sha256")
+      - name: Package release archive & SHA-256 (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          & "target/${{ matrix.target }}/release/${{ matrix.bin }}" --version
+          New-Item -ItemType Directory -Force -Path dist, staging | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin }}" "staging/${{ matrix.bin }}"
+          Copy-Item README.md, LICENSE, NOTICE.md staging/
+          Compress-Archive -Path staging\* -DestinationPath "dist/${{ matrix.archive }}"
+          $hash = (Get-FileHash "dist/${{ matrix.archive }}" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  ${{ matrix.archive }}" | Out-File -Encoding ascii "dist/${{ matrix.archive }}.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/*
+
+  publish:
+    needs: release-artifacts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Combine checksums
+        run: |
+          cd artifacts
+          cat *.sha256 > SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*

@@ -1,0 +1,92 @@
+//! Fundamental SQLite-compatible value and storage types.
+#![forbid(unsafe_code)]
+
+mod btree;
+mod database;
+mod record;
+mod value;
+
+pub use btree::{
+    BtreeError, BtreePage, BtreePageType, BtreePageView, BtreeScanMetrics, BtreeWorkspace,
+    BtreeWritePlan, IndexRangeBound, RawIndexCell, RawTableLeafCell, ScanControl, StreamScanError,
+    TableInteriorCell, TableLeafCell, TableScanEntry, apply_index_delete, apply_index_insert,
+    apply_table_delete, apply_table_insert, apply_table_update, count_table_btree_with_metrics,
+    decode_btree_page, decode_raw_index_cell, decode_raw_table_leaf_cell,
+    decode_table_interior_cell, decode_table_leaf_cell, encode_index_record,
+    index_local_payload_size, insert_table_leaf_cell, local_payload_size, lookup_table_row,
+    lookup_table_row_with_metrics, max_table_rowid, plan_index_delete, plan_index_insert,
+    plan_table_delete, plan_table_insert, plan_table_update, scan_index_btree,
+    scan_index_btree_with_metrics, scan_table_btree, scan_table_btree_with_metrics, seek_index_eq,
+    seek_index_range, seek_index_range_with_metrics, visit_table_btree_stream,
+};
+pub use database::{
+    DatabaseError, DatabaseHeader, decode_database_header, decode_database_header_with_file_len,
+    read_table, read_table_leaf_page,
+};
+pub use record::{
+    BorrowedRecord, RecordError, RecordScratch, append_record_into, compare_index_values_to_record,
+    compare_index_values_to_record_prefix, decode_record, decode_value_ref, decode_varint,
+    encode_record, encode_record_into, encode_varint, encode_varint_into, encoded_record_size,
+    serial_type, varint_len,
+};
+
+pub use value::{Affinity, Collation, IndexColumnSpec, Value, ValueRef, compare_index_keys};
+
+/// SQLite result/error code subset. Numeric values follow the public SQLite API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i32)]
+pub enum ErrorCode {
+    /// Successful result.
+    Ok = 0,
+    /// Generic SQL error.
+    Error = 1,
+    /// Internal logic error.
+    Internal = 2,
+    /// Access permission denied.
+    Permission = 3,
+    /// Callback requested abort.
+    Abort = 4,
+    /// Database file is busy.
+    Busy = 5,
+    /// Database file is locked.
+    Locked = 6,
+    /// Out of memory.
+    NoMem = 7,
+    /// Attempt to write a read-only database.
+    ReadOnly = 8,
+    /// Operation interrupted.
+    Interrupt = 9,
+    /// Disk I/O error.
+    IoErr = 10,
+    /// Database is corrupt.
+    Corrupt = 11,
+    /// Database is full.
+    Full = 13,
+    /// Cannot open database file.
+    CantOpen = 14,
+    /// SQL schema error.
+    Schema = 17,
+    /// Value or row is too large.
+    TooBig = 18,
+    /// Constraint violation.
+    Constraint = 19,
+    /// Datatype mismatch.
+    Mismatch = 20,
+    /// Library misuse.
+    Misuse = 21,
+    /// Unsupported feature.
+    NotImplemented = 23,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn public_error_codes_match_sqlite() {
+        assert_eq!(ErrorCode::Ok as i32, 0);
+        assert_eq!(ErrorCode::Busy as i32, 5);
+        assert_eq!(ErrorCode::Corrupt as i32, 11);
+        assert_eq!(ErrorCode::Constraint as i32, 19);
+    }
+}

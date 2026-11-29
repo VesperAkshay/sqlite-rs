@@ -1,0 +1,20 @@
+[package]
+name = "sqlite-cli"
+description = "Interactive SQLite-compatible command-line shell for sqlite-rs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+keywords.workspace = true
+categories = ["command-line-utilities", "database-implementations"]
+
+[[bin]]
+name = "sqlite-rs"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+sqlite-core = { path = "../sqlite-core" }

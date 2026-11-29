@@ -1,0 +1,215 @@
+//! Rollback journal storage backends (file-backed and in-memory).
+
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+
+use crate::JournalError;
+
+/// Computes SQLite's standard `<db_path>-journal` path.
+#[must_use]
+pub fn journal_path_for<P: AsRef<Path>>(db_path: P) -> PathBuf {
+    let mut os = db_path.as_ref().as_os_str().to_os_string();
+    os.push("-journal");
+    PathBuf::from(os)
+}
+
+/// Persistence abstraction for a rollback journal.
+pub trait JournalStore {
+    /// Returns `true` if a journal currently exists.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JournalError`] if existence cannot be determined.
+    fn exists(&self) -> Result<bool, JournalError>;
+
+    /// Reads the entire current journal bytes (or `None` if absent).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JournalError`] on I/O failure.
+    fn read_all(&self) -> Result<Option<Vec<u8>>, JournalError>;
+
+    /// Creates or truncates the journal and writes `header` at offset `0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JournalError`] on I/O failure.
+    fn create_with_header(&mut self, header: &[u8]) -> Result<(), JournalError>;
+
+    /// Appends `bytes` to the end of the active journal.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JournalError`] on I/O failure.
+    fn append(&mut self, bytes: &[u8]) -> Result<(), JournalError>;
+
+    /// Overwrites bytes at offset `0` (used to update `nRec` in the header).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JournalError`] on I/O failure.
+    fn write_at_start(&mut self, bytes: &[u8]) -> Result<(), JournalError>;
+
+    /// Synchronizes journal data to durable storage.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JournalError`] on sync failure.
+    fn sync(&mut self) -> Result<(), JournalError>;
+
+    /// Deletes or invalidates the journal upon commit/rollback completion.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JournalError`] on removal failure.
+    fn remove(&mut self) -> Result<(), JournalError>;
+}
+
+/// File-backed SQLite rollback journal (`<db>-journal`).
+#[derive(Debug)]
+pub struct FileJournalStore {
+    path: PathBuf,
+    file: Option<File>,
+}
+
+impl FileJournalStore {
+    /// Creates a handle targeting `<db_path>-journal`.
+    #[must_use]
+    pub fn for_database<P: AsRef<Path>>(db_path: P) -> Self {
+        Self {
+            path: journal_path_for(db_path),
+            file: None,
+        }
+    }
+
+    /// Creates a handle targeting an explicit journal file path.
+    #[must_use]
+    pub fn new<P: AsRef<Path>>(journal_path: P) -> Self {
+        Self {
+            path: journal_path.as_ref().to_path_buf(),
+            file: None,
+        }
+    }
+
+    /// Returns the path of the rollback journal file.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl JournalStore for FileJournalStore {
+    fn exists(&self) -> Result<bool, JournalError> {
+        Ok(self.path.exists())
+    }
+
+    fn read_all(&self) -> Result<Option<Vec<u8>>, JournalError> {
+        if !self.path.exists() {
+            return Ok(None);
+        }
+        let mut f = File::open(&self.path)?;
+        let mut buf = Vec::new();
+        f.read_to_end(&mut buf)?;
+        Ok(Some(buf))
+    }
+
+    fn create_with_header(&mut self, header: &[u8]) -> Result<(), JournalError> {
+        let mut f = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(true)
+            .open(&self.path)?;
+        f.write_all(header)?;
+        self.file = Some(f);
+        Ok(())
+    }
+
+    fn append(&mut self, bytes: &[u8]) -> Result<(), JournalError> {
+        let f = self.file.as_mut().ok_or(JournalError::InvalidHeader)?;
+        f.seek(SeekFrom::End(0))?;
+        f.write_all(bytes)?;
+        Ok(())
+    }
+
+    fn write_at_start(&mut self, bytes: &[u8]) -> Result<(), JournalError> {
+        let f = self.file.as_mut().ok_or(JournalError::InvalidHeader)?;
+        f.seek(SeekFrom::Start(0))?;
+        f.write_all(bytes)?;
+        Ok(())
+    }
+
+    fn sync(&mut self) -> Result<(), JournalError> {
+        let f = self.file.as_mut().ok_or(JournalError::InvalidHeader)?;
+        f.sync_all()?;
+        Ok(())
+    }
+
+    fn remove(&mut self) -> Result<(), JournalError> {
+        self.file = None;
+        if self.path.exists() {
+            std::fs::remove_file(&self.path)?;
+        }
+        Ok(())
+    }
+}
+
+/// In-memory [`JournalStore`] for deterministic crash-simulation testing.
+#[derive(Debug, Default, Clone)]
+pub struct MemoryJournalStore {
+    bytes: Option<Vec<u8>>,
+}
+
+impl MemoryJournalStore {
+    /// Creates an empty in-memory journal store (no active journal).
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { bytes: None }
+    }
+
+    /// Borrows the raw journal bytes if present.
+    #[must_use]
+    pub fn as_bytes(&self) -> Option<&[u8]> {
+        self.bytes.as_deref()
+    }
+}
+
+impl JournalStore for MemoryJournalStore {
+    fn exists(&self) -> Result<bool, JournalError> {
+        Ok(self.bytes.is_some())
+    }
+
+    fn read_all(&self) -> Result<Option<Vec<u8>>, JournalError> {
+        Ok(self.bytes.clone())
+    }
+
+    fn create_with_header(&mut self, header: &[u8]) -> Result<(), JournalError> {
+        self.bytes = Some(header.to_vec());
+        Ok(())
+    }
+
+    fn append(&mut self, bytes: &[u8]) -> Result<(), JournalError> {
+        let buf = self.bytes.as_mut().ok_or(JournalError::InvalidHeader)?;
+        buf.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    fn write_at_start(&mut self, bytes: &[u8]) -> Result<(), JournalError> {
+        let buf = self.bytes.as_mut().ok_or(JournalError::InvalidHeader)?;
+        if buf.len() < bytes.len() {
+            buf.resize(bytes.len(), 0);
+        }
+        buf[..bytes.len()].copy_from_slice(bytes);
+        Ok(())
+    }
+
+    fn sync(&mut self) -> Result<(), JournalError> {
+        Ok(())
+    }
+
+    fn remove(&mut self) -> Result<(), JournalError> {
+        self.bytes = None;
+        Ok(())
+    }
+}

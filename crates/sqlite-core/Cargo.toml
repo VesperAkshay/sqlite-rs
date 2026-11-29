@@ -1,0 +1,19 @@
+[package]
+name = "sqlite-core"
+description = "SQL parser, catalog, cost-based planner, streaming executor, and transactions for sqlite-rs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+keywords.workspace = true
+categories = ["database-implementations"]
+
+[dependencies]
+sqlite-journal = { path = "../sqlite-journal" }
+sqlite-pager = { path = "../sqlite-pager" }
+sqlite-storage = { path = "../sqlite-storage" }
+sqlite-types = { path = "../sqlite-types" }
+
+[lints]
+workspace = true

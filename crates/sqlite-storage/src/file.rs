@@ -1,0 +1,1029 @@
+//! Page-oriented database file storage and 5-state locking.
+
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use sqlite_types::{DatabaseHeader, decode_database_header_with_file_len};
+
+use crate::lock::{LockKey, next_lock_id, retry_on_busy, transition_lock};
+use crate::{LockLevel, PageId, PageSize, StorageError};
+
+/// Abstraction over a random-access SQLite page store.
+pub trait PageStore {
+    /// Returns the decoded SQLite database header.
+    fn header(&self) -> &DatabaseHeader;
+
+    /// Returns the validated database page size.
+    fn page_size(&self) -> PageSize;
+
+    /// Returns the usable byte count per page (`page_size - reserved_space`).
+    fn usable_size(&self) -> usize;
+
+    /// Returns the total number of pages in the database.
+    fn page_count(&self) -> u32 {
+        self.header().page_count
+    }
+
+    /// Reads the exact bytes of `page_id` into `buf`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::BufferLengthMismatch`] if `buf.len()` does not
+    /// equal [`PageStore::page_size`], [`StorageError::PageOutOfRange`] if
+    /// `page_id` exceeds `page_count`, or an I/O error on short/failed reads.
+    fn read_page(&self, page_id: PageId, buf: &mut [u8]) -> Result<(), StorageError>;
+
+    /// Reads the 20-byte header version window at offsets `[24..44)` (the
+    /// 16-byte `db_file_vers` at `[24..40)` and 4-byte `schema_cookie` at
+    /// `[40..44)`) alongside the backing store's physical byte length.
+    ///
+    /// Returns `Ok(None)` when the backing store is shorter than 100 bytes
+    /// (truncated/uninitialized database header) or when the store implementation
+    /// does not support version-window inspection.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if inspecting file length or reading `[24..44)` fails.
+    fn read_version_window(&self) -> Result<Option<([u8; 20], u64)>, StorageError> {
+        Ok(None)
+    }
+}
+
+/// SQLite 5-state lock management for a storage handle.
+pub trait LockableStore: PageStore {
+    /// Returns the [`LockLevel`] currently held by this handle.
+    fn lock_level(&self) -> LockLevel;
+
+    /// Transitions this handle's lock to `target` without blocking.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Busy`] on lock contention or
+    /// [`StorageError::InvalidLockTransition`] on an illegal escalation.
+    fn acquire_lock(&mut self, target: LockLevel) -> Result<(), StorageError>;
+
+    /// Transitions this handle's lock to `target`, retrying on [`StorageError::Busy`]
+    /// up to `timeout`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Busy`] if `timeout` expires while contended.
+    fn acquire_lock_with_timeout(
+        &mut self,
+        target: LockLevel,
+        timeout: Duration,
+    ) -> Result<(), StorageError> {
+        retry_on_busy(timeout, || self.acquire_lock(target))
+    }
+
+    /// Releases any held lock back to [`LockLevel::Unlocked`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if unlocking fails.
+    fn release_lock(&mut self) -> Result<(), StorageError> {
+        self.acquire_lock(LockLevel::Unlocked)
+    }
+}
+
+/// Writable extension of [`PageStore`] for mutating and flushing database pages.
+pub trait WritablePageStore: PageStore {
+    /// Returns `true` if this handle allows writes.
+    fn is_writable(&self) -> bool;
+
+    /// Writes `data` to `page_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::ReadOnly`] if opened read-only,
+    /// [`StorageError::BufferLengthMismatch`] if `data.len()` does not match
+    /// [`PageStore::page_size`], [`StorageError::PageOutOfRange`] if `page_id`
+    /// exceeds `page_count`, or [`StorageError::Io`] on write failure.
+    fn write_page(&mut self, page_id: PageId, data: &[u8]) -> Result<(), StorageError>;
+
+    /// Appends `count` zeroed pages atomically, updates the header page count once,
+    /// and returns the newly allocated [`PageId`]s in ascending order.
+    ///
+    /// On failure, any partially appended bytes and header changes are rolled back.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::ReadOnly`] if opened read-only,
+    /// [`StorageError::PageOutOfRange`] if `page_count` would overflow `u32`,
+    /// or [`StorageError::Io`] on I/O failure.
+    fn allocate_pages(&mut self, count: u32) -> Result<Vec<PageId>, StorageError>;
+
+    /// Appends one zeroed page to the database, updates the header page count,
+    /// and returns the newly allocated [`PageId`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::ReadOnly`] if opened read-only,
+    /// [`StorageError::PageOutOfRange`] if `page_count` would overflow `u32`,
+    /// or [`StorageError::Io`] on I/O failure.
+    fn allocate_page(&mut self) -> Result<PageId, StorageError> {
+        let mut ids = self.allocate_pages(1)?;
+        ids.pop().ok_or(StorageError::InvalidPageId(0))
+    }
+
+    /// Truncates the database back to `page_count` pages (used during rollback recovery),
+    /// optionally restoring `restored_page_one` in the same step so page 1's header
+    /// matches the truncated file length.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::ReadOnly`] if opened read-only,
+    /// [`StorageError::InvalidPageId`] if `page_count == 0`,
+    /// [`StorageError::BufferLengthMismatch`] if `restored_page_one` has the wrong length,
+    /// or [`StorageError::Io`] / [`StorageError::InvalidDatabase`] on failure.
+    fn truncate_pages(
+        &mut self,
+        page_count: u32,
+        restored_page_one: Option<&[u8]>,
+    ) -> Result<(), StorageError>;
+
+    /// Flushes OS file buffers to disk.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::ReadOnly`] if opened read-only or
+    /// [`StorageError::Io`] on sync failure.
+    fn sync(&mut self) -> Result<(), StorageError>;
+}
+
+/// Handle to a SQLite database file on disk.
+///
+/// Reads and writes directly against the main database file; does not replay
+/// rollback journals or WAL snapshots.
+#[derive(Debug)]
+pub struct DatabaseFile {
+    file: Mutex<File>,
+    lock_file: File,
+    lock_key: LockKey,
+    lock_handle_id: u64,
+    lock_level: LockLevel,
+    writable: bool,
+    header: DatabaseHeader,
+    page_size: PageSize,
+    usable_size: usize,
+}
+
+impl DatabaseFile {
+    /// Creates a brand-new SQLite database file initialized with a valid 1-page
+    /// `sqlite_schema` leaf root and opens it in read-write mode.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if `page_size` is invalid or creating/writing the file fails.
+    pub fn create<P: AsRef<Path>>(path: P, page_size: PageSize) -> Result<Self, StorageError> {
+        let mut page1 = vec![0_u8; page_size.as_usize()];
+        init_empty_database_page_one(&mut page1, page_size);
+        {
+            let mut file = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(path.as_ref())?;
+            file.write_all(&page1)?;
+            file.sync_all()?;
+        }
+        Self::open_read_write(path)
+    }
+
+    /// Opens an existing SQLite database file in read-write mode and validates its header.
+    ///
+    /// If a rollback journal (`<db>-journal`) is currently present on disk, header
+    /// file-size consistency checks are deferred until hot-journal recovery runs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if the file cannot be opened for writing, its
+    /// header is truncated or invalid, or its physical size is inconsistent
+    /// with its header.
+    pub fn open_read_write<P: AsRef<Path>>(path: P) -> Result<Self, StorageError> {
+        let canonical = std::fs::canonicalize(path.as_ref())?;
+        let file = OpenOptions::new().read(true).write(true).open(&canonical)?;
+        let mut journal_os = canonical.as_os_str().to_os_string();
+        journal_os.push("-journal");
+        let allow_hot_size_mismatch = Path::new(&journal_os).exists();
+        Self::from_file(file, canonical, true, allow_hot_size_mismatch)
+    }
+
+    /// Opens an existing SQLite database file in read-only mode and validates its header.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if the file cannot be opened, its header is
+    /// truncated or invalid, or its physical size is inconsistent with its header.
+    pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, StorageError> {
+        let canonical = std::fs::canonicalize(path.as_ref())?;
+        let file = File::open(&canonical)?;
+        Self::from_file(file, canonical, false, false)
+    }
+
+    /// Re-reads the 100-byte database header from disk and refreshes cached header state
+    /// (used after acquiring a `Shared` lock when another writer may have committed).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if reading or validating the header fails.
+    pub fn refresh_header(&mut self) -> Result<(), StorageError> {
+        let mut file = self
+            .file
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let file_len = file.metadata()?.len();
+        let mut header_bytes = [0_u8; 100];
+        file.seek(SeekFrom::Start(0))?;
+        file.read_exact(&mut header_bytes)?;
+        let (header, usable_size) = decode_database_header_with_file_len(&header_bytes, file_len)?;
+        self.header = header;
+        self.usable_size = usable_size;
+        self.page_size = PageSize::new(self.header.page_size)?;
+        Ok(())
+    }
+
+    fn from_file(
+        mut file: File,
+        canonical_path: std::path::PathBuf,
+        writable: bool,
+        allow_hot_size_mismatch: bool,
+    ) -> Result<Self, StorageError> {
+        let file_len = file.metadata()?.len();
+
+        let mut header_bytes = [0_u8; 100];
+        file.read_exact(&mut header_bytes)?;
+
+        let (header, usable_size) =
+            match decode_database_header_with_file_len(&header_bytes, file_len) {
+                Ok(pair) => pair,
+                Err(sqlite_types::DatabaseError::InvalidFileSize) if allow_hot_size_mismatch => {
+                    // During an interrupted transaction with a hot journal, physical
+                    // file size may temporarily diverge from page 1's header count.
+                    let mut patched = header_bytes;
+                    patched[28..32].copy_from_slice(&0_u32.to_be_bytes());
+                    decode_database_header_with_file_len(&patched, file_len)?
+                }
+                Err(err) => return Err(StorageError::InvalidDatabase(err)),
+            };
+        let page_size = PageSize::new(header.page_size)?;
+        let lock_file = file.try_clone()?;
+
+        Ok(Self {
+            file: Mutex::new(file),
+            lock_file,
+            lock_key: LockKey::File(canonical_path),
+            lock_handle_id: next_lock_id(),
+            lock_level: LockLevel::Unlocked,
+            writable,
+            header,
+            page_size,
+            usable_size,
+        })
+    }
+
+    fn page_byte_offset(&self, page_id: PageId) -> Result<u64, StorageError> {
+        if page_id.get() > self.header.page_count {
+            return Err(StorageError::PageOutOfRange {
+                page_id,
+                page_count: self.header.page_count,
+            });
+        }
+
+        page_id
+            .zero_based_index()
+            .checked_mul(u64::from(self.page_size.get()))
+            .ok_or(StorageError::PageOutOfRange {
+                page_id,
+                page_count: self.header.page_count,
+            })
+    }
+
+    fn validate_buf_len(&self, len: usize) -> Result<(), StorageError> {
+        let expected = self.page_size.as_usize();
+        if len != expected {
+            return Err(StorageError::BufferLengthMismatch {
+                expected,
+                actual: len,
+            });
+        }
+        Ok(())
+    }
+}
+
+impl Drop for DatabaseFile {
+    fn drop(&mut self) {
+        let _ = transition_lock(
+            &self.lock_key,
+            self.lock_handle_id,
+            LockLevel::Unlocked,
+            Some(&self.lock_file),
+        );
+    }
+}
+
+impl PageStore for DatabaseFile {
+    fn header(&self) -> &DatabaseHeader {
+        &self.header
+    }
+
+    fn page_size(&self) -> PageSize {
+        self.page_size
+    }
+
+    fn usable_size(&self) -> usize {
+        self.usable_size
+    }
+
+    fn read_page(&self, page_id: PageId, buf: &mut [u8]) -> Result<(), StorageError> {
+        self.validate_buf_len(buf.len())?;
+        let offset = self.page_byte_offset(page_id)?;
+
+        let mut file = self
+            .file
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        file.seek(SeekFrom::Start(offset))?;
+        file.read_exact(buf)?;
+        Ok(())
+    }
+
+    fn read_version_window(&self) -> Result<Option<([u8; 20], u64)>, StorageError> {
+        let mut file = self
+            .file
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let file_len = file.metadata()?.len();
+        if file_len < 100 {
+            return Ok(None);
+        }
+        let mut window = [0_u8; 20];
+        file.seek(SeekFrom::Start(24))?;
+        file.read_exact(&mut window)?;
+        Ok(Some((window, file_len)))
+    }
+}
+
+impl LockableStore for DatabaseFile {
+    fn lock_level(&self) -> LockLevel {
+        self.lock_level
+    }
+
+    fn acquire_lock(&mut self, target: LockLevel) -> Result<(), StorageError> {
+        let new_level = transition_lock(
+            &self.lock_key,
+            self.lock_handle_id,
+            target,
+            Some(&self.lock_file),
+        )?;
+        self.lock_level = new_level;
+        if target >= LockLevel::Shared {
+            let _ = self.refresh_header();
+        }
+        Ok(())
+    }
+}
+
+impl WritablePageStore for DatabaseFile {
+    fn is_writable(&self) -> bool {
+        self.writable
+    }
+
+    fn write_page(&mut self, page_id: PageId, data: &[u8]) -> Result<(), StorageError> {
+        if !self.writable {
+            return Err(StorageError::ReadOnly);
+        }
+        self.validate_buf_len(data.len())?;
+        let offset = self.page_byte_offset(page_id)?;
+
+        let mut file = self
+            .file
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        file.seek(SeekFrom::Start(offset))?;
+        file.write_all(data)?;
+
+        if page_id.get() == 1 {
+            let file_len = file.metadata()?.len();
+            let (header, usable_size) = decode_database_header_with_file_len(data, file_len)?;
+            self.header = header;
+            self.usable_size = usable_size;
+        }
+
+        Ok(())
+    }
+
+    fn allocate_pages(&mut self, count: u32) -> Result<Vec<PageId>, StorageError> {
+        if !self.writable {
+            return Err(StorageError::ReadOnly);
+        }
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+
+        let old_count = self.header.page_count;
+        let new_count = old_count
+            .checked_add(count)
+            .ok_or(StorageError::InvalidPageId(u32::MAX))?;
+
+        let mut ids = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
+        for offset in 1..=count {
+            ids.push(PageId::new(old_count + offset)?);
+        }
+
+        let page_size_u64 = u64::from(self.page_size.get());
+        let old_len = u64::from(old_count) * page_size_u64;
+        let zeros = vec![0_u8; self.page_size.as_usize()];
+
+        let mut file = self
+            .file
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        let mut old_header = [0_u8; 100];
+        file.seek(SeekFrom::Start(0))?;
+        file.read_exact(&mut old_header)?;
+
+        let write_result: Result<(), StorageError> = (|| {
+            file.seek(SeekFrom::Start(old_len))?;
+            for _ in 0..count {
+                file.write_all(&zeros)?;
+            }
+
+            let mut new_header = old_header;
+            patch_header_page_count(&mut new_header, new_count);
+            file.seek(SeekFrom::Start(0))?;
+            file.write_all(&new_header)?;
+            Ok(())
+        })();
+
+        if let Err(err) = write_result {
+            let _ = file.set_len(old_len);
+            let _ = file.seek(SeekFrom::Start(0));
+            let _ = file.write_all(&old_header);
+            return Err(err);
+        }
+
+        self.header.page_count = new_count;
+        Ok(ids)
+    }
+
+    fn truncate_pages(
+        &mut self,
+        page_count: u32,
+        restored_page_one: Option<&[u8]>,
+    ) -> Result<(), StorageError> {
+        if !self.writable {
+            return Err(StorageError::ReadOnly);
+        }
+        if page_count == 0 {
+            return Err(StorageError::InvalidPageId(0));
+        }
+        if let Some(p1) = restored_page_one {
+            self.validate_buf_len(p1.len())?;
+        }
+        let target_len = u64::from(page_count)
+            .checked_mul(u64::from(self.page_size.get()))
+            .ok_or(StorageError::InvalidPageId(page_count))?;
+
+        let mut file = self
+            .file
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        file.set_len(target_len)?;
+
+        if let Some(p1) = restored_page_one {
+            file.seek(SeekFrom::Start(0))?;
+            file.write_all(p1)?;
+        }
+
+        let mut header_bytes = [0_u8; 100];
+        file.seek(SeekFrom::Start(0))?;
+        file.read_exact(&mut header_bytes)?;
+        let (header, usable_size) =
+            decode_database_header_with_file_len(&header_bytes, target_len)?;
+        self.header = header;
+        self.usable_size = usable_size;
+        Ok(())
+    }
+
+    fn sync(&mut self) -> Result<(), StorageError> {
+        if !self.writable {
+            return Err(StorageError::ReadOnly);
+        }
+        let file = self
+            .file
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        file.sync_all()?;
+        Ok(())
+    }
+}
+
+fn patch_header_page_count(header: &mut [u8], new_page_count: u32) {
+    let change_counter = u32::from_be_bytes([header[24], header[25], header[26], header[27]]);
+    let next_counter = change_counter.wrapping_add(1);
+    header[24..28].copy_from_slice(&next_counter.to_be_bytes());
+    header[28..32].copy_from_slice(&new_page_count.to_be_bytes());
+    header[92..96].copy_from_slice(&next_counter.to_be_bytes());
+}
+
+fn init_empty_database_page_one(page1: &mut [u8], page_size: PageSize) {
+    page1.fill(0);
+    page1[0..16].copy_from_slice(b"SQLite format 3\0");
+    let encoded_size: u16 = if page_size.get() == 65_536 {
+        1
+    } else {
+        u16::try_from(page_size.get()).unwrap_or(0)
+    };
+    page1[16..18].copy_from_slice(&encoded_size.to_be_bytes());
+    page1[18] = 1; // write version: rollback journal
+    page1[19] = 1; // read version: rollback journal
+    page1[20] = 0; // reserved bytes per page
+    page1[21] = 64; // max embedded payload fraction
+    page1[22] = 32; // min embedded payload fraction
+    page1[23] = 32; // leaf payload fraction
+    page1[24..28].copy_from_slice(&1_u32.to_be_bytes()); // file change counter
+    page1[28..32].copy_from_slice(&1_u32.to_be_bytes()); // page count = 1
+    page1[40..44].copy_from_slice(&1_u32.to_be_bytes()); // schema cookie
+    page1[44..48].copy_from_slice(&4_u32.to_be_bytes()); // schema format 4
+    page1[56..60].copy_from_slice(&1_u32.to_be_bytes()); // UTF-8 text encoding
+    page1[92..96].copy_from_slice(&1_u32.to_be_bytes()); // version-valid-for
+    page1[96..100].copy_from_slice(&3_046_000_u32.to_be_bytes());
+
+    // Initialize empty LeafTable (0x0D) B-tree header at offset 100 for sqlite_schema.
+    page1[100] = 0x0D;
+    page1[105..107].copy_from_slice(&encoded_size.to_be_bytes());
+}
+
+/// In-memory [`WritablePageStore`] and [`LockableStore`] backed by a shared byte buffer.
+#[derive(Debug)]
+pub struct MemoryPageStore {
+    bytes: Arc<Mutex<Vec<u8>>>,
+    lock_key: LockKey,
+    lock_handle_id: u64,
+    lock_level: LockLevel,
+    header: DatabaseHeader,
+    page_size: PageSize,
+    usable_size: usize,
+}
+
+impl Clone for MemoryPageStore {
+    /// Clones into an independent in-memory database copy with its own lock state.
+    fn clone(&self) -> Self {
+        let bytes = self
+            .bytes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        Self {
+            bytes: Arc::new(Mutex::new(bytes)),
+            lock_key: LockKey::Memory(next_lock_id()),
+            lock_handle_id: next_lock_id(),
+            lock_level: LockLevel::Unlocked,
+            header: self.header.clone(),
+            page_size: self.page_size,
+            usable_size: self.usable_size,
+        }
+    }
+}
+
+impl Drop for MemoryPageStore {
+    fn drop(&mut self) {
+        let _ = transition_lock(
+            &self.lock_key,
+            self.lock_handle_id,
+            LockLevel::Unlocked,
+            None,
+        );
+    }
+}
+
+impl MemoryPageStore {
+    /// Creates an empty in-memory SQLite database initialized with a valid 1-page
+    /// `sqlite_schema` leaf root.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if initialization fails.
+    pub fn new_empty(page_size: PageSize) -> Result<Self, StorageError> {
+        let mut page1 = vec![0_u8; page_size.as_usize()];
+        init_empty_database_page_one(&mut page1, page_size);
+        Self::from_bytes(page1)
+    }
+
+    /// Validates and wraps raw SQLite database bytes as a [`MemoryPageStore`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if the header or physical byte length is invalid.
+    pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, StorageError> {
+        let file_len = u64::try_from(bytes.len()).map_err(|_| {
+            StorageError::InvalidDatabase(sqlite_types::DatabaseError::InvalidFileSize)
+        })?;
+        let (header, usable_size) = decode_database_header_with_file_len(&bytes, file_len)?;
+        let page_size = PageSize::new(header.page_size)?;
+
+        Ok(Self {
+            bytes: Arc::new(Mutex::new(bytes)),
+            lock_key: LockKey::Memory(next_lock_id()),
+            lock_handle_id: next_lock_id(),
+            lock_level: LockLevel::Unlocked,
+            header,
+            page_size,
+            usable_size,
+        })
+    }
+
+    /// Opens a second independent handle sharing the same underlying memory database
+    /// and lock resource (for single-process concurrency tests).
+    #[must_use]
+    pub fn open_shared_handle(&self) -> Self {
+        Self {
+            bytes: Arc::clone(&self.bytes),
+            lock_key: self.lock_key.clone(),
+            lock_handle_id: next_lock_id(),
+            lock_level: LockLevel::Unlocked,
+            header: self.header.clone(),
+            page_size: self.page_size,
+            usable_size: self.usable_size,
+        }
+    }
+
+    /// Returns a cloned copy of the underlying database bytes.
+    #[must_use]
+    pub fn to_bytes(&self) -> Vec<u8> {
+        self.bytes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn page_range(
+        &self,
+        bytes_len: usize,
+        page_id: PageId,
+    ) -> Result<(usize, usize), StorageError> {
+        if page_id.get() > self.header.page_count {
+            return Err(StorageError::PageOutOfRange {
+                page_id,
+                page_count: self.header.page_count,
+            });
+        }
+
+        let expected = self.page_size.as_usize();
+        let start = usize::try_from(page_id.zero_based_index())
+            .ok()
+            .and_then(|idx| idx.checked_mul(expected))
+            .ok_or(StorageError::PageOutOfRange {
+                page_id,
+                page_count: self.header.page_count,
+            })?;
+        let end = start + expected;
+        if end > bytes_len {
+            return Err(StorageError::PageOutOfRange {
+                page_id,
+                page_count: self.header.page_count,
+            });
+        }
+        Ok((start, end))
+    }
+}
+
+impl PageStore for MemoryPageStore {
+    fn header(&self) -> &DatabaseHeader {
+        &self.header
+    }
+
+    fn page_size(&self) -> PageSize {
+        self.page_size
+    }
+
+    fn usable_size(&self) -> usize {
+        self.usable_size
+    }
+
+    fn read_page(&self, page_id: PageId, buf: &mut [u8]) -> Result<(), StorageError> {
+        let expected = self.page_size.as_usize();
+        if buf.len() != expected {
+            return Err(StorageError::BufferLengthMismatch {
+                expected,
+                actual: buf.len(),
+            });
+        }
+
+        let guard = self
+            .bytes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (start, end) = self.page_range(guard.len(), page_id)?;
+        buf.copy_from_slice(&guard[start..end]);
+        Ok(())
+    }
+
+    fn read_version_window(&self) -> Result<Option<([u8; 20], u64)>, StorageError> {
+        let guard = self
+            .bytes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let file_len = u64::try_from(guard.len()).map_err(|_| {
+            StorageError::InvalidDatabase(sqlite_types::DatabaseError::InvalidFileSize)
+        })?;
+        if file_len < 100 {
+            return Ok(None);
+        }
+        let mut window = [0_u8; 20];
+        window.copy_from_slice(&guard[24..44]);
+        Ok(Some((window, file_len)))
+    }
+}
+
+impl LockableStore for MemoryPageStore {
+    fn lock_level(&self) -> LockLevel {
+        self.lock_level
+    }
+
+    fn acquire_lock(&mut self, target: LockLevel) -> Result<(), StorageError> {
+        let new_level = transition_lock(&self.lock_key, self.lock_handle_id, target, None)?;
+        self.lock_level = new_level;
+        if target >= LockLevel::Shared {
+            let guard = self
+                .bytes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let file_len = u64::try_from(guard.len()).map_err(|_| {
+                StorageError::InvalidDatabase(sqlite_types::DatabaseError::InvalidFileSize)
+            })?;
+            let (header, usable_size) = decode_database_header_with_file_len(&guard, file_len)?;
+            self.header = header;
+            self.usable_size = usable_size;
+        }
+        Ok(())
+    }
+}
+
+impl WritablePageStore for MemoryPageStore {
+    fn is_writable(&self) -> bool {
+        true
+    }
+
+    fn write_page(&mut self, page_id: PageId, data: &[u8]) -> Result<(), StorageError> {
+        let expected = self.page_size.as_usize();
+        if data.len() != expected {
+            return Err(StorageError::BufferLengthMismatch {
+                expected,
+                actual: data.len(),
+            });
+        }
+
+        let mut guard = self
+            .bytes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (start, end) = self.page_range(guard.len(), page_id)?;
+        guard[start..end].copy_from_slice(data);
+
+        if page_id.get() == 1 {
+            let file_len = u64::try_from(guard.len()).map_err(|_| {
+                StorageError::InvalidDatabase(sqlite_types::DatabaseError::InvalidFileSize)
+            })?;
+            let (header, usable_size) = decode_database_header_with_file_len(data, file_len)?;
+            self.header = header;
+            self.usable_size = usable_size;
+        }
+
+        Ok(())
+    }
+
+    fn allocate_pages(&mut self, count: u32) -> Result<Vec<PageId>, StorageError> {
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+
+        let old_count = self.header.page_count;
+        let new_count = old_count
+            .checked_add(count)
+            .ok_or(StorageError::InvalidPageId(u32::MAX))?;
+
+        let mut ids = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
+        for offset in 1..=count {
+            ids.push(PageId::new(old_count + offset)?);
+        }
+
+        let extra_bytes = usize::try_from(count)
+            .ok()
+            .and_then(|c| c.checked_mul(self.page_size.as_usize()))
+            .ok_or(StorageError::InvalidPageId(u32::MAX))?;
+
+        let mut guard = self
+            .bytes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let new_len = guard
+            .len()
+            .checked_add(extra_bytes)
+            .ok_or(StorageError::InvalidPageId(u32::MAX))?;
+
+        guard.resize(new_len, 0);
+        patch_header_page_count(&mut guard[..100], new_count);
+        self.header.page_count = new_count;
+        Ok(ids)
+    }
+
+    fn truncate_pages(
+        &mut self,
+        page_count: u32,
+        restored_page_one: Option<&[u8]>,
+    ) -> Result<(), StorageError> {
+        if page_count == 0 {
+            return Err(StorageError::InvalidPageId(0));
+        }
+        let expected = self.page_size.as_usize();
+        if let Some(p1) = restored_page_one
+            && p1.len() != expected
+        {
+            return Err(StorageError::BufferLengthMismatch {
+                expected,
+                actual: p1.len(),
+            });
+        }
+        let target_len = usize::try_from(page_count)
+            .ok()
+            .and_then(|c| c.checked_mul(expected))
+            .ok_or(StorageError::InvalidPageId(page_count))?;
+
+        let mut guard = self
+            .bytes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.truncate(target_len);
+
+        if let Some(p1) = restored_page_one {
+            guard[..expected].copy_from_slice(p1);
+        }
+
+        let file_len = u64::try_from(guard.len()).map_err(|_| {
+            StorageError::InvalidDatabase(sqlite_types::DatabaseError::InvalidFileSize)
+        })?;
+        let (header, usable_size) = decode_database_header_with_file_len(&guard, file_len)?;
+        self.header = header;
+        self.usable_size = usable_size;
+        Ok(())
+    }
+
+    fn sync(&mut self) -> Result<(), StorageError> {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opens_record_oracle_and_reads_exact_pages() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/record-oracle.db"
+        );
+        let db = DatabaseFile::open(path).expect("record-oracle.db should open");
+
+        assert_eq!(db.page_size().get(), 512);
+        assert_eq!(db.page_count(), 2);
+        assert_eq!(db.usable_size(), 512);
+
+        let mut page2 = vec![0_u8; db.page_size().as_usize()];
+        db.read_page(PageId::new(2).unwrap(), &mut page2).unwrap();
+        assert_eq!(page2[0], 0x0D);
+    }
+
+    #[test]
+    fn rejects_writes_on_read_only_database_file() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/record-oracle.db"
+        );
+        let mut db = DatabaseFile::open(path).unwrap();
+        let buf = [0_u8; 512];
+        assert!(matches!(
+            db.write_page(PageId::new(2).unwrap(), &buf),
+            Err(StorageError::ReadOnly)
+        ));
+        assert!(matches!(db.sync(), Err(StorageError::ReadOnly)));
+    }
+
+    #[test]
+    fn rejects_out_of_range_page_and_wrong_buffer_size() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/record-oracle.db"
+        );
+        let db = DatabaseFile::open(path).unwrap();
+
+        let mut small = [0_u8; 64];
+        assert!(matches!(
+            db.read_page(PageId::new(1).unwrap(), &mut small),
+            Err(StorageError::BufferLengthMismatch {
+                expected: 512,
+                actual: 64
+            })
+        ));
+
+        let mut page = [0_u8; 512];
+        assert!(matches!(
+            db.read_page(PageId::new(3).unwrap(), &mut page),
+            Err(StorageError::PageOutOfRange { page_count: 2, .. })
+        ));
+    }
+
+    #[test]
+    fn allocates_multiple_pages_atomically_and_updates_header() {
+        let temp_path = std::env::temp_dir().join("sqlite_rs_alloc_pages_test.db");
+        let src = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/record-oracle.db"
+        );
+        std::fs::copy(src, &temp_path).unwrap();
+
+        {
+            let mut db = DatabaseFile::open_read_write(&temp_path).unwrap();
+            let allocated = db.allocate_pages(3).unwrap();
+            assert_eq!(
+                allocated,
+                vec![
+                    PageId::new(3).unwrap(),
+                    PageId::new(4).unwrap(),
+                    PageId::new(5).unwrap(),
+                ]
+            );
+            assert_eq!(db.page_count(), 5);
+            db.sync().unwrap();
+        }
+
+        let reopened = DatabaseFile::open(&temp_path).unwrap();
+        assert_eq!(reopened.page_count(), 5);
+        let mut p5 = [0xAA_u8; 512];
+        reopened
+            .read_page(PageId::new(5).unwrap(), &mut p5)
+            .unwrap();
+        assert!(p5.iter().all(|&b| b == 0));
+        drop(reopened);
+        let _ = std::fs::remove_file(&temp_path);
+    }
+
+    #[test]
+    fn enforces_sqlite_five_state_locking_matrix_in_process() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/record-oracle.db"
+        );
+        let base = MemoryPageStore::from_bytes(std::fs::read(path).unwrap()).unwrap();
+        let mut r1 = base.open_shared_handle();
+        let mut r2 = base.open_shared_handle();
+        let mut w1 = base.open_shared_handle();
+
+        // Multiple concurrent readers allowed.
+        r1.acquire_lock(LockLevel::Shared).unwrap();
+        r2.acquire_lock(LockLevel::Shared).unwrap();
+
+        // One writer may acquire Shared -> Reserved while readers stay Shared.
+        w1.acquire_lock(LockLevel::Shared).unwrap();
+        w1.acquire_lock(LockLevel::Reserved).unwrap();
+
+        // Second writer cannot also acquire Reserved.
+        assert!(matches!(
+            r2.acquire_lock(LockLevel::Reserved),
+            Err(StorageError::Busy)
+        ));
+
+        // Writer escalates to Pending -> blocks NEW Shared readers, cannot reach Exclusive yet.
+        w1.acquire_lock(LockLevel::Pending).unwrap();
+        let mut r3 = base.open_shared_handle();
+        assert!(matches!(
+            r3.acquire_lock(LockLevel::Shared),
+            Err(StorageError::Busy)
+        ));
+        assert!(matches!(
+            w1.acquire_lock(LockLevel::Exclusive),
+            Err(StorageError::Busy)
+        ));
+
+        // Existing readers drain -> writer reaches Exclusive!
+        r1.release_lock().unwrap();
+        r2.release_lock().unwrap();
+        w1.acquire_lock(LockLevel::Exclusive).unwrap();
+
+        // New reader still blocked while Exclusive held.
+        assert!(matches!(
+            r3.acquire_lock(LockLevel::Shared),
+            Err(StorageError::Busy)
+        ));
+
+        // Release writer -> new reader succeeds.
+        w1.release_lock().unwrap();
+        r3.acquire_lock(LockLevel::Shared).unwrap();
+    }
+}

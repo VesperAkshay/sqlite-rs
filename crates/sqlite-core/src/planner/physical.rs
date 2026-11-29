@@ -1,0 +1,1053 @@
+//! Physical query planning with range scans, sort elimination, covering checks, and EXPLAIN.
+
+use sqlite_types::{Collation, Value};
+
+use crate::planner::join::plan_join_pipeline;
+use crate::planner::{
+    CostModel, DeletePlan, InsertPlan, LogicalPlan, ProjectedColumn, SelectPlan, TableBinding,
+    UpdatePlan,
+};
+use crate::schema::{BoundColumn, DatabaseStats, IndexSchema, TableSchema};
+use crate::sql::{
+    BinaryOp, ColumnDef, Expr, IndexColumnDef, JoinType, Literal, OrderByItem, SortDirection,
+};
+
+/// Transaction-control directive emitted by [`PhysicalPlanner`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TxControlOp {
+    /// Start an explicit write transaction (`BEGIN`).
+    Begin,
+    /// Commit the active write transaction (`COMMIT`).
+    Commit,
+    /// Roll back the active write transaction (`ROLLBACK`).
+    Rollback,
+}
+
+/// Range bound expression attached to an [`PhysicalOperator::IndexRangeScan`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct RangeBoundExpr {
+    /// Constant expression producing the bound value.
+    pub expr: Expr,
+    /// `true` for `>=` / `<=` / `BETWEEN`, `false` for `>` / `<`.
+    pub inclusive: bool,
+}
+
+/// Physical execution plan passed from the planner into the query executor.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PhysicalPlan {
+    /// Create a new table and register it in `sqlite_schema`.
+    CreateTable {
+        /// Target table name.
+        name: String,
+        /// Declared column definitions.
+        columns: Vec<ColumnDef>,
+        /// Original `CREATE TABLE` DDL string.
+        raw_sql: String,
+    },
+    /// Create a new index over an existing table and populate it atomically.
+    CreateIndex {
+        /// Index name.
+        name: String,
+        /// Target table name.
+        table: String,
+        /// Whether `UNIQUE` constraint checking is enabled.
+        unique: bool,
+        /// Indexed column definitions.
+        columns: Vec<IndexColumnDef>,
+        /// Original `CREATE [UNIQUE] INDEX` DDL string.
+        raw_sql: String,
+    },
+    /// Batch-validated table + index insertion.
+    TableInsert(InsertPlan),
+    /// Filtered B-tree table + index update.
+    TableUpdate(UpdatePlan),
+    /// Filtered B-tree table + index deletion.
+    TableDelete(DeletePlan),
+    /// Read-only operator pipeline producing tabular rows.
+    Query(PhysicalOperator),
+    /// Transaction boundary operation.
+    TransactionControl(TxControlOp),
+    /// Returns a textual description of the inner physical plan.
+    ExplainQueryPlan(Box<PhysicalPlan>),
+    /// Collect and persist table/index statistics (`ANALYZE [target]`).
+    Analyze {
+        /// Optional table or index name (`None` = all tables).
+        target: Option<String>,
+    },
+}
+
+/// Composable physical query-execution operators.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PhysicalOperator {
+    /// Full in-order B-tree table scan over `schema.root_page`.
+    TableScan {
+        /// Table metadata.
+        schema: TableSchema,
+    },
+    /// Prefix-equality + optional range lookup over an index B-tree.
+    IndexRangeScan {
+        /// Target table metadata.
+        schema: TableSchema,
+        /// Selected index metadata.
+        index: IndexSchema,
+        /// Constant equality prefix expressions matching `index.columns[0..eq_len]`.
+        eq_prefix: Vec<Expr>,
+        /// Optional lower bound (`>` or `>=`) on column `eq_prefix.len()`.
+        range_lower: Option<RangeBoundExpr>,
+        /// Optional upper bound (`<` or `<=`) on column `eq_prefix.len()`.
+        range_upper: Option<RangeBoundExpr>,
+        /// Whether index entries are traversed in reverse B-tree order to satisfy `ORDER BY`.
+        reverse: bool,
+        /// Whether all required columns are satisfied directly by the index without table lookups.
+        covering: bool,
+    },
+    /// Nested-loop join between `left` and `right` streams.
+    NestedLoopJoin {
+        /// Outer (left) row stream.
+        left: Box<PhysicalOperator>,
+        /// Inner (right) row stream.
+        right: Box<PhysicalOperator>,
+        /// Join flavor (`Inner` or `Left`).
+        join_type: JoinType,
+        /// Column layout produced by `left`.
+        left_columns: Vec<BoundColumn>,
+        /// Column layout produced by `right`.
+        right_columns: Vec<BoundColumn>,
+        /// Optional join condition evaluated on combined `[left, right]` rows.
+        on: Option<Expr>,
+    },
+    /// Indexed nested-loop join probing `right_schema` via index or rowid lookup per outer row.
+    IndexNestedLoopJoin {
+        /// Outer (left) row stream.
+        left: Box<PhysicalOperator>,
+        /// Column layout produced by `left`.
+        left_columns: Vec<BoundColumn>,
+        /// Inner (right) table metadata.
+        right_schema: TableSchema,
+        /// Active qualifier for the right table.
+        right_qualifier: String,
+        /// Probe index (`None` indicates `INTEGER PRIMARY KEY` rowid lookup).
+        right_index: Option<IndexSchema>,
+        /// Column layout produced by `right_schema`.
+        right_columns: Vec<BoundColumn>,
+        /// Join flavor (`Inner` or `Left`).
+        join_type: JoinType,
+        /// `(outer_expr, right_col_idx)` pairs evaluated per outer row.
+        lookup_keys: Vec<(Expr, usize)>,
+        /// Whether all required columns of `right_schema` come directly from the index.
+        covering: bool,
+        /// Additional non-index `ON` predicates.
+        residual_on: Option<Expr>,
+    },
+    /// Filters scanned rows using `predicate`.
+    Filter {
+        /// Upstream row source.
+        input: Box<PhysicalOperator>,
+        /// Bound column metadata matching upstream row values.
+        row_columns: Vec<BoundColumn>,
+        /// Residual `WHERE` predicate expression.
+        predicate: Expr,
+    },
+    /// Groups input rows, computes aggregate functions, applies `HAVING`, projects, and sorts.
+    Aggregate {
+        /// Upstream row source.
+        input: Box<PhysicalOperator>,
+        /// Bound column metadata matching upstream row values.
+        row_columns: Vec<BoundColumn>,
+        /// Optional `GROUP BY` expressions.
+        group_by: Vec<Expr>,
+        /// Unique aggregate expressions to accumulate per group.
+        aggregates: Vec<Expr>,
+        /// Optional post-aggregation `HAVING` predicate.
+        having: Option<Expr>,
+        /// Output column projections.
+        projections: Vec<ProjectedColumn>,
+        /// Optional `ORDER BY` sort keys over groups/aggregates/aliases.
+        order_by: Vec<OrderByItem>,
+    },
+    /// Eliminates duplicate projected rows while preserving input order.
+    Distinct {
+        /// Upstream query operator.
+        input: Box<PhysicalOperator>,
+    },
+    /// Evaluates projections and sorts rows according to `order_by` keys.
+    Sort {
+        /// Upstream row source.
+        input: Box<PhysicalOperator>,
+        /// Bound column metadata for table column evaluation.
+        row_columns: Vec<BoundColumn>,
+        /// Ordered sort keys.
+        order_by: Vec<OrderByItem>,
+        /// Output projections (needed so `ORDER BY` can resolve projection aliases).
+        projections: Vec<ProjectedColumn>,
+    },
+    /// Projects expressions from upstream table rows (used when no `Sort` stage sits below).
+    Projection {
+        /// Upstream row source.
+        input: Box<PhysicalOperator>,
+        /// Bound column metadata.
+        row_columns: Vec<BoundColumn>,
+        /// Output expressions and header names.
+        columns: Vec<ProjectedColumn>,
+    },
+    /// Restricts result count and optionally skips leading rows.
+    Limit {
+        /// Upstream projected row source.
+        input: Box<PhysicalOperator>,
+        /// Row count expression.
+        limit: Expr,
+        /// Optional row skip count expression.
+        offset: Option<Expr>,
+    },
+}
+
+/// Transforms validated [`LogicalPlan`] trees into concrete [`PhysicalPlan`] pipelines.
+pub struct PhysicalPlanner;
+
+impl PhysicalPlanner {
+    /// Converts a [`LogicalPlan`] into a [`PhysicalPlan`] using default statistics.
+    #[must_use]
+    pub fn plan(logical: LogicalPlan) -> PhysicalPlan {
+        Self::plan_with_stats(logical, &DatabaseStats::default())
+    }
+
+    /// Converts a [`LogicalPlan`] into a [`PhysicalPlan`] using collected [`DatabaseStats`].
+    #[must_use]
+    pub fn plan_with_stats(logical: LogicalPlan, stats: &DatabaseStats) -> PhysicalPlan {
+        match logical {
+            LogicalPlan::CreateTable {
+                name,
+                columns,
+                raw_sql,
+            } => PhysicalPlan::CreateTable {
+                name,
+                columns,
+                raw_sql,
+            },
+            LogicalPlan::CreateIndex {
+                name,
+                table,
+                unique,
+                columns,
+                raw_sql,
+            } => PhysicalPlan::CreateIndex {
+                name,
+                table,
+                unique,
+                columns,
+                raw_sql,
+            },
+            LogicalPlan::Insert(insert) => PhysicalPlan::TableInsert(insert),
+            LogicalPlan::Update(update) => PhysicalPlan::TableUpdate(update),
+            LogicalPlan::Delete(delete) => PhysicalPlan::TableDelete(delete),
+            LogicalPlan::Begin => PhysicalPlan::TransactionControl(TxControlOp::Begin),
+            LogicalPlan::Commit => PhysicalPlan::TransactionControl(TxControlOp::Commit),
+            LogicalPlan::Rollback => PhysicalPlan::TransactionControl(TxControlOp::Rollback),
+            LogicalPlan::ExplainQueryPlan(inner) => {
+                PhysicalPlan::ExplainQueryPlan(Box::new(Self::plan_with_stats(*inner, stats)))
+            }
+            LogicalPlan::Analyze { target } => PhysicalPlan::Analyze { target },
+            LogicalPlan::Select(select) => {
+                PhysicalPlan::Query(Self::plan_select_op(*select, stats))
+            }
+        }
+    }
+
+    fn plan_select_op(select: SelectPlan, stats: &DatabaseStats) -> PhysicalOperator {
+        let is_aggregate = !select.group_by.is_empty() || !select.aggregates.is_empty();
+
+        if select.joins.is_empty() && !is_aggregate && !select.distinct {
+            return Self::plan_simple_single_table(select, stats);
+        }
+
+        let (source_op, row_columns) = if select.joins.is_empty() {
+            let mut conjuncts = Vec::new();
+            if let Some(ref filter) = select.filter {
+                flatten_and(filter, &mut conjuncts);
+            }
+            let table = TableBinding {
+                schema: select.schema.clone(),
+                indexes: select.indexes.clone(),
+                qualifier: select.from_qualifier.clone(),
+            };
+            let (scan, _, _) = plan_table_source_costed(&table, &conjuncts, &select, stats);
+            (scan, select.output_columns.clone())
+        } else {
+            plan_join_pipeline(&select, stats)
+        };
+
+        let mut op = if is_aggregate {
+            PhysicalOperator::Aggregate {
+                input: Box::new(source_op),
+                row_columns,
+                group_by: select.group_by,
+                aggregates: select.aggregates,
+                having: select.having,
+                projections: select.projections,
+                order_by: select.order_by,
+            }
+        } else if select.order_by.is_empty() {
+            PhysicalOperator::Projection {
+                input: Box::new(source_op),
+                row_columns,
+                columns: select.projections,
+            }
+        } else {
+            PhysicalOperator::Sort {
+                input: Box::new(source_op),
+                row_columns,
+                order_by: select.order_by,
+                projections: select.projections,
+            }
+        };
+
+        if select.distinct {
+            op = PhysicalOperator::Distinct {
+                input: Box::new(op),
+            };
+        }
+
+        if let Some(limit) = select.limit {
+            op = PhysicalOperator::Limit {
+                input: Box::new(op),
+                limit,
+                offset: select.offset,
+            };
+        }
+        op
+    }
+
+    fn plan_simple_single_table(select: SelectPlan, stats: &DatabaseStats) -> PhysicalOperator {
+        let mut conjuncts = Vec::new();
+        if let Some(ref filter) = select.filter {
+            flatten_and(filter, &mut conjuncts);
+        }
+
+        let chosen = select_best_index(&select, &conjuncts, stats);
+        let (mut op, skip_sort) = if let Some(candidate) = chosen {
+            let residual_expr = combine_conjuncts(&candidate.residual);
+            let mut scan = PhysicalOperator::IndexRangeScan {
+                schema: select.schema.clone(),
+                index: candidate.index,
+                eq_prefix: candidate.eq_prefix,
+                range_lower: candidate.range_lower,
+                range_upper: candidate.range_upper,
+                reverse: candidate.reverse,
+                covering: candidate.covering,
+            };
+            if let Some(predicate) = residual_expr {
+                scan = PhysicalOperator::Filter {
+                    input: Box::new(scan),
+                    row_columns: select.output_columns.clone(),
+                    predicate,
+                };
+            }
+            (scan, candidate.order_by_eliminated)
+        } else {
+            let mut scan = PhysicalOperator::TableScan {
+                schema: select.schema.clone(),
+            };
+            if let Some(predicate) = select.filter {
+                scan = PhysicalOperator::Filter {
+                    input: Box::new(scan),
+                    row_columns: select.output_columns.clone(),
+                    predicate,
+                };
+            }
+            (scan, false)
+        };
+
+        if select.order_by.is_empty() || skip_sort {
+            op = PhysicalOperator::Projection {
+                input: Box::new(op),
+                row_columns: select.output_columns,
+                columns: select.projections,
+            };
+        } else {
+            op = PhysicalOperator::Sort {
+                input: Box::new(op),
+                row_columns: select.output_columns,
+                order_by: select.order_by,
+                projections: select.projections,
+            };
+        }
+
+        if let Some(limit) = select.limit {
+            op = PhysicalOperator::Limit {
+                input: Box::new(op),
+                limit,
+                offset: select.offset,
+            };
+        }
+        op
+    }
+}
+
+/// Formats a [`PhysicalPlan`] into detail rows for `EXPLAIN QUERY PLAN`.
+#[must_use]
+pub fn explain_physical_plan(plan: &PhysicalPlan) -> Vec<Vec<Value>> {
+    let mut lines = Vec::new();
+    match plan {
+        PhysicalPlan::Query(op) => collect_op_lines(op, &mut lines),
+        PhysicalPlan::ExplainQueryPlan(inner) => {
+            lines.push("EXPLAIN QUERY PLAN".to_owned());
+            return explain_physical_plan(inner);
+        }
+        PhysicalPlan::CreateTable { name, .. } => lines.push(format!("CREATE TABLE {name}")),
+        PhysicalPlan::CreateIndex { name, table, .. } => {
+            lines.push(format!("CREATE INDEX {name} ON {table}"));
+        }
+        PhysicalPlan::TableInsert(p) => lines.push(format!("INSERT INTO {}", p.target.schema.name)),
+        PhysicalPlan::TableUpdate(p) => lines.push(format!("UPDATE {}", p.schema.name)),
+        PhysicalPlan::TableDelete(p) => lines.push(format!("DELETE FROM {}", p.schema.name)),
+        PhysicalPlan::TransactionControl(op) => lines.push(format!("TRANSACTION {op:?}")),
+        PhysicalPlan::Analyze { target } => match target {
+            Some(name) => lines.push(format!("ANALYZE {name}")),
+            None => lines.push("ANALYZE".to_owned()),
+        },
+    }
+    lines
+        .into_iter()
+        .map(|line| vec![Value::Text(line)])
+        .collect()
+}
+
+fn collect_op_lines(op: &PhysicalOperator, out: &mut Vec<String>) {
+    match op {
+        PhysicalOperator::TableScan { schema } => {
+            out.push(format!("SCAN TABLE {}", schema.name));
+        }
+        PhysicalOperator::IndexRangeScan {
+            schema,
+            index,
+            eq_prefix,
+            range_lower,
+            range_upper,
+            reverse,
+            covering,
+        } => {
+            out.push(format_index_scan_line(
+                schema,
+                index,
+                eq_prefix.len(),
+                range_lower.is_some() || range_upper.is_some(),
+                *reverse,
+                *covering,
+            ));
+        }
+        PhysicalOperator::NestedLoopJoin {
+            left,
+            right,
+            join_type,
+            ..
+        } => {
+            collect_op_lines(left, out);
+            collect_op_lines(right, out);
+            let prefix = match join_type {
+                JoinType::Inner => "INNER JOIN",
+                JoinType::Left => "LEFT JOIN",
+            };
+            out.push(format!("{prefix} (NESTED LOOP)"));
+        }
+        PhysicalOperator::IndexNestedLoopJoin {
+            left,
+            right_schema,
+            right_index,
+            join_type,
+            lookup_keys,
+            covering,
+            ..
+        } => {
+            collect_op_lines(left, out);
+            out.push(format_index_join_line(
+                right_schema,
+                right_index.as_ref(),
+                *join_type,
+                lookup_keys.len(),
+                *covering,
+            ));
+        }
+        PhysicalOperator::Filter { input, .. } => {
+            collect_op_lines(input, out);
+            out.push("FILTER".to_owned());
+        }
+        PhysicalOperator::Aggregate {
+            input,
+            group_by,
+            having,
+            order_by,
+            ..
+        } => {
+            collect_op_lines(input, out);
+            if group_by.is_empty() {
+                out.push("AGGREGATE".to_owned());
+            } else {
+                out.push("USE TEMP B-TREE FOR GROUP BY".to_owned());
+            }
+            if having.is_some() {
+                out.push("HAVING FILTER".to_owned());
+            }
+            if !order_by.is_empty() {
+                out.push("USE TEMP B-TREE FOR ORDER BY".to_owned());
+            }
+        }
+        PhysicalOperator::Distinct { input } => {
+            collect_op_lines(input, out);
+            out.push("USE TEMP B-TREE FOR DISTINCT".to_owned());
+        }
+        PhysicalOperator::Sort { input, .. } => {
+            collect_op_lines(input, out);
+            out.push("USE TEMP B-TREE FOR ORDER BY".to_owned());
+        }
+        PhysicalOperator::Projection { input, .. } => {
+            collect_op_lines(input, out);
+        }
+        PhysicalOperator::Limit { input, offset, .. } => {
+            collect_op_lines(input, out);
+            if offset.is_some() {
+                out.push("LIMIT WITH OFFSET".to_owned());
+            } else {
+                out.push("LIMIT".to_owned());
+            }
+        }
+    }
+}
+
+fn format_index_scan_line(
+    schema: &TableSchema,
+    index: &IndexSchema,
+    eq_len: usize,
+    has_range: bool,
+    reverse: bool,
+    covering: bool,
+) -> String {
+    let range_cnt = usize::from(has_range);
+    let dir = if reverse { "REVERSE" } else { "FORWARD" };
+    let kind = if covering { "COVERING INDEX" } else { "INDEX" };
+    format!(
+        "SEARCH TABLE {} USING {kind} {} (eq={eq_len}, range={range_cnt}, dir={dir}, covering={covering})",
+        schema.name, index.name
+    )
+}
+
+fn format_index_join_line(
+    right_schema: &TableSchema,
+    right_index: Option<&IndexSchema>,
+    join_type: JoinType,
+    eq_len: usize,
+    covering: bool,
+) -> String {
+    let kind = match join_type {
+        JoinType::Inner => "INNER JOIN",
+        JoinType::Left => "LEFT JOIN",
+    };
+    match right_index {
+        Some(idx) => {
+            let mode = if covering { "COVERING INDEX" } else { "INDEX" };
+            format!(
+                "{kind} TABLE {} USING {mode} {} (eq={eq_len})",
+                right_schema.name, idx.name
+            )
+        }
+        None => format!(
+            "{kind} TABLE {} USING INTEGER PRIMARY KEY",
+            right_schema.name
+        ),
+    }
+}
+
+pub(crate) fn plan_table_source_costed(
+    table: &TableBinding,
+    conjuncts: &[Expr],
+    full_select: &SelectPlan,
+    stats: &DatabaseStats,
+) -> (PhysicalOperator, f64, f64) {
+    let table_cols = BoundColumn::from_table(&table.qualifier, &table.schema);
+    let single_select = SelectPlan {
+        schema: table.schema.clone(),
+        indexes: table.indexes.clone(),
+        from_qualifier: table.qualifier.clone(),
+        joins: Vec::new(),
+        output_columns: table_cols.clone(),
+        distinct: false,
+        projections: if full_select.joins.is_empty() {
+            full_select.projections.clone()
+        } else {
+            Vec::new()
+        },
+        filter: combine_conjuncts(conjuncts),
+        group_by: Vec::new(),
+        having: None,
+        aggregates: Vec::new(),
+        order_by: Vec::new(),
+        limit: None,
+        offset: None,
+    };
+    let seq_cost = CostModel::estimate_table_scan_cost(&single_select, stats, conjuncts.len());
+    if let Some(cand) = select_best_index(&single_select, conjuncts, stats) {
+        let covering = full_select.joins.is_empty() && cand.covering;
+        let residual_expr = combine_conjuncts(&cand.residual);
+        let mut op = PhysicalOperator::IndexRangeScan {
+            schema: table.schema.clone(),
+            index: cand.index,
+            eq_prefix: cand.eq_prefix,
+            range_lower: cand.range_lower,
+            range_upper: cand.range_upper,
+            reverse: cand.reverse,
+            covering,
+        };
+        if let Some(predicate) = residual_expr {
+            op = PhysicalOperator::Filter {
+                input: Box::new(op),
+                row_columns: table_cols,
+                predicate,
+            };
+        }
+        return (op, cand.estimated_rows, cand.estimated_cost);
+    }
+
+    let mut op = PhysicalOperator::TableScan {
+        schema: table.schema.clone(),
+    };
+    if let Some(predicate) = single_select.filter {
+        op = PhysicalOperator::Filter {
+            input: Box::new(op),
+            row_columns: table_cols,
+            predicate,
+        };
+    }
+    (op, seq_cost.scan_rows, seq_cost.total_cost)
+}
+
+struct IndexCandidate {
+    index: IndexSchema,
+    eq_prefix: Vec<Expr>,
+    range_lower: Option<RangeBoundExpr>,
+    range_upper: Option<RangeBoundExpr>,
+    reverse: bool,
+    order_by_eliminated: bool,
+    covering: bool,
+    residual: Vec<Expr>,
+    estimated_rows: f64,
+    estimated_cost: f64,
+}
+
+fn select_best_index(
+    select: &SelectPlan,
+    conjuncts: &[Expr],
+    stats: &DatabaseStats,
+) -> Option<IndexCandidate> {
+    let seq_cost = CostModel::estimate_table_scan_cost(select, stats, conjuncts.len());
+    let (table_rows, _) = CostModel::estimate_table_size(&select.schema, stats);
+    let mut best: Option<IndexCandidate> = None;
+    for index in &select.indexes {
+        if let Some(cand) = evaluate_index_candidate(select, index, conjuncts, stats, table_rows)
+            && cand.estimated_cost < seq_cost.total_cost
+            && best
+                .as_ref()
+                .is_none_or(|b| cand.estimated_cost < b.estimated_cost)
+        {
+            best = Some(cand);
+        }
+    }
+    best
+}
+
+fn evaluate_index_candidate(
+    select: &SelectPlan,
+    index: &IndexSchema,
+    conjuncts: &[Expr],
+    stats: &DatabaseStats,
+    table_rows: f64,
+) -> Option<IndexCandidate> {
+    let mut used = vec![false; conjuncts.len()];
+    let mut eq_prefix = Vec::new();
+
+    for idx_col in &index.columns {
+        if !col_is_index_compatible(&select.schema, idx_col.column_index, idx_col.collation) {
+            break;
+        }
+        let col_name = &select.schema.columns[idx_col.column_index].name;
+        if let Some((c_idx, rhs)) = find_eq_conjunct(conjuncts, &used, col_name) {
+            used[c_idx] = true;
+            eq_prefix.push(rhs);
+        } else {
+            break;
+        }
+    }
+
+    let mut range_lower: Option<RangeBoundExpr> = None;
+    let mut range_upper: Option<RangeBoundExpr> = None;
+    if eq_prefix.len() < index.columns.len() {
+        let range_col = &index.columns[eq_prefix.len()];
+        if col_is_index_compatible(&select.schema, range_col.column_index, range_col.collation) {
+            let col_name = &select.schema.columns[range_col.column_index].name;
+            for (c_idx, conj) in conjuncts.iter().enumerate() {
+                if used[c_idx] {
+                    continue;
+                }
+                if try_apply_range_conjunct(conj, col_name, &mut range_lower, &mut range_upper) {
+                    used[c_idx] = true;
+                }
+            }
+        }
+    }
+
+    let has_bounds = !eq_prefix.is_empty() || range_lower.is_some() || range_upper.is_some();
+    let (order_by_eliminated, reverse) = check_order_by_alignment(
+        &select.schema,
+        index,
+        eq_prefix.len(),
+        &select.order_by,
+        &select.projections,
+    );
+
+    let can_eliminate_sort = !select.order_by.is_empty() && order_by_eliminated;
+    if !has_bounds && !can_eliminate_sort {
+        return None;
+    }
+
+    let residual: Vec<Expr> = conjuncts
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !used[*i])
+        .map(|(_, e)| e.clone())
+        .collect();
+
+    let covering = is_covering_index(&select.schema, index, select, &residual);
+    let idx_stats = stats.index(&select.schema.name, &index.name);
+    let lower_null = range_lower
+        .as_ref()
+        .is_some_and(|b| matches!(b.expr, Expr::Literal(Literal::Null)));
+    let upper_null = range_upper
+        .as_ref()
+        .is_some_and(|b| matches!(b.expr, Expr::Literal(Literal::Null)));
+    let est_rows = CostModel::estimate_index_rows(
+        table_rows,
+        idx_stats,
+        &eq_prefix,
+        range_lower.is_some(),
+        range_upper.is_some(),
+        lower_null,
+        upper_null,
+    );
+    let est = CostModel::estimate_index_scan_cost(
+        select,
+        table_rows,
+        est_rows,
+        residual.len(),
+        covering,
+        order_by_eliminated,
+    );
+
+    Some(IndexCandidate {
+        index: index.clone(),
+        eq_prefix,
+        range_lower,
+        range_upper,
+        reverse,
+        order_by_eliminated,
+        covering,
+        residual,
+        estimated_rows: est.scan_rows,
+        estimated_cost: est.total_cost,
+    })
+}
+
+pub(crate) fn col_is_index_compatible(
+    _schema: &TableSchema,
+    _col_idx: usize,
+    collation: Collation,
+) -> bool {
+    collation == Collation::Binary
+}
+
+fn find_eq_conjunct(conjuncts: &[Expr], used: &[bool], col_name: &str) -> Option<(usize, Expr)> {
+    for (idx, expr) in conjuncts.iter().enumerate() {
+        if used[idx] {
+            continue;
+        }
+        if let Expr::Binary {
+            left,
+            op: BinaryOp::Eq,
+            right,
+        } = expr
+        {
+            match (left.as_ref(), right.as_ref()) {
+                (Expr::Column { name, .. }, val)
+                    if name.eq_ignore_ascii_case(col_name) && is_constant_expr(val) =>
+                {
+                    return Some((idx, val.clone()));
+                }
+                (val, Expr::Column { name, .. })
+                    if name.eq_ignore_ascii_case(col_name) && is_constant_expr(val) =>
+                {
+                    return Some((idx, val.clone()));
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+fn try_apply_range_conjunct(
+    expr: &Expr,
+    col_name: &str,
+    range_lower: &mut Option<RangeBoundExpr>,
+    range_upper: &mut Option<RangeBoundExpr>,
+) -> bool {
+    if let Expr::Between {
+        expr: sub,
+        low,
+        high,
+        negated: false,
+    } = expr
+        && let Expr::Column { name, .. } = sub.as_ref()
+        && name.eq_ignore_ascii_case(col_name)
+        && is_constant_expr(low)
+        && is_constant_expr(high)
+        && range_lower.is_none()
+        && range_upper.is_none()
+    {
+        *range_lower = Some(RangeBoundExpr {
+            expr: (**low).clone(),
+            inclusive: true,
+        });
+        *range_upper = Some(RangeBoundExpr {
+            expr: (**high).clone(),
+            inclusive: true,
+        });
+        return true;
+    }
+
+    let Expr::Binary { left, op, right } = expr else {
+        return false;
+    };
+
+    let (bound_is_lower, inclusive, val_expr) = match (left.as_ref(), op, right.as_ref()) {
+        (Expr::Column { name, .. }, BinaryOp::Gt, val)
+            if name.eq_ignore_ascii_case(col_name) && is_constant_expr(val) =>
+        {
+            (true, false, val.clone())
+        }
+        (Expr::Column { name, .. }, BinaryOp::Gte, val)
+            if name.eq_ignore_ascii_case(col_name) && is_constant_expr(val) =>
+        {
+            (true, true, val.clone())
+        }
+        (Expr::Column { name, .. }, BinaryOp::Lt, val)
+            if name.eq_ignore_ascii_case(col_name) && is_constant_expr(val) =>
+        {
+            (false, false, val.clone())
+        }
+        (Expr::Column { name, .. }, BinaryOp::Lte, val)
+            if name.eq_ignore_ascii_case(col_name) && is_constant_expr(val) =>
+        {
+            (false, true, val.clone())
+        }
+        (val, BinaryOp::Lt, Expr::Column { name, .. })
+            if name.eq_ignore_ascii_case(col_name) && is_constant_expr(val) =>
+        {
+            (true, false, val.clone())
+        }
+        (val, BinaryOp::Lte, Expr::Column { name, .. })
+            if name.eq_ignore_ascii_case(col_name) && is_constant_expr(val) =>
+        {
+            (true, true, val.clone())
+        }
+        (val, BinaryOp::Gt, Expr::Column { name, .. })
+            if name.eq_ignore_ascii_case(col_name) && is_constant_expr(val) =>
+        {
+            (false, false, val.clone())
+        }
+        (val, BinaryOp::Gte, Expr::Column { name, .. })
+            if name.eq_ignore_ascii_case(col_name) && is_constant_expr(val) =>
+        {
+            (false, true, val.clone())
+        }
+        _ => return false,
+    };
+
+    if bound_is_lower && range_lower.is_none() {
+        *range_lower = Some(RangeBoundExpr {
+            expr: val_expr,
+            inclusive,
+        });
+        true
+    } else if !bound_is_lower && range_upper.is_none() {
+        *range_upper = Some(RangeBoundExpr {
+            expr: val_expr,
+            inclusive,
+        });
+        true
+    } else {
+        false
+    }
+}
+
+fn check_order_by_alignment(
+    schema: &TableSchema,
+    index: &IndexSchema,
+    eq_len: usize,
+    order_by: &[OrderByItem],
+    projections: &[ProjectedColumn],
+) -> (bool, bool) {
+    if order_by.is_empty() {
+        return (false, false);
+    }
+
+    let mut suffix_terms = Vec::with_capacity(order_by.len());
+    for item in order_by {
+        let Expr::Column { table, name } = &item.expr else {
+            return (false, false);
+        };
+        let resolved_col_name = if table.is_none()
+            && let Some(proj) = projections
+                .iter()
+                .find(|p| p.name.eq_ignore_ascii_case(name))
+        {
+            let Expr::Column {
+                name: underlying_col,
+                ..
+            } = &proj.expr
+            else {
+                return (false, false);
+            };
+            underlying_col.as_str()
+        } else {
+            name.as_str()
+        };
+        let Some(col_idx) = schema.column_index(resolved_col_name) else {
+            return (false, false);
+        };
+        let fixed_by_eq = index.columns[..eq_len]
+            .iter()
+            .any(|c| c.column_index == col_idx);
+        if fixed_by_eq {
+            continue;
+        }
+        suffix_terms.push((col_idx, item.direction == SortDirection::Desc));
+    }
+
+    if suffix_terms.is_empty() {
+        return (true, false);
+    }
+
+    let remaining_index = &index.columns[eq_len..];
+    if suffix_terms.len() > remaining_index.len() {
+        return (false, false);
+    }
+
+    let mut all_forward = true;
+    let mut all_reverse = true;
+    for (idx_col, &(ord_col, ord_desc)) in remaining_index.iter().zip(&suffix_terms) {
+        if idx_col.column_index != ord_col
+            || !col_is_index_compatible(schema, idx_col.column_index, idx_col.collation)
+        {
+            return (false, false);
+        }
+        if idx_col.descending == ord_desc {
+            all_reverse = false;
+        } else {
+            all_forward = false;
+        }
+    }
+
+    if all_forward {
+        (true, false)
+    } else if all_reverse {
+        (true, true)
+    } else {
+        (false, false)
+    }
+}
+
+fn is_covering_index(
+    schema: &TableSchema,
+    index: &IndexSchema,
+    select: &SelectPlan,
+    residual: &[Expr],
+) -> bool {
+    let rowid_alias = schema.rowid_alias_index();
+    let mut needed_cols = Vec::new();
+    for proj in &select.projections {
+        collect_expr_col_indices(&proj.expr, schema, &mut needed_cols);
+    }
+    for expr in residual {
+        collect_expr_col_indices(expr, schema, &mut needed_cols);
+    }
+    for item in &select.order_by {
+        collect_expr_col_indices(&item.expr, schema, &mut needed_cols);
+    }
+
+    needed_cols.into_iter().all(|col_idx| {
+        Some(col_idx) == rowid_alias || index.columns.iter().any(|ic| ic.column_index == col_idx)
+    })
+}
+
+fn collect_expr_col_indices(expr: &Expr, schema: &TableSchema, out: &mut Vec<usize>) {
+    match expr {
+        Expr::Literal(_) => {}
+        Expr::Column { name, .. } => {
+            if let Some(idx) = schema.column_index(name)
+                && !out.contains(&idx)
+            {
+                out.push(idx);
+            }
+        }
+        Expr::Function { args, .. } => {
+            for arg in args {
+                collect_expr_col_indices(arg, schema, out);
+            }
+        }
+        Expr::Unary { expr, .. } => collect_expr_col_indices(expr, schema, out),
+        Expr::Binary { left, right, .. } => {
+            collect_expr_col_indices(left, schema, out);
+            collect_expr_col_indices(right, schema, out);
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            collect_expr_col_indices(expr, schema, out);
+            collect_expr_col_indices(low, schema, out);
+            collect_expr_col_indices(high, schema, out);
+        }
+    }
+}
+
+pub(crate) fn flatten_and(expr: &Expr, out: &mut Vec<Expr>) {
+    if let Expr::Binary {
+        left,
+        op: BinaryOp::And,
+        right,
+    } = expr
+    {
+        flatten_and(left, out);
+        flatten_and(right, out);
+    } else {
+        out.push(expr.clone());
+    }
+}
+
+pub(crate) fn combine_conjuncts(conjuncts: &[Expr]) -> Option<Expr> {
+    let mut iter = conjuncts.iter().cloned();
+    let first = iter.next()?;
+    Some(iter.fold(first, |acc, next| Expr::Binary {
+        left: Box::new(acc),
+        op: BinaryOp::And,
+        right: Box::new(next),
+    }))
+}
+
+fn is_constant_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Literal(_) => true,
+        Expr::Column { .. } | Expr::Function { .. } => false,
+        Expr::Unary { expr, .. } => is_constant_expr(expr),
+        Expr::Binary { left, right, .. } => is_constant_expr(left) && is_constant_expr(right),
+        Expr::Between {
+            expr, low, high, ..
+        } => is_constant_expr(expr) && is_constant_expr(low) && is_constant_expr(high),
+    }
+}

@@ -1,0 +1,14 @@
+/target
+/dist
+/artifacts
+/upstream/sqlite/
+/upstream/sqlite-build/
+**/*.db
+**/*.db-journal
+**/*.db-wal
+**/*.db-shm
+**/*.sqlite
+**/*.sqlite3
+!tests/fixtures/*.db
+*.profraw
+criterion/

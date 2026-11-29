@@ -1,0 +1,381 @@
+//! SQL lexical scanner.
+
+use crate::sql::SqlError;
+
+/// SQL reserved keywords recognized by the lexer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Keyword {
+    /// `ANALYZE`
+    Analyze,
+    /// `AND`
+    And,
+    /// `AS`
+    As,
+    /// `ASC`
+    Asc,
+    /// `BEGIN`
+    Begin,
+    /// `BETWEEN`
+    Between,
+    /// `BY`
+    By,
+    /// `COLLATE`
+    Collate,
+    /// `COMMIT`
+    Commit,
+    /// `CREATE`
+    Create,
+    /// `DELETE`
+    Delete,
+    /// `DESC`
+    Desc,
+    /// `DISTINCT`
+    Distinct,
+    /// `EXPLAIN`
+    Explain,
+    /// `FALSE`
+    False,
+    /// `FROM`
+    From,
+    /// `GROUP`
+    Group,
+    /// `HAVING`
+    Having,
+    /// `INDEX`
+    Index,
+    /// `INNER`
+    Inner,
+    /// `INSERT`
+    Insert,
+    /// `INTO`
+    Into,
+    /// `IS`
+    Is,
+    /// `JOIN`
+    Join,
+    /// `KEY`
+    Key,
+    /// `LEFT`
+    Left,
+    /// `LIMIT`
+    Limit,
+    /// `NOT`
+    Not,
+    /// `NULL`
+    Null,
+    /// `OFFSET`
+    Offset,
+    /// `ON`
+    On,
+    /// `OR`
+    Or,
+    /// `ORDER`
+    Order,
+    /// `OUTER`
+    Outer,
+    /// `PLAN`
+    Plan,
+    /// `PRIMARY`
+    Primary,
+    /// `QUERY`
+    Query,
+    /// `ROLLBACK`
+    Rollback,
+    /// `SELECT`
+    Select,
+    /// `SET`
+    Set,
+    /// `TABLE`
+    Table,
+    /// `TRANSACTION`
+    Transaction,
+    /// `TRUE`
+    True,
+    /// `UNIQUE`
+    Unique,
+    /// `UPDATE`
+    Update,
+    /// `VALUES`
+    Values,
+    /// `WHERE`
+    Where,
+}
+
+/// Token classification produced by [`tokenize`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum TokenKind {
+    /// SQL keyword.
+    Keyword(Keyword),
+    /// Unquoted or quoted identifier.
+    Identifier(String),
+    /// Integer literal.
+    Integer(i64),
+    /// Floating-point literal.
+    Real(f64),
+    /// Single-quoted string literal.
+    String(String),
+    /// `(`
+    LParen,
+    /// `)`
+    RParen,
+    /// `,`
+    Comma,
+    /// `;`
+    Semicolon,
+    /// `.`
+    Dot,
+    /// `=`
+    Eq,
+    /// `!=` or `<>`
+    Neq,
+    /// `<`
+    Lt,
+    /// `<=`
+    Lte,
+    /// `>`
+    Gt,
+    /// `>=`
+    Gte,
+    /// `+`
+    Plus,
+    /// `-`
+    Minus,
+    /// `*`
+    Star,
+    /// `/`
+    Slash,
+}
+
+/// A lexical token with its byte span in the source SQL string.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Token {
+    /// Token variant.
+    pub kind: TokenKind,
+    /// Start byte offset in the input string.
+    pub start: usize,
+    /// End byte offset (exclusive) in the input string.
+    pub end: usize,
+}
+
+/// Tokenizes a SQL string into a sequence of [`Token`]s.
+///
+/// # Errors
+///
+/// Returns [`SqlError`] on unterminated strings/quoted identifiers, malformed
+/// numeric literals, or unexpected characters.
+pub fn tokenize(input: &str) -> Result<Vec<Token>, SqlError> {
+    let bytes = input.as_bytes();
+    let mut tokens = Vec::new();
+    let mut pos = 0_usize;
+
+    while pos < bytes.len() {
+        let b = bytes[pos];
+        if b.is_ascii_whitespace() {
+            pos += 1;
+            continue;
+        }
+
+        // Skip `--` single-line SQL comments.
+        if b == b'-' && bytes.get(pos + 1) == Some(&b'-') {
+            pos += 2;
+            while pos < bytes.len() && bytes[pos] != b'\n' {
+                pos += 1;
+            }
+            continue;
+        }
+
+        let start = pos;
+        let kind = if let Some((kind, next_pos)) = scan_punctuation(bytes, pos) {
+            pos = next_pos;
+            kind
+        } else {
+            match b {
+                b'\'' => {
+                    let (s, next_pos) = scan_quoted(input, pos, b'\'')?;
+                    pos = next_pos;
+                    TokenKind::String(s)
+                }
+                b'"' | b'`' => {
+                    let (ident, next_pos) = scan_quoted(input, pos, b)?;
+                    pos = next_pos;
+                    TokenKind::Identifier(ident)
+                }
+                c if c.is_ascii_digit() => {
+                    let (num_kind, next_pos) = scan_number(input, pos)?;
+                    pos = next_pos;
+                    num_kind
+                }
+                c if is_ident_start(c) => {
+                    pos += 1;
+                    while pos < bytes.len() && is_ident_continue(bytes[pos]) {
+                        pos += 1;
+                    }
+                    let word = &input[start..pos];
+                    match keyword_from_str(word) {
+                        Some(kw) => TokenKind::Keyword(kw),
+                        None => TokenKind::Identifier(word.to_owned()),
+                    }
+                }
+                other => {
+                    return Err(SqlError::new(
+                        start,
+                        format!("unexpected character '{}'", char::from(other)),
+                    ));
+                }
+            }
+        };
+
+        tokens.push(Token {
+            kind,
+            start,
+            end: pos,
+        });
+    }
+
+    Ok(tokens)
+}
+
+fn scan_punctuation(bytes: &[u8], pos: usize) -> Option<(TokenKind, usize)> {
+    let single = match bytes[pos] {
+        b'(' => TokenKind::LParen,
+        b')' => TokenKind::RParen,
+        b',' => TokenKind::Comma,
+        b';' => TokenKind::Semicolon,
+        b'.' => TokenKind::Dot,
+        b'+' => TokenKind::Plus,
+        b'-' => TokenKind::Minus,
+        b'*' => TokenKind::Star,
+        b'/' => TokenKind::Slash,
+        b'=' => TokenKind::Eq,
+        b'!' if bytes.get(pos + 1) == Some(&b'=') => return Some((TokenKind::Neq, pos + 2)),
+        b'<' => match bytes.get(pos + 1) {
+            Some(b'=') => return Some((TokenKind::Lte, pos + 2)),
+            Some(b'>') => return Some((TokenKind::Neq, pos + 2)),
+            _ => TokenKind::Lt,
+        },
+        b'>' if bytes.get(pos + 1) == Some(&b'=') => return Some((TokenKind::Gte, pos + 2)),
+        b'>' => TokenKind::Gt,
+        _ => return None,
+    };
+    Some((single, pos + 1))
+}
+
+fn scan_quoted(input: &str, start: usize, quote: u8) -> Result<(String, usize), SqlError> {
+    let bytes = input.as_bytes();
+    let mut pos = start + 1;
+    let mut out = String::new();
+
+    while pos < bytes.len() {
+        let ch = input[pos..]
+            .chars()
+            .next()
+            .ok_or_else(|| SqlError::new(start, "unterminated literal"))?;
+        let ch_len = ch.len_utf8();
+
+        if ch as u32 == u32::from(quote) {
+            if bytes.get(pos + 1) == Some(&quote) {
+                out.push(ch);
+                pos += 2;
+                continue;
+            }
+            return Ok((out, pos + 1));
+        }
+
+        out.push(ch);
+        pos += ch_len;
+    }
+
+    Err(SqlError::new(start, "unterminated string or identifier"))
+}
+
+fn scan_number(input: &str, start: usize) -> Result<(TokenKind, usize), SqlError> {
+    let bytes = input.as_bytes();
+    let mut pos = start;
+    let mut is_real = false;
+
+    while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+        pos += 1;
+    }
+
+    if bytes.get(pos) == Some(&b'.') && bytes.get(pos + 1).is_some_and(u8::is_ascii_digit) {
+        is_real = true;
+        pos += 1;
+        while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+            pos += 1;
+        }
+    }
+
+    let slice = &input[start..pos];
+    if is_real {
+        let val = slice
+            .parse::<f64>()
+            .map_err(|_| SqlError::new(start, format!("invalid float literal '{slice}'")))?;
+        Ok((TokenKind::Real(val), pos))
+    } else {
+        let val = slice
+            .parse::<i64>()
+            .map_err(|_| SqlError::new(start, format!("invalid integer literal '{slice}'")))?;
+        Ok((TokenKind::Integer(val), pos))
+    }
+}
+
+const fn is_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_'
+}
+
+const fn is_ident_continue(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn keyword_from_str(word: &str) -> Option<Keyword> {
+    match word.to_ascii_uppercase().as_str() {
+        "ANALYZE" => Some(Keyword::Analyze),
+        "AND" => Some(Keyword::And),
+        "AS" => Some(Keyword::As),
+        "ASC" => Some(Keyword::Asc),
+        "BEGIN" => Some(Keyword::Begin),
+        "BETWEEN" => Some(Keyword::Between),
+        "BY" => Some(Keyword::By),
+        "COLLATE" => Some(Keyword::Collate),
+        "COMMIT" => Some(Keyword::Commit),
+        "CREATE" => Some(Keyword::Create),
+        "DELETE" => Some(Keyword::Delete),
+        "DESC" => Some(Keyword::Desc),
+        "DISTINCT" => Some(Keyword::Distinct),
+        "EXPLAIN" => Some(Keyword::Explain),
+        "FALSE" => Some(Keyword::False),
+        "FROM" => Some(Keyword::From),
+        "GROUP" => Some(Keyword::Group),
+        "HAVING" => Some(Keyword::Having),
+        "INDEX" => Some(Keyword::Index),
+        "INNER" => Some(Keyword::Inner),
+        "INSERT" => Some(Keyword::Insert),
+        "INTO" => Some(Keyword::Into),
+        "IS" => Some(Keyword::Is),
+        "JOIN" => Some(Keyword::Join),
+        "KEY" => Some(Keyword::Key),
+        "LEFT" => Some(Keyword::Left),
+        "LIMIT" => Some(Keyword::Limit),
+        "NOT" => Some(Keyword::Not),
+        "NULL" => Some(Keyword::Null),
+        "OFFSET" => Some(Keyword::Offset),
+        "ON" => Some(Keyword::On),
+        "OR" => Some(Keyword::Or),
+        "ORDER" => Some(Keyword::Order),
+        "OUTER" => Some(Keyword::Outer),
+        "PLAN" => Some(Keyword::Plan),
+        "PRIMARY" => Some(Keyword::Primary),
+        "QUERY" => Some(Keyword::Query),
+        "ROLLBACK" => Some(Keyword::Rollback),
+        "SELECT" => Some(Keyword::Select),
+        "SET" => Some(Keyword::Set),
+        "TABLE" => Some(Keyword::Table),
+        "TRANSACTION" => Some(Keyword::Transaction),
+        "TRUE" => Some(Keyword::True),
+        "UNIQUE" => Some(Keyword::Unique),
+        "UPDATE" => Some(Keyword::Update),
+        "VALUES" => Some(Keyword::Values),
+        "WHERE" => Some(Keyword::Where),
+        _ => None,
+    }
+}
