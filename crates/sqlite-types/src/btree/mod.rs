@@ -24,8 +24,9 @@ pub use index_mutate::{
     apply_index_delete, apply_index_insert, plan_index_delete, plan_index_insert,
 };
 pub use mutate::{
-    BtreeWorkspace, BtreeWritePlan, apply_table_delete, apply_table_insert, apply_table_update,
-    plan_table_delete, plan_table_insert, plan_table_update,
+    BtreeWorkspace, BtreeWritePlan, LeafPatchRecorder, LeafPointerShift, NoopPatchRecorder,
+    apply_table_delete, apply_table_insert, apply_table_update, plan_table_delete,
+    plan_table_insert, plan_table_update,
 };
 pub use page::{BtreePage, BtreePageType, BtreePageView, decode_btree_page};
 

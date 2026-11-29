@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use sqlite_storage::PageId;
+use sqlite_types::LeafPointerShift;
 
 use crate::PagerError;
 
@@ -41,10 +42,26 @@ impl CacheFrame {
     }
 }
 
-pub(crate) struct UndoEntry {
-    pub(crate) page_id: PageId,
-    pub(crate) was_dirty: bool,
-    pub(crate) prev_bytes: Vec<u8>,
+#[derive(Debug)]
+pub(crate) struct UndoByteRange {
+    pub(crate) offset: u16,
+    pub(crate) arena_start: usize,
+    pub(crate) len: u16,
+}
+
+#[derive(Debug)]
+pub(crate) enum BatchUndoOp {
+    FullPage {
+        page_id: PageId,
+        was_dirty: bool,
+        prev_bytes: Vec<u8>,
+    },
+    PatchRanges {
+        page_id: PageId,
+        start_range_idx: usize,
+        end_range_idx: usize,
+        shift: Option<LeafPointerShift>,
+    },
 }
 
 #[derive(Debug)]
@@ -259,36 +276,99 @@ impl PageCache {
         Ok(Arc::make_mut(&mut frame.data).as_mut_slice())
     }
 
+    pub(crate) fn try_unshared_mut_slice_in_batch(
+        &mut self,
+        page_id: PageId,
+        require_already_dirty: bool,
+    ) -> Result<Option<&mut [u8]>, PagerError> {
+        let tick = self.next_tick();
+        let frame = self
+            .frames
+            .get_mut(&page_id)
+            .ok_or(PagerError::PageOutOfRange(page_id))?;
+        if frame.write_locked || frame.pin_count > 0 {
+            return Ok(None);
+        }
+        if require_already_dirty && !frame.dirty {
+            return Ok(None);
+        }
+        if Arc::strong_count(&frame.data) != 1 {
+            return Ok(None);
+        }
+        let Some(slice) = Arc::get_mut(&mut frame.data).map(Vec::as_mut_slice) else {
+            return Ok(None);
+        };
+        frame.dirty = true;
+        frame.last_access = tick;
+        Ok(Some(slice))
+    }
+
     pub(crate) fn rollback_batch(
         &mut self,
-        undo: Vec<UndoEntry>,
-        allocated: Vec<PageId>,
+        undo: &mut Vec<BatchUndoOp>,
+        ranges: &[UndoByteRange],
+        arena: &[u8],
+        allocated: &[PageId],
         initial_logical_count: u32,
     ) {
-        for page_id in allocated {
+        for &page_id in allocated {
             if let Some(frame) = self.frames.remove(&page_id) {
                 self.recycle_arc(frame.data);
             }
         }
 
-        for entry in undo {
-            let tick = self.next_tick();
-            if let Some(frame) = self.frames.get_mut(&entry.page_id) {
-                let swapped = std::mem::replace(Arc::make_mut(&mut frame.data), entry.prev_bytes);
-                frame.dirty = entry.was_dirty;
-                frame.last_access = tick;
-                self.recycle_buffer(swapped);
-            } else {
-                self.frames.insert(
-                    entry.page_id,
-                    CacheFrame {
-                        data: Arc::new(entry.prev_bytes),
-                        pin_count: 0,
-                        write_locked: false,
-                        dirty: entry.was_dirty,
-                        last_access: tick,
-                    },
-                );
+        // Unwind in strict LIFO reverse order so escalated FullPage ops and
+        // overlapping/cascading PatchRanges ops restore exact pre-statement bytes.
+        while let Some(op) = undo.pop() {
+            match op {
+                BatchUndoOp::FullPage {
+                    page_id,
+                    was_dirty,
+                    prev_bytes,
+                } => {
+                    let tick = self.next_tick();
+                    if let Some(frame) = self.frames.get_mut(&page_id) {
+                        let swapped = std::mem::replace(Arc::make_mut(&mut frame.data), prev_bytes);
+                        frame.dirty = was_dirty;
+                        frame.last_access = tick;
+                        self.recycle_buffer(swapped);
+                    } else {
+                        self.frames.insert(
+                            page_id,
+                            CacheFrame {
+                                data: Arc::new(prev_bytes),
+                                pin_count: 0,
+                                write_locked: false,
+                                dirty: was_dirty,
+                                last_access: tick,
+                            },
+                        );
+                    }
+                }
+                BatchUndoOp::PatchRanges {
+                    page_id,
+                    start_range_idx,
+                    end_range_idx,
+                    shift,
+                } => {
+                    let tick = self.next_tick();
+                    if let Some(frame) = self.frames.get_mut(&page_id) {
+                        let page = Arc::make_mut(&mut frame.data).as_mut_slice();
+                        for r in ranges[start_range_idx..end_range_idx].iter().rev() {
+                            let off = usize::from(r.offset);
+                            let len = usize::from(r.len);
+                            if off + len <= page.len() && r.arena_start + len <= arena.len() {
+                                page[off..off + len]
+                                    .copy_from_slice(&arena[r.arena_start..r.arena_start + len]);
+                            }
+                        }
+                        if let Some(shift) = shift {
+                            shift.apply_undo(page);
+                        }
+                        frame.dirty = true;
+                        frame.last_access = tick;
+                    }
+                }
             }
         }
         self.logical_page_count = initial_logical_count;
@@ -559,6 +639,28 @@ impl PageCache {
         }
         self.logical_page_count = new_logical_page_count;
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_frame_bytes_and_dirty(&self, page_id: PageId) -> Option<(Vec<u8>, bool)> {
+        self.frames
+            .get(&page_id)
+            .map(|frame| (frame.data.as_ref().clone(), frame.dirty))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_clone_frame_arc(&self, page_id: PageId) -> Option<Arc<Vec<u8>>> {
+        self.frames
+            .get(&page_id)
+            .map(|frame| Arc::clone(&frame.data))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_overwrite_dirty_frame(&mut self, page_id: PageId, bytes: Vec<u8>) {
+        if let Some(frame) = self.frames.get_mut(&page_id) {
+            frame.data = Arc::new(bytes);
+            frame.dirty = true;
+        }
     }
 
     pub(crate) fn stats(&self) -> CacheStats {

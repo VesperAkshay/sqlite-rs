@@ -402,13 +402,15 @@ fn print_mutation_breakdown(p: &sqlite_core::write_profile::WriteProfileData, to
         p.index_repack_bytes
     );
     println!(
-        "  Pager undo copy            : {:7.3} ms ({:5.1}%) | tbl={:.3} idx={:.3} copies={} bytes={} recycle={:.3}",
+        "  Pager undo copy            : {:7.3} ms ({:5.1}%) | tbl={:.3} idx={:.3} copies={} bytes={} patch_ops={} patch_bytes={} recycle={:.3}",
         ns_to_ms(p.undo_copy_ns),
         pct(p.undo_copy_ns),
         ns_to_ms(p.undo_in_table_ns),
         ns_to_ms(p.undo_in_index_ns),
         p.undo_copy_count,
         p.undo_bytes_copied,
+        p.undo_patch_ops,
+        p.undo_patch_bytes,
         ns_to_ms(p.undo_recycle_ns)
     );
 }

@@ -92,6 +92,10 @@ pub struct WriteProfileData {
     pub undo_copy_count: u64,
     /// Total bytes copied into undo snapshots (`undo_copy_count * page_size`).
     pub undo_bytes_copied: u64,
+    /// Total compact byte-patch / shift undo records created for already-dirty pages.
+    pub undo_patch_ops: u64,
+    /// Total pre-image bytes saved into `undo_arena` for compact patch undo records.
+    pub undo_patch_bytes: u64,
     /// Time spent finalizing/recycling undo buffers at end of `execute_mutations_with_preimages`.
     pub undo_recycle_ns: u128,
 
@@ -179,5 +183,14 @@ pub fn record_undo_copy(ns: u128, bytes: u64) {
             MutStageContext::IndexBtree => p.undo_in_index_ns += ns,
             MutStageContext::Other => {}
         }
+    });
+}
+
+/// Records a compact `PatchRanges` intra-statement undo entry on an already-dirty page.
+#[inline]
+pub fn record_undo_patch(bytes: u64) {
+    with_write_profile_mut(|p| {
+        p.undo_patch_ops += 1;
+        p.undo_patch_bytes += bytes;
     });
 }

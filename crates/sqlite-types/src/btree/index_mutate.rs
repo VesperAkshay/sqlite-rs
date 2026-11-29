@@ -6,8 +6,9 @@ use std::collections::HashSet;
 use super::BtreeError;
 use super::cell::{decode_raw_index_cell, index_local_payload_size};
 use super::mutate::{
-    BtreeWorkspace, BtreeWritePlan, PathEntry, StagedPages, encode_content_start,
-    write_overflow_chain,
+    BtreeWorkspace, BtreeWritePlan, LeafPatchRecorder, LeafPointerShift, NoopPatchRecorder,
+    PathEntry, StagedPages, apply_leaf_cell_insert_in_place, can_insert_leaf_cell_in_place,
+    encode_content_start, write_overflow_chain,
 };
 use super::page::{BtreePageType, BtreePageView, read_u16_be, read_u32_be};
 use crate::{
@@ -349,18 +350,29 @@ fn insert_index_cell_in_staged_with_key(
         }
     };
 
-    let mut leaf_buf = staged.take_page_buf(leaf_page)?;
-    if try_insert_index_leaf_cell_in_place(
-        &mut leaf_buf,
+    let fits_inplace = can_insert_leaf_cell_in_place(
+        staged.current_page(leaf_page)?,
         leaf_page,
         usable_size,
-        insert_idx,
-        cell_body,
-    )? {
-        staged.put_modified(leaf_page, leaf_buf);
+        BtreePageType::LeafIndex,
+        false,
+        cell_body.len(),
+    )?;
+    if fits_inplace
+        && apply_leaf_cell_insert_in_place(
+            staged,
+            leaf_page,
+            usable_size,
+            BtreePageType::LeafIndex,
+            false,
+            insert_idx,
+            cell_body,
+        )?
+    {
         return Ok(());
     }
 
+    let leaf_buf = staged.take_page_buf(leaf_page)?;
     let mut slots = Vec::new();
     let existing_bytes = collect_leaf_index_slots(
         &leaf_buf,
@@ -664,53 +676,6 @@ fn search_index_leaf(
     }
 
     Ok(Ok(low))
-}
-
-/// Inserts an index leaf cell directly into the `[pointer_end..effective_content_start)`
-/// unallocated gap when space suffices (safe even when existing freeblocks/fragmented bytes
-/// exist strictly above `effective_content_start`).
-fn try_insert_index_leaf_cell_in_place(
-    page: &mut [u8],
-    page_number: u32,
-    usable_size: usize,
-    insert_idx: usize,
-    cell_bytes: &[u8],
-) -> Result<bool, BtreeError> {
-    let view = BtreePageView::parse_with_usable(page, page_number, usable_size)?;
-    if view.page_type() != BtreePageType::LeafIndex {
-        return Err(BtreeError::UnexpectedPageType(view.page_type()));
-    }
-    let header_offset = if page_number == 1 { 100 } else { 0 };
-    let pointer_start = header_offset + 8;
-    let cell_count = view.cell_count();
-    if insert_idx > cell_count {
-        return Err(BtreeError::InvalidPageHeader);
-    }
-    let pointer_end = pointer_start + cell_count * 2;
-    let Some(new_pointer_end) = pointer_end.checked_add(2) else {
-        return Ok(false);
-    };
-    let effective_content_start = view.effective_content_start();
-    let Some(new_content_start) = effective_content_start.checked_sub(cell_bytes.len()) else {
-        return Ok(false);
-    };
-    if new_content_start < new_pointer_end {
-        return Ok(false);
-    }
-
-    let new_content_u16 = encode_content_start(new_content_start)?;
-    let new_cell_count_u16 = view
-        .cell_count_u16()
-        .checked_add(1)
-        .ok_or(BtreeError::InvalidPageHeader)?;
-
-    page[new_content_start..effective_content_start].copy_from_slice(cell_bytes);
-    let insert_ptr_offset = pointer_start + insert_idx * 2;
-    page.copy_within(insert_ptr_offset..pointer_end, insert_ptr_offset + 2);
-    page[insert_ptr_offset..insert_ptr_offset + 2].copy_from_slice(&new_content_u16.to_be_bytes());
-    page[header_offset + 3..header_offset + 5].copy_from_slice(&new_cell_count_u16.to_be_bytes());
-    page[header_offset + 5..header_offset + 7].copy_from_slice(&new_content_u16.to_be_bytes());
-    Ok(true)
 }
 
 fn descend_index_to_leaf(
@@ -1218,10 +1183,7 @@ fn delete_matched_leaf_index_cell(
         return Ok(());
     }
 
-    let mut leaf_buf = staged.take_page_buf(leaf_page)?;
-    delete_index_leaf_cell_in_place(&mut leaf_buf, leaf_page, usable_size, delete_idx)?;
-    staged.put_modified(leaf_page, leaf_buf);
-    Ok(())
+    perform_index_leaf_cell_delete_in_place(staged, leaf_page, usable_size, delete_idx)
 }
 
 fn has_overflow_flag(leaf_cell: &[u8], usable_size: usize) -> bool {
@@ -1308,9 +1270,7 @@ fn delete_matched_interior_index_cell(
 
     if pred_count > 1 {
         // Delete predecessor from leaf without freeing its overflow chain (moved to interior node).
-        let mut pred_leaf_buf = staged.take_page_buf(cursor_page)?;
-        delete_index_leaf_cell_in_place(&mut pred_leaf_buf, cursor_page, usable_size, pred_idx)?;
-        staged.put_modified(cursor_page, pred_leaf_buf);
+        perform_index_leaf_cell_delete_in_place(staged, cursor_page, usable_size, pred_idx)?;
 
         return replace_interior_index_cell_raw(
             staged,
@@ -1600,14 +1560,12 @@ fn reset_empty_index_root_leaf(
     Ok(())
 }
 
-/// Deletes cell `delete_idx` from a non-empty `LeafIndex` page in place, maintaining SQLite's
-/// sorted freeblock chain and coalescing adjacent/leading freeblocks back into `cell_content_start`.
-fn delete_index_leaf_cell_in_place(
-    page: &mut Vec<u8>,
+fn can_delete_index_leaf_cell_in_place(
+    page: &[u8],
     page_number: u32,
     usable_size: usize,
     delete_idx: usize,
-) -> Result<(), BtreeError> {
+) -> Result<bool, BtreeError> {
     let view = BtreePageView::parse_with_usable(page, page_number, usable_size)?;
     if view.page_type() != BtreePageType::LeafIndex {
         return Err(BtreeError::UnexpectedPageType(view.page_type()));
@@ -1616,40 +1574,101 @@ fn delete_index_leaf_cell_in_place(
     if delete_idx >= cell_count || cell_count <= 1 {
         return Err(BtreeError::InvalidPageHeader);
     }
-
     let ptr = view.cell_pointer(delete_idx)?;
     let start = usize::from(ptr);
     let cell_slice = page
         .get(start..usable_size)
         .ok_or(BtreeError::InvalidCellPointer(ptr))?;
     let (_, cell_len) = decode_raw_index_cell(cell_slice, false, Some(usable_size))?;
+    if cell_len >= 4 {
+        return Ok(true);
+    }
+    Ok(usize::from(view.fragmented_free_bytes()) + cell_len <= 60)
+}
 
-    let header_offset = if page_number == 1 { 100 } else { 0 };
-    let pointer_start = header_offset + 8;
-    let pointer_end = pointer_start + cell_count * 2;
-    let first_fb = view.first_freeblock();
-    let content_start = view.effective_content_start();
-    let frag = view.fragmented_free_bytes();
-
-    // Rare <4-byte cell deletion cannot hold a 4-byte freeblock header.
-    if cell_len < 4 {
-        let new_frag = usize::from(frag) + cell_len;
-        if new_frag <= 60
-            && let Ok(frag_u8) = u8::try_from(new_frag)
-        {
-            let del_ptr_off = pointer_start + delete_idx * 2;
-            page.copy_within(del_ptr_off + 2..pointer_end, del_ptr_off);
-            page[pointer_end - 2..pointer_end].fill(0);
-            let new_count =
-                u16::try_from(cell_count - 1).map_err(|_| BtreeError::InvalidPageHeader)?;
-            page[header_offset + 3..header_offset + 5].copy_from_slice(&new_count.to_be_bytes());
-            page[header_offset + 7] = frag_u8;
-            page[start..start + cell_len].fill(0);
+fn perform_index_leaf_cell_delete_in_place(
+    staged: &mut dyn BtreeWorkspace,
+    leaf_page: u32,
+    usable_size: usize,
+    delete_idx: usize,
+) -> Result<(), BtreeError> {
+    let can_inplace = can_delete_index_leaf_cell_in_place(
+        staged.current_page(leaf_page)?,
+        leaf_page,
+        usable_size,
+        delete_idx,
+    )?;
+    if can_inplace {
+        let did_in_place =
+            staged.try_mutate_leaf_in_place(leaf_page, &mut |page_mut, recorder| {
+                try_delete_index_leaf_cell_in_place(
+                    page_mut,
+                    leaf_page,
+                    usable_size,
+                    delete_idx,
+                    recorder,
+                )
+            })?;
+        if did_in_place {
             return Ok(());
         }
-        return defrag_leaf_without_idx(page, page_number, usable_size, delete_idx);
+        let mut leaf_buf = staged.take_page_buf(leaf_page)?;
+        let mut noop = NoopPatchRecorder;
+        let ok = try_delete_index_leaf_cell_in_place(
+            &mut leaf_buf,
+            leaf_page,
+            usable_size,
+            delete_idx,
+            &mut noop,
+        )?;
+        debug_assert!(ok);
+        staged.put_modified(leaf_page, leaf_buf);
+        return Ok(());
     }
 
+    let mut leaf_buf = staged.take_page_buf(leaf_page)?;
+    defrag_leaf_without_idx(&mut leaf_buf, leaf_page, usable_size, delete_idx)?;
+    staged.put_modified(leaf_page, leaf_buf);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn delete_tiny_cell_as_fragment(
+    page: &mut [u8],
+    header_offset: usize,
+    pointer_end: usize,
+    del_ptr_off: usize,
+    del_shift: LeafPointerShift,
+    start: usize,
+    cell_len: usize,
+    new_count: u16,
+    frag: u8,
+    recorder: &mut dyn LeafPatchRecorder,
+) -> bool {
+    let new_frag = usize::from(frag) + cell_len;
+    if new_frag <= 60
+        && let Ok(frag_u8) = u8::try_from(new_frag)
+    {
+        recorder.save_range(page, header_offset + 1, 7);
+        recorder.save_range(page, start, cell_len);
+        recorder.save_pointer_shift(del_shift);
+
+        page.copy_within(del_ptr_off + 2..pointer_end, del_ptr_off);
+        page[pointer_end - 2..pointer_end].fill(0);
+        page[header_offset + 3..header_offset + 5].copy_from_slice(&new_count.to_be_bytes());
+        page[header_offset + 7] = frag_u8;
+        page[start..start + cell_len].fill(0);
+        return true;
+    }
+    false
+}
+
+fn find_enclosing_freeblocks(
+    page: &[u8],
+    first_fb: u16,
+    start: usize,
+    cell_len: usize,
+) -> Result<(Option<(usize, usize)>, usize), BtreeError> {
     let mut curr = usize::from(first_fb);
     let mut prev: Option<(usize, usize)> = None;
     while curr != 0 && curr < start {
@@ -1671,35 +1690,118 @@ fn delete_index_leaf_cell_in_place(
             u16::try_from(curr).unwrap_or(u16::MAX),
         ));
     }
+    Ok((prev, curr))
+}
 
+/// Deletes cell `delete_idx` from a non-empty `LeafIndex` page in place, maintaining SQLite's
+/// sorted freeblock chain and coalescing adjacent/leading freeblocks back into `cell_content_start`.
+pub(crate) fn try_delete_index_leaf_cell_in_place(
+    page: &mut [u8],
+    page_number: u32,
+    usable_size: usize,
+    delete_idx: usize,
+    recorder: &mut dyn LeafPatchRecorder,
+) -> Result<bool, BtreeError> {
+    let view = BtreePageView::parse_with_usable(page, page_number, usable_size)?;
+    if view.page_type() != BtreePageType::LeafIndex {
+        return Err(BtreeError::UnexpectedPageType(view.page_type()));
+    }
+    let cell_count = view.cell_count();
+    if delete_idx >= cell_count || cell_count <= 1 {
+        return Err(BtreeError::InvalidPageHeader);
+    }
+
+    let ptr = view.cell_pointer(delete_idx)?;
+    let start = usize::from(ptr);
+    let cell_slice = page
+        .get(start..usable_size)
+        .ok_or(BtreeError::InvalidCellPointer(ptr))?;
+    let (_, cell_len) = decode_raw_index_cell(cell_slice, false, Some(usable_size))?;
+
+    let header_offset = if page_number == 1 { 100 } else { 0 };
+    let pointer_start = header_offset + 8;
+    let pointer_end = pointer_start + cell_count * 2;
     let del_ptr_off = pointer_start + delete_idx * 2;
-    page.copy_within(del_ptr_off + 2..pointer_end, del_ptr_off);
-    page[pointer_end - 2..pointer_end].fill(0);
+    let first_fb = view.first_freeblock();
+    let content_start = view.effective_content_start();
     let new_count = u16::try_from(cell_count - 1).map_err(|_| BtreeError::InvalidPageHeader)?;
-    page[header_offset + 3..header_offset + 5].copy_from_slice(&new_count.to_be_bytes());
+    let del_shift = LeafPointerShift::Delete {
+        del_ptr_off: u16::try_from(del_ptr_off).map_err(|_| BtreeError::PageFull)?,
+        pointer_end: u16::try_from(pointer_end).map_err(|_| BtreeError::PageFull)?,
+        old_ptr: [page[del_ptr_off], page[del_ptr_off + 1]],
+    };
 
-    let (merged_size, merged_next) = if curr != 0 && start + cell_len == curr {
+    // Rare <4-byte cell deletion cannot hold a 4-byte freeblock header.
+    if cell_len < 4 {
+        return Ok(delete_tiny_cell_as_fragment(
+            page,
+            header_offset,
+            pointer_end,
+            del_ptr_off,
+            del_shift,
+            start,
+            cell_len,
+            new_count,
+            view.fragmented_free_bytes(),
+            recorder,
+        ));
+    }
+
+    let (prev, curr) = find_enclosing_freeblocks(page, first_fb, start, cell_len)?;
+
+    let right_coalesce = curr != 0 && start + cell_len == curr;
+    let (merged_size, merged_next) = if right_coalesce {
         let nn = usize::from(read_u16_be(page, curr)?);
         let ns = usize::from(read_u16_be(page, curr + 2)?);
-        page[curr..curr + 4].fill(0);
         (cell_len + ns, nn)
     } else {
         (cell_len, curr)
     };
+    let next_u16 = u16::try_from(merged_next).map_err(|_| BtreeError::PageFull)?;
 
-    page[start..start + cell_len].fill(0);
-
-    if let Some((p_off, p_size)) = prev
+    let left_coalesce_total = if let Some((p_off, p_size)) = prev
         && p_off + p_size == start
     {
-        let total_size = u16::try_from(p_size + merged_size).map_err(|_| BtreeError::PageFull)?;
-        let next_u16 = u16::try_from(merged_next).map_err(|_| BtreeError::PageFull)?;
+        Some((
+            p_off,
+            u16::try_from(p_size + merged_size).map_err(|_| BtreeError::PageFull)?,
+        ))
+    } else {
+        None
+    };
+    let (merged_u16, start_u16) = (
+        u16::try_from(merged_size).map_err(|_| BtreeError::PageFull)?,
+        u16::try_from(start).map_err(|_| BtreeError::PageFull)?,
+    );
+
+    // Record exact pre-images before mutating any byte.
+    recorder.save_range(page, header_offset + 1, 7);
+    recorder.save_range(page, start, cell_len);
+    recorder.save_pointer_shift(del_shift);
+    if right_coalesce {
+        recorder.save_range(page, curr, 4);
+    }
+    if let Some((p_off, _)) = prev {
+        recorder.save_range(
+            page,
+            p_off,
+            if left_coalesce_total.is_some() { 4 } else { 2 },
+        );
+    }
+
+    page.copy_within(del_ptr_off + 2..pointer_end, del_ptr_off);
+    page[pointer_end - 2..pointer_end].fill(0);
+    page[header_offset + 3..header_offset + 5].copy_from_slice(&new_count.to_be_bytes());
+
+    if right_coalesce {
+        page[curr..curr + 4].fill(0);
+    }
+    page[start..start + cell_len].fill(0);
+
+    if let Some((p_off, total_size)) = left_coalesce_total {
         page[p_off..p_off + 2].copy_from_slice(&next_u16.to_be_bytes());
         page[p_off + 2..p_off + 4].copy_from_slice(&total_size.to_be_bytes());
     } else {
-        let merged_u16 = u16::try_from(merged_size).map_err(|_| BtreeError::PageFull)?;
-        let next_u16 = u16::try_from(merged_next).map_err(|_| BtreeError::PageFull)?;
-        let start_u16 = u16::try_from(start).map_err(|_| BtreeError::PageFull)?;
         page[start..start + 2].copy_from_slice(&next_u16.to_be_bytes());
         page[start + 2..start + 4].copy_from_slice(&merged_u16.to_be_bytes());
         if let Some((p_off, _)) = prev {
@@ -1709,23 +1811,33 @@ fn delete_index_leaf_cell_in_place(
         }
     }
 
-    trim_leading_freeblock_if_at_content_start(page, header_offset, content_start)
+    trim_leading_freeblock_if_at_content_start(page, header_offset, content_start, recorder)
+        .map(|()| true)
 }
 
 fn trim_leading_freeblock_if_at_content_start(
     page: &mut [u8],
     header_offset: usize,
-    content_start: usize,
+    mut content_start: usize,
+    recorder: &mut dyn LeafPatchRecorder,
 ) -> Result<(), BtreeError> {
-    let cur_first_fb = usize::from(read_u16_be(page, header_offset + 1)?);
-    if cur_first_fb != 0 && cur_first_fb == content_start {
+    loop {
+        let cur_first_fb = usize::from(read_u16_be(page, header_offset + 1)?);
+        if cur_first_fb == 0 || cur_first_fb != content_start {
+            break;
+        }
         let fb_next = read_u16_be(page, cur_first_fb)?;
         let fb_size = usize::from(read_u16_be(page, cur_first_fb + 2)?);
-        let new_content_start = content_start + fb_size;
+        let new_content_start = content_start.checked_add(fb_size).ok_or_else(|| {
+            BtreeError::InvalidFreeblock(u16::try_from(cur_first_fb).unwrap_or(u16::MAX))
+        })?;
         let new_content_u16 = encode_content_start(new_content_start)?;
+        recorder.save_range(page, cur_first_fb, 4);
+        recorder.save_range(page, header_offset + 1, 6);
         page[cur_first_fb..cur_first_fb + 4].fill(0);
         page[header_offset + 1..header_offset + 3].copy_from_slice(&fb_next.to_be_bytes());
         page[header_offset + 5..header_offset + 7].copy_from_slice(&new_content_u16.to_be_bytes());
+        content_start = new_content_start;
     }
     Ok(())
 }

@@ -410,3 +410,209 @@ fn zero_decode_allocations_across_index_insert_update_delete() {
     assert!(prof.index_compare_calls > 0);
     assert_integrity_ok_both(&mut db, &tmp.db_path);
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn statement_atomicity_with_already_dirty_pages_and_full_rollback() {
+    let tmp = TempDirGuard::new("stmt_atomicity_dirty");
+    let mut db = Database::create(&tmp.db_path, PageSize::new(4096).unwrap()).unwrap();
+    db.execute(
+        "CREATE TABLE items (
+            id INTEGER PRIMARY KEY,
+            u1 TEXT NOT NULL,
+            u2 TEXT NOT NULL,
+            pad TEXT NOT NULL
+        );
+        CREATE UNIQUE INDEX idx_items_u1 ON items (u1);
+        CREATE UNIQUE INDEX idx_items_u2 ON items (u2);",
+    )
+    .unwrap();
+
+    // Seed baseline committed rows (already persisted before transaction starts).
+    db.execute(
+        "INSERT INTO items VALUES
+         (1, 'u1_001', 'u2_001', 'seed'),
+         (2, 'u1_002', 'u2_002', 'seed');",
+    )
+    .unwrap();
+
+    let count_rows_db = |db: &mut Database<_, _>, sql: &str| -> i64 {
+        let res = db.query(sql).unwrap();
+        let Value::Integer(n) = res.rows[0][0] else {
+            panic!("expected integer count");
+        };
+        n
+    };
+
+    // Active `TransactionSession` with already-dirty table and both index pages.
+    db.with_transaction(|tx| {
+        let count_tx = |tx: &mut sqlite_core::TransactionSession<'_, _, _>, sql: &str| -> i64 {
+            let mut results = tx.execute(sql).unwrap();
+            let ExecutionResult::Query(res) = results.remove(0) else {
+                panic!("expected query result");
+            };
+            let Value::Integer(n) = res.rows[0][0] else {
+                panic!("expected integer count");
+            };
+            n
+        };
+
+        tx.execute("INSERT INTO items VALUES (10, 'u1_010', 'u2_010', 'dirty_seed');")?;
+
+        // Case 1: Fail at Index #1 UNIQUE after mutating Table B-tree.
+        assert!(
+            tx.execute("INSERT INTO items VALUES (100, 'u1_010', 'u2_100', 'fail_idx1');")
+                .is_err()
+        );
+        assert_eq!(
+            count_tx(tx, "SELECT COUNT(*) FROM items WHERE id = 100;"),
+            0
+        );
+        assert_eq!(
+            count_tx(tx, "SELECT COUNT(*) FROM items WHERE u2 = 'u2_100';"),
+            0
+        );
+
+        // Case 2: Fail at Index #2 UNIQUE after mutating Table B-tree AND Index #1.
+        assert!(
+            tx.execute("INSERT INTO items VALUES (101, 'u1_101_orphan', 'u2_010', 'fail_idx2');")
+                .is_err()
+        );
+        assert_eq!(
+            count_tx(tx, "SELECT COUNT(*) FROM items WHERE id = 101;"),
+            0
+        );
+        assert_eq!(
+            count_tx(tx, "SELECT COUNT(*) FROM items WHERE u1 = 'u1_101_orphan';"),
+            0
+        );
+
+        // Case 3: Fill dirty table leaf near capacity, then run ONE statement that splits the
+        // table leaf (allocating new page(s)), mutates Index #1, and fails on Index #2 UNIQUE.
+        let pad_180 = "p".repeat(180);
+        for i in 20_i64..42 {
+            tx.execute(&format!(
+                "INSERT INTO items VALUES ({i}, 'u1_{i:03}', 'u2_{i:03}', '{pad_180}');"
+            ))?;
+        }
+        let pages_before_split_fail = count_tx(tx, "PRAGMA page_count;");
+        let pad_1500 = "S".repeat(1500);
+        assert!(
+            tx.execute(&format!(
+                "INSERT INTO items VALUES (500, 'u1_split_orphan', 'u2_001', '{pad_1500}');"
+            ))
+            .is_err()
+        );
+        assert_eq!(
+            count_tx(tx, "PRAGMA page_count;"),
+            pages_before_split_fail,
+            "failed statement split allocation must roll back logical_page_count"
+        );
+        assert_eq!(
+            count_tx(tx, "SELECT COUNT(*) FROM items WHERE id = 500;"),
+            0
+        );
+        assert_eq!(
+            count_tx(
+                tx,
+                "SELECT COUNT(*) FROM items WHERE u1 = 'u1_split_orphan';"
+            ),
+            0
+        );
+        assert_eq!(count_tx(tx, "SELECT COUNT(*) FROM items;"), 25);
+
+        // Subsequent valid statement in same transaction commits cleanly.
+        tx.execute("INSERT INTO items VALUES (600, 'u1_600', 'u2_600', 'after_abort');")?;
+        Ok(())
+    })
+    .unwrap();
+
+    assert_eq!(count_rows_db(&mut db, "SELECT COUNT(*) FROM items;"), 26);
+    assert_integrity_ok_both(&mut db, &tmp.db_path);
+
+    // Case 4: Statement abort inside active transaction followed by full transaction ROLLBACK
+    // must restore exact pre-transaction state via Layer B pre_images.
+    let rb_res: Result<(), sqlite_core::EngineError> = db.with_transaction(|tx| {
+        tx.execute("INSERT INTO items VALUES (700, 'u1_700', 'u2_700', 'rolled_back_tx');")?;
+        assert!(
+            tx.execute(
+                "INSERT INTO items VALUES (701, 'u1_701', 'u2_600', 'stmt_abort_then_tx_rb');"
+            )
+            .is_err()
+        );
+        Err(sqlite_core::EngineError::Execution(
+            "explicit full rollback verification".to_owned(),
+        ))
+    });
+    assert!(rb_res.is_err());
+
+    assert_eq!(count_rows_db(&mut db, "SELECT COUNT(*) FROM items;"), 26);
+    assert_eq!(
+        count_rows_db(&mut db, "SELECT COUNT(*) FROM items WHERE id = 700;"),
+        0
+    );
+    assert_eq!(
+        count_rows_db(&mut db, "SELECT COUNT(*) FROM items WHERE u1 = 'u1_701';"),
+        0
+    );
+    assert_integrity_ok_both(&mut db, &tmp.db_path);
+}
+
+#[cfg(feature = "write-profile")]
+#[test]
+fn bounded_undo_copies_on_2000_2idx_prepared_inserts() {
+    let tmp = TempDirGuard::new("undo_bound_2k");
+    let mut db = Database::create(&tmp.db_path, PageSize::new(4096).unwrap()).unwrap();
+    db.execute(
+        "CREATE TABLE items (
+            id INTEGER PRIMARY KEY,
+            category_id INTEGER NOT NULL,
+            score INTEGER NOT NULL,
+            name TEXT NOT NULL
+        );
+        CREATE INDEX idx_items_cat_score ON items (category_id, score);
+        CREATE INDEX idx_items_name ON items (name);",
+    )
+    .unwrap();
+
+    let mut stmt = db
+        .prepare("INSERT INTO items (id, category_id, score, name) VALUES (?1, ?2, ?3, ?4);")
+        .unwrap();
+
+    sqlite_core::write_profile::reset_write_profile();
+    db.with_transaction(|tx| {
+        for i in 1_i64..=2_000 {
+            let cat = (i % 20) + 1;
+            let score = (i * 37) % 1000;
+            let name = format!("item_{i:04}");
+            stmt.bind(1, i)?;
+            stmt.bind(2, cat)?;
+            stmt.bind(3, score)?;
+            stmt.bind(4, name.as_str())?;
+            stmt.reset();
+            let res = tx.execute_prepared(&mut stmt)?;
+            assert!(matches!(res, ExecutionResult::RowsAffected(1)));
+        }
+        Ok(())
+    })
+    .unwrap();
+
+    let prof = sqlite_core::write_profile::snapshot_write_profile();
+    assert!(
+        prof.undo_copy_count < 250,
+        "N3.4-B expects full 4KB undo_copy_count << 250 (was 6,081 in N3.3/N3.4-A), observed {}",
+        prof.undo_copy_count
+    );
+    assert!(
+        prof.undo_patch_ops >= 5_000,
+        "expected >= 5,000 compact PatchRanges ops, observed {}",
+        prof.undo_patch_ops
+    );
+    assert!(
+        prof.undo_patch_bytes < 500_000,
+        "expected compact undo_patch_bytes < 500 KB, observed {} B",
+        prof.undo_patch_bytes
+    );
+    assert_eq!(prof.index_decode_alloc_calls, 0);
+    assert_integrity_ok_both(&mut db, &tmp.db_path);
+}

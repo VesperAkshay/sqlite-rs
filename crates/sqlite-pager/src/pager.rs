@@ -5,11 +5,12 @@ use std::sync::{Arc, Mutex};
 use sqlite_storage::{PageId, PageSize, PageStore, StorageError, WritablePageStore};
 use sqlite_types::{
     BtreeError, BtreeScanMetrics, BtreeWorkspace, DatabaseHeader, IndexColumnSpec, IndexRangeBound,
-    ScanControl, StreamScanError, TableLeafCell, Value, apply_index_delete, apply_index_insert,
-    apply_table_delete, apply_table_insert, apply_table_update, collect_btree_pages,
-    count_table_btree_with_metrics, insert_table_leaf_cell, lookup_table_row_with_metrics,
-    max_table_rowid, scan_index_btree, scan_table_btree_with_metrics, seek_index_eq,
-    seek_index_range_with_metrics, visit_table_btree_stream,
+    LeafPatchRecorder, LeafPointerShift, NoopPatchRecorder, ScanControl, StreamScanError,
+    TableLeafCell, Value, apply_index_delete, apply_index_insert, apply_table_delete,
+    apply_table_insert, apply_table_update, collect_btree_pages, count_table_btree_with_metrics,
+    insert_table_leaf_cell, lookup_table_row_with_metrics, max_table_rowid, scan_index_btree,
+    scan_table_btree_with_metrics, seek_index_eq, seek_index_range_with_metrics,
+    visit_table_btree_stream,
 };
 
 /// Error returned by [`Pager::visit_table_stream_with_metrics`].
@@ -78,7 +79,7 @@ pub enum BtreeMutation {
     },
 }
 
-use crate::cache::{PageCache, UndoEntry};
+use crate::cache::{BatchUndoOp, PageCache, UndoByteRange};
 use crate::{CacheStats, Page, PageMut, PagerError};
 
 /// Snapshot of the database header version window (`[24..40)`), schema cookie
@@ -117,6 +118,10 @@ pub struct Pager<S> {
     cache: Arc<Mutex<PageCache>>,
     validation: CacheValidationState,
     change_counter_updated: bool,
+    batch_undo_ops: Vec<BatchUndoOp>,
+    batch_undo_ranges: Vec<UndoByteRange>,
+    batch_undo_arena: Vec<u8>,
+    batch_scratch: Vec<u8>,
 }
 
 impl<S: PageStore> Pager<S> {
@@ -133,6 +138,10 @@ impl<S: PageStore> Pager<S> {
             cache: Arc::new(Mutex::new(cache)),
             validation: CacheValidationState::Unvalidated,
             change_counter_updated: false,
+            batch_undo_ops: Vec::new(),
+            batch_undo_ranges: Vec::new(),
+            batch_undo_arena: Vec::new(),
+            batch_scratch: Vec::new(),
         })
     }
 
@@ -876,6 +885,15 @@ impl<S: WritablePageStore> Pager<S> {
             pair
         };
 
+        let mut batch_undo_ops = std::mem::take(&mut self.batch_undo_ops);
+        batch_undo_ops.clear();
+        let mut batch_undo_ranges = std::mem::take(&mut self.batch_undo_ranges);
+        batch_undo_ranges.clear();
+        let mut batch_undo_arena = std::mem::take(&mut self.batch_undo_arena);
+        batch_undo_arena.clear();
+        let mut batch_scratch = std::mem::take(&mut self.batch_scratch);
+        batch_scratch.clear();
+
         let mut ws = PagerBatchWorkspace {
             store: &mut self.store,
             cache: &mut guard,
@@ -884,11 +902,13 @@ impl<S: WritablePageStore> Pager<S> {
             next_free,
             first_trunk,
             total_free,
-            undo: Vec::new(),
+            undo: batch_undo_ops,
+            undo_ranges: batch_undo_ranges,
+            undo_arena: batch_undo_arena,
             allocated: Vec::new(),
             freed: Vec::new(),
             reused_freelist: false,
-            scratch: Vec::new(),
+            scratch: batch_scratch,
             deferred_error: None,
         };
 
@@ -999,33 +1019,86 @@ impl<S: WritablePageStore> Pager<S> {
         };
 
         if let Err(err) = run() {
-            let undo = std::mem::take(&mut ws.undo);
-            let allocated = std::mem::take(&mut ws.allocated);
-            ws.cache
-                .rollback_batch(undo, allocated, initial_logical_count);
+            let PagerBatchWorkspace {
+                cache,
+                mut undo,
+                undo_ranges,
+                undo_arena,
+                allocated,
+                scratch,
+                ..
+            } = ws;
+            cache.rollback_batch(
+                &mut undo,
+                &undo_ranges,
+                &undo_arena,
+                &allocated,
+                initial_logical_count,
+            );
+            drop(guard);
+            restore_pager_batch_scratch(self, undo, undo_ranges, undo_arena, scratch);
             return Err(err);
         }
 
         #[cfg(feature = "write-profile")]
         let recycle_t0 = std::time::Instant::now();
-        let undo = std::mem::take(&mut ws.undo);
-        for entry in undo {
-            if !entry.was_dirty {
-                on_first_dirty(entry.page_id, &entry.prev_bytes);
+        let PagerBatchWorkspace {
+            cache,
+            mut undo,
+            undo_ranges,
+            undo_arena,
+            scratch,
+            ..
+        } = ws;
+        for op in undo.drain(..) {
+            if let BatchUndoOp::FullPage {
+                page_id,
+                was_dirty,
+                prev_bytes,
+            } = op
+            {
+                if !was_dirty {
+                    on_first_dirty(page_id, &prev_bytes);
+                }
+                cache.recycle_buffer(prev_bytes);
             }
-            ws.cache.recycle_buffer(entry.prev_bytes);
         }
         #[cfg(feature = "write-profile")]
         crate::write_profile::with_write_profile_mut(|p| {
             p.undo_recycle_ns += recycle_t0.elapsed().as_nanos();
         });
         drop(guard);
+        restore_pager_batch_scratch(self, undo, undo_ranges, undo_arena, scratch);
         if patched_header {
             self.change_counter_updated = true;
         }
 
         Ok(())
     }
+}
+
+fn restore_pager_batch_scratch<S>(
+    pager: &mut Pager<S>,
+    mut undo: Vec<BatchUndoOp>,
+    mut undo_ranges: Vec<UndoByteRange>,
+    mut undo_arena: Vec<u8>,
+    mut scratch: Vec<u8>,
+) {
+    const MAX_RETAINED_ARENA: usize = 65_536;
+    undo.clear();
+    undo_ranges.clear();
+    undo_arena.clear();
+    scratch.clear();
+    if undo_arena.capacity() > MAX_RETAINED_ARENA {
+        undo_arena.shrink_to(MAX_RETAINED_ARENA);
+    }
+    if scratch.capacity() > MAX_RETAINED_ARENA {
+        scratch.shrink_to(MAX_RETAINED_ARENA);
+    }
+    pager.batch_undo_ops = undo;
+    pager.batch_undo_ranges = undo_ranges;
+    pager.batch_undo_arena = undo_arena;
+    pager.batch_scratch = scratch;
 }
 
 struct PagerBatchWorkspace<'a, S: WritablePageStore> {
@@ -1036,12 +1109,64 @@ struct PagerBatchWorkspace<'a, S: WritablePageStore> {
     next_free: u32,
     first_trunk: u32,
     total_free: u32,
-    undo: Vec<UndoEntry>,
+    undo: Vec<BatchUndoOp>,
+    undo_ranges: Vec<UndoByteRange>,
+    undo_arena: Vec<u8>,
     allocated: Vec<PageId>,
     freed: Vec<u32>,
     reused_freelist: bool,
     scratch: Vec<u8>,
     deferred_error: Option<PagerError>,
+}
+
+struct PagerPatchRecorder<'a> {
+    ranges: &'a mut Vec<UndoByteRange>,
+    arena: &'a mut Vec<u8>,
+    start_range_idx: usize,
+    start_arena_len: usize,
+    shift: Option<LeafPointerShift>,
+    bytes_recorded: u64,
+}
+
+impl PagerPatchRecorder<'_> {
+    fn discard(self) {
+        self.ranges.truncate(self.start_range_idx);
+        self.arena.truncate(self.start_arena_len);
+    }
+
+    const fn has_changes(&self) -> bool {
+        self.ranges.len() > self.start_range_idx || self.shift.is_some()
+    }
+}
+
+impl LeafPatchRecorder for PagerPatchRecorder<'_> {
+    fn save_range(&mut self, page: &[u8], offset: usize, len: usize) {
+        if len == 0 {
+            return;
+        }
+        let Some(end) = offset.checked_add(len) else {
+            return;
+        };
+        if end > page.len() {
+            return;
+        }
+        let (Ok(off_u16), Ok(len_u16)) = (u16::try_from(offset), u16::try_from(len)) else {
+            return;
+        };
+        let arena_start = self.arena.len();
+        self.arena.extend_from_slice(&page[offset..end]);
+        self.ranges.push(UndoByteRange {
+            offset: off_u16,
+            arena_start,
+            len: len_u16,
+        });
+        self.bytes_recorded += u64::from(len_u16);
+    }
+
+    fn save_pointer_shift(&mut self, shift: LeafPointerShift) {
+        debug_assert!(self.shift.is_none());
+        self.shift = Some(shift);
+    }
 }
 
 impl<S: WritablePageStore> PagerBatchWorkspace<'_, S> {
@@ -1062,18 +1187,22 @@ impl<S: WritablePageStore> PagerBatchWorkspace<'_, S> {
         Ok(page_id)
     }
 
+    fn has_full_undo(&self, page_id: PageId) -> bool {
+        self.undo
+            .iter()
+            .any(|op| matches!(op, BatchUndoOp::FullPage { page_id: id, .. } if *id == page_id))
+    }
+
     fn record_undo_if_needed(&mut self, page_id: PageId) -> Result<(), PagerError> {
         let was_dirty = self.cache.check_mutable_in_batch(page_id)?;
-        if self.allocated.contains(&page_id)
-            || self.undo.iter().any(|entry| entry.page_id == page_id)
-        {
+        if self.allocated.contains(&page_id) || self.has_full_undo(page_id) {
             return Ok(());
         }
         #[cfg(feature = "write-profile")]
         let undo_t0 = std::time::Instant::now();
         let mut prev_bytes = self.cache.alloc_buffer(self.page_len);
         prev_bytes.copy_from_slice(self.cache.frame_slice(page_id)?);
-        self.undo.push(UndoEntry {
+        self.undo.push(BatchUndoOp::FullPage {
             page_id,
             was_dirty,
             prev_bytes,
@@ -1119,6 +1248,87 @@ impl<S: WritablePageStore> BtreeWorkspace for PagerBatchWorkspace<'_, S> {
     fn put_modified(&mut self, page_num: u32, buf: Vec<u8>) {
         if let Ok(page_id) = PageId::new(page_num) {
             self.cache.put_frame_vec(page_id, buf);
+        }
+    }
+
+    fn try_mutate_leaf_in_place(
+        &mut self,
+        page_num: u32,
+        f: &mut dyn FnMut(&mut [u8], &mut dyn LeafPatchRecorder) -> Result<bool, BtreeError>,
+    ) -> Result<bool, BtreeError> {
+        let page_id = match self.ensure_loaded(page_num) {
+            Ok(id) => id,
+            Err(err) => return Err(map_ws_err(&mut self.deferred_error, page_num, err)),
+        };
+
+        if self.allocated.contains(&page_id) || self.has_full_undo(page_id) {
+            let Some(slice) = (match self.cache.try_unshared_mut_slice_in_batch(page_id, false) {
+                Ok(opt) => opt,
+                Err(err) => return Err(map_ws_err(&mut self.deferred_error, page_num, err)),
+            }) else {
+                return Ok(false);
+            };
+            let mut noop = NoopPatchRecorder;
+            return f(slice, &mut noop);
+        }
+
+        // Clean pages fall back to `take_page_buf` so Layer B receives a full
+        // pre-batch snapshot via `on_first_dirty`, while already-dirty unshared
+        // frames use compact `PatchRanges` records in `undo_arena`.
+        let Some(slice) = (match self.cache.try_unshared_mut_slice_in_batch(page_id, true) {
+            Ok(opt) => opt,
+            Err(err) => return Err(map_ws_err(&mut self.deferred_error, page_num, err)),
+        }) else {
+            return Ok(false);
+        };
+
+        let start_range_idx = self.undo_ranges.len();
+        let start_arena_len = self.undo_arena.len();
+        let mut rec = PagerPatchRecorder {
+            ranges: &mut self.undo_ranges,
+            arena: &mut self.undo_arena,
+            start_range_idx,
+            start_arena_len,
+            shift: None,
+            bytes_recorded: 0,
+        };
+        let res = f(slice, &mut rec);
+        match res {
+            Ok(true) => {
+                let end_range_idx = rec.ranges.len();
+                let shift = rec.shift;
+                let has_changes = rec.has_changes();
+                #[cfg(feature = "write-profile")]
+                let bytes = rec.bytes_recorded;
+                if has_changes {
+                    self.undo.push(BatchUndoOp::PatchRanges {
+                        page_id,
+                        start_range_idx,
+                        end_range_idx,
+                        shift,
+                    });
+                    #[cfg(feature = "write-profile")]
+                    crate::write_profile::record_undo_patch(bytes);
+                }
+                Ok(true)
+            }
+            Ok(false) => {
+                rec.discard();
+                Ok(false)
+            }
+            Err(err) => {
+                if rec.has_changes() {
+                    let end_range_idx = rec.ranges.len();
+                    let shift = rec.shift;
+                    self.undo.push(BatchUndoOp::PatchRanges {
+                        page_id,
+                        start_range_idx,
+                        end_range_idx,
+                        shift,
+                    });
+                }
+                Err(err)
+            }
         }
     }
 
@@ -2378,5 +2588,541 @@ mod tests {
 
         drop(pager);
         let _ = std::fs::remove_file(&temp_path);
+    }
+
+    fn init_empty_4k_btree_db(leaf_type_p2: u8, leaf_type_p3: u8) -> Vec<u8> {
+        let mut bytes = vec![0_u8; 4096 * 3];
+        // Valid SQLite3 header on page 1 (with 100-byte header + empty table leaf).
+        bytes[..16].copy_from_slice(b"SQLite format 3\0");
+        bytes[16..18].copy_from_slice(&4096_u16.to_be_bytes());
+        bytes[18] = 1;
+        bytes[19] = 1;
+        bytes[20] = 0; // reserved = 0
+        bytes[21] = 64;
+        bytes[22] = 32;
+        bytes[23] = 32;
+        bytes[28..32].copy_from_slice(&3_u32.to_be_bytes()); // page_count = 3
+        bytes[44..48].copy_from_slice(&4_u32.to_be_bytes()); // schema format
+        bytes[56..60].copy_from_slice(&1_u32.to_be_bytes()); // UTF-8
+        bytes[100] = 0x0D;
+        bytes[105..107].copy_from_slice(&4096_u16.to_be_bytes());
+
+        // Page 2 & Page 3: empty 4096-byte leaf B-tree pages.
+        bytes[4096] = leaf_type_p2;
+        bytes[4096 + 5..4096 + 7].copy_from_slice(&4096_u16.to_be_bytes());
+        bytes[8192] = leaf_type_p3;
+        bytes[8192 + 5..8192 + 7].copy_from_slice(&4096_u16.to_be_bytes());
+        bytes
+    }
+
+    fn idx_entry(key: &str, rowid: i64) -> Vec<Value> {
+        vec![Value::Text(key.to_owned()), Value::Integer(rowid)]
+    }
+
+    fn idx_specs() -> Vec<IndexColumnSpec> {
+        vec![IndexColumnSpec {
+            collation: sqlite_types::Collation::Binary,
+            descending: false,
+        }]
+    }
+
+    fn read_u16(bytes: &[u8], off: usize) -> u16 {
+        u16::from_be_bytes([bytes[off], bytes[off + 1]])
+    }
+
+    fn read_page_vec<S: PageStore>(pager: &Pager<S>, page_id: PageId) -> Vec<u8> {
+        let p = pager.acquire(page_id).unwrap();
+        let bytes = p.as_slice().to_vec();
+        pager.release(p);
+        bytes
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn patch_undo_bit_for_bit_rollback_insert_and_all_seven_delete_geometries() {
+        let store = MemoryPageStore::from_bytes(init_empty_4k_btree_db(0x0D, 0x0A)).unwrap();
+        let mut pager = Pager::open(store, 64).unwrap();
+        let tbl_root = PageId::new(2).unwrap();
+        let idx_root = PageId::new(3).unwrap();
+        let specs = idx_specs();
+
+        // Populate table page 2 and index page 3 so both frames are already dirty.
+        for i in 1_i64..=12 {
+            let key = format!("k_{i:02}_abcdef");
+            pager
+                .execute_mutations(&[
+                    BtreeMutation::TableInsert {
+                        root_page: tbl_root,
+                        rowid: i * 10,
+                        values: vec![Value::Integer(i), Value::Text(key.clone())],
+                    },
+                    BtreeMutation::IndexInsert {
+                        root_page: idx_root,
+                        specs: specs.clone(),
+                        unique: true,
+                        entry: idx_entry(&key, i * 10),
+                    },
+                ])
+                .unwrap();
+        }
+
+        // Snapshot helper: runs `ops` (which MUST end with a failing op), verifies rollback
+        // restores exact 4,096-byte equality for both page 2 and page 3 and preserves dirty=true.
+        let assert_aborted_batch_restores_exact_bytes =
+            |pager: &mut Pager<MemoryPageStore>, ops: Vec<BtreeMutation>, label: &str| {
+                let (tbl_before, tbl_dirty) = pager
+                    .cache
+                    .lock()
+                    .unwrap()
+                    .test_frame_bytes_and_dirty(tbl_root)
+                    .unwrap();
+                let (idx_before, idx_dirty) = pager
+                    .cache
+                    .lock()
+                    .unwrap()
+                    .test_frame_bytes_and_dirty(idx_root)
+                    .unwrap();
+                assert!(
+                    tbl_dirty && idx_dirty,
+                    "{label}: expected already-dirty pages"
+                );
+
+                let err = pager.execute_mutations(&ops).unwrap_err();
+                assert!(
+                    matches!(
+                        err,
+                        PagerError::Btree(
+                            sqlite_types::BtreeError::UniqueConstraintFailed
+                                | sqlite_types::BtreeError::DuplicateRowid(_)
+                        )
+                    ),
+                    "{label}: unexpected error {err:?}"
+                );
+
+                let (tbl_after, tbl_dirty_after) = pager
+                    .cache
+                    .lock()
+                    .unwrap()
+                    .test_frame_bytes_and_dirty(tbl_root)
+                    .unwrap();
+                let (idx_after, idx_dirty_after) = pager
+                    .cache
+                    .lock()
+                    .unwrap()
+                    .test_frame_bytes_and_dirty(idx_root)
+                    .unwrap();
+                assert_eq!(tbl_after, tbl_before, "{label}: table page mismatch");
+                assert_eq!(idx_after, idx_before, "{label}: index page mismatch");
+                assert!(
+                    tbl_dirty_after && idx_dirty_after,
+                    "{label}: dirty flag lost"
+                );
+            };
+
+        // 0. InPlaceLeafInsert (both LeafTable append/middle and LeafIndex middle pointer shift).
+        assert_aborted_batch_restores_exact_bytes(
+            &mut pager,
+            vec![
+                BtreeMutation::TableInsert {
+                    root_page: tbl_root,
+                    rowid: 55,
+                    values: vec![Value::Integer(55), Value::Text("k_05_middle".to_owned())],
+                },
+                BtreeMutation::IndexInsert {
+                    root_page: idx_root,
+                    specs: specs.clone(),
+                    unique: true,
+                    entry: idx_entry("k_05_middle", 55),
+                },
+                BtreeMutation::TableInsert {
+                    root_page: tbl_root,
+                    rowid: 130,
+                    values: vec![Value::Integer(130), Value::Text("dup_fail".to_owned())],
+                },
+                BtreeMutation::IndexInsert {
+                    root_page: idx_root,
+                    specs: specs.clone(),
+                    unique: true,
+                    entry: idx_entry("k_01_abcdef", 130),
+                },
+            ],
+            "InPlaceLeafInsert(table+index)",
+        );
+
+        let fail_op = || BtreeMutation::TableInsert {
+            root_page: tbl_root,
+            rowid: 10,
+            values: vec![Value::Integer(10)],
+        };
+
+        // Commit initial freeblock FB_4 at k_04 so subsequent deletes hit head/middle/tail/coalesce.
+        pager
+            .execute_mutations(&[BtreeMutation::IndexDelete {
+                root_page: idx_root,
+                specs: specs.clone(),
+                entry: idx_entry("k_04_abcdef", 40),
+            }])
+            .unwrap();
+        let p3 = pager
+            .cache
+            .lock()
+            .unwrap()
+            .test_frame_bytes_and_dirty(idx_root)
+            .unwrap()
+            .0;
+        let fb4 = read_u16(&p3, 1);
+        assert!(fb4 > 0);
+
+        // 1. Head freeblock: delete k_08 (offset < fb4).
+        assert_aborted_batch_restores_exact_bytes(
+            &mut pager,
+            vec![
+                BtreeMutation::IndexDelete {
+                    root_page: idx_root,
+                    specs: specs.clone(),
+                    entry: idx_entry("k_08_abcdef", 80),
+                },
+                fail_op(),
+            ],
+            "delete head freeblock",
+        );
+
+        // Commit k_08 delete so freeblock chain is now FB_8 -> FB_4.
+        pager
+            .execute_mutations(&[BtreeMutation::IndexDelete {
+                root_page: idx_root,
+                specs: specs.clone(),
+                entry: idx_entry("k_08_abcdef", 80),
+            }])
+            .unwrap();
+
+        // 2. Middle freeblock: delete k_06 (strictly between FB_8 and FB_4).
+        assert_aborted_batch_restores_exact_bytes(
+            &mut pager,
+            vec![
+                BtreeMutation::IndexDelete {
+                    root_page: idx_root,
+                    specs: specs.clone(),
+                    entry: idx_entry("k_06_abcdef", 60),
+                },
+                fail_op(),
+            ],
+            "delete middle freeblock",
+        );
+
+        // 3. Tail freeblock: delete k_02 (offset > FB_4).
+        assert_aborted_batch_restores_exact_bytes(
+            &mut pager,
+            vec![
+                BtreeMutation::IndexDelete {
+                    root_page: idx_root,
+                    specs: specs.clone(),
+                    entry: idx_entry("k_02_abcdef", 20),
+                },
+                fail_op(),
+            ],
+            "delete tail freeblock",
+        );
+
+        // 4. Left-coalesce: k_08 is immediately before k_07 in byte offset; deleting k_07
+        // left-coalesces into FB_8 and mutates FB_8's 2-byte size at offset+2..offset+4.
+        assert_aborted_batch_restores_exact_bytes(
+            &mut pager,
+            vec![
+                BtreeMutation::IndexDelete {
+                    root_page: idx_root,
+                    specs: specs.clone(),
+                    entry: idx_entry("k_07_abcdef", 70),
+                },
+                fail_op(),
+            ],
+            "delete left-coalesce",
+        );
+
+        // 5. Right-coalesce: k_09 ends immediately at FB_8 start; deleting k_09 right-coalesces.
+        assert_aborted_batch_restores_exact_bytes(
+            &mut pager,
+            vec![
+                BtreeMutation::IndexDelete {
+                    root_page: idx_root,
+                    specs: specs.clone(),
+                    entry: idx_entry("k_09_abcdef", 90),
+                },
+                fail_op(),
+            ],
+            "delete right-coalesce",
+        );
+
+        // 6. Dual left+right coalesce: commit k_02 delete so FB_4 and FB_2 bracket k_03,
+        // then delete k_03 and abort.
+        pager
+            .execute_mutations(&[BtreeMutation::IndexDelete {
+                root_page: idx_root,
+                specs: specs.clone(),
+                entry: idx_entry("k_02_abcdef", 20),
+            }])
+            .unwrap();
+        assert_aborted_batch_restores_exact_bytes(
+            &mut pager,
+            vec![
+                BtreeMutation::IndexDelete {
+                    root_page: idx_root,
+                    specs: specs.clone(),
+                    entry: idx_entry("k_03_abcdef", 30),
+                },
+                fail_op(),
+            ],
+            "delete dual left+right coalesce",
+        );
+
+        // 7a. cell_content_start advance: k_12 sits directly at content_start.
+        assert_aborted_batch_restores_exact_bytes(
+            &mut pager,
+            vec![
+                BtreeMutation::IndexDelete {
+                    root_page: idx_root,
+                    specs: specs.clone(),
+                    entry: idx_entry("k_12_abcdef", 120),
+                },
+                fail_op(),
+            ],
+            "delete cell_content_start advance",
+        );
+
+        // 7b. Right-coalesce at content_start: commit k_11 delete (FB_11 above k_12), then delete k_12.
+        pager
+            .execute_mutations(&[BtreeMutation::IndexDelete {
+                root_page: idx_root,
+                specs: specs.clone(),
+                entry: idx_entry("k_11_abcdef", 110),
+            }])
+            .unwrap();
+        assert_aborted_batch_restores_exact_bytes(
+            &mut pager,
+            vec![
+                BtreeMutation::IndexDelete {
+                    root_page: idx_root,
+                    specs: specs.clone(),
+                    entry: idx_entry("k_12_abcdef", 120),
+                },
+                fail_op(),
+            ],
+            "delete content_start right-coalesce trim",
+        );
+
+        // 7c. Cascading leading-freeblock trim: inject two adjacent leading freeblocks at
+        // content_start on dirty page 3 (FB1 -> FB2, where FB1 + FB1.size == FB2) before
+        // deleting k_05 and aborting.
+        let mut cascaded_page = pager
+            .cache
+            .lock()
+            .unwrap()
+            .test_frame_bytes_and_dirty(idx_root)
+            .unwrap()
+            .0;
+        let orig_cs = usize::from(read_u16(&cascaded_page, 5));
+        let orig_first_fb = read_u16(&cascaded_page, 1);
+        let fb1_off = orig_cs - 16;
+        let fb2_off = orig_cs - 8;
+        let fb1_u16 = u16::try_from(fb1_off).unwrap();
+        let fb2_u16 = u16::try_from(fb2_off).unwrap();
+        cascaded_page[fb1_off..fb1_off + 2].copy_from_slice(&fb2_u16.to_be_bytes());
+        cascaded_page[fb1_off + 2..fb1_off + 4].copy_from_slice(&8_u16.to_be_bytes());
+        cascaded_page[fb2_off..fb2_off + 2].copy_from_slice(&orig_first_fb.to_be_bytes());
+        cascaded_page[fb2_off + 2..fb2_off + 4].copy_from_slice(&8_u16.to_be_bytes());
+        cascaded_page[1..3].copy_from_slice(&fb1_u16.to_be_bytes());
+        cascaded_page[5..7].copy_from_slice(&fb1_u16.to_be_bytes());
+        pager
+            .cache
+            .lock()
+            .unwrap()
+            .test_overwrite_dirty_frame(idx_root, cascaded_page);
+
+        assert_aborted_batch_restores_exact_bytes(
+            &mut pager,
+            vec![
+                BtreeMutation::IndexDelete {
+                    root_page: idx_root,
+                    specs,
+                    entry: idx_entry("k_05_abcdef", 50),
+                },
+                fail_op(),
+            ],
+            "delete cascading leading-freeblock trim",
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn patch_undo_guards_arc_shared_pin_has_full_undo_and_lifo_escalation() {
+        let store = MemoryPageStore::from_bytes(init_empty_4k_btree_db(0x0D, 0x0A)).unwrap();
+        let mut pager = Pager::open(store, 64).unwrap();
+        let tbl_root = PageId::new(2).unwrap();
+        let idx_root = PageId::new(3).unwrap();
+        let specs = idx_specs();
+
+        // 1. Clean page -> FullPage capture on op #1, reuses has_full_undo on op #2, fails on op #3.
+        let clean_tbl = read_page_vec(&pager, tbl_root);
+        let clean_idx = read_page_vec(&pager, idx_root);
+        let err = pager
+            .execute_mutations(&[
+                BtreeMutation::IndexInsert {
+                    root_page: idx_root,
+                    specs: specs.clone(),
+                    unique: true,
+                    entry: idx_entry("clean_1", 1),
+                },
+                BtreeMutation::IndexInsert {
+                    root_page: idx_root,
+                    specs: specs.clone(),
+                    unique: true,
+                    entry: idx_entry("clean_2", 2),
+                },
+                BtreeMutation::IndexInsert {
+                    root_page: idx_root,
+                    specs: specs.clone(),
+                    unique: true,
+                    entry: idx_entry("clean_1", 3),
+                },
+            ])
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            PagerError::Btree(sqlite_types::BtreeError::UniqueConstraintFailed)
+        ));
+        let (after_idx, dirty_idx) = pager
+            .cache
+            .lock()
+            .unwrap()
+            .test_frame_bytes_and_dirty(idx_root)
+            .unwrap();
+        assert_eq!(after_idx, clean_idx);
+        assert!(!dirty_idx, "clean frame must stay clean after batch abort");
+        assert_eq!(read_page_vec(&pager, tbl_root), clean_tbl);
+
+        // 2. Make page 2 and page 3 dirty via initial batch.
+        pager
+            .execute_mutations(&[
+                BtreeMutation::TableInsert {
+                    root_page: tbl_root,
+                    rowid: 1,
+                    values: vec![Value::Integer(1), Value::Text("seed".to_owned())],
+                },
+                BtreeMutation::IndexInsert {
+                    root_page: idx_root,
+                    specs: specs.clone(),
+                    unique: true,
+                    entry: idx_entry("seed", 1),
+                },
+            ])
+            .unwrap();
+
+        // 3. Shared Arc (strong_count > 1): hold an Arc clone of dirty idx_root frame ->
+        // must cleanly fall back to FullPage without panic and restore exact bytes on error.
+        let shared_arc = pager
+            .cache
+            .lock()
+            .unwrap()
+            .test_clone_frame_arc(idx_root)
+            .unwrap();
+        let dirty_idx_before = pager
+            .cache
+            .lock()
+            .unwrap()
+            .test_frame_bytes_and_dirty(idx_root)
+            .unwrap()
+            .0;
+        let err_shared = pager
+            .execute_mutations(&[
+                BtreeMutation::IndexInsert {
+                    root_page: idx_root,
+                    specs: specs.clone(),
+                    unique: true,
+                    entry: idx_entry("shared_insert", 2),
+                },
+                BtreeMutation::TableInsert {
+                    root_page: tbl_root,
+                    rowid: 1,
+                    values: vec![Value::Integer(1)],
+                },
+            ])
+            .unwrap_err();
+        assert!(matches!(
+            err_shared,
+            PagerError::Btree(sqlite_types::BtreeError::DuplicateRowid(1))
+        ));
+        assert_eq!(
+            pager
+                .cache
+                .lock()
+                .unwrap()
+                .test_frame_bytes_and_dirty(idx_root)
+                .unwrap()
+                .0,
+            dirty_idx_before
+        );
+        drop(shared_arc);
+
+        // 4. Pinned frame (`pin_count > 0`): must return PageBusy cleanly without panic.
+        let pinned = pager.acquire(idx_root).unwrap();
+        let err_pinned = pager
+            .execute_mutations(&[BtreeMutation::IndexInsert {
+                root_page: idx_root,
+                specs: specs.clone(),
+                unique: true,
+                entry: idx_entry("pinned_insert", 2),
+            }])
+            .unwrap_err();
+        assert!(matches!(err_pinned, PagerError::PageBusy(p) if p == idx_root));
+        pager.release(pinned);
+
+        // 5. LIFO escalation (`PatchRanges` -> `FullPage` split + allocation on SAME dirty page):
+        // op #1 does small in-place insert (`PatchRanges`), op #2 inserts multiple entries
+        // forcing a split on `idx_root` (`FullPage` + allocated pages), op #3 fails ->
+        // LIFO rollback must unwind `FullPage` + `PatchRanges` back to exact pre-statement bytes.
+        let idx_pre_escalate = pager
+            .cache
+            .lock()
+            .unwrap()
+            .test_frame_bytes_and_dirty(idx_root)
+            .unwrap()
+            .0;
+        let pages_pre_escalate = pager.page_count();
+        let mut escalate_ops = vec![BtreeMutation::IndexInsert {
+            root_page: idx_root,
+            specs: specs.clone(),
+            unique: false,
+            entry: idx_entry("esc_inplace", 2),
+        }];
+        for k in 3_i64..=25 {
+            escalate_ops.push(BtreeMutation::IndexInsert {
+                root_page: idx_root,
+                specs: specs.clone(),
+                unique: false,
+                entry: vec![
+                    Value::Text(format!("esc_big_{k:02}_{}", "x".repeat(220))),
+                    Value::Integer(k),
+                ],
+            });
+        }
+        escalate_ops.push(BtreeMutation::TableInsert {
+            root_page: tbl_root,
+            rowid: 1,
+            values: vec![Value::Integer(1)],
+        });
+        let err_esc = pager.execute_mutations(&escalate_ops).unwrap_err();
+        assert!(matches!(
+            err_esc,
+            PagerError::Btree(sqlite_types::BtreeError::DuplicateRowid(1))
+        ));
+        let (idx_post_escalate, still_dirty) = pager
+            .cache
+            .lock()
+            .unwrap()
+            .test_frame_bytes_and_dirty(idx_root)
+            .unwrap();
+        assert_eq!(idx_post_escalate, idx_pre_escalate);
+        assert!(still_dirty);
+        assert_eq!(pager.page_count(), pages_pre_escalate);
     }
 }

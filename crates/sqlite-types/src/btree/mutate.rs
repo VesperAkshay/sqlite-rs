@@ -26,6 +26,84 @@ pub(super) struct PathEntry {
     pub(super) child_index: Option<usize>,
 }
 
+/// Compact intra-statement pointer-array shift undo metadata for a leaf page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeafPointerShift {
+    /// Undoes inserting 1 cell pointer at `insert_ptr_off`: shifts
+    /// `[insert_ptr_off + 2 .. pointer_end + 2)` left by 2 bytes and
+    /// restores `old_tail` at `[pointer_end .. pointer_end + 2)`.
+    Insert {
+        /// Byte offset of the inserted 2-byte cell pointer.
+        insert_ptr_off: u16,
+        /// Byte offset immediately past the original cell pointer array.
+        pointer_end: u16,
+        /// Original 2 bytes sitting at `pointer_end .. pointer_end + 2` before insertion.
+        old_tail: [u8; 2],
+    },
+    /// Undoes deleting 1 cell pointer at `del_ptr_off`: shifts
+    /// `[del_ptr_off .. pointer_end - 2)` right by 2 bytes and
+    /// restores `old_ptr` at `[del_ptr_off .. del_ptr_off + 2)`.
+    Delete {
+        /// Byte offset of the deleted 2-byte cell pointer.
+        del_ptr_off: u16,
+        /// Byte offset immediately past the original cell pointer array.
+        pointer_end: u16,
+        /// Original 2-byte cell pointer removed from `del_ptr_off .. del_ptr_off + 2`.
+        old_ptr: [u8; 2],
+    },
+}
+
+impl LeafPointerShift {
+    /// Applies the inverse pointer-array shift to `page`.
+    pub fn apply_undo(self, page: &mut [u8]) {
+        match self {
+            Self::Insert {
+                insert_ptr_off,
+                pointer_end,
+                old_tail,
+            } => {
+                let ins = usize::from(insert_ptr_off);
+                let end = usize::from(pointer_end);
+                if end + 2 <= page.len() && ins <= end {
+                    page.copy_within(ins + 2..end + 2, ins);
+                    page[end..end + 2].copy_from_slice(&old_tail);
+                }
+            }
+            Self::Delete {
+                del_ptr_off,
+                pointer_end,
+                old_ptr,
+            } => {
+                let del = usize::from(del_ptr_off);
+                let end = usize::from(pointer_end);
+                if end <= page.len() && del + 2 <= end {
+                    page.copy_within(del..end - 2, del + 2);
+                    page[del..del + 2].copy_from_slice(&old_ptr);
+                }
+            }
+        }
+    }
+}
+
+/// Sink for recording exact pre-image byte ranges and pointer-array shifts
+/// before mutating an already-dirty B-tree page slice in place.
+pub trait LeafPatchRecorder {
+    /// Records the pre-image of `page[offset .. offset + len]` before it is modified.
+    fn save_range(&mut self, page: &[u8], offset: usize, len: usize);
+    /// Records the pointer-array shift before modifying the pointer array.
+    fn save_pointer_shift(&mut self, shift: LeafPointerShift);
+}
+
+/// No-op [`LeafPatchRecorder`] used when full-page undo is already held or unneeded.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoopPatchRecorder;
+
+impl LeafPatchRecorder for NoopPatchRecorder {
+    fn save_range(&mut self, _page: &[u8], _offset: usize, _len: usize) {}
+
+    fn save_pointer_shift(&mut self, _shift: LeafPointerShift) {}
+}
+
 /// Page access and mutation workspace used by multi-page B-tree mutators.
 ///
 /// Implemented both by [`StagedPages`] (for standalone `plan_*` calls) and by
@@ -45,6 +123,24 @@ pub trait BtreeWorkspace {
     fn take_page_buf(&mut self, page_num: u32) -> Result<Vec<u8>, BtreeError>;
     /// Commits a modified buffer back into the workspace for subsequent operations.
     fn put_modified(&mut self, page_num: u32, buf: Vec<u8>);
+    /// Mutates existing leaf page `page_num` in place through `f` while recording
+    /// compact intra-statement undo patches on already-dirty unshared frames.
+    ///
+    /// Returns `Ok(true)` if `f` executed directly on the workspace buffer;
+    /// `Ok(false)` if callers should fall back to [`BtreeWorkspace::take_page_buf`]
+    /// (for clean-to-dirty transitions, shared cache frames, or standalone staging).
+    ///
+    /// # Errors
+    /// Returns [`BtreeError`] if `page_num` cannot be accessed cleanly or `f` fails.
+    #[allow(clippy::type_complexity)]
+    fn try_mutate_leaf_in_place(
+        &mut self,
+        page_num: u32,
+        f: &mut dyn FnMut(&mut [u8], &mut dyn LeafPatchRecorder) -> Result<bool, BtreeError>,
+    ) -> Result<bool, BtreeError> {
+        let _ = (page_num, f);
+        Ok(false)
+    }
     /// Marks `page_num` as freed within this mutation batch.
     fn mark_freed(&mut self, page_num: u32);
     /// Allocates and zeroes a fresh page, returning its one-based page number.
@@ -365,35 +461,46 @@ fn insert_in_staged(
 ) -> Result<(), BtreeError> {
     let usable_size = staged.usable_size();
     let (leaf_page, mut path) = descend_to_leaf(staged, root_page, rowid)?;
+
+    // Validate duplicate rowid against immutable leaf bytes BEFORE overflow allocation,
+    // mutable cache frame acquisition, or undo snapshot capture.
+    let insert_idx = {
+        let leaf_bytes = staged.current_page(leaf_page)?;
+        match search_table_leaf_pos(leaf_bytes, leaf_page, usable_size, rowid)? {
+            Ok(_) => return Err(BtreeError::DuplicateRowid(rowid)),
+            Err(idx) => idx,
+        }
+    };
+
     let mut new_cell = staged.take_scratch();
     if let Err(err) = encode_leaf_cell_with_overflow_into(staged, rowid, values, &mut new_cell) {
         staged.return_scratch(new_cell);
         return Err(err);
     }
 
-    let mut leaf_buf = staged.take_page_buf(leaf_page)?;
-    match find_table_leaf_inplace_pos(&leaf_buf, leaf_page, usable_size, rowid, new_cell.len()) {
-        Ok(Some(insert_idx))
-            if try_insert_leaf_cell_in_place(
-                &mut leaf_buf,
-                leaf_page,
-                usable_size,
-                insert_idx,
-                &new_cell,
-            )? =>
-        {
-            staged.put_modified(leaf_page, leaf_buf);
-            staged.return_scratch(new_cell);
-            return Ok(());
-        }
-        Ok(_) => {}
-        Err(err) => {
-            staged.put_modified(leaf_page, leaf_buf);
-            staged.return_scratch(new_cell);
-            return Err(err);
-        }
+    let fits_inplace = can_insert_leaf_cell_in_place(
+        staged.current_page(leaf_page)?,
+        leaf_page,
+        usable_size,
+        BtreePageType::LeafTable,
+        true,
+        new_cell.len(),
+    )?;
+    if fits_inplace {
+        let res = apply_leaf_cell_insert_in_place(
+            staged,
+            leaf_page,
+            usable_size,
+            BtreePageType::LeafTable,
+            true,
+            insert_idx,
+            &new_cell,
+        );
+        staged.return_scratch(new_cell);
+        return res.map(|_| ());
     }
 
+    let leaf_buf = staged.take_page_buf(leaf_page)?;
     let mut cells = extract_leaf_cells(&leaf_buf, leaf_page, usable_size)?;
     let owned_cell = new_cell.clone();
     staged.return_scratch(new_cell);
@@ -402,34 +509,20 @@ fn insert_in_staged(
     write_or_split_leaf(staged, leaf_page, leaf_buf, cells, &mut path)
 }
 
-fn find_table_leaf_inplace_pos(
+/// Binary-searches a `LeafTable` page for `rowid`, returning `Ok(idx)` if found
+/// or `Err(insert_idx)` if absent.
+fn search_table_leaf_pos(
     page: &[u8],
     page_number: u32,
     usable_size: usize,
     rowid: i64,
-    cell_len: usize,
-) -> Result<Option<usize>, BtreeError> {
+) -> Result<Result<usize, usize>, BtreeError> {
     let view = BtreePageView::parse_with_usable(page, page_number, usable_size)?;
     if view.page_type() != BtreePageType::LeafTable {
         return Err(BtreeError::UnexpectedPageType(view.page_type()));
     }
-    if view.first_freeblock() != 0 || view.fragmented_free_bytes() != 0 {
-        return Ok(None);
-    }
-
-    let header_offset = if page_number == 1 { 100 } else { 0 };
-    let cell_count = view.cell_count();
-    let new_ptr_end = header_offset + 8 + (cell_count + 1) * 2;
-    let content_start = view.effective_content_start();
-    if content_start
-        .checked_sub(cell_len)
-        .is_none_or(|start| start < new_ptr_end)
-    {
-        return Ok(None);
-    }
-
     let mut low = 0usize;
-    let mut high = cell_count;
+    let mut high = view.cell_count();
     while low < high {
         let mid = low + (high - low) / 2;
         let cell_slice = view.cell_slice(mid)?;
@@ -439,22 +532,95 @@ fn find_table_leaf_inplace_pos(
         match existing_rowid.cmp(&rowid) {
             std::cmp::Ordering::Less => low = mid + 1,
             std::cmp::Ordering::Greater => high = mid,
-            std::cmp::Ordering::Equal => return Err(BtreeError::DuplicateRowid(rowid)),
+            std::cmp::Ordering::Equal => return Ok(Ok(mid)),
         }
     }
-
-    Ok(Some(low))
+    Ok(Err(low))
 }
 
-pub(super) fn try_insert_leaf_cell_in_place(
-    page: &mut [u8],
+pub(super) fn can_insert_leaf_cell_in_place(
+    page: &[u8],
     page_number: u32,
     usable_size: usize,
+    expected_type: BtreePageType,
+    require_no_freeblocks: bool,
+    cell_len: usize,
+) -> Result<bool, BtreeError> {
+    let view = BtreePageView::parse_with_usable(page, page_number, usable_size)?;
+    if view.page_type() != expected_type {
+        return Err(BtreeError::UnexpectedPageType(view.page_type()));
+    }
+    if require_no_freeblocks && (view.first_freeblock() != 0 || view.fragmented_free_bytes() != 0) {
+        return Ok(false);
+    }
+    let header_offset = if page_number == 1 { 100 } else { 0 };
+    let pointer_end = header_offset + 8 + view.cell_count() * 2;
+    let Some(new_pointer_end) = pointer_end.checked_add(2) else {
+        return Ok(false);
+    };
+    let Some(new_content_start) = view.effective_content_start().checked_sub(cell_len) else {
+        return Ok(false);
+    };
+    Ok(new_content_start >= new_pointer_end)
+}
+
+pub(super) fn apply_leaf_cell_insert_in_place(
+    staged: &mut dyn BtreeWorkspace,
+    leaf_page: u32,
+    usable_size: usize,
+    expected_type: BtreePageType,
+    require_no_freeblocks: bool,
     insert_idx: usize,
     cell_bytes: &[u8],
 ) -> Result<bool, BtreeError> {
+    let did_in_place = staged.try_mutate_leaf_in_place(leaf_page, &mut |page_mut, recorder| {
+        commit_leaf_cell_insert_in_place(
+            page_mut,
+            leaf_page,
+            usable_size,
+            expected_type,
+            require_no_freeblocks,
+            insert_idx,
+            cell_bytes,
+            recorder,
+        )
+    })?;
+    if did_in_place {
+        return Ok(true);
+    }
+
+    let mut leaf_buf = staged.take_page_buf(leaf_page)?;
+    let mut noop = NoopPatchRecorder;
+    let ok = commit_leaf_cell_insert_in_place(
+        &mut leaf_buf,
+        leaf_page,
+        usable_size,
+        expected_type,
+        require_no_freeblocks,
+        insert_idx,
+        cell_bytes,
+        &mut noop,
+    )?;
+    staged.put_modified(leaf_page, leaf_buf);
+    Ok(ok)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn commit_leaf_cell_insert_in_place(
+    page: &mut [u8],
+    page_number: u32,
+    usable_size: usize,
+    expected_type: BtreePageType,
+    require_no_freeblocks: bool,
+    insert_idx: usize,
+    cell_bytes: &[u8],
+    recorder: &mut dyn LeafPatchRecorder,
+) -> Result<bool, BtreeError> {
     let view = BtreePageView::parse_with_usable(page, page_number, usable_size)?;
-    if view.first_freeblock() != 0 || view.fragmented_free_bytes() != 0 {
+    if view.page_type() != expected_type {
+        return Err(BtreeError::UnexpectedPageType(view.page_type()));
+    }
+    if require_no_freeblocks && (view.first_freeblock() != 0 || view.fragmented_free_bytes() != 0) {
         return Ok(false);
     }
 
@@ -482,9 +648,19 @@ pub(super) fn try_insert_leaf_cell_in_place(
         .cell_count_u16()
         .checked_add(1)
         .ok_or(BtreeError::InvalidPageHeader)?;
+    let insert_ptr_offset = pointer_start + insert_idx * 2;
+    let insert_ptr_u16 = u16::try_from(insert_ptr_offset).map_err(|_| BtreeError::PageFull)?;
+    let pointer_end_u16 = u16::try_from(pointer_end).map_err(|_| BtreeError::PageFull)?;
+
+    recorder.save_range(page, header_offset + 3, 4);
+    recorder.save_range(page, new_content_start, cell_bytes.len());
+    recorder.save_pointer_shift(LeafPointerShift::Insert {
+        insert_ptr_off: insert_ptr_u16,
+        pointer_end: pointer_end_u16,
+        old_tail: [page[pointer_end], page[pointer_end + 1]],
+    });
 
     page[new_content_start..effective_content_start].copy_from_slice(cell_bytes);
-    let insert_ptr_offset = pointer_start + insert_idx * 2;
     page.copy_within(insert_ptr_offset..pointer_end, insert_ptr_offset + 2);
     page[insert_ptr_offset..insert_ptr_offset + 2].copy_from_slice(&new_content_u16.to_be_bytes());
     page[header_offset + 3..header_offset + 5].copy_from_slice(&new_cell_count_u16.to_be_bytes());
@@ -501,11 +677,18 @@ fn replace_in_staged(
     let usable_size = staged.usable_size();
     let (leaf_page, mut path) = descend_to_leaf(staged, root_page, rowid)?;
 
+    let idx = {
+        let leaf_bytes = staged.current_page(leaf_page)?;
+        search_table_leaf_pos(leaf_bytes, leaf_page, usable_size, rowid)?
+            .map_err(|_| BtreeError::RowidNotFound(rowid))?
+    };
+
     let leaf_buf = staged.take_page_buf(leaf_page)?;
     let mut cells = extract_leaf_cells(&leaf_buf, leaf_page, usable_size)?;
-    let idx = cells
-        .binary_search_by_key(&rowid, |(k, _)| *k)
-        .map_err(|_| BtreeError::RowidNotFound(rowid))?;
+    if cells.get(idx).is_none_or(|(k, _)| *k != rowid) {
+        staged.put_modified(leaf_page, leaf_buf);
+        return Err(BtreeError::RowidNotFound(rowid));
+    }
 
     free_cell_overflow(staged, &cells[idx].1)?;
     let new_cell = encode_leaf_cell_with_overflow(staged, rowid, values)?;
@@ -586,11 +769,18 @@ fn delete_in_staged(
     let usable_size = staged.usable_size();
     let (leaf_page, mut path) = descend_to_leaf(staged, root_page, rowid)?;
 
+    let idx = {
+        let leaf_bytes = staged.current_page(leaf_page)?;
+        search_table_leaf_pos(leaf_bytes, leaf_page, usable_size, rowid)?
+            .map_err(|_| BtreeError::RowidNotFound(rowid))?
+    };
+
     let mut leaf_buf = staged.take_page_buf(leaf_page)?;
     let mut cells = extract_leaf_cells(&leaf_buf, leaf_page, usable_size)?;
-    let idx = cells
-        .binary_search_by_key(&rowid, |(k, _)| *k)
-        .map_err(|_| BtreeError::RowidNotFound(rowid))?;
+    if cells.get(idx).is_none_or(|(k, _)| *k != rowid) {
+        staged.put_modified(leaf_page, leaf_buf);
+        return Err(BtreeError::RowidNotFound(rowid));
+    }
 
     let (_, removed_bytes) = cells.remove(idx);
     free_cell_overflow(staged, &removed_bytes)?;
