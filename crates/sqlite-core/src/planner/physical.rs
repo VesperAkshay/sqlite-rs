@@ -4,8 +4,8 @@ use sqlite_types::{Collation, Value};
 
 use crate::planner::join::plan_join_pipeline;
 use crate::planner::{
-    CostModel, DeletePlan, InsertPlan, LogicalPlan, ProjectedColumn, SelectPlan, TableBinding,
-    UpdatePlan,
+    ConstantSelectPlan, CostModel, DeletePlan, InsertPlan, LogicalPlan, ProjectedColumn,
+    SelectPlan, TableBinding, UpdatePlan,
 };
 use crate::schema::{BoundColumn, DatabaseStats, IndexSchema, TableSchema};
 use crate::sql::{
@@ -79,6 +79,8 @@ pub enum PhysicalPlan {
 /// Composable physical query-execution operators.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PhysicalOperator {
+    /// Emits a single empty row for tableless `SELECT <expr>, ...` queries.
+    ConstantRow,
     /// Full in-order B-tree table scan over `schema.root_page`.
     TableScan {
         /// Table metadata.
@@ -250,7 +252,48 @@ impl PhysicalPlanner {
             LogicalPlan::Select(select) => {
                 PhysicalPlan::Query(Self::plan_select_op(*select, stats))
             }
+            LogicalPlan::ConstantSelect(select) => {
+                PhysicalPlan::Query(Self::plan_constant_select_op(select))
+            }
         }
+    }
+
+    fn plan_constant_select_op(select: ConstantSelectPlan) -> PhysicalOperator {
+        let mut op = PhysicalOperator::ConstantRow;
+        if let Some(predicate) = select.filter {
+            op = PhysicalOperator::Filter {
+                input: Box::new(op),
+                row_columns: Vec::new(),
+                predicate,
+            };
+        }
+        op = if select.order_by.is_empty() {
+            PhysicalOperator::Projection {
+                input: Box::new(op),
+                row_columns: Vec::new(),
+                columns: select.projections,
+            }
+        } else {
+            PhysicalOperator::Sort {
+                input: Box::new(op),
+                row_columns: Vec::new(),
+                order_by: select.order_by,
+                projections: select.projections,
+            }
+        };
+        if select.distinct {
+            op = PhysicalOperator::Distinct {
+                input: Box::new(op),
+            };
+        }
+        if let Some(limit) = select.limit {
+            op = PhysicalOperator::Limit {
+                input: Box::new(op),
+                limit,
+                offset: select.offset,
+            };
+        }
+        op
     }
 
     fn plan_select_op(select: SelectPlan, stats: &DatabaseStats) -> PhysicalOperator {
@@ -414,6 +457,7 @@ pub fn explain_physical_plan(plan: &PhysicalPlan) -> Vec<Vec<Value>> {
 
 fn collect_op_lines(op: &PhysicalOperator, out: &mut Vec<String>) {
     match op {
+        PhysicalOperator::ConstantRow => out.push("SCAN CONSTANT ROW".to_owned()),
         PhysicalOperator::TableScan { schema } => {
             out.push(format!("SCAN TABLE {}", schema.name));
         }
@@ -775,12 +819,12 @@ fn find_eq_conjunct(conjuncts: &[Expr], used: &[bool], col_name: &str) -> Option
         {
             match (left.as_ref(), right.as_ref()) {
                 (Expr::Column { name, .. }, val)
-                    if name.eq_ignore_ascii_case(col_name) && is_constant_expr(val) =>
+                    if name.eq_ignore_ascii_case(col_name) && is_bind_constant_expr(val) =>
                 {
                     return Some((idx, val.clone()));
                 }
                 (val, Expr::Column { name, .. })
-                    if name.eq_ignore_ascii_case(col_name) && is_constant_expr(val) =>
+                    if name.eq_ignore_ascii_case(col_name) && is_bind_constant_expr(val) =>
                 {
                     return Some((idx, val.clone()));
                 }
@@ -805,8 +849,8 @@ fn try_apply_range_conjunct(
     } = expr
         && let Expr::Column { name, .. } = sub.as_ref()
         && name.eq_ignore_ascii_case(col_name)
-        && is_constant_expr(low)
-        && is_constant_expr(high)
+        && is_bind_constant_expr(low)
+        && is_bind_constant_expr(high)
         && range_lower.is_none()
         && range_upper.is_none()
     {
@@ -827,42 +871,42 @@ fn try_apply_range_conjunct(
 
     let (bound_is_lower, inclusive, val_expr) = match (left.as_ref(), op, right.as_ref()) {
         (Expr::Column { name, .. }, BinaryOp::Gt, val)
-            if name.eq_ignore_ascii_case(col_name) && is_constant_expr(val) =>
+            if name.eq_ignore_ascii_case(col_name) && is_bind_constant_expr(val) =>
         {
             (true, false, val.clone())
         }
         (Expr::Column { name, .. }, BinaryOp::Gte, val)
-            if name.eq_ignore_ascii_case(col_name) && is_constant_expr(val) =>
+            if name.eq_ignore_ascii_case(col_name) && is_bind_constant_expr(val) =>
         {
             (true, true, val.clone())
         }
         (Expr::Column { name, .. }, BinaryOp::Lt, val)
-            if name.eq_ignore_ascii_case(col_name) && is_constant_expr(val) =>
+            if name.eq_ignore_ascii_case(col_name) && is_bind_constant_expr(val) =>
         {
             (false, false, val.clone())
         }
         (Expr::Column { name, .. }, BinaryOp::Lte, val)
-            if name.eq_ignore_ascii_case(col_name) && is_constant_expr(val) =>
+            if name.eq_ignore_ascii_case(col_name) && is_bind_constant_expr(val) =>
         {
             (false, true, val.clone())
         }
         (val, BinaryOp::Lt, Expr::Column { name, .. })
-            if name.eq_ignore_ascii_case(col_name) && is_constant_expr(val) =>
+            if name.eq_ignore_ascii_case(col_name) && is_bind_constant_expr(val) =>
         {
             (true, false, val.clone())
         }
         (val, BinaryOp::Lte, Expr::Column { name, .. })
-            if name.eq_ignore_ascii_case(col_name) && is_constant_expr(val) =>
+            if name.eq_ignore_ascii_case(col_name) && is_bind_constant_expr(val) =>
         {
             (true, true, val.clone())
         }
         (val, BinaryOp::Gt, Expr::Column { name, .. })
-            if name.eq_ignore_ascii_case(col_name) && is_constant_expr(val) =>
+            if name.eq_ignore_ascii_case(col_name) && is_bind_constant_expr(val) =>
         {
             (false, false, val.clone())
         }
         (val, BinaryOp::Gte, Expr::Column { name, .. })
-            if name.eq_ignore_ascii_case(col_name) && is_constant_expr(val) =>
+            if name.eq_ignore_ascii_case(col_name) && is_bind_constant_expr(val) =>
         {
             (false, true, val.clone())
         }
@@ -988,7 +1032,7 @@ fn is_covering_index(
 
 fn collect_expr_col_indices(expr: &Expr, schema: &TableSchema, out: &mut Vec<usize>) {
     match expr {
-        Expr::Literal(_) => {}
+        Expr::Literal(_) | Expr::Parameter { .. } => {}
         Expr::Column { name, .. } => {
             if let Some(idx) = schema.column_index(name)
                 && !out.contains(&idx)
@@ -1012,6 +1056,12 @@ fn collect_expr_col_indices(expr: &Expr, schema: &TableSchema, out: &mut Vec<usi
             collect_expr_col_indices(expr, schema, out);
             collect_expr_col_indices(low, schema, out);
             collect_expr_col_indices(high, schema, out);
+        }
+        Expr::InList { expr, list, .. } => {
+            collect_expr_col_indices(expr, schema, out);
+            for item in list {
+                collect_expr_col_indices(item, schema, out);
+            }
         }
     }
 }
@@ -1040,14 +1090,21 @@ pub(crate) fn combine_conjuncts(conjuncts: &[Expr]) -> Option<Expr> {
     }))
 }
 
-fn is_constant_expr(expr: &Expr) -> bool {
+fn is_bind_constant_expr(expr: &Expr) -> bool {
     match expr {
-        Expr::Literal(_) => true,
+        Expr::Literal(_) | Expr::Parameter { .. } => true,
         Expr::Column { .. } | Expr::Function { .. } => false,
-        Expr::Unary { expr, .. } => is_constant_expr(expr),
-        Expr::Binary { left, right, .. } => is_constant_expr(left) && is_constant_expr(right),
+        Expr::Unary { expr, .. } => is_bind_constant_expr(expr),
+        Expr::Binary { left, right, .. } => {
+            is_bind_constant_expr(left) && is_bind_constant_expr(right)
+        }
         Expr::Between {
             expr, low, high, ..
-        } => is_constant_expr(expr) && is_constant_expr(low) && is_constant_expr(high),
+        } => {
+            is_bind_constant_expr(expr) && is_bind_constant_expr(low) && is_bind_constant_expr(high)
+        }
+        Expr::InList { expr, list, .. } => {
+            is_bind_constant_expr(expr) && list.iter().all(is_bind_constant_expr)
+        }
     }
 }

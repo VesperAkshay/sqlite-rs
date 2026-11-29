@@ -10,5 +10,7 @@ pub use ast::{
     SelectItem, SelectStatement, SortDirection, Statement, TableRef, UnaryOp,
 };
 pub use error::SqlError;
-pub use lexer::{Keyword, Token, TokenKind, tokenize};
-pub use parser::{parse_statement, parse_statements};
+pub use lexer::{Keyword, ParameterToken, Token, TokenKind, tokenize};
+pub use parser::{
+    PreparedParseResult, parse_statement, parse_statement_for_prepare, parse_statements,
+};

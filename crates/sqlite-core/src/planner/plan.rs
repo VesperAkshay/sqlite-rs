@@ -45,6 +45,8 @@ pub enum LogicalPlan {
     Delete(DeletePlan),
     /// Scan, filter, sort, project, and slice rows from one or more tables.
     Select(Box<SelectPlan>),
+    /// Evaluate a tableless `SELECT <expr>, ...` query over a single constant row.
+    ConstantSelect(ConstantSelectPlan),
     /// Start an explicit write transaction.
     Begin,
     /// Commit the active write transaction.
@@ -353,6 +355,23 @@ pub struct SelectPlan {
     pub offset: Option<Expr>,
 }
 
+/// Validated logical plan for a tableless `SELECT <expr>, ...` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConstantSelectPlan {
+    /// Whether `SELECT DISTINCT` is active.
+    pub distinct: bool,
+    /// Ordered output projections.
+    pub projections: Vec<ProjectedColumn>,
+    /// Optional `WHERE` predicate expression.
+    pub filter: Option<Expr>,
+    /// Optional `ORDER BY` sort keys.
+    pub order_by: Vec<OrderByItem>,
+    /// Optional `LIMIT` row count expression.
+    pub limit: Option<Expr>,
+    /// Optional `OFFSET` row skip expression.
+    pub offset: Option<Expr>,
+}
+
 /// Converts parsed AST statements into validated [`LogicalPlan`] nodes.
 pub struct PlanBuilder;
 
@@ -400,9 +419,7 @@ impl PlanBuilder {
             Statement::Delete { table, filter } => {
                 Self::plan_delete(&table, filter, catalog).map(LogicalPlan::Delete)
             }
-            Statement::Select(sel) => {
-                Self::plan_select(*sel, catalog).map(|plan| LogicalPlan::Select(Box::new(plan)))
-            }
+            Statement::Select(sel) => Self::plan_select(*sel, catalog),
             Statement::Begin => Ok(LogicalPlan::Begin),
             Statement::Commit => Ok(LogicalPlan::Commit),
             Statement::Rollback => Ok(LogicalPlan::Rollback),
@@ -498,9 +515,21 @@ impl PlanBuilder {
         })
     }
 
-    fn plan_select(stmt: SelectStatement, catalog: &Catalog) -> Result<SelectPlan, PlanError> {
-        let from_schema = resolve_readable_table(&stmt.from.name, catalog)?;
-        let from_qualifier = stmt.from.alias.unwrap_or_else(|| from_schema.name.clone());
+    fn plan_select(stmt: SelectStatement, catalog: &Catalog) -> Result<LogicalPlan, PlanError> {
+        let Some(from_ref) = stmt.from else {
+            return Self::plan_constant_select(
+                stmt.distinct,
+                stmt.columns,
+                stmt.filter,
+                !stmt.group_by.is_empty(),
+                stmt.having.is_some(),
+                stmt.order_by,
+                stmt.limit,
+                stmt.offset,
+            );
+        };
+        let from_schema = resolve_readable_table(&from_ref.name, catalog)?;
+        let from_qualifier = from_ref.alias.unwrap_or_else(|| from_schema.name.clone());
         let from_indexes = catalog.indexes_for_table(&from_schema.name);
 
         let mut seen_qualifiers = vec![from_qualifier.clone()];
@@ -576,7 +605,7 @@ impl PlanBuilder {
             ensure_no_column_refs(off)?;
         }
 
-        Ok(SelectPlan {
+        Ok(LogicalPlan::Select(Box::new(SelectPlan {
             schema: from_schema,
             indexes: from_indexes,
             from_qualifier,
@@ -591,7 +620,60 @@ impl PlanBuilder {
             order_by: stmt.order_by,
             limit: stmt.limit,
             offset: stmt.offset,
-        })
+        })))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn plan_constant_select(
+        distinct: bool,
+        columns: Vec<SelectItem>,
+        filter: Option<Expr>,
+        has_group_by: bool,
+        has_having: bool,
+        order_by: Vec<OrderByItem>,
+        limit: Option<Expr>,
+        offset: Option<Expr>,
+    ) -> Result<LogicalPlan, PlanError> {
+        let mut dummy_aggs = Vec::new();
+        let mut projections = Vec::with_capacity(columns.len());
+        for item in columns {
+            match item {
+                SelectItem::Wildcard { .. } => {
+                    return Err(PlanError::TableNotFound("no tables specified".to_owned()));
+                }
+                SelectItem::Expr { expr, alias } => {
+                    validate_select_expr(&expr, &[], &[], false, &mut dummy_aggs)?;
+                    let name = alias.unwrap_or_else(|| infer_projection_name(&expr));
+                    projections.push(ProjectedColumn { name, expr });
+                }
+            }
+        }
+        if let Some(ref pred) = filter {
+            validate_select_expr(pred, &[], &[], false, &mut dummy_aggs)?;
+        }
+        if has_group_by || has_having {
+            return Err(PlanError::AggregateNotAllowed(
+                "GROUP BY/HAVING requires a FROM table".to_owned(),
+            ));
+        }
+        let aliases: Vec<&str> = projections.iter().map(|p| p.name.as_str()).collect();
+        for item in &order_by {
+            validate_select_expr(&item.expr, &[], &aliases, false, &mut dummy_aggs)?;
+        }
+        if let Some(ref lim) = limit {
+            ensure_no_column_refs(lim)?;
+        }
+        if let Some(ref off) = offset {
+            ensure_no_column_refs(off)?;
+        }
+        Ok(LogicalPlan::ConstantSelect(ConstantSelectPlan {
+            distinct,
+            projections,
+            filter,
+            order_by,
+            limit,
+            offset,
+        }))
     }
 }
 
@@ -754,7 +836,7 @@ fn resolve_insert_mapping(
 
 fn ensure_no_column_refs(expr: &Expr) -> Result<(), PlanError> {
     match expr {
-        Expr::Literal(_) => Ok(()),
+        Expr::Literal(_) | Expr::Parameter { .. } => Ok(()),
         Expr::Column { table, name } => {
             let full = match table {
                 Some(t) => format!("{t}.{name}"),
@@ -788,6 +870,13 @@ fn ensure_no_column_refs(expr: &Expr) -> Result<(), PlanError> {
             ensure_no_column_refs(low)?;
             ensure_no_column_refs(high)
         }
+        Expr::InList { expr, list, .. } => {
+            ensure_no_column_refs(expr)?;
+            for item in list {
+                ensure_no_column_refs(item)?;
+            }
+            Ok(())
+        }
     }
 }
 
@@ -809,7 +898,7 @@ fn validate_select_expr(
     aggregates: &mut Vec<Expr>,
 ) -> Result<(), PlanError> {
     match expr {
-        Expr::Literal(_) => Ok(()),
+        Expr::Literal(_) | Expr::Parameter { .. } => Ok(()),
         Expr::Column { table, name } => {
             validate_column_ref(table.as_deref(), name, columns, projection_aliases)
         }
@@ -874,6 +963,25 @@ fn validate_select_expr(
                 allow_aggregates,
                 aggregates,
             )
+        }
+        Expr::InList { expr, list, .. } => {
+            validate_select_expr(
+                expr,
+                columns,
+                projection_aliases,
+                allow_aggregates,
+                aggregates,
+            )?;
+            for item in list {
+                validate_select_expr(
+                    item,
+                    columns,
+                    projection_aliases,
+                    allow_aggregates,
+                    aggregates,
+                )?;
+            }
+            Ok(())
         }
     }
 }
@@ -981,9 +1089,14 @@ fn infer_projection_name(expr: &Expr) -> String {
                 name.clone()
             }
         }
-        Expr::Literal(_) | Expr::Unary { .. } | Expr::Binary { .. } | Expr::Between { .. } => {
-            "expr".to_owned()
+        Expr::Parameter { name, index } => {
+            name.clone().unwrap_or_else(|| format!("?{}", index + 1))
         }
+        Expr::Literal(_)
+        | Expr::Unary { .. }
+        | Expr::Binary { .. }
+        | Expr::Between { .. }
+        | Expr::InList { .. } => "expr".to_owned(),
     }
 }
 

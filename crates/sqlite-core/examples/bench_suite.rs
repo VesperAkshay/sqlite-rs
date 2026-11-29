@@ -250,6 +250,122 @@ where
     summarize(&mut samples, queries_per_trial as f64, last_stats)
 }
 
+fn measure_prepared_batch_inserts(
+    dir: &Path,
+    schema: &str,
+    cat_dml: &str,
+) -> (SampleSummary, TransactionIoStats) {
+    let labels: Vec<String> = (1..=2000_i64).map(|i| format!("item_{i}")).collect();
+    for warmup in 0..INSERT_WARMUP_TRIALS {
+        let p = dir.join(format!("prep_insert_warmup_{warmup}.db"));
+        let _ = fs::remove_file(&p);
+        let mut db = Database::create(&p, PageSize::new(4096).expect("4096")).expect("create");
+        db.execute(schema).expect("schema");
+        db.execute(cat_dml).expect("cats");
+        db.with_transaction(|session| {
+            let mut stmt = session.prepare("INSERT INTO items VALUES (?, ?, ?, ?, ?);")?;
+            for i in 1..=2000_i64 {
+                let cat = (i % 25) + 1;
+                let k = (i * 37) % 1000;
+                let val = f64::from(i32::try_from(i % 500).expect("fit")) * 1.5;
+                stmt.bind(1, i)?
+                    .bind(2, cat)?
+                    .bind(3, k)?
+                    .bind(4, val)?
+                    .bind(5, labels[usize::try_from(i - 1).expect("idx")].as_str())?;
+                session.execute_prepared(&mut stmt)?;
+            }
+            Ok(())
+        })
+        .expect("warmup prepared insert 2000");
+        drop(db);
+        let _ = fs::remove_file(&p);
+    }
+
+    let mut samples = Vec::with_capacity(INSERT_MEASURED_TRIALS);
+    let mut last_io = TransactionIoStats::default();
+    for trial in 0..INSERT_MEASURED_TRIALS {
+        let p = dir.join(format!("prep_insert_trial_{trial}.db"));
+        let _ = fs::remove_file(&p);
+        let mut db = Database::create(&p, PageSize::new(4096).expect("4096")).expect("create");
+        db.execute(schema).expect("schema");
+        db.execute(cat_dml).expect("cats");
+        let before = db.io_stats();
+        let t0 = Instant::now();
+        db.with_transaction(|session| {
+            let mut stmt = session.prepare("INSERT INTO items VALUES (?, ?, ?, ?, ?);")?;
+            for i in 1..=2000_i64 {
+                let cat = (i % 25) + 1;
+                let k = (i * 37) % 1000;
+                let val = f64::from(i32::try_from(i % 500).expect("fit")) * 1.5;
+                stmt.bind(1, i)?
+                    .bind(2, cat)?
+                    .bind(3, k)?
+                    .bind(4, val)?
+                    .bind(5, labels[usize::try_from(i - 1).expect("idx")].as_str())?;
+                session.execute_prepared(&mut stmt)?;
+            }
+            Ok(())
+        })
+        .expect("prepared batch insert 2000");
+        samples.push(t0.elapsed().as_secs_f64() * 1000.0);
+        let after = db.io_stats();
+        last_io = TransactionIoStats {
+            commits: after.commits - before.commits,
+            journal_writes: after.journal_writes - before.journal_writes,
+            journal_bytes: after.journal_bytes - before.journal_bytes,
+            journal_syncs: after.journal_syncs - before.journal_syncs,
+            db_pages_written: after.db_pages_written - before.db_pages_written,
+            db_syncs: after.db_syncs - before.db_syncs,
+        };
+        drop(db);
+        let _ = fs::remove_file(&p);
+    }
+    (
+        summarize(&mut samples, 2000.0, ExecutionStats::default()),
+        last_io,
+    )
+}
+
+fn measure_prepared_point_lookups<S, J>(
+    db: &mut Database<S, J>,
+    trials: usize,
+    queries_per_trial: i64,
+) -> SampleSummary
+where
+    S: sqlite_core::LockableStore + sqlite_core::WritablePageStore,
+    J: sqlite_core::JournalStore,
+{
+    let mut stmt = db
+        .prepare("SELECT id, k FROM items WHERE k = ?;")
+        .expect("prepare point query");
+    for _ in 0..2 {
+        for i in 0..queries_per_trial {
+            let k = (i * 17) % 1000;
+            stmt.bind(1, k).expect("bind");
+            let _ = db
+                .query_prepared(&mut stmt)
+                .expect("warmup prepared point query");
+        }
+    }
+    let mut samples = Vec::with_capacity(trials);
+    let mut last_stats = ExecutionStats::default();
+    for _ in 0..trials {
+        let start = Instant::now();
+        for i in 0..queries_per_trial {
+            let k = (i * 17) % 1000;
+            stmt.bind(1, k).expect("bind");
+            let (_res, stats) = db
+                .query_prepared_with_stats(&mut stmt)
+                .expect("prepared point query");
+            last_stats = stats;
+        }
+        samples.push(start.elapsed().as_secs_f64() * 1000.0);
+    }
+    #[allow(clippy::cast_precision_loss)]
+    summarize(&mut samples, queries_per_trial as f64, last_stats)
+}
+
 fn sqlite_stats_ms(bin: &Path, db_path: &Path, repeat: usize, sql: &str) -> (f64, f64) {
     let mut script = String::from("PRAGMA journal_mode = DELETE;\nPRAGMA synchronous = FULL;\n");
     for _ in 0..3 {
@@ -416,6 +532,32 @@ fn print_m25_telemetry(scan: &SampleSummary, agg: &SampleSummary) {
     );
 }
 
+fn print_prepared_row(name: &str, s: &SampleSummary, adhoc_ms: f64) {
+    let total_cache = s.stats.cache_hits + s.stats.cache_misses;
+    #[allow(clippy::cast_precision_loss)]
+    let hit_pct = if total_cache > 0 {
+        (s.stats.cache_hits as f64 * 100.0) / total_cache as f64
+    } else {
+        0.0
+    };
+    let speedup_vs_adhoc = if s.median_ms > 0.0 {
+        adhoc_ms / s.median_ms
+    } else {
+        1.0
+    };
+    println!(
+        "| {name} | {} | {:.3} | {:.3} | {:.1} | {:.3} | {speedup_vs_adhoc:.2}x vs ad-hoc | — (CLI ad-hoc script) | {}/{} | {} | {hit_pct:.1}% |",
+        s.sample_count,
+        s.median_ms,
+        s.p95_ms,
+        s.ops_per_sec,
+        adhoc_ms,
+        s.stats.table_pages_visited,
+        s.stats.index_pages_visited,
+        s.stats.rows_examined,
+    );
+}
+
 #[allow(clippy::too_many_lines)]
 fn main() {
     let dir = std::env::temp_dir().join(format!("sqlite_rs_bench_{}", std::process::id()));
@@ -423,6 +565,8 @@ fn main() {
     let (schema, cat_dml, insert_dml) = build_seed_scripts();
 
     let (insert_summary, io_stats) = measure_batch_inserts(&dir, &schema, &cat_dml, &insert_dml);
+    let (prep_insert_summary, prep_io_stats) =
+        measure_prepared_batch_inserts(&dir, &schema, &cat_dml);
 
     let rust_db_path = dir.join("rust_queries.db");
     let mut db = Database::create(&rust_db_path, PageSize::new(4096).expect("4096 page"))
@@ -438,6 +582,7 @@ fn main() {
         "SELECT COUNT(*), SUM(val) FROM items WHERE val >= 250.0;",
     );
     let point_summary = measure_point_lookups(&mut db, 10, 200);
+    let prep_point_summary = measure_prepared_point_lookups(&mut db, 10, 200);
     let range_summary = measure_query(
         &mut db,
         20,
@@ -518,6 +663,31 @@ fn main() {
     );
 
     print_m25_telemetry(&scan_summary, &agg_summary);
+
+    println!("\n### Prepared Statement Benchmarks (Milestone N1)");
+    println!(
+        "| Workload | n | Median (ms) | P95 (ms) | Throughput (ops/s) | Ad-hoc sqlite-rs Med (ms) | Delta | SQLite 3.55.0 Ref | Pages (Tbl/Idx) | Rows Examined | Cache Hit |"
+    );
+    println!("|---|---:|---:|---:|---:|---:|---:|---|---:|---:|---:|");
+    print_prepared_row(
+        "prepared_batch_insert_2000",
+        &prep_insert_summary,
+        insert_summary.median_ms,
+    );
+    print_prepared_row(
+        "prepared_indexed_point_x200",
+        &prep_point_summary,
+        point_summary.median_ms,
+    );
+    println!(
+        "Prepared batch write I/O telemetry (prepared_batch_insert_2000): commits={}, journal_writes={}, journal_bytes={}, journal_syncs={}, db_pages_written={}, db_syncs={}",
+        prep_io_stats.commits,
+        prep_io_stats.journal_writes,
+        prep_io_stats.journal_bytes,
+        prep_io_stats.journal_syncs,
+        prep_io_stats.db_pages_written,
+        prep_io_stats.db_syncs,
+    );
 
     drop(db);
     let _ = fs::remove_dir_all(&dir);

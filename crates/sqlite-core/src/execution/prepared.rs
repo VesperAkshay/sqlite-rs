@@ -1,0 +1,337 @@
+//! Prepared SQL statements, parameter binding traits, and cached plan invalidation.
+
+use sqlite_types::Value;
+
+use crate::execution::EngineError;
+use crate::planner::PhysicalPlan;
+use crate::sql::Statement;
+
+/// Converts a Rust value into a SQL [`Value`] for [`PreparedStatement`] parameter binding.
+pub trait ToSql {
+    /// Converts `self` into a dynamically typed SQL [`Value`].
+    fn to_sql(&self) -> Value;
+}
+
+impl<T: ToSql + ?Sized> ToSql for &T {
+    fn to_sql(&self) -> Value {
+        (*self).to_sql()
+    }
+}
+
+impl ToSql for Value {
+    fn to_sql(&self) -> Value {
+        self.clone()
+    }
+}
+
+impl ToSql for i64 {
+    fn to_sql(&self) -> Value {
+        Value::Integer(*self)
+    }
+}
+
+impl ToSql for i32 {
+    fn to_sql(&self) -> Value {
+        Value::Integer(i64::from(*self))
+    }
+}
+
+impl ToSql for i16 {
+    fn to_sql(&self) -> Value {
+        Value::Integer(i64::from(*self))
+    }
+}
+
+impl ToSql for i8 {
+    fn to_sql(&self) -> Value {
+        Value::Integer(i64::from(*self))
+    }
+}
+
+impl ToSql for u32 {
+    fn to_sql(&self) -> Value {
+        Value::Integer(i64::from(*self))
+    }
+}
+
+impl ToSql for u16 {
+    fn to_sql(&self) -> Value {
+        Value::Integer(i64::from(*self))
+    }
+}
+
+impl ToSql for u8 {
+    fn to_sql(&self) -> Value {
+        Value::Integer(i64::from(*self))
+    }
+}
+
+impl ToSql for f64 {
+    fn to_sql(&self) -> Value {
+        Value::Real(*self)
+    }
+}
+
+impl ToSql for f32 {
+    fn to_sql(&self) -> Value {
+        Value::Real(f64::from(*self))
+    }
+}
+
+impl ToSql for bool {
+    fn to_sql(&self) -> Value {
+        Value::Integer(i64::from(*self))
+    }
+}
+
+impl ToSql for str {
+    fn to_sql(&self) -> Value {
+        Value::Text(self.to_owned())
+    }
+}
+
+impl ToSql for String {
+    fn to_sql(&self) -> Value {
+        Value::Text(self.clone())
+    }
+}
+
+impl ToSql for [u8] {
+    fn to_sql(&self) -> Value {
+        Value::Blob(self.to_vec())
+    }
+}
+
+impl ToSql for Vec<u8> {
+    fn to_sql(&self) -> Value {
+        Value::Blob(self.clone())
+    }
+}
+
+impl<T: ToSql> ToSql for Option<T> {
+    fn to_sql(&self) -> Value {
+        match self {
+            Some(inner) => inner.to_sql(),
+            None => Value::Null,
+        }
+    }
+}
+
+/// Schema stamps captured when caching a compiled [`PhysicalPlan`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PlanSchemaStamp {
+    pub(crate) schema_cookie: Option<[u8; 4]>,
+    pub(crate) catalog_version: u64,
+    pub(crate) catalog_generation: u64,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CompiledPreparedPlan {
+    pub(crate) stamp: PlanSchemaStamp,
+    pub(crate) physical: PhysicalPlan,
+}
+
+/// Reusable, owned prepared SQL statement bound to a single [`crate::Database`].
+///
+/// Holds no borrow of [`crate::Database`] or [`crate::TransactionSession`], allowing callers
+/// to prepare and hold multiple statements simultaneously across transactions and DDL boundaries.
+#[derive(Debug, Clone)]
+pub struct PreparedStatement {
+    pub(crate) db_id: u64,
+    pub(crate) statement: Statement,
+    pub(crate) params: Vec<Value>,
+    pub(crate) named_slots: Vec<(String, usize)>,
+    pub(crate) cached: Option<CompiledPreparedPlan>,
+}
+
+impl PreparedStatement {
+    pub(crate) fn new(
+        db_id: u64,
+        statement: Statement,
+        parameter_count: usize,
+        named_slots: Vec<(String, usize)>,
+        cached: Option<CompiledPreparedPlan>,
+    ) -> Self {
+        Self {
+            db_id,
+            statement,
+            params: vec![Value::Null; parameter_count],
+            named_slots,
+            cached,
+        }
+    }
+
+    /// Returns the total number of parameter slots (1-based `1..=parameter_count()`).
+    #[must_use]
+    pub const fn parameter_count(&self) -> usize {
+        self.params.len()
+    }
+
+    /// Looks up the 1-based parameter slot index for a named placeholder (`:name`, `@name`, `$name`).
+    ///
+    /// Lookup is prefix-sensitive and case-sensitive (`:a`, `@a`, and `$a` are distinct).
+    #[must_use]
+    pub fn parameter_index(&self, name: &str) -> Option<usize> {
+        self.named_slots
+            .iter()
+            .find(|(slot_name, _)| slot_name == name)
+            .map(|(_, idx)| idx + 1)
+    }
+
+    /// Binds a value to the 1-based parameter slot `index`.
+    ///
+    /// # Errors
+    /// Returns [`EngineError::Execution`] if `index == 0` or `index > self.parameter_count()`.
+    pub fn bind(&mut self, index: usize, value: impl ToSql) -> Result<&mut Self, EngineError> {
+        if index == 0 || index > self.params.len() {
+            return Err(EngineError::Execution(format!(
+                "parameter index {index} out of range (valid 1..={})",
+                self.params.len()
+            )));
+        }
+        self.params[index - 1] = value.to_sql();
+        Ok(self)
+    }
+
+    /// Binds a value to a named placeholder (`:name`, `@name`, or `$name`).
+    ///
+    /// # Errors
+    /// Returns [`EngineError::Execution`] if `name` is not present in the prepared statement.
+    pub fn bind_named(&mut self, name: &str, value: impl ToSql) -> Result<&mut Self, EngineError> {
+        let Some(index) = self.parameter_index(name) else {
+            return Err(EngineError::Execution(format!(
+                "unknown named parameter '{name}'"
+            )));
+        };
+        self.params[index - 1] = value.to_sql();
+        Ok(self)
+    }
+
+    /// Binds all positional parameter slots in order from `values`.
+    ///
+    /// # Errors
+    /// Returns [`EngineError::Execution`] if `values.len() != self.parameter_count()`.
+    pub fn bind_all(&mut self, values: &[&dyn ToSql]) -> Result<&mut Self, EngineError> {
+        if values.len() != self.params.len() {
+            return Err(EngineError::Execution(format!(
+                "expected {} parameter values, got {}",
+                self.params.len(),
+                values.len()
+            )));
+        }
+        for (slot, val) in self.params.iter_mut().zip(values) {
+            *slot = val.to_sql();
+        }
+        Ok(self)
+    }
+
+    /// Binds all positional parameter slots directly from a pre-built [`Value`] slice.
+    ///
+    /// # Errors
+    /// Returns [`EngineError::Execution`] if `values.len() != self.parameter_count()`.
+    pub fn bind_values(&mut self, values: &[Value]) -> Result<&mut Self, EngineError> {
+        if values.len() != self.params.len() {
+            return Err(EngineError::Execution(format!(
+                "expected {} parameter values, got {}",
+                self.params.len(),
+                values.len()
+            )));
+        }
+        self.params.clone_from_slice(values);
+        Ok(self)
+    }
+
+    /// Resets all parameter slots to `NULL`.
+    pub fn clear_bindings(&mut self) {
+        self.params.fill(Value::Null);
+    }
+
+    /// Resets execution state so the statement is ready to re-execute while preserving bound values.
+    pub fn reset(&mut self) {}
+
+    /// Returns the current bound parameter values slice (`Value::Null` for unbound slots).
+    #[must_use]
+    pub fn bound_values(&self) -> &[Value] {
+        &self.params
+    }
+}
+
+pub(crate) fn validate_preparable_statement(stmt: &Statement) -> Result<(), EngineError> {
+    match stmt {
+        Statement::Begin | Statement::Commit | Statement::Rollback => Err(EngineError::Execution(
+            "cannot prepare transaction control statement; use Database::with_transaction or TransactionSession"
+                .to_owned(),
+        )),
+        Statement::CreateTable { .. } | Statement::CreateIndex { .. } => {
+            if statement_contains_parameter(stmt) {
+                return Err(EngineError::Execution(
+                    "DDL statements cannot contain parameter placeholders".to_owned(),
+                ));
+            }
+            Ok(())
+        }
+        Statement::ExplainQueryPlan(inner) => validate_preparable_statement(inner),
+        Statement::Insert { .. }
+        | Statement::Update { .. }
+        | Statement::Delete { .. }
+        | Statement::Select(_)
+        | Statement::Analyze { .. } => Ok(()),
+    }
+}
+
+fn statement_contains_parameter(stmt: &Statement) -> bool {
+    match stmt {
+        Statement::CreateTable { .. }
+        | Statement::CreateIndex { .. }
+        | Statement::Begin
+        | Statement::Commit
+        | Statement::Rollback
+        | Statement::Analyze { .. } => false,
+        Statement::ExplainQueryPlan(inner) => statement_contains_parameter(inner),
+        Statement::Insert { values, .. } => {
+            values.iter().any(|row| row.iter().any(expr_contains_param))
+        }
+        Statement::Update {
+            assignments,
+            filter,
+            ..
+        } => {
+            assignments.iter().any(|(_, e)| expr_contains_param(e))
+                || filter.as_ref().is_some_and(expr_contains_param)
+        }
+        Statement::Delete { filter, .. } => filter.as_ref().is_some_and(expr_contains_param),
+        Statement::Select(sel) => {
+            sel.columns.iter().any(|item| match item {
+                crate::sql::SelectItem::Wildcard { .. } => false,
+                crate::sql::SelectItem::Expr { expr, .. } => expr_contains_param(expr),
+            }) || sel
+                .joins
+                .iter()
+                .any(|j| j.on.as_ref().is_some_and(expr_contains_param))
+                || sel.filter.as_ref().is_some_and(expr_contains_param)
+                || sel.group_by.iter().any(expr_contains_param)
+                || sel.having.as_ref().is_some_and(expr_contains_param)
+                || sel.order_by.iter().any(|o| expr_contains_param(&o.expr))
+                || sel.limit.as_ref().is_some_and(expr_contains_param)
+                || sel.offset.as_ref().is_some_and(expr_contains_param)
+        }
+    }
+}
+
+fn expr_contains_param(expr: &crate::sql::Expr) -> bool {
+    match expr {
+        crate::sql::Expr::Parameter { .. } => true,
+        crate::sql::Expr::Literal(_) | crate::sql::Expr::Column { .. } => false,
+        crate::sql::Expr::Function { args, .. } => args.iter().any(expr_contains_param),
+        crate::sql::Expr::Unary { expr, .. } => expr_contains_param(expr),
+        crate::sql::Expr::Binary { left, right, .. } => {
+            expr_contains_param(left) || expr_contains_param(right)
+        }
+        crate::sql::Expr::Between {
+            expr, low, high, ..
+        } => expr_contains_param(expr) || expr_contains_param(low) || expr_contains_param(high),
+        crate::sql::Expr::InList { expr, list, .. } => {
+            expr_contains_param(expr) || list.iter().any(expr_contains_param)
+        }
+    }
+}

@@ -98,8 +98,8 @@ pub struct SelectStatement {
     pub distinct: bool,
     /// Projected columns or wildcards.
     pub columns: Vec<SelectItem>,
-    /// Primary `FROM` table reference.
-    pub from: TableRef,
+    /// Primary `FROM` table reference (`None` for tableless `SELECT <expr>`).
+    pub from: Option<TableRef>,
     /// Optional `JOIN` clauses.
     pub joins: Vec<JoinClause>,
     /// Optional `WHERE` predicate.
@@ -185,6 +185,13 @@ pub struct OrderByItem {
 pub enum Expr {
     /// Literal constant (`NULL`, integer, float, or text).
     Literal(Literal),
+    /// Bound SQL parameter placeholder (`0`-based slot index).
+    Parameter {
+        /// Zero-based index into bound parameters slice.
+        index: usize,
+        /// Optional named parameter (`:a`, `@a`, `$a`) preserving its prefix.
+        name: Option<String>,
+    },
     /// Unqualified or qualified column reference (`col` or `table.col`).
     Column {
         /// Optional table qualifier.
@@ -228,6 +235,15 @@ pub enum Expr {
         /// Upper bound expression.
         high: Box<Expr>,
         /// `true` for `NOT BETWEEN`, `false` for `BETWEEN`.
+        negated: bool,
+    },
+    /// `<expr> [NOT] IN (<list...>)`
+    InList {
+        /// Subject expression.
+        expr: Box<Expr>,
+        /// Candidate expressions inside `(...)`.
+        list: Vec<Expr>,
+        /// `true` for `NOT IN (...)`, `false` for `IN (...)`.
         negated: bool,
     },
 }

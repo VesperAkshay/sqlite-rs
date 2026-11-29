@@ -131,8 +131,29 @@ pub fn eval_expr(
     row: &[Value],
     aliases: &[(&str, &Value)],
 ) -> Result<Value, EngineError> {
-    eval_expr_in_scope(expr, ColumnScope::Plain(columns), &row, aliases, &[])
-        .map(EvalVal::into_owned)
+    eval_expr_with_params(expr, columns, row, aliases, &[])
+}
+
+/// Evaluates an [`Expr`] against a single-table row, aliases, and bound SQL parameters.
+///
+/// # Errors
+/// Returns [`EngineError::Execution`] if a referenced column name cannot be resolved.
+pub fn eval_expr_with_params(
+    expr: &Expr,
+    columns: &[ColumnSchema],
+    row: &[Value],
+    aliases: &[(&str, &Value)],
+    params: &[Value],
+) -> Result<Value, EngineError> {
+    eval_expr_in_scope(
+        expr,
+        ColumnScope::Plain(columns),
+        &row,
+        aliases,
+        &[],
+        params,
+    )
+    .map(EvalVal::into_owned)
 }
 
 /// Evaluates an [`Expr`] against bound multi-table columns, projection aliases, and optional
@@ -148,8 +169,32 @@ pub fn eval_bound_expr(
     aliases: &[(&str, &Value)],
     aggregates: &[AggregateBinding<'_>],
 ) -> Result<Value, EngineError> {
-    eval_expr_in_scope(expr, ColumnScope::Bound(columns), &row, aliases, aggregates)
-        .map(EvalVal::into_owned)
+    eval_bound_expr_with_params(expr, columns, row, aliases, aggregates, &[])
+}
+
+/// Evaluates an [`Expr`] against bound multi-table columns, projection aliases, aggregate
+/// bindings, and bound SQL parameters.
+///
+/// # Errors
+/// Returns [`EngineError::Execution`] if a column reference is unresolved/ambiguous or an
+/// aggregate function has no computed binding.
+pub fn eval_bound_expr_with_params(
+    expr: &Expr,
+    columns: &[BoundColumn],
+    row: &[Value],
+    aliases: &[(&str, &Value)],
+    aggregates: &[AggregateBinding<'_>],
+    params: &[Value],
+) -> Result<Value, EngineError> {
+    eval_expr_in_scope(
+        expr,
+        ColumnScope::Bound(columns),
+        &row,
+        aliases,
+        aggregates,
+        params,
+    )
+    .map(EvalVal::into_owned)
 }
 
 /// Evaluates an [`Expr`] in bound column scope against any [`BorrowedRowAccess`] without
@@ -160,8 +205,16 @@ pub(crate) fn eval_bound_expr_ref<'a, R: BorrowedRowAccess<'a>>(
     row: &R,
     aliases: &[(&str, &'a Value)],
     aggregates: &[AggregateBinding<'a>],
+    params: &'a [Value],
 ) -> Result<EvalVal<'a>, EngineError> {
-    eval_expr_in_scope(expr, ColumnScope::Bound(columns), row, aliases, aggregates)
+    eval_expr_in_scope(
+        expr,
+        ColumnScope::Bound(columns),
+        row,
+        aliases,
+        aggregates,
+        params,
+    )
 }
 
 /// Marks `needed[idx] = true` for every column in `columns` referenced by `expr`.
@@ -171,7 +224,7 @@ pub(crate) fn collect_expr_required_cols(
     needed: &mut [bool],
 ) -> Result<(), EngineError> {
     match expr {
-        Expr::Literal(_) => Ok(()),
+        Expr::Literal(_) | Expr::Parameter { .. } => Ok(()),
         Expr::Column { table, name } => {
             let idx = resolve_bound_column_index(table.as_deref(), name, columns)?;
             if let Some(slot) = needed.get_mut(idx) {
@@ -190,6 +243,13 @@ pub(crate) fn collect_expr_required_cols(
             collect_expr_required_cols(expr, columns, needed)?;
             collect_expr_required_cols(low, columns, needed)?;
             collect_expr_required_cols(high, columns, needed)
+        }
+        Expr::InList { expr, list, .. } => {
+            collect_expr_required_cols(expr, columns, needed)?;
+            for item in list {
+                collect_expr_required_cols(item, columns, needed)?;
+            }
+            Ok(())
         }
         Expr::Function { args, .. } => {
             for arg in args {
@@ -218,9 +278,13 @@ fn eval_expr_in_scope<'a, R: BorrowedRowAccess<'a>>(
     row: &R,
     aliases: &[(&str, &'a Value)],
     aggregates: &[AggregateBinding<'a>],
+    params: &'a [Value],
 ) -> Result<EvalVal<'a>, EngineError> {
     match expr {
         Expr::Literal(lit) => Ok(EvalVal::Borrowed(eval_literal_ref(lit))),
+        Expr::Parameter { index, .. } => Ok(EvalVal::Borrowed(
+            params.get(*index).map_or(ValueRef::Null, Value::as_ref),
+        )),
         Expr::Column { table, name } => {
             resolve_column_ref(table.as_deref(), name, columns, row, aliases)
         }
@@ -234,16 +298,27 @@ fn eval_expr_in_scope<'a, R: BorrowedRowAccess<'a>>(
                 "unbound function/aggregate expression: {expr:?}"
             )))
         }
-        Expr::Unary { op, expr } => eval_unary(*op, expr, columns, row, aliases, aggregates),
+        Expr::Unary { op, expr } => {
+            eval_unary(*op, expr, columns, row, aliases, aggregates, params)
+        }
         Expr::Binary { left, op, right } => {
-            eval_binary(left, *op, right, columns, row, aliases, aggregates)
+            eval_binary(left, *op, right, columns, row, aliases, aggregates, params)
         }
         Expr::Between {
             expr,
             low,
             high,
             negated,
-        } => eval_between(expr, low, high, *negated, columns, row, aliases, aggregates),
+        } => eval_between(
+            expr, low, high, *negated, columns, row, aliases, aggregates, params,
+        ),
+        Expr::InList {
+            expr,
+            list,
+            negated,
+        } => eval_in_list(
+            expr, list, *negated, columns, row, aliases, aggregates, params,
+        ),
     }
 }
 
@@ -340,8 +415,9 @@ fn eval_unary<'a, R: BorrowedRowAccess<'a>>(
     row: &R,
     aliases: &[(&str, &'a Value)],
     aggregates: &[AggregateBinding<'a>],
+    params: &'a [Value],
 ) -> Result<EvalVal<'a>, EngineError> {
-    let val = eval_expr_in_scope(inner, columns, row, aliases, aggregates)?;
+    let val = eval_expr_in_scope(inner, columns, row, aliases, aggregates, params)?;
     Ok(EvalVal::Borrowed(match op {
         UnaryOp::IsNull => ValueRef::Integer(i64::from(matches!(val.as_ref(), ValueRef::Null))),
         UnaryOp::IsNotNull => ValueRef::Integer(i64::from(!matches!(val.as_ref(), ValueRef::Null))),
@@ -368,6 +444,7 @@ fn negate_value_ref(val: ValueRef<'_>) -> EvalVal<'static> {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eval_binary<'a, R: BorrowedRowAccess<'a>>(
     left: &'a Expr,
     op: BinaryOp,
@@ -376,16 +453,17 @@ fn eval_binary<'a, R: BorrowedRowAccess<'a>>(
     row: &R,
     aliases: &[(&str, &'a Value)],
     aggregates: &[AggregateBinding<'a>],
+    params: &'a [Value],
 ) -> Result<EvalVal<'a>, EngineError> {
     if op == BinaryOp::And {
-        return eval_and(left, right, columns, row, aliases, aggregates);
+        return eval_and(left, right, columns, row, aliases, aggregates, params);
     }
     if op == BinaryOp::Or {
-        return eval_or(left, right, columns, row, aliases, aggregates);
+        return eval_or(left, right, columns, row, aliases, aggregates, params);
     }
 
-    let lhs = eval_expr_in_scope(left, columns, row, aliases, aggregates)?;
-    let rhs = eval_expr_in_scope(right, columns, row, aliases, aggregates)?;
+    let lhs = eval_expr_in_scope(left, columns, row, aliases, aggregates, params)?;
+    let rhs = eval_expr_in_scope(right, columns, row, aliases, aggregates, params)?;
 
     if matches!(
         op,
@@ -452,10 +530,11 @@ fn eval_between<'a, R: BorrowedRowAccess<'a>>(
     row: &R,
     aliases: &[(&str, &'a Value)],
     aggregates: &[AggregateBinding<'a>],
+    params: &'a [Value],
 ) -> Result<EvalVal<'a>, EngineError> {
-    let val = eval_expr_in_scope(subject, columns, row, aliases, aggregates)?;
-    let low_val = eval_expr_in_scope(low, columns, row, aliases, aggregates)?;
-    let high_val = eval_expr_in_scope(high, columns, row, aliases, aggregates)?;
+    let val = eval_expr_in_scope(subject, columns, row, aliases, aggregates, params)?;
+    let low_val = eval_expr_in_scope(low, columns, row, aliases, aggregates, params)?;
+    let high_val = eval_expr_in_scope(high, columns, row, aliases, aggregates, params)?;
 
     let aff_sub = expr_affinity(subject, columns);
     let aff_low = expr_affinity(low, columns);
@@ -493,6 +572,56 @@ fn eval_between<'a, R: BorrowedRowAccess<'a>>(
         None => ValueRef::Null,
         Some(flag) => ValueRef::Integer(i64::from(if negated { !flag } else { flag })),
     }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_in_list<'a, R: BorrowedRowAccess<'a>>(
+    subject: &'a Expr,
+    list: &'a [Expr],
+    negated: bool,
+    columns: ColumnScope<'_>,
+    row: &R,
+    aliases: &[(&str, &'a Value)],
+    aggregates: &[AggregateBinding<'a>],
+    params: &'a [Value],
+) -> Result<EvalVal<'a>, EngineError> {
+    let sub_val = eval_expr_in_scope(subject, columns, row, aliases, aggregates, params)?;
+    if list.is_empty() {
+        return Ok(EvalVal::Borrowed(ValueRef::Integer(i64::from(negated))));
+    }
+    if matches!(sub_val.as_ref(), ValueRef::Null) {
+        return Ok(EvalVal::Borrowed(ValueRef::Null));
+    }
+
+    let aff_sub = expr_affinity(subject, columns);
+    let mut saw_null = false;
+    for item_expr in list {
+        let item_val = eval_expr_in_scope(item_expr, columns, row, aliases, aggregates, params)?;
+        if matches!(item_val.as_ref(), ValueRef::Null) {
+            saw_null = true;
+            continue;
+        }
+        let aff_item = expr_affinity(item_expr, columns);
+        let (lhs, rhs) = apply_comparison_affinity_ref(
+            EvalVal::Borrowed(sub_val.as_ref()),
+            aff_sub,
+            item_val,
+            aff_item,
+        );
+        if lhs
+            .as_ref()
+            .sqlite_cmp_collation(rhs.as_ref(), sqlite_types::Collation::Binary)
+            == Ordering::Equal
+        {
+            return Ok(EvalVal::Borrowed(ValueRef::Integer(i64::from(!negated))));
+        }
+    }
+
+    if saw_null {
+        Ok(EvalVal::Borrowed(ValueRef::Null))
+    } else {
+        Ok(EvalVal::Borrowed(ValueRef::Integer(i64::from(negated))))
+    }
 }
 
 fn expr_affinity(expr: &Expr, columns: ColumnScope<'_>) -> Option<Affinity> {
@@ -595,12 +724,16 @@ fn eval_and<'a, R: BorrowedRowAccess<'a>>(
     row: &R,
     aliases: &[(&str, &'a Value)],
     aggregates: &[AggregateBinding<'a>],
+    params: &'a [Value],
 ) -> Result<EvalVal<'a>, EngineError> {
-    let lhs = sql_bool_ref(eval_expr_in_scope(left, columns, row, aliases, aggregates)?.as_ref());
+    let lhs =
+        sql_bool_ref(eval_expr_in_scope(left, columns, row, aliases, aggregates, params)?.as_ref());
     if lhs == Some(false) {
         return Ok(EvalVal::Borrowed(ValueRef::Integer(0)));
     }
-    let rhs = sql_bool_ref(eval_expr_in_scope(right, columns, row, aliases, aggregates)?.as_ref());
+    let rhs = sql_bool_ref(
+        eval_expr_in_scope(right, columns, row, aliases, aggregates, params)?.as_ref(),
+    );
     Ok(EvalVal::Borrowed(match (lhs, rhs) {
         (Some(false), _) | (_, Some(false)) => ValueRef::Integer(0),
         (Some(true), Some(true)) => ValueRef::Integer(1),
@@ -615,12 +748,16 @@ fn eval_or<'a, R: BorrowedRowAccess<'a>>(
     row: &R,
     aliases: &[(&str, &'a Value)],
     aggregates: &[AggregateBinding<'a>],
+    params: &'a [Value],
 ) -> Result<EvalVal<'a>, EngineError> {
-    let lhs = sql_bool_ref(eval_expr_in_scope(left, columns, row, aliases, aggregates)?.as_ref());
+    let lhs =
+        sql_bool_ref(eval_expr_in_scope(left, columns, row, aliases, aggregates, params)?.as_ref());
     if lhs == Some(true) {
         return Ok(EvalVal::Borrowed(ValueRef::Integer(1)));
     }
-    let rhs = sql_bool_ref(eval_expr_in_scope(right, columns, row, aliases, aggregates)?.as_ref());
+    let rhs = sql_bool_ref(
+        eval_expr_in_scope(right, columns, row, aliases, aggregates, params)?.as_ref(),
+    );
     Ok(EvalVal::Borrowed(match (lhs, rhs) {
         (Some(true), _) | (_, Some(true)) => ValueRef::Integer(1),
         (Some(false), Some(false)) => ValueRef::Integer(0),

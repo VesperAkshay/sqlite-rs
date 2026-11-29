@@ -5,7 +5,21 @@ use crate::sql::ast::{
     SelectItem, SelectStatement, SortDirection, Statement, TableRef, UnaryOp,
 };
 use crate::sql::error::SqlError;
-use crate::sql::lexer::{Keyword, Token, TokenKind, tokenize};
+use crate::sql::lexer::{Keyword, ParameterToken, Token, TokenKind, tokenize};
+
+/// Maximum 1-based parameter slot index allowed by SQLite and `sqlite-rs`.
+pub const MAX_VARIABLE_NUMBER: usize = 32_766;
+
+/// Result of parsing a single SQL statement for [`crate::PreparedStatement`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct PreparedParseResult {
+    /// Parsed top-level SQL statement AST.
+    pub statement: Statement,
+    /// Total parameter slot count (`1 + max_slot_index` if any parameters exist, else `0`).
+    pub parameter_count: usize,
+    /// Ordered `(prefixed_name, zero_based_slot)` table for named parameters.
+    pub named_slots: Vec<(String, usize)>,
+}
 
 /// Parses a semicolon-delimited sequence of SQL statements.
 ///
@@ -18,6 +32,8 @@ pub fn parse_statements(sql: &str) -> Result<Vec<Statement>, SqlError> {
         sql,
         tokens: &tokens,
         pos: 0,
+        param_count: 0,
+        named_slots: Vec::new(),
     };
 
     let mut statements = Vec::new();
@@ -27,6 +43,8 @@ pub fn parse_statements(sql: &str) -> Result<Vec<Statement>, SqlError> {
             break;
         }
 
+        parser.param_count = 0;
+        parser.named_slots.clear();
         let stmt = parser.parse_statement()?;
         statements.push(stmt);
 
@@ -36,6 +54,41 @@ pub fn parse_statements(sql: &str) -> Result<Vec<Statement>, SqlError> {
     }
 
     Ok(statements)
+}
+
+/// Parses a single SQL statement (ignoring an optional trailing semicolon) and returns
+/// parameter slot metadata for prepared execution.
+///
+/// # Errors
+///
+/// Returns [`SqlError`] if the input does not contain exactly one valid statement or
+/// exceeds [`MAX_VARIABLE_NUMBER`].
+pub fn parse_statement_for_prepare(sql: &str) -> Result<PreparedParseResult, SqlError> {
+    let tokens = tokenize(sql)?;
+    let mut parser = Parser {
+        sql,
+        tokens: &tokens,
+        pos: 0,
+        param_count: 0,
+        named_slots: Vec::new(),
+    };
+
+    while parser.consume_kind(&TokenKind::Semicolon) {}
+    if parser.is_eof() {
+        return Err(SqlError::new(0, "expected 1 SQL statement, found 0"));
+    }
+
+    let statement = parser.parse_statement()?;
+    while parser.consume_kind(&TokenKind::Semicolon) {}
+    if !parser.is_eof() {
+        return Err(parser.error_here("prepared statement must contain a single SQL statement"));
+    }
+
+    Ok(PreparedParseResult {
+        statement,
+        parameter_count: parser.param_count,
+        named_slots: parser.named_slots,
+    })
 }
 
 /// Parses a single SQL statement (ignoring an optional trailing semicolon).
@@ -58,6 +111,8 @@ struct Parser<'a> {
     sql: &'a str,
     tokens: &'a [Token],
     pos: usize,
+    param_count: usize,
+    named_slots: Vec<(String, usize)>,
 }
 
 impl Parser<'_> {
@@ -390,26 +445,17 @@ impl Parser<'_> {
             }
         }
 
-        self.expect_keyword(Keyword::From)?;
-        let from = self.parse_table_ref()?;
+        let from = if self.consume_keyword(Keyword::From) {
+            Some(self.parse_table_ref()?)
+        } else {
+            None
+        };
 
-        let mut joins = Vec::new();
-        while let Some(join_type) = self.consume_join_prefix()? {
-            let table = self.parse_table_ref()?;
-            let on = if join_type == JoinType::Left {
-                self.expect_keyword(Keyword::On)?;
-                Some(self.parse_expr()?)
-            } else if self.consume_keyword(Keyword::On) {
-                Some(self.parse_expr()?)
-            } else {
-                None
-            };
-            joins.push(JoinClause {
-                join_type,
-                table,
-                on,
-            });
-        }
+        let joins = if from.is_some() {
+            self.parse_joins()?
+        } else {
+            Vec::new()
+        };
 
         let filter = if self.consume_keyword(Keyword::Where) {
             Some(self.parse_expr()?)
@@ -476,6 +522,27 @@ impl Parser<'_> {
             limit,
             offset,
         })))
+    }
+
+    fn parse_joins(&mut self) -> Result<Vec<JoinClause>, SqlError> {
+        let mut joins = Vec::new();
+        while let Some(join_type) = self.consume_join_prefix()? {
+            let table = self.parse_table_ref()?;
+            let on = if join_type == JoinType::Left {
+                self.expect_keyword(Keyword::On)?;
+                Some(self.parse_expr()?)
+            } else if self.consume_keyword(Keyword::On) {
+                Some(self.parse_expr()?)
+            } else {
+                None
+            };
+            joins.push(JoinClause {
+                join_type,
+                table,
+                on,
+            });
+        }
+        Ok(joins)
     }
 
     fn consume_qualified_wildcard(&mut self) -> Option<String> {
@@ -662,13 +729,8 @@ impl Parser<'_> {
             });
         }
 
-        let negated_between = if self.consume_keyword(Keyword::Not) {
-            self.expect_keyword(Keyword::Between)?;
-            true
-        } else {
-            false
-        };
-        if negated_between || self.consume_keyword(Keyword::Between) {
+        let negated = self.consume_keyword(Keyword::Not);
+        if self.consume_keyword(Keyword::Between) {
             let low = self.parse_additive()?;
             self.expect_keyword(Keyword::And)?;
             let high = self.parse_additive()?;
@@ -676,8 +738,28 @@ impl Parser<'_> {
                 expr: Box::new(expr),
                 low: Box::new(low),
                 high: Box::new(high),
-                negated: negated_between,
+                negated,
             });
+        }
+        if self.consume_keyword(Keyword::In) {
+            self.expect_kind(&TokenKind::LParen)?;
+            let mut list = Vec::new();
+            if !self.consume_kind(&TokenKind::RParen) {
+                loop {
+                    list.push(self.parse_expr()?);
+                    if !self.consume_kind(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                self.expect_kind(&TokenKind::RParen)?;
+            }
+            expr = Expr::InList {
+                expr: Box::new(expr),
+                list,
+                negated,
+            };
+        } else if negated {
+            return Err(self.error_here("expected BETWEEN or IN after NOT"));
         }
 
         let op = match self.peek().map(|t| &t.kind) {
@@ -762,6 +844,7 @@ impl Parser<'_> {
             Some(TokenKind::Integer(n)) => Ok(Expr::Literal(Literal::Integer(n))),
             Some(TokenKind::Real(f)) => Ok(Expr::Literal(Literal::Real(f))),
             Some(TokenKind::String(s)) => Ok(Expr::Literal(Literal::Text(s))),
+            Some(TokenKind::Parameter(param)) => self.register_parameter(param, offset),
             Some(TokenKind::Identifier(first)) => {
                 if self.consume_kind(&TokenKind::LParen) {
                     if self.consume_kind(&TokenKind::Star) {
@@ -810,6 +893,73 @@ impl Parser<'_> {
                 Ok(inner)
             }
             _ => Err(SqlError::new(offset, "expected expression")),
+        }
+    }
+
+    fn register_parameter(
+        &mut self,
+        token: ParameterToken,
+        offset: usize,
+    ) -> Result<Expr, SqlError> {
+        match token {
+            ParameterToken::Anonymous => {
+                let slot_one_based = self
+                    .param_count
+                    .checked_add(1)
+                    .filter(|&n| n <= MAX_VARIABLE_NUMBER)
+                    .ok_or_else(|| {
+                        SqlError::new(
+                            offset,
+                            format!("too many SQL parameters (max {MAX_VARIABLE_NUMBER})"),
+                        )
+                    })?;
+                self.param_count = slot_one_based;
+                Ok(Expr::Parameter {
+                    index: slot_one_based - 1,
+                    name: None,
+                })
+            }
+            ParameterToken::Positional(slot_one_based) => {
+                if slot_one_based == 0 || slot_one_based > MAX_VARIABLE_NUMBER {
+                    return Err(SqlError::new(
+                        offset,
+                        format!(
+                            "parameter index {slot_one_based} out of range (1..={MAX_VARIABLE_NUMBER})"
+                        ),
+                    ));
+                }
+                self.param_count = self.param_count.max(slot_one_based);
+                Ok(Expr::Parameter {
+                    index: slot_one_based - 1,
+                    name: None,
+                })
+            }
+            ParameterToken::Named(name) => {
+                if let Some(&(_, existing_idx)) = self.named_slots.iter().find(|(n, _)| n == &name)
+                {
+                    return Ok(Expr::Parameter {
+                        index: existing_idx,
+                        name: Some(name),
+                    });
+                }
+                let slot_one_based = self
+                    .param_count
+                    .checked_add(1)
+                    .filter(|&n| n <= MAX_VARIABLE_NUMBER)
+                    .ok_or_else(|| {
+                        SqlError::new(
+                            offset,
+                            format!("too many SQL parameters (max {MAX_VARIABLE_NUMBER})"),
+                        )
+                    })?;
+                self.param_count = slot_one_based;
+                let zero_based = slot_one_based - 1;
+                self.named_slots.push((name.clone(), zero_based));
+                Ok(Expr::Parameter {
+                    index: zero_based,
+                    name: Some(name),
+                })
+            }
         }
     }
 }

@@ -8,8 +8,9 @@ use std::hash::{Hash, Hasher};
 use sqlite_types::{Value, ValueRef};
 
 use crate::execution::expression::{
-    AggregateBinding, BorrowedRowAccess, EvalVal, Numeric, eval_bound_expr, eval_bound_expr_ref,
-    int_to_f64, is_truthy, resolve_bound_column_index, value_ref_to_numeric,
+    AggregateBinding, BorrowedRowAccess, EvalVal, Numeric, eval_bound_expr_ref,
+    eval_bound_expr_with_params, int_to_f64, is_truthy, resolve_bound_column_index,
+    value_ref_to_numeric,
 };
 use crate::execution::{EngineError, ExecutionStats, QueryResult};
 use crate::planner::ProjectedColumn;
@@ -215,12 +216,13 @@ impl Accumulator {
         }
     }
 
-    fn step_fast<'a, R: BorrowedRowAccess<'a>>(
+    fn step_fast<'r, R: BorrowedRowAccess<'r>>(
         &mut self,
-        expr: &'a Expr,
+        expr: &'r Expr,
         arg_source: ArgSource,
         row_columns: &[BoundColumn],
         row: &R,
+        params: &'r [Value],
         owned_allocs: &mut u64,
     ) -> Result<(), EngineError> {
         if let Self::CountAll(n) = self {
@@ -238,7 +240,7 @@ impl Accumulator {
                 let Expr::Function { args, .. } = expr else {
                     return Ok(());
                 };
-                let val = eval_bound_expr_ref(&args[0], row_columns, row, &[], &[])?;
+                let val = eval_bound_expr_ref(&args[0], row_columns, row, &[], &[], params)?;
                 self.step_borrowed(val.as_ref(), owned_allocs);
                 Ok(())
             }
@@ -500,7 +502,7 @@ fn collect_non_agg_cols(
     needed: &mut [bool],
 ) -> Result<(), EngineError> {
     match expr {
-        Expr::Literal(_) | Expr::Function { .. } => Ok(()),
+        Expr::Literal(_) | Expr::Parameter { .. } | Expr::Function { .. } => Ok(()),
         Expr::Column { table, name } => {
             if table.is_none() && aliases.iter().any(|a| a.eq_ignore_ascii_case(name)) {
                 return Ok(());
@@ -522,6 +524,13 @@ fn collect_non_agg_cols(
             collect_non_agg_cols(expr, row_columns, aliases, needed)?;
             collect_non_agg_cols(low, row_columns, aliases, needed)?;
             collect_non_agg_cols(high, row_columns, aliases, needed)
+        }
+        Expr::InList { expr, list, .. } => {
+            collect_non_agg_cols(expr, row_columns, aliases, needed)?;
+            for item in list {
+                collect_non_agg_cols(item, row_columns, aliases, needed)?;
+            }
+            Ok(())
         }
     }
 }
@@ -648,6 +657,7 @@ impl<'a> StreamingAggregator<'a> {
     pub(crate) fn step_row<'r, R: BorrowedRowAccess<'r>>(
         &mut self,
         row: &R,
+        params: &'r [Value],
         owned_allocs: &mut u64,
     ) -> Result<(), EngineError>
     where
@@ -655,7 +665,7 @@ impl<'a> StreamingAggregator<'a> {
     {
         if let Some(accs) = &mut self.scalar_accs {
             for ((acc, expr), &src) in accs.iter_mut().zip(self.aggregates).zip(&self.agg_sources) {
-                acc.step_fast(expr, src, self.row_columns, row, owned_allocs)?;
+                acc.step_fast(expr, src, self.row_columns, row, params, owned_allocs)?;
             }
             if self.scalar_sample.is_none() && !self.sample_cols.is_empty() {
                 self.scalar_sample = Some(materialize_sample_row(
@@ -671,7 +681,9 @@ impl<'a> StreamingAggregator<'a> {
         if self.group_by.len() == 1 {
             let val = match self.gb_cols[0] {
                 Some(idx) => EvalVal::Borrowed(row.col_ref(idx)?),
-                None => eval_bound_expr_ref(&self.group_by[0], self.row_columns, row, &[], &[])?,
+                None => {
+                    eval_bound_expr_ref(&self.group_by[0], self.row_columns, row, &[], &[], params)?
+                }
             };
             let key_slice = std::slice::from_ref(&val);
             let hash = hash_key_refs(key_slice);
@@ -703,7 +715,7 @@ impl<'a> StreamingAggregator<'a> {
                 .zip(self.aggregates)
                 .zip(&self.agg_sources)
             {
-                acc.step_fast(expr, src, self.row_columns, row, owned_allocs)?;
+                acc.step_fast(expr, src, self.row_columns, row, params, owned_allocs)?;
             }
             return Ok(());
         }
@@ -712,7 +724,7 @@ impl<'a> StreamingAggregator<'a> {
         for (gb, col_idx) in self.group_by.iter().zip(&self.gb_cols) {
             let val = match col_idx {
                 Some(idx) => EvalVal::Borrowed(row.col_ref(*idx)?),
-                None => eval_bound_expr_ref(gb, self.row_columns, row, &[], &[])?,
+                None => eval_bound_expr_ref(gb, self.row_columns, row, &[], &[], params)?,
             };
             key_vals.push(val);
         }
@@ -744,7 +756,7 @@ impl<'a> StreamingAggregator<'a> {
             .zip(self.aggregates)
             .zip(&self.agg_sources)
         {
-            acc.step_fast(expr, src, self.row_columns, row, owned_allocs)?;
+            acc.step_fast(expr, src, self.row_columns, row, params, owned_allocs)?;
         }
         Ok(())
     }
@@ -754,6 +766,7 @@ impl<'a> StreamingAggregator<'a> {
         having: Option<&Expr>,
         projections: &[ProjectedColumn],
         order_by: &[OrderByItem],
+        params: &[Value],
         stats: &mut ExecutionStats,
     ) -> Result<QueryResult, EngineError> {
         let headers: Vec<String> = projections.iter().map(|c| c.name.clone()).collect();
@@ -791,12 +804,13 @@ impl<'a> StreamingAggregator<'a> {
 
             let mut projected = Vec::with_capacity(projections.len());
             for proj in projections {
-                projected.push(eval_bound_expr(
+                projected.push(eval_bound_expr_with_params(
                     &proj.expr,
                     self.row_columns,
                     &bucket.sample_row,
                     &[],
                     &bindings,
+                    params,
                 )?);
             }
 
@@ -807,12 +821,13 @@ impl<'a> StreamingAggregator<'a> {
                 .collect();
 
             if let Some(having_expr) = having {
-                let cond = eval_bound_expr(
+                let cond = eval_bound_expr_with_params(
                     having_expr,
                     self.row_columns,
                     &bucket.sample_row,
                     &aliases,
                     &bindings,
+                    params,
                 )?;
                 if !is_truthy(&cond) {
                     continue;
@@ -821,12 +836,13 @@ impl<'a> StreamingAggregator<'a> {
 
             let mut sort_keys = Vec::with_capacity(order_by.len());
             for item in order_by {
-                sort_keys.push(eval_bound_expr(
+                sort_keys.push(eval_bound_expr_with_params(
                     &item.expr,
                     self.row_columns,
                     &bucket.sample_row,
                     &aliases,
                     &bindings,
+                    params,
                 )?);
             }
             entries.push((projected, sort_keys));
@@ -852,6 +868,7 @@ pub(crate) fn eval_aggregate(
     having: Option<&Expr>,
     projections: &[ProjectedColumn],
     order_by: &[OrderByItem],
+    params: &[Value],
     stats: &mut ExecutionStats,
 ) -> Result<QueryResult, EngineError> {
     let mut agg = StreamingAggregator::new(
@@ -864,9 +881,9 @@ pub(crate) fn eval_aggregate(
     )?;
     for row in source_rows {
         let slice = row.as_slice();
-        agg.step_row(&slice, &mut stats.owned_values_allocated)?;
+        agg.step_row(&slice, params, &mut stats.owned_values_allocated)?;
     }
-    agg.finalize(having, projections, order_by, stats)
+    agg.finalize(having, projections, order_by, params, stats)
 }
 
 fn init_accumulators(aggregates: &[Expr]) -> Result<Vec<Accumulator>, EngineError> {

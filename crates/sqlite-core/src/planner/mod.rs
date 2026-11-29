@@ -13,9 +13,9 @@ pub use physical::{
     explain_physical_plan,
 };
 pub use plan::{
-    CachedIndexTarget, DeletePlan, InsertPlan, InsertPlanCache, LogicalJoin, LogicalPlan,
-    PlanBuilder, ProjectedColumn, ResolvedInsertTarget, SelectPlan, TableBinding, UpdatePlan,
-    validate_insert_values,
+    CachedIndexTarget, ConstantSelectPlan, DeletePlan, InsertPlan, InsertPlanCache, LogicalJoin,
+    LogicalPlan, PlanBuilder, ProjectedColumn, ResolvedInsertTarget, SelectPlan, TableBinding,
+    UpdatePlan, validate_insert_values,
 };
 
 /// Errors produced while validating and planning SQL statements.

@@ -8,7 +8,8 @@ pub mod sql;
 pub mod transaction;
 
 pub use execution::{
-    Database, EngineError, ExecutionResult, ExecutionStats, QueryResult, TransactionSession,
+    Database, EngineError, ExecutionResult, ExecutionStats, PreparedStatement, QueryResult, ToSql,
+    TransactionSession,
 };
 pub use planner::PlanError;
 pub use schema::{DatabaseStats, IndexStats, SchemaError, TableStats};

@@ -3,6 +3,7 @@
 pub mod aggregate;
 pub mod executor;
 pub mod expression;
+pub mod prepared;
 pub mod scan;
 
 use std::fmt;
@@ -16,6 +17,7 @@ use crate::sql::SqlError;
 use crate::transaction::TransactionError;
 
 pub use executor::{Database, TransactionSession};
+pub use prepared::{PreparedStatement, ToSql};
 
 /// Execution counters collected while running a query plan.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

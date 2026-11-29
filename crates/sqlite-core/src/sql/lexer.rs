@@ -41,6 +41,8 @@ pub enum Keyword {
     Group,
     /// `HAVING`
     Having,
+    /// `IN`
+    In,
     /// `INDEX`
     Index,
     /// `INNER`
@@ -101,6 +103,17 @@ pub enum Keyword {
     Where,
 }
 
+/// Parameter placeholder token produced by [`tokenize`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParameterToken {
+    /// Anonymous positional `?` placeholder.
+    Anonymous,
+    /// Explicit 1-based positional `?NNN` placeholder.
+    Positional(usize),
+    /// Named placeholder preserving its prefix (`:name`, `@name`, or `$name`).
+    Named(String),
+}
+
 /// Token classification produced by [`tokenize`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum TokenKind {
@@ -108,6 +121,8 @@ pub enum TokenKind {
     Keyword(Keyword),
     /// Unquoted or quoted identifier.
     Identifier(String),
+    /// Bound SQL parameter placeholder (`?`, `?NNN`, `:name`, `@name`, `$name`).
+    Parameter(ParameterToken),
     /// Integer literal.
     Integer(i64),
     /// Floating-point literal.
@@ -200,6 +215,11 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>, SqlError> {
                     pos = next_pos;
                     TokenKind::Identifier(ident)
                 }
+                b'?' | b':' | b'@' | b'$' => {
+                    let (param, next_pos) = scan_parameter(input, pos)?;
+                    pos = next_pos;
+                    TokenKind::Parameter(param)
+                }
                 c if c.is_ascii_digit() => {
                     let (num_kind, next_pos) = scan_number(input, pos)?;
                     pos = next_pos;
@@ -288,6 +308,57 @@ fn scan_quoted(input: &str, start: usize, quote: u8) -> Result<(String, usize), 
     Err(SqlError::new(start, "unterminated string or identifier"))
 }
 
+fn scan_parameter(input: &str, start: usize) -> Result<(ParameterToken, usize), SqlError> {
+    const MAX_VARIABLE_NUMBER: usize = 32_766;
+    let bytes = input.as_bytes();
+    let prefix = bytes[start];
+    let mut pos = start + 1;
+
+    if prefix == b'?' {
+        if bytes.get(pos).is_some_and(u8::is_ascii_digit) {
+            while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+                pos += 1;
+            }
+            if bytes.get(pos).is_some_and(|&c| is_ident_start(c)) {
+                return Err(SqlError::new(start, "invalid parameter placeholder"));
+            }
+            let num_str = &input[start + 1..pos];
+            let index = num_str.parse::<usize>().map_err(|_| {
+                SqlError::new(
+                    start,
+                    format!("parameter index must be between 1 and {MAX_VARIABLE_NUMBER}"),
+                )
+            })?;
+            if index == 0 || index > MAX_VARIABLE_NUMBER {
+                return Err(SqlError::new(
+                    start,
+                    format!("parameter index {index} out of range (1..={MAX_VARIABLE_NUMBER})"),
+                ));
+            }
+            return Ok((ParameterToken::Positional(index), pos));
+        }
+        if bytes.get(pos).is_some_and(|&c| is_ident_start(c)) {
+            return Err(SqlError::new(
+                start,
+                "invalid '?' parameter syntax; use '?NNN', ':name', '@name', or '$name'",
+            ));
+        }
+        return Ok((ParameterToken::Anonymous, pos));
+    }
+
+    if !bytes.get(pos).is_some_and(|&c| is_ident_start(c)) {
+        return Err(SqlError::new(
+            start,
+            format!("expected identifier after '{}'", char::from(prefix)),
+        ));
+    }
+    pos += 1;
+    while pos < bytes.len() && is_ident_continue(bytes[pos]) {
+        pos += 1;
+    }
+    Ok((ParameterToken::Named(input[start..pos].to_owned()), pos))
+}
+
 fn scan_number(input: &str, start: usize) -> Result<(TokenKind, usize), SqlError> {
     let bytes = input.as_bytes();
     let mut pos = start;
@@ -347,6 +418,7 @@ fn keyword_from_str(word: &str) -> Option<Keyword> {
         "FROM" => Some(Keyword::From),
         "GROUP" => Some(Keyword::Group),
         "HAVING" => Some(Keyword::Having),
+        "IN" => Some(Keyword::In),
         "INDEX" => Some(Keyword::Index),
         "INNER" => Some(Keyword::Inner),
         "INSERT" => Some(Keyword::Insert),

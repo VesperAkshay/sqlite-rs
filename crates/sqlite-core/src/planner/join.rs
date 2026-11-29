@@ -545,7 +545,7 @@ fn is_target_col(
 
 fn expr_uses_only_columns(expr: &Expr, allowed: &[BoundColumn]) -> bool {
     match expr {
-        Expr::Literal(_) => true,
+        Expr::Literal(_) | Expr::Parameter { .. } => true,
         Expr::Column { table, name } => match table {
             Some(q) => allowed.iter().any(|c| {
                 c.qualifier.eq_ignore_ascii_case(q) && c.column.name.eq_ignore_ascii_case(name)
@@ -569,6 +569,12 @@ fn expr_uses_only_columns(expr: &Expr, allowed: &[BoundColumn]) -> bool {
             expr_uses_only_columns(expr, allowed)
                 && expr_uses_only_columns(low, allowed)
                 && expr_uses_only_columns(high, allowed)
+        }
+        Expr::InList { expr, list, .. } => {
+            expr_uses_only_columns(expr, allowed)
+                && list
+                    .iter()
+                    .all(|item| expr_uses_only_columns(item, allowed))
         }
     }
 }
@@ -647,7 +653,7 @@ fn collect_table_col_indices(
     out: &mut Vec<usize>,
 ) {
     match expr {
-        Expr::Literal(_) => {}
+        Expr::Literal(_) | Expr::Parameter { .. } => {}
         Expr::Column { table: qual, name } => {
             let belongs = if let Some(q) = qual {
                 q.eq_ignore_ascii_case(&table.qualifier)
@@ -681,6 +687,12 @@ fn collect_table_col_indices(
             collect_table_col_indices(expr, table, all_columns, out);
             collect_table_col_indices(low, table, all_columns, out);
             collect_table_col_indices(high, table, all_columns, out);
+        }
+        Expr::InList { expr, list, .. } => {
+            collect_table_col_indices(expr, table, all_columns, out);
+            for item in list {
+                collect_table_col_indices(item, table, all_columns, out);
+            }
         }
     }
 }
@@ -721,7 +733,7 @@ fn collect_applicable_predicates(
 pub(crate) fn referenced_qualifiers(expr: &Expr, all_columns: &[BoundColumn]) -> Vec<String> {
     fn visit(expr: &Expr, all_columns: &[BoundColumn], out: &mut Vec<String>) {
         match expr {
-            Expr::Literal(_) => {}
+            Expr::Literal(_) | Expr::Parameter { .. } => {}
             Expr::Column { table, name } => {
                 let qual = match table {
                     Some(q) => Some(q.clone()),
@@ -752,6 +764,12 @@ pub(crate) fn referenced_qualifiers(expr: &Expr, all_columns: &[BoundColumn]) ->
                 visit(expr, all_columns, out);
                 visit(low, all_columns, out);
                 visit(high, all_columns, out);
+            }
+            Expr::InList { expr, list, .. } => {
+                visit(expr, all_columns, out);
+                for item in list {
+                    visit(item, all_columns, out);
+                }
             }
         }
     }

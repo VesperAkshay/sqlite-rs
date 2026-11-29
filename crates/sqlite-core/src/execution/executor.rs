@@ -3,6 +3,7 @@
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use sqlite_journal::{FileJournalStore, JournalStore, MemoryJournalStore};
 use sqlite_pager::{BtreeMutation, BtreeScanMetrics, CacheStats, Pager, PagerStreamError};
@@ -18,9 +19,12 @@ use crate::execution::aggregate::{
     sort_entries,
 };
 use crate::execution::expression::{
-    AggregateBinding, LazyTableRow, collect_expr_required_cols, eval_bound_expr,
-    eval_bound_expr_ref, eval_expr, is_truthy, is_truthy_ref, max_record_cols_needed,
-    resolve_bound_column_index,
+    AggregateBinding, LazyTableRow, collect_expr_required_cols, eval_bound_expr_ref,
+    eval_bound_expr_with_params, eval_expr_with_params, is_truthy, is_truthy_ref,
+    max_record_cols_needed, resolve_bound_column_index,
+};
+use crate::execution::prepared::{
+    CompiledPreparedPlan, PlanSchemaStamp, PreparedStatement, validate_preparable_statement,
 };
 use crate::execution::scan::{materialize_row, materialize_row_owned};
 use crate::execution::{EngineError, ExecutionResult, ExecutionStats, QueryResult};
@@ -31,17 +35,88 @@ use crate::planner::{
 };
 use crate::schema::table::apply_value_affinity;
 use crate::schema::{BoundColumn, Catalog, DatabaseStats, IndexSchema, SchemaError, TableSchema};
-use crate::sql::{Expr, JoinType, OrderByItem, Statement, parse_statements};
+use crate::sql::{
+    Expr, JoinType, OrderByItem, Statement, parse_statement_for_prepare, parse_statements,
+};
 use crate::transaction::{TransactionManager, WriteTransaction};
 
 const DEFAULT_CACHE_CAPACITY: usize = 64;
+static NEXT_DATABASE_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Embedded SQL database engine owning storage, journaling, transaction, and schema state.
-pub struct Database<S: LockableStore, J> {
-    tx_manager: TransactionManager<S, J>,
+struct SchemaState {
     catalog: Catalog,
     stats: DatabaseStats,
     loaded_schema_cookie: Option<[u8; 4]>,
+    catalog_generation: u64,
+}
+
+impl SchemaState {
+    fn new(catalog: Catalog, stats: DatabaseStats, loaded_schema_cookie: Option<[u8; 4]>) -> Self {
+        Self {
+            catalog,
+            stats,
+            loaded_schema_cookie,
+            catalog_generation: 1,
+        }
+    }
+
+    const fn stamp(&self) -> PlanSchemaStamp {
+        PlanSchemaStamp {
+            schema_cookie: self.loaded_schema_cookie,
+            catalog_version: self.catalog.version(),
+            catalog_generation: self.catalog_generation,
+        }
+    }
+
+    fn bump_generation(&mut self) {
+        self.catalog_generation = self.catalog_generation.wrapping_add(1);
+    }
+
+    fn refresh_from_pager<S: PageStore>(
+        &mut self,
+        pager: &Pager<S>,
+        validation_cookie: Option<[u8; 4]>,
+    ) -> Result<(), EngineError> {
+        if validation_cookie != self.loaded_schema_cookie || self.loaded_schema_cookie.is_none() {
+            self.catalog = Catalog::load_from_pager(pager)?;
+            self.stats = self.catalog.load_stats_from_pager(pager)?;
+            self.loaded_schema_cookie = validation_cookie;
+            self.bump_generation();
+        }
+        Ok(())
+    }
+
+    fn refresh_in_tx<S: LockableStore + WritablePageStore, J: JournalStore>(
+        &mut self,
+        tx: &WriteTransaction<'_, S, J>,
+    ) -> Result<(), EngineError> {
+        let tx_cookie = tx.current_schema_cookie();
+        if tx_cookie != self.loaded_schema_cookie || self.loaded_schema_cookie.is_none() {
+            self.catalog = Catalog::load_in_tx(tx)?;
+            self.stats = self.catalog.load_stats_in_tx(tx)?;
+            self.loaded_schema_cookie = tx_cookie;
+            self.bump_generation();
+        }
+        Ok(())
+    }
+
+    fn reload<S: LockableStore + WritablePageStore, J: JournalStore>(
+        &mut self,
+        tx_manager: &mut TransactionManager<S, J>,
+    ) -> Result<(), EngineError> {
+        self.catalog = Catalog::load(tx_manager)?;
+        self.stats = self.catalog.load_stats(tx_manager)?;
+        self.loaded_schema_cookie = tx_manager.pager().current_schema_cookie();
+        self.bump_generation();
+        Ok(())
+    }
+}
+
+/// Embedded SQL database engine owning storage, journaling, transaction, and schema state.
+pub struct Database<S: LockableStore, J> {
+    db_id: u64,
+    tx_manager: TransactionManager<S, J>,
+    schema: SchemaState,
     last_execution_stats: ExecutionStats,
 }
 
@@ -119,10 +194,9 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
         let stats = catalog.load_stats(&mut tx_manager)?;
         let loaded_schema_cookie = tx_manager.pager().current_schema_cookie();
         Ok(Self {
+            db_id: NEXT_DATABASE_ID.fetch_add(1, Ordering::Relaxed),
             tx_manager,
-            catalog,
-            stats,
-            loaded_schema_cookie,
+            schema: SchemaState::new(catalog, stats, loaded_schema_cookie),
             last_execution_stats: ExecutionStats::default(),
         })
     }
@@ -141,13 +215,13 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
     /// Returns the currently loaded [`Catalog`].
     #[must_use]
     pub fn catalog(&self) -> &Catalog {
-        &self.catalog
+        &self.schema.catalog
     }
 
     /// Returns collected optimizer statistics loaded from `sqlite_stat1`.
     #[must_use]
     pub const fn stats(&self) -> &DatabaseStats {
-        &self.stats
+        &self.schema.stats
     }
 
     /// Returns runtime execution metrics collected during the most recent `SELECT` query.
@@ -172,6 +246,178 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
     #[must_use]
     pub const fn pager(&self) -> &Pager<S> {
         self.tx_manager.pager()
+    }
+
+    /// Compiles and binds a single SQL statement into a reusable [`PreparedStatement`].
+    ///
+    /// Transaction-control statements (`BEGIN`, `COMMIT`, `ROLLBACK`) and parameterized DDL
+    /// are rejected.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] if lexing/parsing fails, the input does not contain a single
+    /// preparable statement, or schema/plan validation fails.
+    pub fn prepare(&mut self, sql: &str) -> Result<PreparedStatement, EngineError> {
+        let parsed = parse_statement_for_prepare(sql)?;
+        validate_preparable_statement(&parsed.statement)?;
+        let mut stmt = PreparedStatement::new(
+            self.db_id,
+            parsed.statement,
+            parsed.parameter_count,
+            parsed.named_slots,
+            None,
+        );
+        let schema = &mut self.schema;
+        let tx_manager = &mut self.tx_manager;
+        tx_manager.with_shared_read_validated(|pager, validation| {
+            schema.refresh_from_pager(pager, validation.schema_cookie)?;
+            ensure_compiled_plan(&mut stmt, schema, None)?;
+            Ok::<(), EngineError>(())
+        })?;
+        Ok(stmt)
+    }
+
+    /// Executes a prepared statement (`SELECT`, `INSERT`, `UPDATE`, `DELETE`, `EXPLAIN QUERY PLAN`, or DDL)
+    /// using its currently bound parameters.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] if the statement belongs to a different [`Database`], cache/schema
+    /// validation fails, auto-reprepare fails after schema changes, or execution fails.
+    pub fn execute_prepared(
+        &mut self,
+        stmt: &mut PreparedStatement,
+    ) -> Result<ExecutionResult, EngineError> {
+        if stmt.db_id != self.db_id {
+            return Err(EngineError::Execution(
+                "prepared statement belongs to a different Database instance".to_owned(),
+            ));
+        }
+
+        if matches!(
+            stmt.statement,
+            Statement::Select(_) | Statement::ExplainQueryPlan(_)
+        ) {
+            return self.execute_prepared_read(stmt);
+        }
+
+        let mut ops = Vec::new();
+        let outcome = {
+            let mut tx = self.tx_manager.begin()?;
+            let init_res: Result<ExecutionResult, EngineError> = (|| {
+                self.schema.refresh_in_tx(&tx)?;
+                let PreparedStatement {
+                    statement,
+                    params,
+                    cached,
+                    ..
+                } = stmt;
+                let plan = ensure_compiled_parts(statement, cached, &self.schema, None)?;
+                execute_in_tx_ref(
+                    &mut tx,
+                    &mut self.schema,
+                    &mut self.last_execution_stats,
+                    plan,
+                    &mut ops,
+                    params,
+                )
+            })();
+            match init_res {
+                Ok(res) => match tx.commit() {
+                    Ok(_) => Ok(res),
+                    Err(err) => Err(err.into()),
+                },
+                Err(err) => {
+                    let _ = tx.rollback();
+                    Err(err)
+                }
+            }
+        };
+        if outcome.is_ok() {
+            self.schema.loaded_schema_cookie = self.tx_manager.pager().current_schema_cookie();
+        } else {
+            let _ = self.schema.reload(&mut self.tx_manager);
+        }
+        outcome
+    }
+
+    fn execute_prepared_read(
+        &mut self,
+        stmt: &mut PreparedStatement,
+    ) -> Result<ExecutionResult, EngineError> {
+        let schema = &mut self.schema;
+        let tx_manager = &mut self.tx_manager;
+        let (outcome, exec_stats) =
+            tx_manager.with_shared_read_validated(|pager, validation| {
+                schema.refresh_from_pager(pager, validation.schema_cookie)?;
+                let PreparedStatement {
+                    statement,
+                    params,
+                    cached,
+                    ..
+                } = stmt;
+                let physical = ensure_compiled_parts(statement, cached, schema, None)?;
+                match physical {
+                    PhysicalPlan::Query(op) => {
+                        let (query, exec_stats) = run_query_with_metrics(op, &mut &*pager, params)?;
+                        Ok((ExecutionResult::Query(query), Some(exec_stats)))
+                    }
+                    PhysicalPlan::ExplainQueryPlan(inner) => Ok((
+                        ExecutionResult::Query(QueryResult {
+                            columns: vec!["detail".to_owned()],
+                            rows: explain_physical_plan(inner),
+                        }),
+                        None,
+                    )),
+                    _ => Err(EngineError::Execution(
+                        "unexpected non-query plan during shared read".to_owned(),
+                    )),
+                }
+            })?;
+        if let Some(exec_stats) = exec_stats {
+            self.last_execution_stats = exec_stats;
+        }
+        Ok(outcome)
+    }
+
+    /// Executes a prepared `SELECT` (or `EXPLAIN QUERY PLAN`) statement and returns its [`QueryResult`].
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] if the statement belongs to another [`Database`], is not a
+    /// read query, or execution fails.
+    pub fn query_prepared(
+        &mut self,
+        stmt: &mut PreparedStatement,
+    ) -> Result<QueryResult, EngineError> {
+        if stmt.db_id != self.db_id {
+            return Err(EngineError::Execution(
+                "prepared statement belongs to a different Database instance".to_owned(),
+            ));
+        }
+        if !matches!(
+            stmt.statement,
+            Statement::Select(_) | Statement::ExplainQueryPlan(_)
+        ) {
+            return Err(EngineError::Execution(
+                "query_prepared() requires a SELECT or EXPLAIN QUERY PLAN statement".to_owned(),
+            ));
+        }
+        match self.execute_prepared_read(stmt)? {
+            ExecutionResult::Query(result) => Ok(result),
+            _ => Err(EngineError::Execution(
+                "query_prepared() requires a SELECT statement".to_owned(),
+            )),
+        }
+    }
+
+    /// Executes a prepared `SELECT` statement and returns both its [`QueryResult`] and [`ExecutionStats`].
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] if execution fails or the statement is not a `SELECT` query.
+    pub fn query_prepared_with_stats(
+        &mut self,
+        stmt: &mut PreparedStatement,
+    ) -> Result<(QueryResult, ExecutionStats), EngineError> {
+        let result = self.query_prepared(stmt)?;
+        Ok((result, self.last_execution_stats))
     }
 
     /// Parses and executes one or more semicolon-separated SQL statements.
@@ -205,26 +451,19 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
                     ));
                 }
                 Statement::Select(_) | Statement::ExplainQueryPlan(_) => {
-                    let catalog = &mut self.catalog;
-                    let stats = &mut self.stats;
-                    let loaded_cookie = &mut self.loaded_schema_cookie;
+                    let schema = &mut self.schema;
                     let tx_manager = &mut self.tx_manager;
                     let (outcome, exec_stats) =
                         tx_manager.with_shared_read_validated(|pager, validation| {
-                            if validation.schema_cookie != *loaded_cookie || loaded_cookie.is_none()
-                            {
-                                *catalog = Catalog::load_from_pager(pager)?;
-                                *stats = catalog.load_stats_from_pager(pager)?;
-                                *loaded_cookie = validation.schema_cookie;
-                            }
+                            schema.refresh_from_pager(pager, validation.schema_cookie)?;
                             let physical = PhysicalPlanner::plan_with_stats(
-                                PlanBuilder::build(stmt, catalog)?,
-                                stats,
+                                PlanBuilder::build(stmt, &schema.catalog)?,
+                                &schema.stats,
                             );
                             match physical {
                                 PhysicalPlan::Query(op) => {
                                     let (query, exec_stats) =
-                                        run_query_with_metrics(&op, &mut &*pager)?;
+                                        run_query_with_metrics(&op, &mut &*pager, &[])?;
                                     Ok((ExecutionResult::Query(query), Some(exec_stats)))
                                 }
                                 PhysicalPlan::ExplainQueryPlan(inner) => Ok((
@@ -258,25 +497,22 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
         &mut self,
         stmt: Statement,
     ) -> Result<ExecutionResult, EngineError> {
+        let mut ops = Vec::new();
         let outcome = {
             let mut tx = self.tx_manager.begin()?;
             let init_res: Result<ExecutionResult, EngineError> = (|| {
-                let tx_cookie = tx.current_schema_cookie();
-                if tx_cookie != self.loaded_schema_cookie || self.loaded_schema_cookie.is_none() {
-                    self.catalog = Catalog::load_in_tx(&tx)?;
-                    self.stats = self.catalog.load_stats_in_tx(&tx)?;
-                    self.loaded_schema_cookie = tx_cookie;
-                }
+                self.schema.refresh_in_tx(&tx)?;
                 let plan = PhysicalPlanner::plan_with_stats(
-                    PlanBuilder::build(stmt, &self.catalog)?,
-                    &self.stats,
+                    PlanBuilder::build(stmt, &self.schema.catalog)?,
+                    &self.schema.stats,
                 );
-                execute_in_tx(
+                execute_in_tx_ref(
                     &mut tx,
-                    &mut self.catalog,
-                    &mut self.stats,
+                    &mut self.schema,
                     &mut self.last_execution_stats,
-                    plan,
+                    &plan,
+                    &mut ops,
+                    &[],
                 )
             })();
             match init_res {
@@ -291,9 +527,9 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
             }
         };
         if outcome.is_ok() {
-            self.loaded_schema_cookie = self.tx_manager.pager().current_schema_cookie();
+            self.schema.loaded_schema_cookie = self.tx_manager.pager().current_schema_cookie();
         } else {
-            let _ = self.reload_catalog();
+            let _ = self.schema.reload(&mut self.tx_manager);
         }
         outcome
     }
@@ -318,12 +554,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
             let mut active = Some(self.tx_manager.begin()?);
             {
                 let tx = active.as_ref().expect("transaction active before loop");
-                let tx_cookie = tx.current_schema_cookie();
-                if tx_cookie != self.loaded_schema_cookie || self.loaded_schema_cookie.is_none() {
-                    self.catalog = Catalog::load_in_tx(tx)?;
-                    self.stats = self.catalog.load_stats_in_tx(tx)?;
-                    self.loaded_schema_cookie = tx_cookie;
-                }
+                self.schema.refresh_in_tx(tx)?;
             }
             let mut end = BlockEnd::Unterminated;
             let mut insert_cache = InsertPlanCache::new();
@@ -339,7 +570,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
                     let tx = active.as_mut().expect("transaction active in loop");
                     match try_execute_cached_insert(
                         tx,
-                        &self.catalog,
+                        &self.schema.catalog,
                         &mut insert_cache,
                         &mut insert_ops,
                         &table,
@@ -357,14 +588,14 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
                     }
                 }
 
-                let logical = match PlanBuilder::build(inner_stmt, &self.catalog) {
+                let logical = match PlanBuilder::build(inner_stmt, &self.schema.catalog) {
                     Ok(plan) => plan,
                     Err(err) => {
                         end = BlockEnd::Failed(err.into());
                         break;
                     }
                 };
-                match PhysicalPlanner::plan_with_stats(logical, &self.stats) {
+                match PhysicalPlanner::plan_with_stats(logical, &self.schema.stats) {
                     PhysicalPlan::TransactionControl(TxControlOp::Begin) => {
                         end = BlockEnd::Failed(EngineError::Execution(
                             "cannot start a transaction within an active transaction".to_owned(),
@@ -395,12 +626,13 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
                     }
                     other => {
                         let tx = active.as_mut().expect("transaction active in loop");
-                        match execute_in_tx(
+                        match execute_in_tx_ref(
                             tx,
-                            &mut self.catalog,
-                            &mut self.stats,
+                            &mut self.schema,
                             &mut self.last_execution_stats,
-                            other,
+                            &other,
+                            &mut insert_ops,
+                            &[],
                         ) {
                             Ok(res) => results.push(res),
                             Err(err) => {
@@ -420,29 +652,22 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
 
         match outcome {
             BlockEnd::Committed => {
-                self.loaded_schema_cookie = self.tx_manager.pager().current_schema_cookie();
+                self.schema.loaded_schema_cookie = self.tx_manager.pager().current_schema_cookie();
                 Ok(())
             }
-            BlockEnd::RolledBack => self.reload_catalog(),
+            BlockEnd::RolledBack => self.schema.reload(&mut self.tx_manager),
             BlockEnd::Unterminated => {
-                let _ = self.reload_catalog();
+                let _ = self.schema.reload(&mut self.tx_manager);
                 Err(EngineError::Execution(
                     "unterminated BEGIN transaction in execute(); add COMMIT or ROLLBACK"
                         .to_owned(),
                 ))
             }
             BlockEnd::Failed(err) => {
-                let _ = self.reload_catalog();
+                let _ = self.schema.reload(&mut self.tx_manager);
                 Err(err)
             }
         }
-    }
-
-    fn reload_catalog(&mut self) -> Result<(), EngineError> {
-        self.catalog = Catalog::load(&mut self.tx_manager)?;
-        self.stats = self.catalog.load_stats(&mut self.tx_manager)?;
-        self.loaded_schema_cookie = self.tx_manager.pager().current_schema_cookie();
-        Ok(())
     }
 
     /// Executes a single `SELECT` query and returns its [`QueryResult`].
@@ -494,18 +719,14 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
     where
         F: FnOnce(&mut TransactionSession<'_, S, J>) -> Result<T, EngineError>,
     {
+        let db_id = self.db_id;
         let (result, needs_reload) = {
             let tx = self.tx_manager.begin()?;
-            let tx_cookie = tx.current_schema_cookie();
-            if tx_cookie != self.loaded_schema_cookie || self.loaded_schema_cookie.is_none() {
-                self.catalog = Catalog::load_in_tx(&tx)?;
-                self.stats = self.catalog.load_stats_in_tx(&tx)?;
-                self.loaded_schema_cookie = tx_cookie;
-            }
+            self.schema.refresh_in_tx(&tx)?;
             let mut session = TransactionSession {
+                db_id,
                 tx: Some(tx),
-                catalog: &mut self.catalog,
-                stats: &mut self.stats,
+                schema: &mut self.schema,
                 last_execution_stats: &mut self.last_execution_stats,
                 insert_cache: InsertPlanCache::new(),
                 insert_ops: Vec::new(),
@@ -537,9 +758,9 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
         };
 
         if needs_reload {
-            let _ = self.reload_catalog();
+            let _ = self.schema.reload(&mut self.tx_manager);
         } else if result.is_ok() {
-            self.loaded_schema_cookie = self.tx_manager.pager().current_schema_cookie();
+            self.schema.loaded_schema_cookie = self.tx_manager.pager().current_schema_cookie();
         }
         result
     }
@@ -547,9 +768,9 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
 
 /// Interactive session holding an explicit write transaction over a [`Database`].
 pub struct TransactionSession<'tx, S: LockableStore + WritablePageStore, J: JournalStore> {
+    db_id: u64,
     tx: Option<WriteTransaction<'tx, S, J>>,
-    catalog: &'tx mut Catalog,
-    stats: &'tx mut DatabaseStats,
+    schema: &'tx mut SchemaState,
     last_execution_stats: &'tx mut ExecutionStats,
     insert_cache: InsertPlanCache,
     insert_ops: Vec<BtreeMutation>,
@@ -566,19 +787,102 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> TransactionSession<'
     /// Returns the currently loaded [`Catalog`] including uncommitted DDL in this transaction.
     #[must_use]
     pub fn catalog(&self) -> &Catalog {
-        self.catalog
+        &self.schema.catalog
     }
 
     /// Returns collected optimizer statistics in this transaction.
     #[must_use]
     pub fn stats(&self) -> &DatabaseStats {
-        self.stats
+        &self.schema.stats
     }
 
     /// Returns runtime execution metrics collected during the most recent query in this session.
     #[must_use]
     pub fn last_execution_stats(&self) -> &ExecutionStats {
         self.last_execution_stats
+    }
+
+    /// Compiles and binds a single SQL statement against this transaction's current schema view.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] if the transaction is closed, parsing fails, or planning fails.
+    pub fn prepare(&mut self, sql: &str) -> Result<PreparedStatement, EngineError> {
+        if !self.is_active() {
+            return Err(EngineError::Execution(
+                "transaction already closed".to_owned(),
+            ));
+        }
+        let parsed = parse_statement_for_prepare(sql)?;
+        validate_preparable_statement(&parsed.statement)?;
+        let mut stmt = PreparedStatement::new(
+            self.db_id,
+            parsed.statement,
+            parsed.parameter_count,
+            parsed.named_slots,
+            None,
+        );
+        ensure_compiled_plan(&mut stmt, self.schema, Some(&mut self.insert_cache))?;
+        Ok(stmt)
+    }
+
+    /// Executes a [`PreparedStatement`] inside this open write transaction with zero plan cloning.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] if the statement belongs to another [`Database`], the transaction
+    /// is closed, or planning/execution fails.
+    pub fn execute_prepared(
+        &mut self,
+        stmt: &mut PreparedStatement,
+    ) -> Result<ExecutionResult, EngineError> {
+        if stmt.db_id != self.db_id {
+            return Err(EngineError::Execution(
+                "prepared statement belongs to a different Database instance".to_owned(),
+            ));
+        }
+        let tx = self
+            .tx
+            .as_mut()
+            .ok_or_else(|| EngineError::Execution("transaction already closed".to_owned()))?;
+        let PreparedStatement {
+            statement,
+            params,
+            cached,
+            ..
+        } = stmt;
+        let plan =
+            ensure_compiled_parts(statement, cached, self.schema, Some(&mut self.insert_cache))?;
+        execute_in_tx_ref(
+            tx,
+            self.schema,
+            self.last_execution_stats,
+            plan,
+            &mut self.insert_ops,
+            params,
+        )
+    }
+
+    /// Executes a prepared `SELECT` (or `EXPLAIN QUERY PLAN`) inside this write transaction.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] if the statement is not a query or execution fails.
+    pub fn query_prepared(
+        &mut self,
+        stmt: &mut PreparedStatement,
+    ) -> Result<QueryResult, EngineError> {
+        if !matches!(
+            stmt.statement,
+            Statement::Select(_) | Statement::ExplainQueryPlan(_)
+        ) {
+            return Err(EngineError::Execution(
+                "query_prepared() requires a SELECT or EXPLAIN QUERY PLAN statement".to_owned(),
+            ));
+        }
+        match self.execute_prepared(stmt)? {
+            ExecutionResult::Query(result) => Ok(result),
+            _ => Err(EngineError::Execution(
+                "query_prepared() requires a SELECT statement".to_owned(),
+            )),
+        }
     }
 
     /// Executes one or more SQL statements within this write transaction.
@@ -601,7 +905,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> TransactionSession<'
                 })?;
                 let inserted = try_execute_cached_insert(
                     tx,
-                    self.catalog,
+                    &self.schema.catalog,
                     &mut self.insert_cache,
                     &mut self.insert_ops,
                     &table,
@@ -613,8 +917,8 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> TransactionSession<'
             }
 
             let physical = PhysicalPlanner::plan_with_stats(
-                PlanBuilder::build(stmt, self.catalog)?,
-                self.stats,
+                PlanBuilder::build(stmt, &self.schema.catalog)?,
+                &self.schema.stats,
             );
             let outcome = match physical {
                 PhysicalPlan::TransactionControl(TxControlOp::Begin) => {
@@ -645,12 +949,13 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> TransactionSession<'
                     let tx = self.tx.as_mut().ok_or_else(|| {
                         EngineError::Execution("transaction already closed".to_owned())
                     })?;
-                    execute_in_tx(
+                    execute_in_tx_ref(
                         tx,
-                        self.catalog,
-                        self.stats,
+                        self.schema,
                         self.last_execution_stats,
-                        other,
+                        &other,
+                        &mut self.insert_ops,
+                        &[],
                     )?
                 }
             };
@@ -660,12 +965,57 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> TransactionSession<'
     }
 }
 
-fn execute_in_tx<S: LockableStore + WritablePageStore, J: JournalStore>(
+fn ensure_compiled_plan<'a>(
+    stmt: &'a mut PreparedStatement,
+    schema: &SchemaState,
+    insert_cache: Option<&mut InsertPlanCache>,
+) -> Result<&'a PhysicalPlan, EngineError> {
+    let PreparedStatement {
+        statement, cached, ..
+    } = stmt;
+    ensure_compiled_parts(statement, cached, schema, insert_cache)
+}
+
+fn ensure_compiled_parts<'a>(
+    statement: &Statement,
+    cached: &'a mut Option<CompiledPreparedPlan>,
+    schema: &SchemaState,
+    insert_cache: Option<&mut InsertPlanCache>,
+) -> Result<&'a PhysicalPlan, EngineError> {
+    let stamp = schema.stamp();
+    let is_fresh = cached.as_ref().is_some_and(|entry| entry.stamp == stamp);
+    if !is_fresh {
+        let physical = if let (
+            Statement::Insert {
+                table,
+                columns,
+                values,
+            },
+            Some(cache),
+        ) = (statement, insert_cache)
+        {
+            PhysicalPlan::TableInsert(cache.build_insert_plan(
+                table,
+                columns.as_deref(),
+                values.clone(),
+                &schema.catalog,
+            )?)
+        } else {
+            let logical = PlanBuilder::build(statement.clone(), &schema.catalog)?;
+            PhysicalPlanner::plan_with_stats(logical, &schema.stats)
+        };
+        *cached = Some(CompiledPreparedPlan { stamp, physical });
+    }
+    Ok(&cached.as_ref().expect("compiled plan populated").physical)
+}
+
+fn execute_in_tx_ref<S: LockableStore + WritablePageStore, J: JournalStore>(
     tx: &mut WriteTransaction<'_, S, J>,
-    catalog: &mut Catalog,
-    stats: &mut DatabaseStats,
+    schema: &mut SchemaState,
     exec_stats: &mut ExecutionStats,
-    plan: PhysicalPlan,
+    plan: &PhysicalPlan,
+    insert_ops: &mut Vec<BtreeMutation>,
+    params: &[Value],
 ) -> Result<ExecutionResult, EngineError> {
     match plan {
         PhysicalPlan::CreateTable {
@@ -673,7 +1023,10 @@ fn execute_in_tx<S: LockableStore + WritablePageStore, J: JournalStore>(
             columns,
             raw_sql,
         } => {
-            catalog.create_table(tx, name, columns, raw_sql)?;
+            schema
+                .catalog
+                .create_table(tx, name.clone(), columns.clone(), raw_sql.clone())?;
+            schema.bump_generation();
             Ok(ExecutionResult::Ok)
         }
         PhysicalPlan::CreateIndex {
@@ -683,34 +1036,43 @@ fn execute_in_tx<S: LockableStore + WritablePageStore, J: JournalStore>(
             columns,
             raw_sql,
         } => {
-            catalog.create_index(tx, name, &table, unique, columns, raw_sql)?;
+            schema.catalog.create_index(
+                tx,
+                name.clone(),
+                table,
+                *unique,
+                columns.clone(),
+                raw_sql.clone(),
+            )?;
+            schema.bump_generation();
             Ok(ExecutionResult::Ok)
         }
         PhysicalPlan::Analyze { target } => {
-            *stats = catalog.analyze(tx, target.as_deref())?;
+            schema.stats = schema.catalog.analyze(tx, target.as_deref())?;
+            schema.bump_generation();
             Ok(ExecutionResult::Ok)
         }
         PhysicalPlan::TableInsert(insert) => {
-            let inserted = execute_insert(tx, &insert)?;
+            let inserted = execute_insert_with_ops(tx, insert, insert_ops, params)?;
             Ok(ExecutionResult::RowsAffected(inserted))
         }
         PhysicalPlan::TableUpdate(update) => {
-            let updated = execute_update(tx, &update)?;
+            let updated = execute_update(tx, update, params)?;
             Ok(ExecutionResult::RowsAffected(updated))
         }
         PhysicalPlan::TableDelete(delete) => {
-            let deleted = execute_delete(tx, &delete)?;
+            let deleted = execute_delete(tx, delete, params)?;
             Ok(ExecutionResult::RowsAffected(deleted))
         }
         PhysicalPlan::Query(op) => {
             let mut reader = &*tx;
-            let (query, run_stats) = run_query_with_metrics(&op, &mut reader)?;
+            let (query, run_stats) = run_query_with_metrics(op, &mut reader, params)?;
             *exec_stats = run_stats;
             Ok(ExecutionResult::Query(query))
         }
         PhysicalPlan::ExplainQueryPlan(inner) => Ok(ExecutionResult::Query(QueryResult {
             columns: vec!["detail".to_owned()],
-            rows: explain_physical_plan(&inner),
+            rows: explain_physical_plan(inner),
         })),
         PhysicalPlan::TransactionControl(_) => {
             unreachable!("transaction control statements are handled by session runner")
@@ -732,18 +1094,19 @@ fn try_execute_cached_insert<S: LockableStore + WritablePageStore, J: JournalSto
     execute_insert_direct(tx, &target, values, insert_ops)
 }
 
-fn execute_insert<S: LockableStore + WritablePageStore, J: JournalStore>(
+fn execute_insert_with_ops<S: LockableStore + WritablePageStore, J: JournalStore>(
     tx: &mut WriteTransaction<'_, S, J>,
     plan: &InsertPlan,
+    ops: &mut Vec<BtreeMutation>,
+    params: &[Value],
 ) -> Result<usize, EngineError> {
-    let mut ops = Vec::with_capacity(plan.rows.len() * (1 + plan.target.indexes.len()));
     let schema = &plan.target.schema;
-    execute_insert_rows(tx, &plan.target, plan.rows.len(), &mut ops, |row_idx| {
+    execute_insert_rows(tx, &plan.target, plan.rows.len(), ops, |row_idx| {
         let row_exprs = &plan.rows[row_idx];
         let mut coerced = Vec::with_capacity(schema.columns.len());
         for (col, maybe_expr) in schema.columns.iter().zip(row_exprs) {
             let raw_val = match maybe_expr {
-                Some(expr) => eval_expr(expr, &schema.columns, &[], &[])?,
+                Some(expr) => eval_expr_with_params(expr, &schema.columns, &[], &[], params)?,
                 None => Value::Null,
             };
             coerced.push(col.apply_affinity(raw_val));
@@ -764,7 +1127,7 @@ fn execute_insert_direct<S: LockableStore + WritablePageStore, J: JournalStore>(
         let row_exprs = &rows[row_idx];
         let mut coerced = vec![Value::Null; ncols];
         for (&col_idx, expr) in target.column_mapping.iter().zip(row_exprs) {
-            let raw_val = eval_expr(expr, &schema.columns, &[], &[])?;
+            let raw_val = eval_expr_with_params(expr, &schema.columns, &[], &[], &[])?;
             coerced[col_idx] = schema.columns[col_idx].apply_affinity(raw_val);
         }
         Ok(coerced)
@@ -895,6 +1258,7 @@ struct PendingUpdate {
 fn execute_update<S: LockableStore + WritablePageStore, J: JournalStore>(
     tx: &mut WriteTransaction<'_, S, J>,
     plan: &UpdatePlan,
+    params: &[Value],
 ) -> Result<usize, EngineError> {
     let existing = tx.read_table(plan.schema.root_page)?;
     let mut all_rowids: HashSet<i64> = existing.iter().map(|c| c.rowid).collect();
@@ -904,7 +1268,8 @@ fn execute_update<S: LockableStore + WritablePageStore, J: JournalStore>(
     for cell in &existing {
         let old_row = materialize_row(&plan.schema, cell);
         if let Some(ref predicate) = plan.filter {
-            let cond = eval_expr(predicate, &plan.schema.columns, &old_row, &[])?;
+            let cond =
+                eval_expr_with_params(predicate, &plan.schema.columns, &old_row, &[], params)?;
             if !is_truthy(&cond) {
                 continue;
             }
@@ -912,7 +1277,7 @@ fn execute_update<S: LockableStore + WritablePageStore, J: JournalStore>(
 
         let mut updated = old_row.clone();
         for (col_idx, expr) in &plan.assignments {
-            let raw = eval_expr(expr, &plan.schema.columns, &old_row, &[])?;
+            let raw = eval_expr_with_params(expr, &plan.schema.columns, &old_row, &[], params)?;
             updated[*col_idx] = plan.schema.columns[*col_idx].apply_affinity(raw);
         }
 
@@ -1025,6 +1390,7 @@ fn build_update_ops(plan: &UpdatePlan, staged: &[PendingUpdate]) -> Vec<BtreeMut
 fn execute_delete<S: LockableStore + WritablePageStore, J: JournalStore>(
     tx: &mut WriteTransaction<'_, S, J>,
     plan: &DeletePlan,
+    params: &[Value],
 ) -> Result<usize, EngineError> {
     let existing = tx.read_table(plan.schema.root_page)?;
     let mut ops = Vec::new();
@@ -1033,7 +1399,7 @@ fn execute_delete<S: LockableStore + WritablePageStore, J: JournalStore>(
     for cell in &existing {
         let row = materialize_row(&plan.schema, cell);
         if let Some(ref predicate) = plan.filter {
-            let cond = eval_expr(predicate, &plan.schema.columns, &row, &[])?;
+            let cond = eval_expr_with_params(predicate, &plan.schema.columns, &row, &[], params)?;
             if !is_truthy(&cond) {
                 continue;
             }
@@ -1323,10 +1689,11 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> QueryReader
 fn run_query_with_metrics<R: QueryReader>(
     op: &PhysicalOperator,
     reader: &mut R,
+    params: &[Value],
 ) -> Result<(QueryResult, ExecutionStats), EngineError> {
     let before = reader.cache_stats();
     let mut stats = ExecutionStats::default();
-    let result = eval_physical_query(op, reader, &mut stats)?;
+    let result = eval_physical_query(op, reader, params, &mut stats)?;
     let after = reader.cache_stats();
     stats.cache_hits = after.hits.saturating_sub(before.hits);
     stats.cache_misses = after.misses.saturating_sub(before.misses);
@@ -1334,9 +1701,11 @@ fn run_query_with_metrics<R: QueryReader>(
     Ok((result, stats))
 }
 
+#[allow(clippy::too_many_lines)]
 fn eval_physical_query<R: QueryReader>(
     op: &PhysicalOperator,
     reader: &mut R,
+    params: &[Value],
     stats: &mut ExecutionStats,
 ) -> Result<QueryResult, EngineError> {
     match op {
@@ -1344,7 +1713,7 @@ fn eval_physical_query<R: QueryReader>(
             input,
             limit,
             offset,
-        } => eval_limit_operator(input, limit, offset.as_ref(), reader, stats),
+        } => eval_limit_operator(input, limit, offset.as_ref(), reader, params, stats),
         PhysicalOperator::Projection {
             input,
             row_columns,
@@ -1357,11 +1726,17 @@ fn eval_physical_query<R: QueryReader>(
                     row_columns,
                     columns,
                     None,
+                    params,
                     reader,
                     stats,
                 );
             }
-            eval_projection(eval_row_stream(input, reader, stats)?, row_columns, columns)
+            eval_projection(
+                eval_row_stream(input, reader, params, stats)?,
+                row_columns,
+                columns,
+                params,
+            )
         }
         PhysicalOperator::Sort {
             input,
@@ -1376,15 +1751,17 @@ fn eval_physical_query<R: QueryReader>(
                     row_columns,
                     order_by,
                     projections,
+                    params,
                     reader,
                     stats,
                 );
             }
             eval_sort(
-                eval_row_stream(input, reader, stats)?,
+                eval_row_stream(input, reader, params, stats)?,
                 row_columns,
                 order_by,
                 projections,
+                params,
                 stats,
             )
         }
@@ -1407,11 +1784,12 @@ fn eval_physical_query<R: QueryReader>(
                     having.as_ref(),
                     projections,
                     order_by,
+                    params,
                     reader,
                     stats,
                 );
             }
-            let rows = eval_row_stream(input, reader, stats)?;
+            let rows = eval_row_stream(input, reader, params, stats)?;
             eval_aggregate(
                 &rows,
                 row_columns,
@@ -1420,15 +1798,17 @@ fn eval_physical_query<R: QueryReader>(
                 having.as_ref(),
                 projections,
                 order_by,
+                params,
                 stats,
             )
         }
         PhysicalOperator::Distinct { input } => {
-            let mut result = eval_physical_query(input, reader, stats)?;
+            let mut result = eval_physical_query(input, reader, params, stats)?;
             result.rows = deduplicate_rows(result.rows);
             Ok(result)
         }
-        PhysicalOperator::TableScan { .. }
+        PhysicalOperator::ConstantRow
+        | PhysicalOperator::TableScan { .. }
         | PhysicalOperator::IndexRangeScan { .. }
         | PhysicalOperator::NestedLoopJoin { .. }
         | PhysicalOperator::IndexNestedLoopJoin { .. }
@@ -1445,6 +1825,7 @@ fn eval_limit_operator<R: QueryReader>(
     limit: &Expr,
     offset: Option<&Expr>,
     reader: &mut R,
+    params: &[Value],
     stats: &mut ExecutionStats,
 ) -> Result<QueryResult, EngineError> {
     if let PhysicalOperator::Projection {
@@ -1455,10 +1836,10 @@ fn eval_limit_operator<R: QueryReader>(
         && let Some((schema, filter)) = unwrap_table_scan_with_filter(proj_input)
     {
         let skip = match offset {
-            Some(expr) => eval_limit_int(expr, "OFFSET")?.max(0),
+            Some(expr) => eval_limit_int(expr, "OFFSET", params)?.max(0),
             None => 0,
         };
-        let take_limit = eval_limit_int(limit, "LIMIT")?;
+        let take_limit = eval_limit_int(limit, "LIMIT", params)?;
         return eval_streaming_projection(
             schema,
             filter,
@@ -1468,12 +1849,13 @@ fn eval_limit_operator<R: QueryReader>(
                 usize::try_from(skip).unwrap_or(usize::MAX),
                 (take_limit >= 0).then(|| usize::try_from(take_limit).unwrap_or(usize::MAX)),
             )),
+            params,
             reader,
             stats,
         );
     }
-    let result = eval_physical_query(input, reader, stats)?;
-    apply_limit(result, limit, offset)
+    let result = eval_physical_query(input, reader, params, stats)?;
+    apply_limit(result, limit, offset, params)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1486,6 +1868,7 @@ fn parse_filtered_record<'buf, 'scratch>(
     filter: Option<&Expr>,
     filter_max_cols: usize,
     all_max_cols: usize,
+    params: &[Value],
     decoded_cell: &Cell<u64>,
 ) -> Result<Option<sqlite_types::BorrowedRecord<'buf, 'scratch>>, EngineError> {
     if let Some(pred) = filter {
@@ -1493,7 +1876,7 @@ fn parse_filtered_record<'buf, 'scratch>(
             .parse(payload, Some(filter_max_cols))
             .map_err(|e| EngineError::Execution(format!("corrupt record header: {e}")))?;
         let lazy = LazyTableRow::new(rowid, rowid_alias, rec, decoded_cell);
-        let cond = eval_bound_expr_ref(pred, row_columns, &lazy, &[], &[])?;
+        let cond = eval_bound_expr_ref(pred, row_columns, &lazy, &[], &[], params)?;
         if !is_truthy_ref(cond.as_ref()) {
             return Ok(None);
         }
@@ -1524,13 +1907,16 @@ fn unwrap_table_scan_with_filter(op: &PhysicalOperator) -> Option<(&TableSchema,
 
 fn expr_has_column_ref(expr: &Expr) -> bool {
     match expr {
-        Expr::Literal(_) | Expr::Function { .. } => false,
+        Expr::Literal(_) | Expr::Parameter { .. } | Expr::Function { .. } => false,
         Expr::Column { .. } => true,
         Expr::Unary { expr, .. } => expr_has_column_ref(expr),
         Expr::Binary { left, right, .. } => expr_has_column_ref(left) || expr_has_column_ref(right),
         Expr::Between {
             expr, low, high, ..
         } => expr_has_column_ref(expr) || expr_has_column_ref(low) || expr_has_column_ref(high),
+        Expr::InList { expr, list, .. } => {
+            expr_has_column_ref(expr) || list.iter().any(expr_has_column_ref)
+        }
     }
 }
 
@@ -1553,6 +1939,7 @@ fn eval_streaming_projection<R: QueryReader>(
     row_columns: &[BoundColumn],
     columns: &[ProjectedColumn],
     limit_window: Option<(usize, Option<usize>)>,
+    params: &[Value],
     reader: &mut R,
     stats: &mut ExecutionStats,
 ) -> Result<QueryResult, EngineError> {
@@ -1588,6 +1975,7 @@ fn eval_streaming_projection<R: QueryReader>(
             filter,
             filter_max_cols,
             all_max_cols,
+            params,
             &decoded_cell,
         )?
         else {
@@ -1602,7 +1990,7 @@ fn eval_streaming_projection<R: QueryReader>(
         let lazy = LazyTableRow::new(rowid, rowid_alias, record, &decoded_cell);
         let mut projected = Vec::with_capacity(columns.len());
         for proj in columns {
-            let val = eval_bound_expr_ref(&proj.expr, row_columns, &lazy, &[], &[])?;
+            let val = eval_bound_expr_ref(&proj.expr, row_columns, &lazy, &[], &[], params)?;
             projected.push(val.into_owned_counted(&mut owned_allocs));
         }
         rows.push(projected);
@@ -1631,7 +2019,7 @@ fn collect_cols_with_aliases(
     needed: &mut [bool],
 ) -> Result<(), EngineError> {
     match expr {
-        Expr::Literal(_) => Ok(()),
+        Expr::Literal(_) | Expr::Parameter { .. } => Ok(()),
         Expr::Column { table, name } => {
             if table.is_none() && aliases.iter().any(|a| a.eq_ignore_ascii_case(name)) {
                 return Ok(());
@@ -1654,6 +2042,13 @@ fn collect_cols_with_aliases(
             collect_cols_with_aliases(low, row_columns, aliases, needed)?;
             collect_cols_with_aliases(high, row_columns, aliases, needed)
         }
+        Expr::InList { expr, list, .. } => {
+            collect_cols_with_aliases(expr, row_columns, aliases, needed)?;
+            for item in list {
+                collect_cols_with_aliases(item, row_columns, aliases, needed)?;
+            }
+            Ok(())
+        }
         Expr::Function { args, .. } => {
             for arg in args {
                 collect_cols_with_aliases(arg, row_columns, aliases, needed)?;
@@ -1670,6 +2065,7 @@ fn eval_streaming_sort<R: QueryReader>(
     row_columns: &[BoundColumn],
     order_by: &[OrderByItem],
     projections: &[ProjectedColumn],
+    params: &[Value],
     reader: &mut R,
     stats: &mut ExecutionStats,
 ) -> Result<QueryResult, EngineError> {
@@ -1707,6 +2103,7 @@ fn eval_streaming_sort<R: QueryReader>(
             filter,
             filter_max_cols,
             all_max_cols,
+            params,
             &decoded_cell,
         )?
         else {
@@ -1716,7 +2113,7 @@ fn eval_streaming_sort<R: QueryReader>(
         let lazy = LazyTableRow::new(rowid, rowid_alias, record, &decoded_cell);
         let mut projected = Vec::with_capacity(projections.len());
         for proj in projections {
-            let val = eval_bound_expr_ref(&proj.expr, row_columns, &lazy, &[], &[])?;
+            let val = eval_bound_expr_ref(&proj.expr, row_columns, &lazy, &[], &[], params)?;
             projected.push(val.into_owned_counted(&mut owned_allocs));
         }
         let aliases: Vec<(&str, &Value)> = projections
@@ -1726,7 +2123,7 @@ fn eval_streaming_sort<R: QueryReader>(
             .collect();
         let mut sort_keys = Vec::with_capacity(order_by.len());
         for item in order_by {
-            let val = eval_bound_expr_ref(&item.expr, row_columns, &lazy, &aliases, &[])?;
+            let val = eval_bound_expr_ref(&item.expr, row_columns, &lazy, &aliases, &[], params)?;
             sort_keys.push(val.into_owned_counted(&mut owned_allocs));
         }
         entries.push((projected, sort_keys));
@@ -1755,6 +2152,7 @@ fn eval_streaming_aggregate<R: QueryReader>(
     having: Option<&Expr>,
     projections: &[ProjectedColumn],
     order_by: &[OrderByItem],
+    params: &[Value],
     reader: &mut R,
     stats: &mut ExecutionStats,
 ) -> Result<QueryResult, EngineError> {
@@ -1778,12 +2176,13 @@ fn eval_streaming_aggregate<R: QueryReader>(
         let headers: Vec<String> = projections.iter().map(|c| c.name.clone()).collect();
         let mut row = Vec::with_capacity(projections.len());
         for proj in projections {
-            row.push(eval_bound_expr(
+            row.push(eval_bound_expr_with_params(
                 &proj.expr,
                 row_columns,
                 &[],
                 &[],
                 &bindings,
+                params,
             )?);
         }
         return Ok(QueryResult {
@@ -1835,6 +2234,7 @@ fn eval_streaming_aggregate<R: QueryReader>(
             filter,
             filter_max_cols,
             all_max_cols,
+            params,
             &decoded_cell,
         )?
         else {
@@ -1842,26 +2242,27 @@ fn eval_streaming_aggregate<R: QueryReader>(
         };
 
         let lazy = LazyTableRow::new(rowid, rowid_alias, record, &decoded_cell);
-        aggregator.step_row(&lazy, &mut owned_allocs)?;
+        aggregator.step_row(&lazy, params, &mut owned_allocs)?;
         Ok(ScanControl::Continue)
     };
     reader.visit_table_stream_with_metrics(schema.root_page, stats, &mut on_row)?;
 
     stats.values_decoded = stats.values_decoded.saturating_add(decoded_cell.get());
     stats.owned_values_allocated = stats.owned_values_allocated.saturating_add(owned_allocs);
-    aggregator.finalize(having, projections, order_by, stats)
+    aggregator.finalize(having, projections, order_by, params, stats)
 }
 
 fn apply_limit(
     mut result: QueryResult,
     limit: &Expr,
     offset: Option<&Expr>,
+    params: &[Value],
 ) -> Result<QueryResult, EngineError> {
     let skip = match offset {
-        Some(expr) => eval_limit_int(expr, "OFFSET")?.max(0),
+        Some(expr) => eval_limit_int(expr, "OFFSET", params)?.max(0),
         None => 0,
     };
-    let take_limit = eval_limit_int(limit, "LIMIT")?;
+    let take_limit = eval_limit_int(limit, "LIMIT", params)?;
     let skip_usize = usize::try_from(skip).unwrap_or(usize::MAX);
     let mut iter = result.rows.into_iter().skip(skip_usize);
     result.rows = if take_limit < 0 {
@@ -1877,13 +2278,21 @@ fn eval_projection(
     source_rows: Vec<Vec<Value>>,
     row_columns: &[BoundColumn],
     columns: &[crate::planner::ProjectedColumn],
+    params: &[Value],
 ) -> Result<QueryResult, EngineError> {
     let headers: Vec<String> = columns.iter().map(|c| c.name.clone()).collect();
     let mut rows = Vec::with_capacity(source_rows.len());
     for row in source_rows {
         let mut projected = Vec::with_capacity(columns.len());
         for proj in columns {
-            projected.push(eval_bound_expr(&proj.expr, row_columns, &row, &[], &[])?);
+            projected.push(eval_bound_expr_with_params(
+                &proj.expr,
+                row_columns,
+                &row,
+                &[],
+                &[],
+                params,
+            )?);
         }
         rows.push(projected);
     }
@@ -1898,6 +2307,7 @@ fn eval_sort(
     row_columns: &[BoundColumn],
     order_by: &[crate::sql::OrderByItem],
     projections: &[crate::planner::ProjectedColumn],
+    params: &[Value],
     stats: &mut ExecutionStats,
 ) -> Result<QueryResult, EngineError> {
     let headers: Vec<String> = projections.iter().map(|c| c.name.clone()).collect();
@@ -1906,7 +2316,14 @@ fn eval_sort(
     for row in source_rows {
         let mut projected = Vec::with_capacity(projections.len());
         for proj in projections {
-            projected.push(eval_bound_expr(&proj.expr, row_columns, &row, &[], &[])?);
+            projected.push(eval_bound_expr_with_params(
+                &proj.expr,
+                row_columns,
+                &row,
+                &[],
+                &[],
+                params,
+            )?);
         }
         let aliases: Vec<(&str, &Value)> = projections
             .iter()
@@ -1915,12 +2332,13 @@ fn eval_sort(
             .collect();
         let mut sort_keys = Vec::with_capacity(order_by.len());
         for item in order_by {
-            sort_keys.push(eval_bound_expr(
+            sort_keys.push(eval_bound_expr_with_params(
                 &item.expr,
                 row_columns,
                 &row,
                 &aliases,
                 &[],
+                params,
             )?);
         }
         entries.push((projected, sort_keys));
@@ -1939,9 +2357,11 @@ fn eval_sort(
 fn eval_row_stream<R: QueryReader>(
     op: &PhysicalOperator,
     reader: &mut R,
+    params: &[Value],
     stats: &mut ExecutionStats,
 ) -> Result<Vec<Vec<Value>>, EngineError> {
     match op {
+        PhysicalOperator::ConstantRow => Ok(vec![Vec::new()]),
         PhysicalOperator::TableScan { schema } => {
             let cells = reader.read_table_with_metrics(schema.root_page, stats)?;
             stats.rows_materialized = stats
@@ -1979,6 +2399,7 @@ fn eval_row_stream<R: QueryReader>(
             range_upper.as_ref(),
             *reverse,
             *covering,
+            params,
             reader,
             stats,
         ),
@@ -1996,6 +2417,7 @@ fn eval_row_stream<R: QueryReader>(
             left_columns,
             right_columns,
             on.as_ref(),
+            params,
             reader,
             stats,
         ),
@@ -2020,6 +2442,7 @@ fn eval_row_stream<R: QueryReader>(
             lookup_keys,
             *covering,
             residual_on.as_ref(),
+            params,
             reader,
             stats,
         ),
@@ -2028,10 +2451,17 @@ fn eval_row_stream<R: QueryReader>(
             row_columns,
             predicate,
         } => {
-            let mut rows = eval_row_stream(input, reader, stats)?;
+            let mut rows = eval_row_stream(input, reader, params, stats)?;
             let mut write_idx = 0usize;
             for read_idx in 0..rows.len() {
-                let cond = eval_bound_expr(predicate, row_columns, &rows[read_idx], &[], &[])?;
+                let cond = eval_bound_expr_with_params(
+                    predicate,
+                    row_columns,
+                    &rows[read_idx],
+                    &[],
+                    &[],
+                    params,
+                )?;
                 if is_truthy(&cond) {
                     if write_idx != read_idx {
                         rows.swap(write_idx, read_idx);
@@ -2056,11 +2486,12 @@ fn eval_nested_loop_join<R: QueryReader>(
     left_columns: &[BoundColumn],
     right_columns: &[BoundColumn],
     on: Option<&Expr>,
+    params: &[Value],
     reader: &mut R,
     stats: &mut ExecutionStats,
 ) -> Result<Vec<Vec<Value>>, EngineError> {
-    let left_rows = eval_row_stream(left, reader, stats)?;
-    let right_rows = eval_row_stream(right, reader, stats)?;
+    let left_rows = eval_row_stream(left, reader, params, stats)?;
+    let right_rows = eval_row_stream(right, reader, params, stats)?;
     let mut joined_cols = left_columns.to_vec();
     joined_cols.extend(right_columns.iter().cloned());
 
@@ -2073,7 +2504,14 @@ fn eval_nested_loop_join<R: QueryReader>(
             combined.extend_from_slice(rrow);
 
             let ok = match on {
-                Some(pred) => is_truthy(&eval_bound_expr(pred, &joined_cols, &combined, &[], &[])?),
+                Some(pred) => is_truthy(&eval_bound_expr_with_params(
+                    pred,
+                    &joined_cols,
+                    &combined,
+                    &[],
+                    &[],
+                    params,
+                )?),
                 None => true,
             };
             if ok {
@@ -2102,10 +2540,11 @@ fn eval_index_nested_loop_join<R: QueryReader>(
     lookup_keys: &[(Expr, usize)],
     covering: bool,
     residual_on: Option<&Expr>,
+    params: &[Value],
     reader: &mut R,
     stats: &mut ExecutionStats,
 ) -> Result<Vec<Vec<Value>>, EngineError> {
-    let left_rows = eval_row_stream(left, reader, stats)?;
+    let left_rows = eval_row_stream(left, reader, params, stats)?;
     let mut joined_cols = left_columns.to_vec();
     joined_cols.extend(right_columns.iter().cloned());
     let mut out = Vec::new();
@@ -2114,7 +2553,8 @@ fn eval_index_nested_loop_join<R: QueryReader>(
         let mut probe_vals = Vec::with_capacity(lookup_keys.len());
         let mut has_null = false;
         for (outer_expr, right_col_idx) in lookup_keys {
-            let raw = eval_bound_expr(outer_expr, left_columns, lrow, &[], &[])?;
+            let raw =
+                eval_bound_expr_with_params(outer_expr, left_columns, lrow, &[], &[], params)?;
             if matches!(raw, Value::Null) {
                 has_null = true;
                 break;
@@ -2172,7 +2612,14 @@ fn eval_index_nested_loop_join<R: QueryReader>(
             combined.extend_from_slice(lrow);
             combined.extend_from_slice(&rrow);
             let ok = match residual_on {
-                Some(pred) => is_truthy(&eval_bound_expr(pred, &joined_cols, &combined, &[], &[])?),
+                Some(pred) => is_truthy(&eval_bound_expr_with_params(
+                    pred,
+                    &joined_cols,
+                    &combined,
+                    &[],
+                    &[],
+                    params,
+                )?),
                 None => true,
             };
             if ok {
@@ -2201,12 +2648,13 @@ fn eval_index_range_scan<R: QueryReader>(
     range_upper: Option<&RangeBoundExpr>,
     reverse: bool,
     covering: bool,
+    params: &[Value],
     reader: &mut R,
     stats: &mut ExecutionStats,
 ) -> Result<Vec<Vec<Value>>, EngineError> {
     let mut eq_vals = Vec::with_capacity(eq_prefix.len());
     for (idx, expr) in eq_prefix.iter().enumerate() {
-        let raw = eval_expr(expr, &[], &[], &[])?;
+        let raw = eval_expr_with_params(expr, &[], &[], &[], params)?;
         if matches!(raw, Value::Null) {
             return Ok(Vec::new());
         }
@@ -2221,7 +2669,7 @@ fn eval_index_range_scan<R: QueryReader>(
     };
 
     let lower_bound = if let Some(bound) = range_lower {
-        let raw = eval_expr(&bound.expr, &[], &[], &[])?;
+        let raw = eval_expr_with_params(&bound.expr, &[], &[], &[], params)?;
         if matches!(raw, Value::Null) {
             return Ok(Vec::new());
         }
@@ -2235,7 +2683,7 @@ fn eval_index_range_scan<R: QueryReader>(
     };
 
     let upper_bound = if let Some(bound) = range_upper {
-        let raw = eval_expr(&bound.expr, &[], &[], &[])?;
+        let raw = eval_expr_with_params(&bound.expr, &[], &[], &[], params)?;
         if matches!(raw, Value::Null) {
             return Ok(Vec::new());
         }
@@ -2301,8 +2749,8 @@ fn materialize_index_entry<R: QueryReader>(
     }
 }
 
-fn eval_limit_int(expr: &Expr, clause: &str) -> Result<i64, EngineError> {
-    match eval_expr(expr, &[], &[], &[])? {
+fn eval_limit_int(expr: &Expr, clause: &str, params: &[Value]) -> Result<i64, EngineError> {
+    match eval_expr_with_params(expr, &[], &[], &[], params)? {
         Value::Integer(n) => Ok(n),
         Value::Text(s) => s
             .trim()
