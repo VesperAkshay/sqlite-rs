@@ -7,10 +7,11 @@
 - **Magic string**: `"SQLite format 3\0"` (16 bytes).
 - **Page size**: Big-endian `u16` (`512..=32768`, power of two; `1` encodes `65536`), usable size = `page_size - reserved_bytes`.
 - **Journal mode fields**: Write/read version = `1` (legacy rollback journal).
-- **Header counters**: File change counter (`24..28`), authoritative page count (`28..32`), schema cookie (`40..44`), schema format `4` (`44..48`), UTF-8 encoding `1` (`56..60`), version-valid-for (`92..96`).
+- **Header counters & metadata**: File change counter (`24..28`), authoritative page count (`28..32`), first freelist trunk page (`32..36`), total freelist page count (`36..40`), schema cookie (`40..44`), schema format `4` (`44..48`), UTF-8 encoding `1` (`56..60`), signed `user_version` (`60..64`), signed `application_id` (`68..72`), and `version_valid_for` (`92..96`).
+- On `VACUUM`, `change_counter` and `schema_cookie` increment cleanly (`wrapping_add(1)`), `version_valid_for` (`92..96`) is synced with `change_counter`, freelist fields (`32..40`) are zeroed, and auto-vacuum header fields (`52..56` largest root page and `64..68` incremental vacuum) are cleared because the compacted database contains no pointer-map pages.
 - On page 1, B-tree page content begins immediately at byte offset `100` (`sqlite_schema` root table).
 
-## B-Tree Pages & Overflow
+## B-Tree Pages, Overflow & Short-Record `DEFAULT`s
 
 `sqlite-types::btree` supports all four standard SQLite B-tree page types:
 
@@ -21,18 +22,25 @@
 
 Cells exceeding local inline thresholds (`X` / `M` formulas matching SQLite) spill remainder bytes into singly-linked **overflow page chains** (`4`-byte big-endian next page ID, `0` terminates). Cycle detection bounds traversal against corrupt page graphs.
 
-## Freelist Maintenance
+When `ALTER TABLE ... ADD COLUMN ... DEFAULT <const>` appends columns without rewriting existing table records, older rows physically contain fewer record columns than `TableSchema::columns`. On decode/projection, omitted trailing columns automatically resolve to the column's schema `DEFAULT` (signed integers/floats, text strings, `X'...'` blobs, or `NULL`).
 
-Freed B-tree and overflow pages are linked into SQLite's **freelist trunk/leaf** structure anchored in database header offsets `32..36` (first trunk page) and `36..40` (total freelist count), and reclaimed on subsequent allocations.
+## Multi-Trunk Freelist & Page Reuse
+
+Freed table B-tree, index B-tree, and overflow pages (from `DELETE`, `DROP TABLE`, `DROP INDEX`, or tree shrinkage) are linked into SQLite Format 3 **freelist trunk/leaf chains** anchored at header offsets `32..36` (first trunk page) and `36..40` (total freelist count):
+
+- Each trunk page stores `[next_trunk: u32, leaf_count: u32, leaf_page_ids: [u32; leaf_count]]`.
+- When committing new allocations, the pager reuses leaf pages from existing trunks (and pops empty trunks once drained) before allocating new pages past EOF.
+- `VACUUM` eliminates fragmented freelist chains and shrinks the physical file via `truncate_pages`.
 
 ## Rollback Journal (`DELETE` Mode)
 
 - Journal path: `<db_path>-journal`.
-- **Journal header** (padded to `sector_size`, default `4096` / `512`): magic (`0xD9, 0xD5, 0x05, 0xF9, 0x20, 0xA1, 0x63, 0xD7`), record count, random `nonce`, initial DB page count, sector size, page size.
+- **Journal header** (padded to `sector_size`, default `4096` / `512`): magic (`0xD9, 0xD5, 0x05, 0xF9, 0x20, 0xA1, 0x63, 0xD7`), record count, random `nonce`, `initial_db_pages` count, `sector_size`, `page_size`.
 - **Journal records**: 4-byte page number + raw original page bytes + 4-byte cumulative checksum seeded with `nonce`.
-- During commit, `Pager::execute_mutations` syncs the rollback journal before writing modified pages to the database file and removes the journal after syncing the database file.
+- During commit, `Pager::execute_mutations` and `VACUUM` write and sync all pre-images to the rollback journal before modifying or truncating the database file, removing the journal only after database pages are flushed and synced.
+- **Post-truncation recovery**: If a crash occurs after a shrinking `VACUUM` truncates the file, `recover_hot_journal` inspects `initial_db_pages` in the journal header, grows the store back to `initial_db_pages` via `allocate_pages` before replaying records, and restores Page 1 last.
 
 ## System Tables
 
-- `sqlite_schema`: Stores `CREATE TABLE` and `CREATE INDEX` definitions at root page 1.
-- `sqlite_stat1`: Populated by `ANALYZE` with space-separated equality/distinct estimate strings `(tbl, idx, stat)`.
+- `sqlite_schema`: Stores `CREATE TABLE`, `CREATE INDEX`, and `sql IS NULL` `sqlite_autoindex_*` definitions at root page 1.
+- `sqlite_stat1`: Populated by `ANALYZE` with space-separated equality/distinct estimate strings `(tbl, idx, stat)` and kept synchronized across `DROP`, `ALTER TABLE RENAME`, and `VACUUM`.

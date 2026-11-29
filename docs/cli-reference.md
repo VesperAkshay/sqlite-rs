@@ -15,7 +15,7 @@ sqlite-rs [OPTIONS] [DATABASE] [SQL...]
 
 | Flag | Description |
 |---|---|
-| `--readonly`, `-readonly` | Open an existing database file in read-only mode (refuses creates, writes, or hot-journal modification). |
+| `--readonly`, `-readonly` | Open an existing database file in read-only mode (refuses creates, writes, mutating `PRAGMA`s, `VACUUM`, or hot-journal modification). |
 | `--mode <MODE>`, `--mode=<MODE>` | Set output format: `table` (default), `column`, `csv`, `json`, `list`. |
 | `--headers <on\|off>`, `-header`, `-noheader` | Enable or disable column headers in `table`, `column`, `csv`, and `list` modes (default: `on`). |
 | `--nullvalue <STRING>` | Override string rendered for `NULL` in non-JSON modes (`table` defaults to `"NULL"`; `column`/`csv`/`list` default to `""`). |
@@ -41,6 +41,23 @@ sqlite-rs [OPTIONS] [DATABASE] [SQL...]
 | `.history` | Display numbered SQL statements and dot commands from the current session. |
 | `.read FILE` | Execute SQL and dot commands from `FILE` (disallowed inside an open transaction). |
 | `.quit`, `.exit` | Exit the shell (rolls back any uncommitted REPL transaction). |
+
+## DDL, Diagnostic `PRAGMA`, and `VACUUM` Examples
+
+- **Schema evolution**:
+  ```sh
+  sqlite-rs app.db "ALTER TABLE items ADD COLUMN archived INT DEFAULT 0; ALTER TABLE items RENAME COLUMN title TO label; DROP INDEX IF EXISTS idx_old;"
+  ```
+- **Schema & header inspection (`PRAGMA`)**:
+  ```sh
+  sqlite-rs --mode table app.db "PRAGMA table_info(items); PRAGMA index_list(items); PRAGMA page_size; PRAGMA freelist_count; PRAGMA user_version = 2; PRAGMA integrity_check;"
+  ```
+  `PRAGMA` query results respect `--mode`, `--headers`, `--nullvalue`, and `--blob-mode`, and read-only `PRAGMA`s work under `--readonly`.
+- **Database compaction (`VACUUM`)**:
+  ```sh
+  sqlite-rs app.db "VACUUM;"
+  ```
+  `VACUUM` requires a writable disk database outside any active `BEGIN` transaction; running `VACUUM` on `:memory:`, under `--readonly`, or mid-transaction fails cleanly (exit status `1` in non-interactive mode).
 
 ## Interactive REPL & Batch Behavior
 
