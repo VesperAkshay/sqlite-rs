@@ -7,7 +7,9 @@ cargo run --locked --offline --release -p sqlite-core --example bench_suite
 cargo run --locked --offline --release -p sqlite-core --example profile_insert
 ```
 
-Host: `windows`, `x86_64`, `10` CPUs (`Intel64 Family 6 Model 191 Stepping 2, GenuineIntel`), `4096`-byte page size, `ANALYZE` enabled, `PRAGMA journal_mode = DELETE`, `PRAGMA synchronous = FULL`, reference engine SQLite `3.55.0` (`upstream/sqlite-build/sqlite3.exe`).
+Host: `windows`, `x86_64`, `10` CPUs (`Intel64 Family 6 Model 191 Stepping 2, GenuineIntel`), `4096`-byte page size, `ANALYZE` enabled, `PRAGMA journal_mode = DELETE`, `PRAGMA synchronous = FULL`, reference engine SQLite `3.55.0` (`upstream/sqlite-build/sqlite3.exe`). Both this baseline and the stored `v0.1.0` baseline ([`baseline-v0.1.0.md`](baseline-v0.1.0.md) / `BASELINE_V0_1_0_MS` in `bench_suite.rs`, where `batch_insert_2000` was `608.137 ms`) were measured under the same `--release` build profile, hardware, schema, and timing harness (`sqlite-rs` in-process `Database` calls vs SQLite `.timer on`).
+
+`Ratio (rs/SQLite)` is execution time divided by SQLite `3.55.0` time (lower is faster: `0.41x` means `sqlite-rs` ran in `41%` of SQLite's time, or **2.44x faster**).
 
 ## End-to-End Suite (`bench_suite`)
 
