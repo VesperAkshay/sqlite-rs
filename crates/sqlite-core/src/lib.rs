@@ -49,6 +49,9 @@ mod tests {
     #[test]
     fn engine_identity_is_stable() {
         assert_eq!(ENGINE_NAME, "sqlite-rs");
-        assert_eq!(version_string(), "sqlite-rs 0.1.0");
+        assert_eq!(
+            version_string(),
+            concat!("sqlite-rs ", env!("CARGO_PKG_VERSION"))
+        );
     }
 }

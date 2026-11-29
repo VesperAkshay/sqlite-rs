@@ -448,7 +448,7 @@ fn help_and_version_flags_work() {
 
     let (code, out, err) = run_cli_piped(&["--version"], "");
     assert_eq!(code, 0, "stderr: {err}");
-    assert_eq!(out.trim(), "sqlite-rs 0.1.0");
+    assert_eq!(out.trim(), concat!("sqlite-rs ", env!("CARGO_PKG_VERSION")));
 
     // Sanity-check that existing Path reference stays clean.
     assert!(Path::new(cli_bin()).exists());
