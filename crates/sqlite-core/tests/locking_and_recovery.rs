@@ -389,24 +389,33 @@ fn rust_recovers_sqlite_generated_hot_journal() {
                  SELECT 1 UNION ALL SELECT x + 1 FROM extra WHERE x < 40\n\
              )\n\
              INSERT INTO items(id, label, score)\n\
-             SELECT 1000 + x, printf('uncommitted-%03d', x), x * 1.5 FROM extra;"
+             SELECT 1000 + x, printf('uncommitted-%03d', x), x * 1.5 FROM extra;\n\
+             SELECT 'SPILLED';"
         )
         .unwrap();
         stdin.flush().unwrap();
     }
 
-    // Wait until SQLite has written a non-empty hot journal with header + records.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        if temp_journal.exists() && std::fs::metadata(&temp_journal).is_ok_and(|m| m.len() > 512) {
-            break;
+    // Wait until SQLite has finished the spilled INSERT (so syncJournal finalized
+    // the journal header's record_count and dirty pages hit disk) BEFORE COMMIT.
+    {
+        use std::io::BufRead;
+        let stdout = child.stdout.as_mut().unwrap();
+        let mut reader = std::io::BufReader::new(stdout);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).unwrap();
+            assert!(n > 0, "sqlite3 exited unexpectedly before spilling journal");
+            if line.trim() == "SPILLED" {
+                break;
+            }
         }
-        assert!(
-            Instant::now() < deadline,
-            "sqlite3 did not spill hot journal in time"
-        );
-        std::thread::sleep(Duration::from_millis(15));
     }
+    assert!(
+        temp_journal.exists() && std::fs::metadata(&temp_journal).is_ok_and(|m| m.len() > 512),
+        "sqlite3 did not leave a non-empty hot journal"
+    );
 
     // Abruptly terminate sqlite3 BEFORE COMMIT, leaving a genuine SQLite hot journal!
     child.kill().unwrap();
