@@ -1,13 +1,31 @@
-//! Fast deterministic CI simulation tests (~2-5s total across all OS runners).
+//! Tier 1: Fast deterministic CI simulation & fault-injection tests (~2-4s total across all OS runners).
 #![forbid(unsafe_code)]
 
 use std::path::PathBuf;
 
+use sqlite_sim::fault::{
+    FaultMode, FaultOp, FaultPhase, FaultPosition, FaultSpec, RecoveryFaultSpec, TornWritePolicy,
+};
+use sqlite_sim::fault_runner::{
+    FailureClass, FaultFailure, FaultRunConfig, FaultSignature, discover_boundaries,
+    run_fault_scenario,
+};
 use sqlite_sim::op::{ParityPolicy, SimOp, SimProfile, StoreMode, parse_trace, serialize_trace};
 use sqlite_sim::oracle::resolve_sqlite3_bin;
 use sqlite_sim::runner::{FailureKind, SimConfig, run_simulation};
-use sqlite_sim::{generate_trace, shrink_failing_trace};
+use sqlite_sim::{generate_trace, shrink_failing_trace, shrink_fault_failure};
 use sqlite_storage::PageSize;
+
+fn default_ps() -> PageSize {
+    PageSize::new(4096).expect("4096 is valid")
+}
+
+fn sql_op(sql: &str) -> SimOp {
+    SimOp::ExecSql {
+        sql: sql.to_owned(),
+        policy: ParityPolicy::Strict,
+    }
+}
 
 #[test]
 fn trace_generation_is_strictly_deterministic() {
@@ -33,7 +51,6 @@ fn simtrace_round_trip_is_lossless() {
 #[test]
 fn shrinker_reduces_synthetic_failing_trace() {
     let mut ops = generate_trace(0x77, SimProfile::DmlHeavy, StoreMode::Memory, 15);
-    // Inject a deterministic RsOnlyErr-policy failure that unexpectedly succeeds.
     ops.push(SimOp::ExecSql {
         sql: "SELECT 1;".to_owned(),
         policy: ParityPolicy::RsOnlyErr,
@@ -45,7 +62,7 @@ fn shrinker_reduces_synthetic_failing_trace() {
         mode: StoreMode::Memory,
         differential: false,
         shrink_on_fail: false,
-        page_size: PageSize::new(4096).expect("4096 is valid page size"),
+        page_size: default_ps(),
         output_dir: PathBuf::from("target/sim-failures"),
     };
     let target = FailureKind::ResultMismatch {
@@ -73,7 +90,7 @@ fn ci_memory_simulation_all_profiles() {
             mode: StoreMode::Memory,
             differential: false,
             shrink_on_fail: true,
-            page_size: PageSize::new(4096).expect("4096 is valid page size"),
+            page_size: default_ps(),
             output_dir: PathBuf::from("target/sim-failures"),
         };
         let report = run_simulation(&config);
@@ -97,7 +114,7 @@ fn ci_disk_simulation_with_optional_differential() {
             mode: StoreMode::Disk,
             differential: oracle_available,
             shrink_on_fail: true,
-            page_size: PageSize::new(4096).expect("4096 is valid page size"),
+            page_size: default_ps(),
             output_dir: PathBuf::from("target/sim-failures"),
         };
         let report = run_simulation(&config);
@@ -108,4 +125,336 @@ fn ci_disk_simulation_with_optional_differential() {
             report.failures
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// N3.2 Tier 1 Crash-Consistency & Fault-Injection CI Tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ci_fault_multipage_indexed_commit_boundaries() {
+    let ps = default_ps();
+    let oracle = resolve_sqlite3_bin().is_file();
+    let pad = "X".repeat(900);
+    let mut ops = vec![
+        sql_op("CREATE TABLE items (id INTEGER PRIMARY KEY, k TEXT, pad TEXT);"),
+        sql_op("CREATE INDEX idx_items_k ON items(k);"),
+        sql_op(&format!("INSERT INTO items VALUES (1, 'a', '{pad}');")),
+        SimOp::Begin,
+    ];
+    for id in 2..=12 {
+        ops.push(sql_op(&format!(
+            "INSERT INTO items VALUES ({id}, 'k_{id:02}', '{pad}');"
+        )));
+    }
+    ops.push(SimOp::Commit);
+
+    let target_step = ops.len() - 1; // COMMIT step triggers Phase 1-4 rollback journal protocol
+    let boundaries = discover_boundaries(&ops, Some(target_step), ps).expect("discover boundaries");
+    assert!(
+        boundaries
+            .iter()
+            .any(|b| b.op == FaultOp::StoreAllocatePages)
+            && boundaries.iter().any(|b| b.op == FaultOp::JournalRemove),
+        "expected multi-page allocation and journal removal boundaries"
+    );
+
+    // Representative crash + transient I/O boundaries across every protocol phase.
+    let key_ops = [
+        FaultOp::JournalCreate,
+        FaultOp::JournalAppend,
+        FaultOp::JournalWriteAtStart,
+        FaultOp::JournalSync,
+        FaultOp::StoreAllocatePages,
+        FaultOp::StoreWritePage,
+        FaultOp::StoreSync,
+        FaultOp::JournalRemove,
+    ];
+    for op_kind in key_ops {
+        if let Some(ev) = boundaries.iter().find(|b| b.op == op_kind) {
+            for pos in [FaultPosition::Before, FaultPosition::After] {
+                for mode in [FaultMode::PowerLossCrash, FaultMode::TransientIo] {
+                    let cfg = FaultRunConfig {
+                        spec: FaultSpec {
+                            mode,
+                            op: ev.op,
+                            target_occurrence: ev.step_occurrence,
+                            position: pos,
+                            phase: FaultPhase::Normal,
+                            torn_policy: TornWritePolicy::DropUnsynced,
+                            recovery_spec: None,
+                        },
+                        step_filter: Some(ev.sim_step),
+                        page_size: ps,
+                        external_sqlite_check: oracle,
+                    };
+                    let ok = run_fault_scenario(&ops, &cfg)
+                        .unwrap_or_else(|e| panic!("failed {op_kind} {pos:?} {mode:?}: {e}"));
+                    let expected_post =
+                        op_kind == FaultOp::JournalRemove && pos == FaultPosition::After;
+                    assert_eq!(ok.committed_post_tx, expected_post);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn ci_fault_ddl_drop_alter_and_pragma() {
+    let ps = default_ps();
+    let oracle = resolve_sqlite3_bin().is_file();
+    let ops = vec![
+        sql_op("CREATE TABLE t1 (id INTEGER PRIMARY KEY, a INT);"),
+        sql_op("CREATE TABLE t2 (id INTEGER PRIMARY KEY, b TEXT);"),
+        sql_op("INSERT INTO t1 VALUES (1, 10), (2, 20);"),
+        sql_op("ALTER TABLE t1 ADD COLUMN c TEXT NOT NULL DEFAULT 'dflt';"),
+        sql_op("DROP TABLE t2;"),
+        sql_op("PRAGMA user_version = 77;"),
+    ];
+
+    for step in [3_usize, 4, 5] {
+        let boundaries = discover_boundaries(&ops, Some(step), ps).expect("discover DDL/PRAGMA");
+        for ev in boundaries.iter().filter(|b| {
+            matches!(
+                b.op,
+                FaultOp::JournalWriteAtStart | FaultOp::StoreWritePage | FaultOp::JournalRemove
+            )
+        }) {
+            for pos in [FaultPosition::Before, FaultPosition::After] {
+                let cfg = FaultRunConfig {
+                    spec: FaultSpec {
+                        mode: FaultMode::PowerLossCrash,
+                        op: ev.op,
+                        target_occurrence: ev.step_occurrence,
+                        position: pos,
+                        phase: FaultPhase::Normal,
+                        torn_policy: TornWritePolicy::DropUnsynced,
+                        recovery_spec: None,
+                    },
+                    step_filter: Some(step),
+                    page_size: ps,
+                    external_sqlite_check: oracle,
+                };
+                let ok = run_fault_scenario(&ops, &cfg)
+                    .unwrap_or_else(|e| panic!("DDL/PRAGMA step={step} {} {pos:?}: {e}", ev.op));
+                assert_eq!(
+                    ok.committed_post_tx,
+                    ev.op == FaultOp::JournalRemove && pos == FaultPosition::After
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn ci_fault_vacuum_shrink_and_journal_remove_matrix() {
+    let ps = default_ps();
+    let oracle = resolve_sqlite3_bin().is_file();
+    let pad = "V".repeat(1200);
+    let ops = vec![
+        sql_op("CREATE TABLE keep (id INTEGER PRIMARY KEY, val TEXT);"),
+        sql_op("CREATE TABLE junk (id INTEGER PRIMARY KEY, pad TEXT);"),
+        sql_op("INSERT INTO keep VALUES (1, 'alive');"),
+        sql_op(&format!(
+            "INSERT INTO junk VALUES (1, '{pad}'), (2, '{pad}'), (3, '{pad}'), (4, '{pad}');"
+        )),
+        sql_op("DROP TABLE junk;"),
+        sql_op("VACUUM;"),
+    ];
+
+    let vac_step = ops.len() - 1;
+    let boundaries = discover_boundaries(&ops, Some(vac_step), ps).expect("discover VACUUM");
+    for op_kind in [
+        FaultOp::JournalSync,
+        FaultOp::StoreWritePage,
+        FaultOp::StoreTruncatePages,
+        FaultOp::StoreSync,
+        FaultOp::JournalRemove,
+    ] {
+        let ev = boundaries
+            .iter()
+            .rfind(|b| b.op == op_kind)
+            .unwrap_or_else(|| panic!("expected {op_kind} during shrinking VACUUM"));
+        for pos in [FaultPosition::Before, FaultPosition::After] {
+            for mode in [FaultMode::PowerLossCrash, FaultMode::TransientIo] {
+                let cfg = FaultRunConfig {
+                    spec: FaultSpec {
+                        mode,
+                        op: op_kind,
+                        target_occurrence: ev.step_occurrence,
+                        position: pos,
+                        phase: FaultPhase::Normal,
+                        torn_policy: TornWritePolicy::DropUnsynced,
+                        recovery_spec: None,
+                    },
+                    step_filter: Some(vac_step),
+                    page_size: ps,
+                    external_sqlite_check: oracle,
+                };
+                let ok = run_fault_scenario(&ops, &cfg)
+                    .unwrap_or_else(|e| panic!("VACUUM {op_kind} {pos:?} {mode:?}: {e}"));
+                let expected_post =
+                    op_kind == FaultOp::JournalRemove && pos == FaultPosition::After;
+                assert_eq!(ok.committed_post_tx, expected_post);
+            }
+        }
+    }
+}
+
+#[test]
+fn ci_fault_torn_write_and_subset_barriers() {
+    let ps = default_ps();
+    let oracle = resolve_sqlite3_bin().is_file();
+    let pad = "T".repeat(900);
+    let ops = vec![
+        sql_op("CREATE TABLE t (id INTEGER PRIMARY KEY, s TEXT);"),
+        sql_op(&format!("INSERT INTO t VALUES (1, '{pad}'), (2, '{pad}');")),
+        sql_op(&format!("INSERT INTO t VALUES (3, '{pad}'), (4, '{pad}');")),
+    ];
+
+    let step = 2;
+    let boundaries = discover_boundaries(&ops, Some(step), ps).expect("discover torn target");
+    // Phase 1 torn journal header/record & Phase 3 torn DB page write & subset persistence.
+    let targets = [
+        (
+            FaultOp::JournalCreate,
+            TornWritePolicy::DurablePlusTornPrefix { keep_bytes: 16 },
+        ),
+        (
+            FaultOp::JournalWriteAtStart,
+            TornWritePolicy::DurablePlusTornPrefix { keep_bytes: 12 },
+        ),
+        (
+            FaultOp::StoreWritePage,
+            TornWritePolicy::DurablePlusTornPrefix { keep_bytes: 512 },
+        ),
+        (
+            FaultOp::StoreWritePage,
+            TornWritePolicy::DurablePlusSubset { mask: 0b10101 },
+        ),
+    ];
+
+    for (op_kind, policy) in targets {
+        let ev = boundaries
+            .iter()
+            .find(|b| b.op == op_kind)
+            .expect("boundary present");
+        let cfg = FaultRunConfig {
+            spec: FaultSpec {
+                mode: FaultMode::TornCrash,
+                op: op_kind,
+                target_occurrence: ev.step_occurrence,
+                position: FaultPosition::After,
+                phase: FaultPhase::Normal,
+                torn_policy: policy,
+                recovery_spec: None,
+            },
+            step_filter: Some(step),
+            page_size: ps,
+            external_sqlite_check: oracle,
+        };
+        let ok = run_fault_scenario(&ops, &cfg)
+            .unwrap_or_else(|e| panic!("torn {op_kind} {policy:?}: {e}"));
+        assert!(!ok.committed_post_tx);
+    }
+}
+
+#[test]
+fn ci_fault_recovery_crash_idempotency() {
+    let ps = default_ps();
+    let oracle = resolve_sqlite3_bin().is_file();
+    let pad = "R".repeat(1200);
+    let ops = vec![
+        sql_op("CREATE TABLE r (id INTEGER PRIMARY KEY, pad TEXT);"),
+        sql_op("INSERT INTO r VALUES (1, 'seed');"),
+        sql_op(&format!(
+            "INSERT INTO r VALUES (2, '{pad}'), (3, '{pad}'), (4, '{pad}'), (5, '{pad}'), (6, '{pad}'), (7, '{pad}');"
+        )),
+    ];
+
+    let step = 2;
+    let boundaries = discover_boundaries(&ops, Some(step), ps).expect("discover step");
+    let primary_sync = boundaries
+        .iter()
+        .find(|b| b.op == FaultOp::StoreSync)
+        .expect("StoreSync in insert commit");
+
+    for (rec_op, rec_pos) in [
+        (FaultOp::StoreWritePage, FaultPosition::After),
+        (FaultOp::StoreTruncatePages, FaultPosition::After),
+        (FaultOp::StoreSync, FaultPosition::Before),
+        (FaultOp::JournalRemove, FaultPosition::Before),
+        (FaultOp::JournalRemove, FaultPosition::After),
+    ] {
+        let cfg = FaultRunConfig {
+            spec: FaultSpec {
+                mode: FaultMode::RecoveryCrash,
+                op: FaultOp::StoreSync,
+                target_occurrence: primary_sync.step_occurrence,
+                position: FaultPosition::After,
+                phase: FaultPhase::Normal,
+                torn_policy: TornWritePolicy::DropUnsynced,
+                recovery_spec: Some(RecoveryFaultSpec {
+                    op: rec_op,
+                    target_occurrence: 1,
+                    position: rec_pos,
+                    torn_policy: TornWritePolicy::DropUnsynced,
+                }),
+            },
+            step_filter: Some(step),
+            page_size: ps,
+            external_sqlite_check: oracle,
+        };
+        let ok = run_fault_scenario(&ops, &cfg)
+            .unwrap_or_else(|e| panic!("recovery crash {rec_op} {rec_pos:?}: {e}"));
+        assert!(
+            !ok.committed_post_tx,
+            "recovery crash must converge back to exact pre-commit state"
+        );
+    }
+}
+
+#[test]
+fn ci_fault_shrinker_preserves_signature() {
+    let ps = default_ps();
+    // Create a failing synthetic FaultFailure whose FaultNotTriggered signature stays fixed while shrinking prefix steps.
+    let ops = vec![
+        sql_op("CREATE TABLE t (id INTEGER PRIMARY KEY);"),
+        sql_op("INSERT INTO t VALUES (1);"),
+        sql_op("INSERT INTO t VALUES (2);"),
+    ];
+    let spec = FaultSpec {
+        mode: FaultMode::PowerLossCrash,
+        op: FaultOp::StoreTruncatePages, // absent in pure INSERTs -> FaultNotTriggered
+        target_occurrence: 1,
+        position: FaultPosition::Before,
+        phase: FaultPhase::Normal,
+        torn_policy: TornWritePolicy::DropUnsynced,
+        recovery_spec: None,
+    };
+    let synthetic = FaultFailure {
+        signature: FaultSignature {
+            class: FailureClass::FaultNotTriggered,
+            mode: FaultMode::PowerLossCrash,
+            phase: FaultPhase::Normal,
+            op: FaultOp::StoreTruncatePages,
+            relative_occurrence: 1,
+            position: FaultPosition::Before,
+            side_effect_completed: false,
+            recovery_op: None,
+        },
+        message: "synthetic".to_owned(),
+        trace: ops,
+        spec: spec.clone(),
+        triggered_step: 2,
+    };
+    let cfg = FaultRunConfig {
+        spec,
+        step_filter: None,
+        page_size: ps,
+        external_sqlite_check: false,
+    };
+    let shrunk = shrink_fault_failure(&synthetic, &cfg);
+    assert_eq!(shrunk.failure.signature, synthetic.signature);
+    assert_eq!(shrunk.failure.trace.len(), 1);
 }

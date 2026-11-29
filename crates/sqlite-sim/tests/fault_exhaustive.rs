@@ -1,0 +1,183 @@
+//! Tier 2: Exhaustive `1..=K` boundary fault sweeps, torn-prefix sweeps,
+//! Mode C recovery-crash sweeps, and live-handle transient-error diagnostics (`#[ignore]`).
+#![forbid(unsafe_code)]
+
+use sqlite_sim::fault::{
+    FaultMode, FaultOp, FaultPhase, FaultPosition, FaultSpec, TornWritePolicy,
+};
+use sqlite_sim::fault_runner::{run_fault_sweep, run_recovery_sweep};
+use sqlite_sim::op::{ParityPolicy, SimOp};
+use sqlite_sim::oracle::resolve_sqlite3_bin;
+use sqlite_storage::PageSize;
+
+fn default_ps() -> PageSize {
+    PageSize::new(4096).expect("4096 valid")
+}
+
+fn sql_op(sql: &str) -> SimOp {
+    SimOp::ExecSql {
+        sql: sql.to_owned(),
+        policy: ParityPolicy::Strict,
+    }
+}
+
+#[test]
+#[ignore = "Tier 2 exhaustive N3.2 sweep (run with --ignored)"]
+fn exhaustive_multipage_indexed_commit_sweep() {
+    let oracle = resolve_sqlite3_bin().is_file();
+    let pad = "Z".repeat(900);
+    let mut ops = vec![
+        sql_op("CREATE TABLE e_items (id INTEGER PRIMARY KEY, code TEXT, body TEXT);"),
+        sql_op("CREATE INDEX idx_e_items_code ON e_items(code);"),
+        sql_op(&format!("INSERT INTO e_items VALUES (1, 'seed', '{pad}');")),
+        SimOp::Begin,
+    ];
+    for id in 2..=15 {
+        ops.push(sql_op(&format!(
+            "INSERT INTO e_items VALUES ({id}, 'c_{id:02}', '{pad}');"
+        )));
+    }
+    ops.push(SimOp::Commit);
+
+    let report = run_fault_sweep(
+        &ops,
+        Some(ops.len() - 1),
+        true,
+        TornWritePolicy::DropUnsynced,
+        default_ps(),
+        oracle,
+    );
+    println!(
+        "multipage_commit: cases={}, rolled_back={}, committed={}, live_unusable={}",
+        report.cases_run,
+        report.rolled_back_to_pre,
+        report.committed_to_post,
+        report.live_handle_findings.len()
+    );
+    assert!(
+        report.failures.is_empty(),
+        "failures: {:?}",
+        report.failures
+    );
+}
+
+#[test]
+#[ignore = "Tier 2 exhaustive N3.2 sweep (run with --ignored)"]
+fn exhaustive_ddl_alter_pragma_and_vacuum_sweeps() {
+    let oracle = resolve_sqlite3_bin().is_file();
+    let pad = "W".repeat(1200);
+    let ops = vec![
+        sql_op("CREATE TABLE ddl_a (id INTEGER PRIMARY KEY, name TEXT);"),
+        sql_op("CREATE TABLE ddl_b (id INTEGER PRIMARY KEY, blob_col BLOB);"),
+        sql_op(&format!(
+            "INSERT INTO ddl_a VALUES (1, '{pad}'), (2, '{pad}');"
+        )),
+        sql_op("INSERT INTO ddl_b VALUES (1, X'CAFEBABE'), (2, X'DEADBEEF');"),
+        sql_op("ALTER TABLE ddl_a ADD COLUMN rank INT NOT NULL DEFAULT 5;"),
+        sql_op("ALTER TABLE ddl_a RENAME COLUMN name TO title;"),
+        sql_op("DROP TABLE ddl_b;"),
+        sql_op("PRAGMA user_version = 909;"),
+        sql_op("VACUUM;"),
+    ];
+
+    for step in [4_usize, 5, 6, 7, 8] {
+        let report = run_fault_sweep(
+            &ops,
+            Some(step),
+            true,
+            TornWritePolicy::DropUnsynced,
+            default_ps(),
+            oracle,
+        );
+        println!(
+            "step={step}: cases={}, rolled_back={}, committed={}, live_unusable={}",
+            report.cases_run,
+            report.rolled_back_to_pre,
+            report.committed_to_post,
+            report.live_handle_findings.len()
+        );
+        for lf in &report.live_handle_findings {
+            println!(
+                "  live-handle finding step={step}: {} #{} ({}) -> {:?}",
+                lf.op,
+                lf.occurrence,
+                lf.position.as_str(),
+                lf.note
+            );
+        }
+        assert!(
+            report.failures.is_empty(),
+            "step={step} failures: {:?}",
+            report.failures
+        );
+    }
+}
+
+#[test]
+#[ignore = "Tier 2 exhaustive N3.2 sweep (run with --ignored)"]
+fn exhaustive_torn_prefix_subset_and_mode_c_recovery_sweep() {
+    let oracle = resolve_sqlite3_bin().is_file();
+    let pad = "K".repeat(1100);
+    let ops = vec![
+        sql_op("CREATE TABLE c_tbl (id INTEGER PRIMARY KEY, pad TEXT);"),
+        sql_op("CREATE TABLE c_bloat (id INTEGER PRIMARY KEY, pad TEXT);"),
+        sql_op("INSERT INTO c_tbl VALUES (1, 'anchor');"),
+        sql_op(&format!(
+            "INSERT INTO c_bloat VALUES (1, '{pad}'), (2, '{pad}'), (3, '{pad}'), (4, '{pad}');"
+        )),
+        sql_op("DROP TABLE c_bloat;"),
+        sql_op("VACUUM;"),
+    ];
+
+    let vac_step = ops.len() - 1;
+    for keep_bytes in [0_usize, 4, 16, 28, 64, 512, 1024] {
+        let rep = run_fault_sweep(
+            &ops,
+            Some(vac_step),
+            false,
+            TornWritePolicy::DurablePlusTornPrefix { keep_bytes },
+            default_ps(),
+            oracle,
+        );
+        assert!(
+            rep.failures.is_empty(),
+            "torn keep_bytes={keep_bytes} failed: {:?}",
+            rep.failures
+        );
+    }
+
+    let subset_rep = run_fault_sweep(
+        &ops,
+        Some(vac_step),
+        false,
+        TornWritePolicy::DurablePlusSubset { mask: 0b10_1101 },
+        default_ps(),
+        oracle,
+    );
+    assert!(
+        subset_rep.failures.is_empty(),
+        "subset sweep failed: {:?}",
+        subset_rep.failures
+    );
+
+    // Exhaustive Mode C sweep crashing inside `recover_hot_journal` after VACUUM mid-truncation crash.
+    let primary_spec = FaultSpec {
+        mode: FaultMode::PowerLossCrash,
+        op: FaultOp::StoreTruncatePages,
+        target_occurrence: 1,
+        position: FaultPosition::After,
+        phase: FaultPhase::Normal,
+        torn_policy: TornWritePolicy::DropUnsynced,
+        recovery_spec: None,
+    };
+    let rec_rep = run_recovery_sweep(&ops, &primary_spec, Some(vac_step), default_ps(), oracle);
+    println!(
+        "recovery_sweep (post-VACUUM truncation): cases={}, rolled_back={}, committed={}",
+        rec_rep.cases_run, rec_rep.rolled_back_to_pre, rec_rep.committed_to_post
+    );
+    assert!(
+        rec_rep.failures.is_empty(),
+        "recovery sweep failed: {:?}",
+        rec_rep.failures
+    );
+}

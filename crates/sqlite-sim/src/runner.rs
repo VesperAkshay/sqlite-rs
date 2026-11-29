@@ -16,6 +16,7 @@ use crate::backend::{DiskBackend, InMemoryBackend, SimBackend};
 use crate::generator::generate_trace;
 use crate::op::{ParityPolicy, PreparedBinding, SimOp, SimProfile, StoreMode};
 use crate::oracle::{OracleOutcome, OracleStep, SqliteOracle, check_external_sqlite_integrity};
+use crate::snapshot::{rows_equal, sorted_rows};
 
 /// How often (every N commits) to run `PRAGMA integrity_check` during a run.
 const INTEGRITY_CHECK_INTERVAL: usize = 25;
@@ -627,7 +628,7 @@ fn verify_external_disk_integrity<B: SimBackend>(
     Ok(())
 }
 
-fn find_tx_close(ops: &[SimOp], start: usize) -> Option<usize> {
+pub(crate) fn find_tx_close(ops: &[SimOp], start: usize) -> Option<usize> {
     for (offset, op) in ops[start..].iter().enumerate() {
         match op {
             SimOp::Commit | SimOp::Rollback => return Some(start + offset),
@@ -1098,54 +1099,6 @@ fn extract_exec_rows(res: Result<Vec<ExecutionResult>, EngineError>) -> RsOutcom
             RsOutcome::Ok(rows)
         }
         Err(e) => RsOutcome::Err(e.to_string()),
-    }
-}
-
-fn sorted_rows(rows: &[Vec<Value>]) -> Vec<Vec<Value>> {
-    let mut cloned = rows.to_vec();
-    cloned.sort_by(|a, b| {
-        a.len().cmp(&b.len()).then_with(|| {
-            for (x, y) in a.iter().zip(b.iter()) {
-                let ord = value_sort_key(x).cmp(&value_sort_key(y));
-                if ord != std::cmp::Ordering::Equal {
-                    return ord;
-                }
-            }
-            std::cmp::Ordering::Equal
-        })
-    });
-    cloned
-}
-
-fn value_sort_key(v: &Value) -> String {
-    match v {
-        Value::Null => "\x00".to_owned(),
-        Value::Integer(n) => format!("I{n:021}"),
-        Value::Real(f) => format!("R{f:+024e}"),
-        Value::Text(s) => format!("T{s}"),
-        Value::Blob(b) => format!("B{b:?}"),
-    }
-}
-
-fn rows_equal(a: &[Vec<Value>], b: &[Vec<Value>]) -> bool {
-    a.len() == b.len()
-        && a.iter().zip(b.iter()).all(|(ra, rb)| {
-            ra.len() == rb.len() && ra.iter().zip(rb.iter()).all(|(x, y)| values_equal(x, y))
-        })
-}
-
-fn values_equal(a: &Value, b: &Value) -> bool {
-    match (a, b) {
-        (Value::Null, Value::Null) => true,
-        (Value::Integer(x), Value::Integer(y)) => x == y,
-        (Value::Real(x), Value::Real(y)) => {
-            (*x == 0.0 && *y == 0.0)
-                || x.to_bits() == y.to_bits()
-                || ((*x - *y).abs() <= 1e-12 * x.abs().max(y.abs()).max(1.0))
-        }
-        (Value::Text(x), Value::Text(y)) => x == y,
-        (Value::Blob(x), Value::Blob(y)) => x == y,
-        _ => false,
     }
 }
 

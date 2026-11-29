@@ -1,9 +1,12 @@
-//! Delta-debugging trace shrinker that minimizes failing [`SimOp`] traces
-//! to a small reproducer while preserving the original [`FailureKind`] variant.
+//! Delta-debugging trace shrinker for differential traces (`shrink_failing_trace`)
+//! and fault/crash traces (`shrink_fault_failure` with exact `FaultSignature` preservation).
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::backend::{DiskBackend, InMemoryBackend};
+use crate::fault_runner::{
+    FaultFailure, FaultRunConfig, FaultSignature, discover_boundaries, run_fault_scenario,
+};
 use crate::op::{SimOp, StoreMode};
 use crate::runner::{FailureKind, SimConfig, replay_trace};
 
@@ -14,6 +17,16 @@ static SHRINK_SEQ: AtomicUsize = AtomicUsize::new(1);
 pub struct ShrinkResult {
     /// Minimized trace that still triggers the same failure kind.
     pub minimized: Vec<SimOp>,
+    /// Total candidate traces evaluated during shrinking.
+    pub steps_tried: usize,
+}
+
+/// Result from a [`shrink_fault_failure`] call preserving [`FaultSignature`] and
+/// updating `updated_spec.target_occurrence` for standalone CLI replay.
+#[derive(Debug)]
+pub struct FaultShrinkResult {
+    /// Minimized failure with updated [`FaultFailure::trace`] and standalone [`FaultFailure::spec`].
+    pub failure: FaultFailure,
     /// Total candidate traces evaluated during shrinking.
     pub steps_tried: usize,
 }
@@ -30,16 +43,9 @@ pub fn shrink_failing_trace(
     let mut best: Vec<SimOp> = ops.to_vec();
     let mut steps_tried: usize = 0;
 
-    // Pass 1: binary-search prefix truncation.
     best = binary_shrink_prefix(&best, config, target, &mut steps_tried);
-
-    // Pass 2: remove whole transaction spans (BEGIN..COMMIT/ROLLBACK) cleanly.
     best = eliminate_tx_blocks(&best, config, target, &mut steps_tried);
-
-    // Pass 3: shrink WithTransactionBatch inner slices.
     best = shrink_batch_inners(&best, config, target, &mut steps_tried);
-
-    // Pass 4: single-op backward elimination.
     best = backward_elimination(&best, config, target, &mut steps_tried);
 
     ShrinkResult {
@@ -47,6 +53,187 @@ pub fn shrink_failing_trace(
         steps_tried,
     }
 }
+
+/// Shrinks a failing fault-injection [`FaultFailure`] while rejecting any candidate
+/// that changes [`FaultSignature`] (`class`, `mode`, `phase`, `op`, `relative_occurrence`,
+/// `position`, `side_effect_completed`, or `recovery_op`).
+///
+/// Recomputes `failure.spec.target_occurrence` to the minimized trace's global
+/// occurrence index so the returned `FaultFailure` is directly CLI-replayable.
+#[must_use]
+pub fn shrink_fault_failure(failure: &FaultFailure, config: &FaultRunConfig) -> FaultShrinkResult {
+    let target_sig = &failure.signature;
+    let anchor_orig = failure
+        .triggered_step
+        .min(failure.trace.len().saturating_sub(1));
+
+    // Track (SimOp, is_anchored) pairs so removing prefix items keeps the anchor tracked cleanly.
+    let mut best: Vec<(SimOp, bool)> = failure
+        .trace
+        .iter()
+        .enumerate()
+        .map(|(i, op)| (op.clone(), i == anchor_orig))
+        .collect();
+    let mut steps_tried = 0_usize;
+
+    // Pass 1: binary prefix shrink (stopping strictly before the anchor).
+    best = binary_shrink_fault_prefix(&best, failure, target_sig, config, &mut steps_tried);
+
+    // Pass 2: remove un-anchored `Begin..Commit/Rollback` spans.
+    best = eliminate_unanchored_tx_blocks(&best, failure, target_sig, config, &mut steps_tried);
+
+    // Pass 3: backward single-op elimination for all un-anchored entries.
+    best = backward_fault_elimination(&best, failure, target_sig, config, &mut steps_tried);
+
+    let min_ops: Vec<SimOp> = best.iter().map(|(op, _)| op.clone()).collect();
+    let final_anchor = best.iter().position(|(_, a)| *a).unwrap_or(0);
+
+    // Recompute global `--fault-at` occurrence index for standalone replay on the shrunk trace.
+    let mut final_spec = failure.spec.clone();
+    if let Ok(events) = discover_boundaries(&min_ops, None, config.page_size)
+        && let Some(ev) = events.iter().find(|e| {
+            e.sim_step == final_anchor
+                && e.op == failure.spec.op
+                && e.step_occurrence == target_sig.relative_occurrence
+        })
+    {
+        final_spec.target_occurrence = ev.global_occurrence;
+    }
+
+    let mut minimized_failure = failure.clone();
+    minimized_failure.trace = min_ops;
+    minimized_failure.spec = final_spec;
+    minimized_failure.triggered_step = final_anchor;
+
+    FaultShrinkResult {
+        failure: minimized_failure,
+        steps_tried,
+    }
+}
+
+fn fault_candidate_matches(
+    candidate: &[(SimOp, bool)],
+    orig_failure: &FaultFailure,
+    target_sig: &FaultSignature,
+    base_config: &FaultRunConfig,
+    tried: &mut usize,
+) -> bool {
+    let Some(anchor_pos) = candidate.iter().position(|(_, a)| *a) else {
+        return false;
+    };
+    *tried += 1;
+    let ops: Vec<SimOp> = candidate.iter().map(|(op, _)| op.clone()).collect();
+    let mut spec = orig_failure.spec.clone();
+    spec.target_occurrence = target_sig.relative_occurrence;
+
+    let cfg = FaultRunConfig {
+        spec,
+        step_filter: Some(anchor_pos),
+        page_size: base_config.page_size,
+        external_sqlite_check: base_config.external_sqlite_check,
+    };
+    matches!(
+        run_fault_scenario(&ops, &cfg),
+        Err(f) if f.signature == *target_sig
+    )
+}
+
+fn binary_shrink_fault_prefix(
+    tagged: &[(SimOp, bool)],
+    failure: &FaultFailure,
+    sig: &FaultSignature,
+    config: &FaultRunConfig,
+    tried: &mut usize,
+) -> Vec<(SimOp, bool)> {
+    let mut best = tagged.to_vec();
+    let Some(anchor) = best.iter().position(|(_, a)| *a) else {
+        return best;
+    };
+    if anchor == 0 {
+        return best;
+    }
+    let mut lo = 1_usize;
+    let mut hi = anchor;
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let cand = best[mid..].to_vec();
+        if fault_candidate_matches(&cand, failure, sig, config, tried) {
+            best = cand;
+            let new_anchor = best.iter().position(|(_, a)| *a).unwrap_or(0);
+            if new_anchor == 0 {
+                break;
+            }
+            hi = new_anchor;
+            lo = 1;
+        } else {
+            hi = mid.saturating_sub(1);
+            if mid == 0 {
+                break;
+            }
+        }
+    }
+    best
+}
+
+fn eliminate_unanchored_tx_blocks(
+    tagged: &[(SimOp, bool)],
+    failure: &FaultFailure,
+    sig: &FaultSignature,
+    config: &FaultRunConfig,
+    tried: &mut usize,
+) -> Vec<(SimOp, bool)> {
+    let mut best = tagged.to_vec();
+    let mut i = 0_usize;
+    while i < best.len() {
+        if matches!(best[i].0, SimOp::Begin)
+            && !best[i].1
+            && let Some(rel_end) = best[i + 1..]
+                .iter()
+                .position(|(op, _)| matches!(op, SimOp::Commit | SimOp::Rollback))
+        {
+            let close_idx = i + 1 + rel_end;
+            let contains_anchor = best[i..=close_idx].iter().any(|(_, a)| *a);
+            if !contains_anchor {
+                let mut cand = Vec::with_capacity(best.len());
+                cand.extend_from_slice(&best[..i]);
+                cand.extend_from_slice(&best[close_idx + 1..]);
+                if fault_candidate_matches(&cand, failure, sig, config, tried) {
+                    best = cand;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    best
+}
+
+fn backward_fault_elimination(
+    tagged: &[(SimOp, bool)],
+    failure: &FaultFailure,
+    sig: &FaultSignature,
+    config: &FaultRunConfig,
+    tried: &mut usize,
+) -> Vec<(SimOp, bool)> {
+    let mut best = tagged.to_vec();
+    let mut i = best.len();
+    while i > 0 {
+        i -= 1;
+        if best[i].1 || best.len() <= 1 {
+            continue;
+        }
+        let mut cand = best.clone();
+        cand.remove(i);
+        if fault_candidate_matches(&cand, failure, sig, config, tried) {
+            best = cand;
+        }
+    }
+    best
+}
+
+// ---------------------------------------------------------------------------
+// Non-fault Differential Shrinker Passes
+// ---------------------------------------------------------------------------
 
 fn still_fails(candidate: &[SimOp], config: &SimConfig, target: &str, tried: &mut usize) -> bool {
     *tried += 1;

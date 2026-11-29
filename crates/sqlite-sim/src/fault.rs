@@ -1,0 +1,1247 @@
+//! Deterministic storage fault injection, three-level durability modeling,
+//! volatile/durable crash-image construction, and `Before`/`After` side-effect
+//! boundaries for `PageStore` and `JournalStore`.
+//!
+//! # Three-Level Durability Contract
+//!
+//! This module explicitly distinguishes three levels of durability:
+//! 1. **Operation completion**: The underlying `PageStore` or `JournalStore`
+//!    method returned `Ok(...)` (e.g. an OS `write`, `sync`, or `unlink`).
+//! 2. **Simulator durable state (`FileBufferModel::durable`)**: The deterministic
+//!    crash-image state modeled by `FaultController`. Completed `sync()` calls
+//!    commit prior `volatile` writes into `durable`; completed `remove()` marks
+//!    the rollback journal absent (`durable = None`). Unsynced writes remain
+//!    `volatile` until `sync()` completes.
+//! 3. **Physical filesystem durability**: Real OS and filesystem guarantees
+//!    (for example, parent-directory `fsync` after `unlink` or hardware write
+//!    reordering on power loss). **N3.2 enforces a deterministic simulator
+//!    durability contract and does NOT equate API `unlink`/`remove` completion
+//!    with guaranteed physical power-loss durability across all filesystems.**
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::sync::{Arc, Mutex};
+
+use sqlite_journal::{JournalError, JournalStore, decode_journal_header};
+use sqlite_storage::{
+    LockLevel, LockableStore, PageId, PageSize, PageStore, StorageError, WritablePageStore,
+};
+use sqlite_types::DatabaseHeader;
+
+// ---------------------------------------------------------------------------
+// Enums & Specs
+// ---------------------------------------------------------------------------
+
+/// Injectable `PageStore` and `JournalStore` operation boundaries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FaultOp {
+    /// `PageStore::read_page`
+    StoreReadPage,
+    /// `WritablePageStore::write_page`
+    StoreWritePage,
+    /// `WritablePageStore::allocate_pages`
+    StoreAllocatePages,
+    /// `WritablePageStore::truncate_pages`
+    StoreTruncatePages,
+    /// `WritablePageStore::sync`
+    StoreSync,
+    /// `JournalStore::create_with_header`
+    JournalCreate,
+    /// `JournalStore::append`
+    JournalAppend,
+    /// `JournalStore::write_at_start`
+    JournalWriteAtStart,
+    /// `JournalStore::sync`
+    JournalSync,
+    /// `JournalStore::remove`
+    JournalRemove,
+    /// `JournalStore::read_all`
+    JournalReadAll,
+}
+
+impl FaultOp {
+    /// Returns all injectable boundary variants in canonical order.
+    #[must_use]
+    pub const fn all() -> [Self; 11] {
+        [
+            Self::StoreReadPage,
+            Self::StoreWritePage,
+            Self::StoreAllocatePages,
+            Self::StoreTruncatePages,
+            Self::StoreSync,
+            Self::JournalCreate,
+            Self::JournalAppend,
+            Self::JournalWriteAtStart,
+            Self::JournalSync,
+            Self::JournalRemove,
+            Self::JournalReadAll,
+        ]
+    }
+
+    /// Returns the CLI slug for this operation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::StoreReadPage => "store-read",
+            Self::StoreWritePage => "store-write",
+            Self::StoreAllocatePages => "store-alloc",
+            Self::StoreTruncatePages => "store-truncate",
+            Self::StoreSync => "store-sync",
+            Self::JournalCreate => "journal-create",
+            Self::JournalAppend => "journal-append",
+            Self::JournalWriteAtStart => "journal-write-start",
+            Self::JournalSync => "journal-sync",
+            Self::JournalRemove => "journal-remove",
+            Self::JournalReadAll => "journal-read",
+        }
+    }
+}
+
+impl fmt::Display for FaultOp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for FaultOp {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "store-read" | "store_read" | "read-page" => Ok(Self::StoreReadPage),
+            "store-write" | "store_write" | "write-page" => Ok(Self::StoreWritePage),
+            "store-alloc" | "store_alloc" | "allocate-pages" => Ok(Self::StoreAllocatePages),
+            "store-truncate" | "store_truncate" | "truncate-pages" => Ok(Self::StoreTruncatePages),
+            "store-sync" | "store_sync" => Ok(Self::StoreSync),
+            "journal-create" | "journal_create" | "create" => Ok(Self::JournalCreate),
+            "journal-append" | "journal_append" | "append" => Ok(Self::JournalAppend),
+            "journal-write-start" | "journal_write_at_start" | "write-at-start" => {
+                Ok(Self::JournalWriteAtStart)
+            }
+            "journal-sync" | "journal_sync" => Ok(Self::JournalSync),
+            "journal-remove" | "journal_remove" | "remove" => Ok(Self::JournalRemove),
+            "journal-read" | "journal_read" | "read-all" => Ok(Self::JournalReadAll),
+            other => Err(format!("unknown fault op '{other}'")),
+        }
+    }
+}
+
+/// Fault timing relative to the underlying store/journal side effect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum FaultPosition {
+    /// Inject fault before invoking `inner`; no side effect occurs.
+    Before,
+    /// Invoke `inner` first (updating volatile/durable state), then inject fault/crash.
+    After,
+}
+
+impl FaultPosition {
+    /// Returns the CLI slug.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Before => "before",
+            Self::After => "after",
+        }
+    }
+}
+
+impl FromStr for FaultPosition {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "before" => Ok(Self::Before),
+            "after" => Ok(Self::After),
+            other => Err(format!("unknown fault position '{other}'")),
+        }
+    }
+}
+
+/// Phase in which a scheduled fault is armed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum FaultPhase {
+    /// Active workload execution (writes, `VACUUM`, transactions).
+    Normal,
+    /// Subsequent reopen / `recover_hot_journal` execution.
+    Recovery,
+}
+
+impl FaultPhase {
+    /// Returns the CLI slug.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Recovery => "recovery",
+        }
+    }
+}
+
+impl FromStr for FaultPhase {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "normal" => Ok(Self::Normal),
+            "recovery" => Ok(Self::Recovery),
+            other => Err(format!("unknown fault phase '{other}'")),
+        }
+    }
+}
+
+/// Simulation fault mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum FaultMode {
+    /// No fault injection (pure boundary observation when armed).
+    None,
+    /// Mode A: inject a single transient I/O error (`StorageError::Io` / `JournalError::Io`).
+    TransientIo,
+    /// Mode B (clean crash): abruptly drop handle and reopen strictly from durable image.
+    PowerLossCrash,
+    /// Mode B (torn/reordered crash): reopen from durable + torn prefix / unsynced subset image.
+    TornCrash,
+    /// Mode C: crash during normal execution, then crash again during `recover_hot_journal`.
+    RecoveryCrash,
+}
+
+impl FaultMode {
+    /// Returns the CLI slug.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::TransientIo => "io",
+            Self::PowerLossCrash => "crash",
+            Self::TornCrash => "torn",
+            Self::RecoveryCrash => "recovery-crash",
+        }
+    }
+}
+
+impl FromStr for FaultMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "none" => Ok(Self::None),
+            "io" | "transient-io" => Ok(Self::TransientIo),
+            "crash" | "power-loss" => Ok(Self::PowerLossCrash),
+            "torn" | "torn-crash" => Ok(Self::TornCrash),
+            "recovery-crash" | "recovery_crash" => Ok(Self::RecoveryCrash),
+            other => Err(format!("unknown fault mode '{other}'")),
+        }
+    }
+}
+
+/// Deterministic crash-image policy controlling unsynced writes upon power loss.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TornWritePolicy {
+    /// Image 1: drop all unsynced volatile writes cleanly (pure `durable` state only).
+    DropUnsynced,
+    /// Image 2: persist a deterministic bitmask subset of unsynced writes out of order.
+    DurablePlusSubset {
+        /// Bit `i` enables applying pending write index `i % 64`.
+        mask: u64,
+    },
+    /// Image 3: persist prior unsynced writes plus only a torn byte prefix of the final write.
+    DurablePlusTornPrefix {
+        /// Maximum number of bytes preserved from the final interrupted write payload.
+        keep_bytes: usize,
+    },
+}
+
+/// Secondary fault injected during the recovery pass in [`FaultMode::RecoveryCrash`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryFaultSpec {
+    /// Target operation during recovery.
+    pub op: FaultOp,
+    /// 1-based occurrence count within the recovery pass.
+    pub target_occurrence: usize,
+    /// `Before` or `After` underlying recovery side effect.
+    pub position: FaultPosition,
+    /// Crash image policy applied when recovery itself crashes.
+    pub torn_policy: TornWritePolicy,
+}
+
+/// Complete deterministic specification of a fault injection run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FaultSpec {
+    /// Mode (`TransientIo`, `PowerLossCrash`, `TornCrash`, `RecoveryCrash`).
+    pub mode: FaultMode,
+    /// Target operation to fault in the primary pass.
+    pub op: FaultOp,
+    /// 1-based occurrence count across `phase` (or within `target_step_anchor` when scoped).
+    pub target_occurrence: usize,
+    /// `Before` or `After` side effect.
+    pub position: FaultPosition,
+    /// Target phase (`Normal` or `Recovery`).
+    pub phase: FaultPhase,
+    /// Crash image construction policy for `PowerLossCrash` / `TornCrash` / initial pass.
+    pub torn_policy: TornWritePolicy,
+    /// Secondary recovery-pass fault for `FaultMode::RecoveryCrash`.
+    pub recovery_spec: Option<RecoveryFaultSpec>,
+}
+
+impl FaultSpec {
+    /// Formats exact CLI flags to deterministically reproduce this fault specification.
+    #[must_use]
+    pub fn to_cli_args(&self) -> String {
+        let mut s = format!(
+            "--fault-mode {} --fault-op {} --fault-at {} --fault-position {} --fault-phase {}",
+            self.mode.as_str(),
+            self.op.as_str(),
+            self.target_occurrence,
+            self.position.as_str(),
+            self.phase.as_str(),
+        );
+        match self.torn_policy {
+            TornWritePolicy::DropUnsynced => {}
+            TornWritePolicy::DurablePlusSubset { mask } => {
+                use std::fmt::Write as _;
+                let _ = write!(s, " --torn-subset 0x{mask:x}");
+            }
+            TornWritePolicy::DurablePlusTornPrefix { keep_bytes } => {
+                use std::fmt::Write as _;
+                let _ = write!(s, " --torn-bytes {keep_bytes}");
+            }
+        }
+        if let Some(ref rec) = self.recovery_spec {
+            use std::fmt::Write as _;
+            let _ = write!(
+                s,
+                " --recovery-fault-op {} --recovery-fault-at {} --recovery-fault-position {}",
+                rec.op.as_str(),
+                rec.target_occurrence,
+                rec.position.as_str()
+            );
+        }
+        s
+    }
+}
+
+/// Recorded boundary event from an unfaulted discovery pass (for `--fault-sweep` and anchor mapping).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundaryEvent {
+    /// Top-level simulation step index active when this store/journal call occurred.
+    pub sim_step: usize,
+    /// Which boundary operation ran.
+    pub op: FaultOp,
+    /// Global 1-based occurrence index of `op` in this run.
+    pub global_occurrence: usize,
+    /// 1-based occurrence index of `op` within `sim_step`.
+    pub step_occurrence: usize,
+}
+
+// ---------------------------------------------------------------------------
+// Volatile vs Durable File Buffer Model
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+enum PendingWrite {
+    DbWrite {
+        offset: usize,
+        data: Vec<u8>,
+    },
+    DbResize {
+        new_len: usize,
+        page_one_bytes: Vec<u8>,
+    },
+    DbTruncate {
+        new_len: usize,
+        restored_p1: Option<Vec<u8>>,
+    },
+    JournalCreate {
+        header: Vec<u8>,
+    },
+    JournalAppend {
+        bytes: Vec<u8>,
+    },
+    JournalWriteStart {
+        bytes: Vec<u8>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CommitProtocolStage {
+    Idle,
+    HotJournalSynced,
+    DbSyncedAfterJournal,
+    CommitPointCompleted,
+    RecoveryPlayback,
+}
+
+/// Unified byte-oriented model separating unsynced `volatile` writes from `durable`
+/// synchronized state for both the database file and its rollback journal.
+#[derive(Debug, Clone)]
+pub struct FileBufferModel {
+    durable_db: Vec<u8>,
+    volatile_db: Vec<u8>,
+    durable_journal: Option<Vec<u8>>,
+    volatile_journal: Option<Vec<u8>>,
+    unsynced_db: Vec<PendingWrite>,
+    unsynced_journal: Vec<PendingWrite>,
+    stage: CommitProtocolStage,
+}
+
+impl FileBufferModel {
+    /// Initializes both durable and volatile buffers identically from persisted initial bytes.
+    #[must_use]
+    pub fn new(initial_db: Vec<u8>, initial_journal: Option<Vec<u8>>) -> Self {
+        Self {
+            durable_db: initial_db.clone(),
+            volatile_db: initial_db,
+            durable_journal: initial_journal.clone(),
+            volatile_journal: initial_journal,
+            unsynced_db: Vec::new(),
+            unsynced_journal: Vec::new(),
+            stage: CommitProtocolStage::Idle,
+        }
+    }
+
+    fn apply_write_op(
+        db: &mut Vec<u8>,
+        journal: &mut Option<Vec<u8>>,
+        op: &PendingWrite,
+        keep_bytes: Option<usize>,
+    ) {
+        match op {
+            PendingWrite::DbWrite { offset, data } => {
+                let take = keep_bytes.map_or(data.len(), |k| k.min(data.len()));
+                let needed = offset.saturating_add(take);
+                if db.len() < needed {
+                    db.resize(needed, 0);
+                }
+                db[*offset..*offset + take].copy_from_slice(&data[..take]);
+            }
+            PendingWrite::DbResize {
+                new_len,
+                page_one_bytes,
+            } => {
+                if let Some(k) = keep_bytes {
+                    // Torn resize/header write: extend partial tail or partial Page 1 header.
+                    let cur = db.len();
+                    let target = cur.saturating_add(k).min(*new_len);
+                    db.resize(target, 0);
+                    let hdr_take = k.min(page_one_bytes.len()).min(db.len());
+                    db[..hdr_take].copy_from_slice(&page_one_bytes[..hdr_take]);
+                } else {
+                    db.resize(*new_len, 0);
+                    if !page_one_bytes.is_empty() && db.len() >= page_one_bytes.len() {
+                        db[..page_one_bytes.len()].copy_from_slice(page_one_bytes);
+                    }
+                }
+            }
+            PendingWrite::DbTruncate {
+                new_len,
+                restored_p1,
+            } => {
+                if keep_bytes.is_none() {
+                    db.truncate(*new_len);
+                }
+                if let Some(p1) = restored_p1 {
+                    let take = keep_bytes.map_or(p1.len(), |k| k.min(p1.len()));
+                    if db.len() >= take {
+                        db[..take].copy_from_slice(&p1[..take]);
+                    }
+                }
+            }
+            PendingWrite::JournalCreate { header } => {
+                let take = keep_bytes.map_or(header.len(), |k| k.min(header.len()));
+                *journal = Some(header[..take].to_vec());
+            }
+            PendingWrite::JournalAppend { bytes } => {
+                if let Some(j) = journal {
+                    let take = keep_bytes.map_or(bytes.len(), |k| k.min(bytes.len()));
+                    j.extend_from_slice(&bytes[..take]);
+                }
+            }
+            PendingWrite::JournalWriteStart { bytes } => {
+                if let Some(j) = journal {
+                    let take = keep_bytes.map_or(bytes.len(), |k| k.min(bytes.len()));
+                    if j.len() < take {
+                        j.resize(take, 0);
+                    }
+                    j[..take].copy_from_slice(&bytes[..take]);
+                }
+            }
+        }
+    }
+
+    fn record_db_write(&mut self, op: PendingWrite) {
+        Self::apply_write_op(&mut self.volatile_db, &mut self.volatile_journal, &op, None);
+        self.unsynced_db.push(op);
+    }
+
+    fn record_journal_write(&mut self, op: PendingWrite) {
+        Self::apply_write_op(&mut self.volatile_db, &mut self.volatile_journal, &op, None);
+        self.unsynced_journal.push(op);
+    }
+
+    fn sync_db(&mut self) {
+        self.durable_db.clone_from(&self.volatile_db);
+        self.unsynced_db.clear();
+        if self.stage == CommitProtocolStage::HotJournalSynced {
+            self.stage = CommitProtocolStage::DbSyncedAfterJournal;
+        }
+    }
+
+    fn sync_journal(&mut self) {
+        self.durable_journal.clone_from(&self.volatile_journal);
+        self.unsynced_journal.clear();
+        if self.stage == CommitProtocolStage::Idle
+            && self
+                .durable_journal
+                .as_deref()
+                .is_some_and(journal_has_nonzero_records)
+        {
+            self.stage = CommitProtocolStage::HotJournalSynced;
+        }
+    }
+
+    fn note_recovery_read(&mut self) {
+        if self.stage != CommitProtocolStage::CommitPointCompleted {
+            self.stage = CommitProtocolStage::RecoveryPlayback;
+        }
+    }
+
+    fn remove_journal(&mut self) {
+        self.durable_journal = None;
+        self.volatile_journal = None;
+        self.unsynced_journal.clear();
+        if self.stage == CommitProtocolStage::DbSyncedAfterJournal {
+            self.stage = CommitProtocolStage::CommitPointCompleted;
+        }
+    }
+
+    /// Constructs the durable crash image according to `policy` (never touching live RAM caches).
+    #[must_use]
+    pub fn build_crash_image(
+        &self,
+        policy: TornWritePolicy,
+        last_target: Option<FaultOp>,
+    ) -> CrashImage {
+        let mut db = self.durable_db.clone();
+        let mut journal = self.durable_journal.clone();
+
+        match policy {
+            TornWritePolicy::DropUnsynced => {}
+            TornWritePolicy::DurablePlusSubset { mask } => {
+                // Interleave unsynced journal and DB writes with deterministic bitmask selection.
+                let mut combined: Vec<&PendingWrite> =
+                    Vec::with_capacity(self.unsynced_journal.len() + self.unsynced_db.len());
+                combined.extend(self.unsynced_journal.iter());
+                combined.extend(self.unsynced_db.iter());
+                for (idx, op) in combined.into_iter().enumerate() {
+                    let bit = 1_u64.wrapping_shl(u32::try_from(idx % 64).unwrap_or(0));
+                    if (mask & bit) != 0 {
+                        Self::apply_write_op(&mut db, &mut journal, op, None);
+                    }
+                }
+            }
+            TornWritePolicy::DurablePlusTornPrefix { keep_bytes } => {
+                let journal_target = matches!(
+                    last_target,
+                    Some(
+                        FaultOp::JournalCreate
+                            | FaultOp::JournalAppend
+                            | FaultOp::JournalWriteAtStart
+                    )
+                );
+                let db_target = matches!(
+                    last_target,
+                    Some(
+                        FaultOp::StoreWritePage
+                            | FaultOp::StoreAllocatePages
+                            | FaultOp::StoreTruncatePages
+                    )
+                );
+
+                // Apply earlier unsynced ops on the non-torn stream or prior to the torn final write.
+                if journal_target {
+                    for op in &self.unsynced_db {
+                        Self::apply_write_op(&mut db, &mut journal, op, None);
+                    }
+                    if let Some((last, prior)) = self.unsynced_journal.split_last() {
+                        for op in prior {
+                            Self::apply_write_op(&mut db, &mut journal, op, None);
+                        }
+                        Self::apply_write_op(&mut db, &mut journal, last, Some(keep_bytes));
+                    }
+                } else if db_target {
+                    for op in &self.unsynced_journal {
+                        Self::apply_write_op(&mut db, &mut journal, op, None);
+                    }
+                    if let Some((last, prior)) = self.unsynced_db.split_last() {
+                        for op in prior {
+                            Self::apply_write_op(&mut db, &mut journal, op, None);
+                        }
+                        Self::apply_write_op(&mut db, &mut journal, last, Some(keep_bytes));
+                    }
+                } else {
+                    // Tear whichever stream has trailing unsynced writes cleanly.
+                    if let Some((last, prior)) = self.unsynced_journal.split_last() {
+                        for op in prior {
+                            Self::apply_write_op(&mut db, &mut journal, op, None);
+                        }
+                        Self::apply_write_op(&mut db, &mut journal, last, Some(keep_bytes));
+                    }
+                    if let Some((last, prior)) = self.unsynced_db.split_last() {
+                        for op in prior {
+                            Self::apply_write_op(&mut db, &mut journal, op, None);
+                        }
+                        Self::apply_write_op(&mut db, &mut journal, last, Some(keep_bytes));
+                    }
+                }
+            }
+        }
+
+        let journal_durably_present = journal.is_some();
+        let hot_journal_present_with_records =
+            journal.as_deref().is_some_and(journal_has_nonzero_records);
+
+        CrashImage {
+            db_bytes: db,
+            journal_bytes: journal,
+            journal_durably_present,
+            hot_journal_present_with_records,
+            journal_remove_completed: self.stage == CommitProtocolStage::CommitPointCompleted,
+        }
+    }
+}
+
+fn journal_has_nonzero_records(bytes: &[u8]) -> bool {
+    let Ok(hdr) = decode_journal_header(bytes) else {
+        return false;
+    };
+    hdr.record_count > 0
+}
+
+/// Constructed durable state upon a simulated crash or after transient I/O failure.
+#[derive(Debug, Clone)]
+pub struct CrashImage {
+    /// Database bytes present in the crash image.
+    pub db_bytes: Vec<u8>,
+    /// Journal bytes present in the crash image (`None` if unlinked/never synced).
+    pub journal_bytes: Option<Vec<u8>>,
+    /// True when the journal file exists in `CrashImage`.
+    pub journal_durably_present: bool,
+    /// True when `journal_bytes` decodes a header with `record_count > 0`.
+    pub hot_journal_present_with_records: bool,
+    /// True when `JournalStore::remove` executed and cleared the durable journal.
+    pub journal_remove_completed: bool,
+}
+
+impl CrashImage {
+    /// Materializes this crash image into `dir/crash.db` (and `crash.db-journal` if present).
+    ///
+    /// # Errors
+    /// Returns an I/O error if writing the scratch files fails.
+    pub fn materialize_to_dir(&self, dir: &Path) -> io::Result<PathBuf> {
+        std::fs::create_dir_all(dir)?;
+        let db_path = dir.join("crash.db");
+        let journal_path = dir.join("crash.db-journal");
+        let _ = std::fs::remove_file(&journal_path);
+        std::fs::write(&db_path, &self.db_bytes)?;
+        if let Some(ref jbytes) = self.journal_bytes {
+            std::fs::write(&journal_path, jbytes)?;
+        }
+        Ok(db_path)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared FaultController
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy)]
+enum InternalFaultKind {
+    TransientIo,
+    CrashInjected,
+}
+
+/// Outcome metrics recorded by [`FaultController`] for assertions and shrinking.
+#[derive(Debug, Clone)]
+pub struct FaultTelemetry {
+    /// Whether the scheduled primary fault fired.
+    pub triggered: bool,
+    /// Whether the simulated run aborted cleanly due to a crash fault.
+    pub crashed: bool,
+    /// Operation that actually triggered the fault.
+    pub triggered_op: Option<FaultOp>,
+    /// Global occurrence number that triggered the fault.
+    pub triggered_occurrence: Option<usize>,
+    /// `Before` / `After` position where the fault triggered.
+    pub triggered_position: Option<FaultPosition>,
+    /// `sim_step` active when the fault triggered.
+    pub triggered_step: Option<usize>,
+    /// Whether the underlying side effect completed before returning error/crash.
+    pub side_effect_completed: bool,
+    /// Recorded boundary events (populated when `record_boundaries` is enabled).
+    pub boundaries: Vec<BoundaryEvent>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TriggerState {
+    Setup,
+    Armed,
+    Triggered {
+        crashed: bool,
+        side_effect_completed: bool,
+    },
+}
+
+/// Coordinates deterministic fault triggering and volatile/durable modeling across
+/// [`FaultInjectingStore`] and [`FaultInjectingJournal`].
+#[derive(Debug)]
+pub struct FaultController {
+    spec: Option<FaultSpec>,
+    active_phase: FaultPhase,
+    current_step: usize,
+    arm_step_filter: Option<usize>,
+    record_boundaries: bool,
+    global_counts: BTreeMap<FaultOp, usize>,
+    step_counts: BTreeMap<FaultOp, usize>,
+    model: FileBufferModel,
+    trigger: TriggerState,
+    triggered_op: Option<FaultOp>,
+    triggered_occurrence: Option<usize>,
+    triggered_position: Option<FaultPosition>,
+    triggered_step: Option<usize>,
+    boundaries: Vec<BoundaryEvent>,
+}
+
+impl FaultController {
+    /// Creates an unfaulted controller initialized from `initial_db` and `initial_journal`.
+    #[must_use]
+    pub fn new(
+        initial_db: Vec<u8>,
+        initial_journal: Option<Vec<u8>>,
+        spec: Option<FaultSpec>,
+        record_boundaries: bool,
+    ) -> Self {
+        Self {
+            spec,
+            active_phase: FaultPhase::Normal,
+            current_step: 0,
+            arm_step_filter: None,
+            record_boundaries,
+            global_counts: BTreeMap::new(),
+            step_counts: BTreeMap::new(),
+            model: FileBufferModel::new(initial_db, initial_journal),
+            trigger: TriggerState::Armed,
+            triggered_op: None,
+            triggered_occurrence: None,
+            triggered_position: None,
+            triggered_step: None,
+            boundaries: Vec::new(),
+        }
+    }
+
+    /// Sets the active top-level simulation step (resets per-step occurrence counts).
+    pub fn set_step(&mut self, step: usize) {
+        if self.current_step != step {
+            self.current_step = step;
+            self.step_counts.clear();
+        }
+    }
+
+    /// Restricts fault arming to `Some(step)` (used by `--fault-sweep` and anchor replay).
+    pub fn set_step_filter(&mut self, filter: Option<usize>) {
+        self.arm_step_filter = filter;
+    }
+
+    /// Pauses or resumes boundary counting & triggering (e.g. during harness `open_initial`).
+    pub fn set_setup_mode(&mut self, setup: bool) {
+        if setup {
+            if matches!(self.trigger, TriggerState::Armed) {
+                self.trigger = TriggerState::Setup;
+            }
+        } else if matches!(self.trigger, TriggerState::Setup) {
+            self.trigger = TriggerState::Armed;
+        }
+    }
+
+    /// Switches phase (`FaultPhase::Normal` vs `FaultPhase::Recovery`) and clears per-phase counters.
+    pub fn set_phase(&mut self, phase: FaultPhase) {
+        self.active_phase = phase;
+        self.global_counts.clear();
+        self.step_counts.clear();
+        if let TriggerState::Triggered { crashed, .. } = &mut self.trigger {
+            *crashed = false;
+        }
+    }
+
+    /// Resets per-transaction commit-protocol tracking cleanly before each transaction.
+    pub fn reset_tx_commit_tracking(&mut self) {
+        self.model.stage = CommitProtocolStage::Idle;
+    }
+
+    /// Replaces the tracked durable/volatile image cleanly (used after resetting between crash passes).
+    pub fn reset_model_from_bytes(&mut self, db_bytes: Vec<u8>, journal_bytes: Option<Vec<u8>>) {
+        self.model = FileBufferModel::new(db_bytes, journal_bytes);
+        if let TriggerState::Triggered { crashed, .. } = &mut self.trigger {
+            *crashed = false;
+        }
+    }
+
+    /// Builds the durable [`CrashImage`] according to `policy`.
+    #[must_use]
+    pub fn crash_image(&self, policy: TornWritePolicy) -> CrashImage {
+        self.model.build_crash_image(policy, self.triggered_op)
+    }
+
+    /// Returns a snapshot of telemetry & recorded boundary events.
+    #[must_use]
+    pub fn telemetry(&self) -> FaultTelemetry {
+        let (triggered, crashed, side_effect_completed) = match self.trigger {
+            TriggerState::Setup | TriggerState::Armed => (false, false, false),
+            TriggerState::Triggered {
+                crashed,
+                side_effect_completed,
+            } => (true, crashed, side_effect_completed),
+        };
+        FaultTelemetry {
+            triggered,
+            crashed,
+            triggered_op: self.triggered_op,
+            triggered_occurrence: self.triggered_occurrence,
+            triggered_position: self.triggered_position,
+            triggered_step: self.triggered_step,
+            side_effect_completed,
+            boundaries: self.boundaries.clone(),
+        }
+    }
+
+    /// Returns `true` if a crash has already frozen the simulator image.
+    #[must_use]
+    pub const fn is_crashed(&self) -> bool {
+        matches!(self.trigger, TriggerState::Triggered { crashed: true, .. })
+    }
+
+    fn step_filter_matches(&self) -> bool {
+        self.arm_step_filter
+            .is_none_or(|target| target == self.current_step)
+    }
+
+    fn matches_spec(
+        &self,
+        op: FaultOp,
+        occurrence: usize,
+        pos: FaultPosition,
+    ) -> Option<InternalFaultKind> {
+        let spec = self.spec.as_ref()?;
+        if spec.mode == FaultMode::None || !matches!(self.trigger, TriggerState::Armed) {
+            return None;
+        }
+        if spec.phase != self.active_phase || !self.step_filter_matches() {
+            return None;
+        }
+        if spec.op == op && spec.target_occurrence == occurrence && spec.position == pos {
+            return Some(match spec.mode {
+                FaultMode::None => return None,
+                FaultMode::TransientIo => InternalFaultKind::TransientIo,
+                FaultMode::PowerLossCrash | FaultMode::TornCrash | FaultMode::RecoveryCrash => {
+                    InternalFaultKind::CrashInjected
+                }
+            });
+        }
+        None
+    }
+
+    fn trigger_fault(
+        &mut self,
+        kind: InternalFaultKind,
+        op: FaultOp,
+        occurrence: usize,
+        pos: FaultPosition,
+        side_effect_completed: bool,
+    ) -> io::Error {
+        let crashed = matches!(kind, InternalFaultKind::CrashInjected);
+        self.trigger = TriggerState::Triggered {
+            crashed,
+            side_effect_completed,
+        };
+        self.triggered_op = Some(op);
+        self.triggered_occurrence = Some(occurrence);
+        self.triggered_position = Some(pos);
+        self.triggered_step = Some(self.current_step);
+        if crashed {
+            io::Error::other(format!(
+                "simulated power-loss crash ({pos:?} {op} #{occurrence})"
+            ))
+        } else {
+            io::Error::other(format!(
+                "simulated transient I/O error ({pos:?} {op} #{occurrence})"
+            ))
+        }
+    }
+
+    /// Runs `Before` boundary accounting and checks if a pre-effect fault should fire.
+    fn before_op(&mut self, op: FaultOp) -> Result<usize, io::Error> {
+        if self.is_crashed() {
+            return Err(io::Error::other("frozen post-crash handle"));
+        }
+        if matches!(self.trigger, TriggerState::Setup) {
+            return Ok(0);
+        }
+        let global_occ = self.global_counts.entry(op).or_insert(0);
+        *global_occ += 1;
+        let global_occ = *global_occ;
+
+        let step_occ = self.step_counts.entry(op).or_insert(0);
+        *step_occ += 1;
+        let step_occ = *step_occ;
+
+        if self.record_boundaries && self.step_filter_matches() {
+            self.boundaries.push(BoundaryEvent {
+                sim_step: self.current_step,
+                op,
+                global_occurrence: global_occ,
+                step_occurrence: step_occ,
+            });
+        }
+
+        let match_occ = if self.arm_step_filter.is_some() {
+            step_occ
+        } else {
+            global_occ
+        };
+
+        if let Some(kind) = self.matches_spec(op, match_occ, FaultPosition::Before) {
+            return Err(self.trigger_fault(kind, op, match_occ, FaultPosition::Before, false));
+        }
+        Ok(match_occ)
+    }
+
+    /// Updates `FileBufferModel` on `op` completion and checks for `After` fault.
+    fn finish_after_op(
+        &mut self,
+        op: FaultOp,
+        occurrence: usize,
+        apply_model: impl FnOnce(&mut FileBufferModel),
+    ) -> Result<(), io::Error> {
+        if self.is_crashed() {
+            return Err(io::Error::other("frozen post-crash handle"));
+        }
+        apply_model(&mut self.model);
+        if let Some(kind) = self.matches_spec(op, occurrence, FaultPosition::After) {
+            return Err(self.trigger_fault(kind, op, occurrence, FaultPosition::After, true));
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// FaultInjectingStore<S>
+// ---------------------------------------------------------------------------
+
+/// `PageStore + LockableStore + WritablePageStore` wrapper injecting deterministic faults
+/// while tracking volatile vs. durable DB state cleanly without holding the controller mutex
+/// across inner calls.
+#[derive(Debug)]
+pub struct FaultInjectingStore<S> {
+    inner: S,
+    controller: Arc<Mutex<FaultController>>,
+}
+
+impl<S> FaultInjectingStore<S> {
+    /// Wraps `inner` under `controller`.
+    #[must_use]
+    pub const fn new(inner: S, controller: Arc<Mutex<FaultController>>) -> Self {
+        Self { inner, controller }
+    }
+
+    fn lock_ctrl(&self) -> std::sync::MutexGuard<'_, FaultController> {
+        self.controller
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl<S: PageStore> PageStore for FaultInjectingStore<S> {
+    fn header(&self) -> &DatabaseHeader {
+        self.inner.header()
+    }
+
+    fn page_size(&self) -> PageSize {
+        self.inner.page_size()
+    }
+
+    fn usable_size(&self) -> usize {
+        self.inner.usable_size()
+    }
+
+    fn page_count(&self) -> u32 {
+        self.inner.page_count()
+    }
+
+    fn is_in_memory(&self) -> bool {
+        self.inner.is_in_memory()
+    }
+
+    fn read_page(&self, page_id: PageId, buf: &mut [u8]) -> Result<(), StorageError> {
+        let occ = self
+            .lock_ctrl()
+            .before_op(FaultOp::StoreReadPage)
+            .map_err(StorageError::Io)?;
+        let res = self.inner.read_page(page_id, buf);
+        if res.is_ok() {
+            self.lock_ctrl()
+                .finish_after_op(FaultOp::StoreReadPage, occ, |_| {})
+                .map_err(StorageError::Io)?;
+        }
+        res
+    }
+
+    fn read_version_window(&self) -> Result<Option<([u8; 20], u64)>, StorageError> {
+        self.inner.read_version_window()
+    }
+}
+
+impl<S: LockableStore> LockableStore for FaultInjectingStore<S> {
+    fn lock_level(&self) -> LockLevel {
+        self.inner.lock_level()
+    }
+
+    fn acquire_lock(&mut self, target: LockLevel) -> Result<(), StorageError> {
+        self.inner.acquire_lock(target)
+    }
+}
+
+impl<S: WritablePageStore> WritablePageStore for FaultInjectingStore<S> {
+    fn is_writable(&self) -> bool {
+        self.inner.is_writable()
+    }
+
+    fn write_page(&mut self, page_id: PageId, data: &[u8]) -> Result<(), StorageError> {
+        let occ = self
+            .lock_ctrl()
+            .before_op(FaultOp::StoreWritePage)
+            .map_err(StorageError::Io)?;
+        let res = self.inner.write_page(page_id, data);
+        if res.is_ok() {
+            let offset = usize::try_from(page_id.zero_based_index())
+                .unwrap_or(0)
+                .saturating_mul(self.inner.page_size().as_usize());
+            self.lock_ctrl()
+                .finish_after_op(FaultOp::StoreWritePage, occ, |m| {
+                    m.record_db_write(PendingWrite::DbWrite {
+                        offset,
+                        data: data.to_vec(),
+                    });
+                })
+                .map_err(StorageError::Io)?;
+        }
+        res
+    }
+
+    fn allocate_pages(&mut self, count: u32) -> Result<Vec<PageId>, StorageError> {
+        let occ = self
+            .lock_ctrl()
+            .before_op(FaultOp::StoreAllocatePages)
+            .map_err(StorageError::Io)?;
+        let res = self.inner.allocate_pages(count);
+        if res.is_ok() && count > 0 {
+            let ps = self.inner.page_size().as_usize();
+            let new_len = usize::try_from(self.inner.page_count())
+                .unwrap_or(0)
+                .saturating_mul(ps);
+            let mut p1_buf = vec![0_u8; ps];
+            let has_p1 =
+                PageId::new(1).is_ok_and(|p1| self.inner.read_page(p1, &mut p1_buf).is_ok());
+            self.lock_ctrl()
+                .finish_after_op(FaultOp::StoreAllocatePages, occ, |m| {
+                    m.record_db_write(PendingWrite::DbResize {
+                        new_len,
+                        page_one_bytes: if has_p1 { p1_buf } else { Vec::new() },
+                    });
+                })
+                .map_err(StorageError::Io)?;
+        } else if res.is_ok() {
+            self.lock_ctrl()
+                .finish_after_op(FaultOp::StoreAllocatePages, occ, |_| {})
+                .map_err(StorageError::Io)?;
+        }
+        res
+    }
+
+    fn truncate_pages(
+        &mut self,
+        page_count: u32,
+        restored_page_one: Option<&[u8]>,
+    ) -> Result<(), StorageError> {
+        let occ = self
+            .lock_ctrl()
+            .before_op(FaultOp::StoreTruncatePages)
+            .map_err(StorageError::Io)?;
+        let res = self.inner.truncate_pages(page_count, restored_page_one);
+        if res.is_ok() {
+            let new_len = usize::try_from(page_count)
+                .unwrap_or(0)
+                .saturating_mul(self.inner.page_size().as_usize());
+            let p1 = restored_page_one.map(<[u8]>::to_vec);
+            self.lock_ctrl()
+                .finish_after_op(FaultOp::StoreTruncatePages, occ, |m| {
+                    m.record_db_write(PendingWrite::DbTruncate {
+                        new_len,
+                        restored_p1: p1,
+                    });
+                })
+                .map_err(StorageError::Io)?;
+        }
+        res
+    }
+
+    fn sync(&mut self) -> Result<(), StorageError> {
+        let occ = self
+            .lock_ctrl()
+            .before_op(FaultOp::StoreSync)
+            .map_err(StorageError::Io)?;
+        let res = self.inner.sync();
+        if res.is_ok() {
+            self.lock_ctrl()
+                .finish_after_op(FaultOp::StoreSync, occ, FileBufferModel::sync_db)
+                .map_err(StorageError::Io)?;
+        }
+        res
+    }
+}
+
+// ---------------------------------------------------------------------------
+// FaultInjectingJournal<J>
+// ---------------------------------------------------------------------------
+
+/// `JournalStore` wrapper injecting deterministic faults while maintaining volatile vs.
+/// durable journal state cleanly outside the mutex during inner calls.
+#[derive(Debug)]
+pub struct FaultInjectingJournal<J> {
+    inner: J,
+    controller: Arc<Mutex<FaultController>>,
+}
+
+impl<J> FaultInjectingJournal<J> {
+    /// Wraps `inner` under `controller`.
+    #[must_use]
+    pub const fn new(inner: J, controller: Arc<Mutex<FaultController>>) -> Self {
+        Self { inner, controller }
+    }
+
+    fn lock_ctrl(&self) -> std::sync::MutexGuard<'_, FaultController> {
+        self.controller
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl<J: JournalStore> JournalStore for FaultInjectingJournal<J> {
+    fn exists(&self) -> Result<bool, JournalError> {
+        if self.lock_ctrl().is_crashed() {
+            return Err(JournalError::Io(io::Error::other(
+                "frozen post-crash handle",
+            )));
+        }
+        self.inner.exists()
+    }
+
+    fn read_all(&self) -> Result<Option<Vec<u8>>, JournalError> {
+        let occ = self
+            .lock_ctrl()
+            .before_op(FaultOp::JournalReadAll)
+            .map_err(JournalError::Io)?;
+        let res = self.inner.read_all();
+        if let Ok(ref maybe_bytes) = res {
+            let has_journal = maybe_bytes.is_some();
+            self.lock_ctrl()
+                .finish_after_op(FaultOp::JournalReadAll, occ, |m| {
+                    if has_journal {
+                        m.note_recovery_read();
+                    }
+                })
+                .map_err(JournalError::Io)?;
+        }
+        res
+    }
+
+    fn create_with_header(&mut self, header: &[u8]) -> Result<(), JournalError> {
+        let occ = self
+            .lock_ctrl()
+            .before_op(FaultOp::JournalCreate)
+            .map_err(JournalError::Io)?;
+        let res = self.inner.create_with_header(header);
+        if res.is_ok() {
+            let hdr = header.to_vec();
+            self.lock_ctrl()
+                .finish_after_op(FaultOp::JournalCreate, occ, |m| {
+                    m.record_journal_write(PendingWrite::JournalCreate { header: hdr });
+                })
+                .map_err(JournalError::Io)?;
+        }
+        res
+    }
+
+    fn append(&mut self, bytes: &[u8]) -> Result<(), JournalError> {
+        let occ = self
+            .lock_ctrl()
+            .before_op(FaultOp::JournalAppend)
+            .map_err(JournalError::Io)?;
+        let res = self.inner.append(bytes);
+        if res.is_ok() {
+            let data = bytes.to_vec();
+            self.lock_ctrl()
+                .finish_after_op(FaultOp::JournalAppend, occ, |m| {
+                    m.record_journal_write(PendingWrite::JournalAppend { bytes: data });
+                })
+                .map_err(JournalError::Io)?;
+        }
+        res
+    }
+
+    fn write_at_start(&mut self, bytes: &[u8]) -> Result<(), JournalError> {
+        let occ = self
+            .lock_ctrl()
+            .before_op(FaultOp::JournalWriteAtStart)
+            .map_err(JournalError::Io)?;
+        let res = self.inner.write_at_start(bytes);
+        if res.is_ok() {
+            let data = bytes.to_vec();
+            self.lock_ctrl()
+                .finish_after_op(FaultOp::JournalWriteAtStart, occ, |m| {
+                    m.record_journal_write(PendingWrite::JournalWriteStart { bytes: data });
+                })
+                .map_err(JournalError::Io)?;
+        }
+        res
+    }
+
+    fn sync(&mut self) -> Result<(), JournalError> {
+        let occ = self
+            .lock_ctrl()
+            .before_op(FaultOp::JournalSync)
+            .map_err(JournalError::Io)?;
+        let res = self.inner.sync();
+        if res.is_ok() {
+            self.lock_ctrl()
+                .finish_after_op(FaultOp::JournalSync, occ, FileBufferModel::sync_journal)
+                .map_err(JournalError::Io)?;
+        }
+        res
+    }
+
+    fn remove(&mut self) -> Result<(), JournalError> {
+        let occ = self
+            .lock_ctrl()
+            .before_op(FaultOp::JournalRemove)
+            .map_err(JournalError::Io)?;
+        let res = self.inner.remove();
+        if res.is_ok() {
+            self.lock_ctrl()
+                .finish_after_op(FaultOp::JournalRemove, occ, FileBufferModel::remove_journal)
+                .map_err(JournalError::Io)?;
+        }
+        res
+    }
+}

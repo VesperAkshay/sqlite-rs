@@ -14,6 +14,7 @@ use sqlite_storage::{
 };
 use sqlite_types::{DatabaseError, DatabaseHeader, decode_database_header_with_file_len};
 
+use crate::fault::{FaultController, FaultInjectingJournal, FaultInjectingStore};
 use crate::op::SimOp;
 
 const DEFAULT_CACHE_CAPACITY: usize = 128;
@@ -637,6 +638,121 @@ impl SimBackend for DiskBackend {
         &mut self,
     ) -> Result<Option<Database<Self::Store, Self::Journal>>, Box<dyn Error>> {
         Ok(Some(self.reopen()?))
+    }
+
+    fn disk_path(&self) -> Option<&Path> {
+        Some(&self.db_path)
+    }
+
+    fn is_in_memory(&self) -> bool {
+        false
+    }
+}
+
+/// File-backed [`SimBackend`] decorating [`DatabaseFile`] and [`FileJournalStore`]
+/// with [`FaultInjectingStore`] and [`FaultInjectingJournal`] driven by a shared
+/// deterministic [`FaultController`].
+#[derive(Debug)]
+pub struct FaultDiskBackend {
+    dir: PathBuf,
+    db_path: PathBuf,
+    page_size: Option<PageSize>,
+    controller: Arc<Mutex<FaultController>>,
+}
+
+impl FaultDiskBackend {
+    /// Creates a fault-injecting disk backend targeting `dir/sim.db`.
+    #[must_use]
+    pub fn new(dir: PathBuf, controller: Arc<Mutex<FaultController>>) -> Self {
+        let db_path = dir.join("sim.db");
+        Self {
+            dir,
+            db_path,
+            page_size: None,
+            controller,
+        }
+    }
+
+    /// Returns a cloned handle to the shared [`FaultController`].
+    #[must_use]
+    pub fn controller(&self) -> Arc<Mutex<FaultController>> {
+        Arc::clone(&self.controller)
+    }
+}
+
+impl Drop for FaultDiskBackend {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl SimBackend for FaultDiskBackend {
+    type Store = FaultInjectingStore<DatabaseFile>;
+    type Journal = FaultInjectingJournal<FileJournalStore>;
+
+    fn open_initial(
+        &mut self,
+        page_size: PageSize,
+    ) -> Result<Database<Self::Store, Self::Journal>, Box<dyn Error>> {
+        if self.dir.exists() {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+        std::fs::create_dir_all(&self.dir)?;
+        self.page_size = Some(page_size);
+
+        let store = if self.db_path.exists() {
+            DatabaseFile::open_read_write(&self.db_path)?
+        } else {
+            DatabaseFile::create(&self.db_path, page_size)?
+        };
+        let initial_db = std::fs::read(&self.db_path)?;
+        let journal = FileJournalStore::for_database(&self.db_path);
+        let initial_journal = journal.read_all()?;
+
+        {
+            let mut ctrl = self
+                .controller
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            ctrl.reset_model_from_bytes(initial_db, initial_journal);
+            ctrl.set_setup_mode(true);
+        }
+
+        let db = Database::from_parts(
+            FaultInjectingStore::new(store, Arc::clone(&self.controller)),
+            FaultInjectingJournal::new(journal, Arc::clone(&self.controller)),
+            DEFAULT_CACHE_CAPACITY,
+        )?;
+        self.controller
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .set_setup_mode(false);
+        Ok(db)
+    }
+
+    fn reopen(&mut self) -> Result<Database<Self::Store, Self::Journal>, Box<dyn Error>> {
+        let _page_size = self
+            .page_size
+            .ok_or("FaultDiskBackend reopened before open_initial")?;
+        let store = DatabaseFile::open_read_write(&self.db_path)?;
+        let journal = FileJournalStore::for_database(&self.db_path);
+        Ok(Database::from_parts(
+            FaultInjectingStore::new(store, Arc::clone(&self.controller)),
+            FaultInjectingJournal::new(journal, Arc::clone(&self.controller)),
+            DEFAULT_CACHE_CAPACITY,
+        )?)
+    }
+
+    fn open_peer(&mut self) -> PeerHandleResult<Self::Store, Self::Journal> {
+        Ok(Some(self.reopen()?))
+    }
+
+    fn on_step(&mut self, step: usize, _op: &SimOp) {
+        let mut ctrl = self
+            .controller
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        ctrl.set_step(step);
     }
 
     fn disk_path(&self) -> Option<&Path> {
