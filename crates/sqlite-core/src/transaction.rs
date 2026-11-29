@@ -359,18 +359,21 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
         let mut backoff = Duration::from_millis(1);
 
         loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
             self.pager
                 .store_mut()
-                .acquire_lock_with_timeout(LockLevel::Shared, timeout)?;
+                .acquire_lock_with_timeout(LockLevel::Shared, remaining)?;
 
             let attempt = (|| -> Result<(), TransactionError> {
                 if self.journal.exists()? {
-                    self.pager
-                        .store_mut()
-                        .acquire_lock_with_timeout(LockLevel::Pending, timeout)?;
-                    self.pager
-                        .store_mut()
-                        .acquire_lock_with_timeout(LockLevel::Exclusive, timeout)?;
+                    self.pager.store_mut().acquire_lock_with_timeout(
+                        LockLevel::Pending,
+                        deadline.saturating_duration_since(Instant::now()),
+                    )?;
+                    self.pager.store_mut().acquire_lock_with_timeout(
+                        LockLevel::Exclusive,
+                        deadline.saturating_duration_since(Instant::now()),
+                    )?;
                     if self.journal.exists()? {
                         recover_hot_journal(self.pager.store_mut(), &mut self.journal)?;
                         self.pager.mark_unvalidated();
@@ -876,14 +879,15 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> WriteTransaction<'_,
         self.snapshot_pre_image(page_one, page_size_usize)?;
 
         let timeout = self.manager.busy_timeout;
+        let deadline = Instant::now() + timeout;
         self.manager
             .pager
             .store_mut()
             .acquire_lock_with_timeout(LockLevel::Pending, timeout)?;
-        self.manager
-            .pager
-            .store_mut()
-            .acquire_lock_with_timeout(LockLevel::Exclusive, timeout)?;
+        self.manager.pager.store_mut().acquire_lock_with_timeout(
+            LockLevel::Exclusive,
+            deadline.saturating_duration_since(Instant::now()),
+        )?;
 
         let page_size = self.manager.pager.page_size().get();
         let initial_header = encode_journal_header(&JournalHeader {

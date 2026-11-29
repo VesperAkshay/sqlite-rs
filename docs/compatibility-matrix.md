@@ -34,7 +34,7 @@ This matrix reflects capabilities verified in `sqlite-rs` `v0.1.0` (`148` passin
 |---|---|---|
 | SQLite Format 3 B-trees (interior & leaf table/index pages, overflow chains, freelist) | Implemented | Cross-checked by `sqlite3` `PRAGMA integrity_check` (`sqlite_interop`, `index_reader`). |
 | Rollback journal (`DELETE` mode) & crash recovery | Implemented | Multi-stage fault injection, hot-journal interop, and randomized truncation (`crash_recovery`, `release_correctness`). |
-| 5-state file locking (`Unlocked` → `Exclusive`) & `busy_timeout` | Implemented | Single-process multi-thread + cross-process OS locks with `sqlite3` (`locking_and_recovery`, `release_correctness`). |
+| 5-state file locking (`Unlocked` → `Exclusive`) & `busy_timeout` | Implemented | Multi-thread & cross-process `sqlite-rs` OS locks via `std::fs::File` (`LockFileEx` on Windows, `flock` on Unix); Windows also interoperates with `sqlite3` (`locking_and_recovery`, `release_correctness`). |
 | `:memory:` databases & read-only disk mode | Implemented | Byte-preservation verified under `--readonly` (`cli_integration`). |
 | `sqlite-rs` CLI shell (`sqlite-cli` crate: REPL, batch `-f`, piped stdin, 5 output modes, dot commands, diagnostics) | Implemented | Cross-line `BEGIN`..`COMMIT`/`ROLLBACK` and line/col caret errors (`cli_integration`). |
 | Cross-handle / external-SQLite cache validation (`[24..44)` change counter & `schema_cookie`) | Implemented | Warm clean-cache retention on read-only paths with immediate invalidation/catalog reload on external DML/DDL (`cache_coherence`). |

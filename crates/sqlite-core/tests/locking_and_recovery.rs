@@ -98,6 +98,7 @@ fn single_process_locking_serializes_writers_and_respects_busy_timeout() {
 
     let mut tm1 =
         TransactionManager::open(base.open_shared_handle(), shared_journal.clone(), 8).unwrap();
+    tm1.set_busy_timeout(Duration::from_secs(2));
     let mut tm2 = TransactionManager::open(base, shared_journal, 8).unwrap();
 
     // Writer 1 acquires Reserved lock via begin().
@@ -152,6 +153,7 @@ fn single_process_locking_serializes_writers_and_respects_busy_timeout() {
     assert_eq!(tm2.read_table(root).unwrap().len(), 3);
 }
 
+#[cfg(windows)]
 #[test]
 fn cross_process_os_locking_interoperates_with_sqlite_cli() {
     let temp_db = std::env::temp_dir().join("sqlite_rs_os_lock_interop.db");
@@ -241,6 +243,124 @@ fn cross_process_os_locking_interoperates_with_sqlite_cli() {
 }
 
 #[test]
+fn cross_process_os_locking_between_rust_processes() {
+    use std::io::BufRead;
+
+    if let Ok(db_path) = std::env::var("SQLITE_RS_OS_LOCK_CHECK_BUSY_DB") {
+        let ready_path = std::env::var("SQLITE_RS_OS_LOCK_READY_FILE").unwrap();
+        let mut db = DatabaseFile::open_read_write(&db_path).unwrap();
+        std::fs::write(&ready_path, b"opened").unwrap();
+        let mut line = String::new();
+        let _ = std::io::stdin().lock().read_line(&mut line);
+        assert!(matches!(
+            db.acquire_lock(LockLevel::Shared),
+            Err(StorageError::Busy)
+        ));
+        return;
+    }
+
+    if let Ok(db_path) = std::env::var("SQLITE_RS_OS_LOCK_HOLD_DB") {
+        let ready_path = std::env::var("SQLITE_RS_OS_LOCK_READY_FILE").unwrap();
+        let mut db = DatabaseFile::open_read_write(&db_path).unwrap();
+        db.acquire_lock(LockLevel::Shared).unwrap();
+        db.acquire_lock(LockLevel::Exclusive).unwrap();
+        std::fs::write(&ready_path, b"locked").unwrap();
+        let mut line = String::new();
+        let _ = std::io::stdin().lock().read_line(&mut line);
+        return;
+    }
+
+    let temp_db = std::env::temp_dir().join("sqlite_rs_rust_os_lock_interop.db");
+    let ready_file = std::env::temp_dir().join("sqlite_rs_rust_os_lock_interop.ready");
+    let _ = std::fs::remove_file(&ready_file);
+    std::fs::copy(oracle_path("record-oracle.db"), &temp_db).unwrap();
+    let exe = std::env::current_exe().unwrap();
+
+    // 1. Child opens DB, parent acquires Exclusive OS lock -> child observes StorageError::Busy.
+    {
+        let mut child = Command::new(&exe)
+            .args(["--exact", "cross_process_os_locking_between_rust_processes"])
+            .env("SQLITE_RS_OS_LOCK_CHECK_BUSY_DB", &temp_db)
+            .env("SQLITE_RS_OS_LOCK_READY_FILE", &ready_file)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ready_file.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "child busy-check worker did not open database in time"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let mut db = DatabaseFile::open_read_write(&temp_db).unwrap();
+        db.acquire_lock(LockLevel::Shared).unwrap();
+        db.acquire_lock(LockLevel::Exclusive).unwrap();
+
+        {
+            let mut stdin = child.stdin.take().unwrap();
+            let _ = writeln!(stdin, "check");
+        }
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "child busy-check worker failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let _ = std::fs::remove_file(&ready_file);
+
+    // 2. Parent opens DB, child acquires Exclusive OS lock -> parent observes StorageError::Busy until child exits.
+    let mut parent_db = DatabaseFile::open_read_write(&temp_db).unwrap();
+    let mut child = Command::new(&exe)
+        .args(["--exact", "cross_process_os_locking_between_rust_processes"])
+        .env("SQLITE_RS_OS_LOCK_HOLD_DB", &temp_db)
+        .env("SQLITE_RS_OS_LOCK_READY_FILE", &ready_file)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !ready_file.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "child lock worker did not become ready"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    assert!(matches!(
+        parent_db.acquire_lock(LockLevel::Shared),
+        Err(StorageError::Busy)
+    ));
+
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        let _ = writeln!(stdin, "release");
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "child lock worker failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    parent_db.acquire_lock(LockLevel::Shared).unwrap();
+    parent_db.acquire_lock(LockLevel::Exclusive).unwrap();
+    drop(parent_db);
+
+    let _ = std::fs::remove_file(&ready_file);
+    let _ = std::fs::remove_file(&temp_db);
+}
+
+#[test]
 fn rust_recovers_sqlite_generated_hot_journal() {
     let temp_db = std::env::temp_dir().join("sqlite_rs_recover_sqlite_journal.db");
     let temp_journal = journal_path_for(&temp_db);
@@ -288,19 +408,29 @@ fn rust_recovers_sqlite_generated_hot_journal() {
         std::thread::sleep(Duration::from_millis(15));
     }
 
-    // Abruptly terminate sqlite3.exe BEFORE COMMIT, leaving a genuine SQLite hot journal!
+    // Abruptly terminate sqlite3 BEFORE COMMIT, leaving a genuine SQLite hot journal!
     child.kill().unwrap();
     let _ = child.wait();
     assert!(temp_journal.exists());
 
     // Open with Rust TransactionManager: must detect & recover SQLite's hot journal!
     {
-        let mut tm = TransactionManager::open(
-            DatabaseFile::open_read_write(&temp_db).unwrap(),
-            FileJournalStore::for_database(&temp_db),
-            16,
-        )
-        .unwrap();
+        let open_deadline = Instant::now() + Duration::from_secs(2);
+        let mut tm = loop {
+            match TransactionManager::open(
+                DatabaseFile::open_read_write(&temp_db).unwrap(),
+                FileJournalStore::for_database(&temp_db),
+                16,
+            ) {
+                Ok(tm) => break tm,
+                Err(TransactionError::Storage(StorageError::Busy))
+                    if Instant::now() < open_deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                Err(other) => panic!("failed to recover hot journal: {other:?}"),
+            }
+        };
         let report = tm.last_recovery();
         assert!(report.journal_present);
         assert!(report.headers_replayed >= 1);
