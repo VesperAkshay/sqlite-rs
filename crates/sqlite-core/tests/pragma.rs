@@ -97,12 +97,22 @@ fn assert_matches_sqlite(
         .unwrap_or_else(|err| panic!("sqlite-rs failed on `{sql}`: {err}"));
     let rs_text = format_query_as_sqlite_list(&rs);
     let sqlite_text = run_sqlite_list(db_path, sql);
-    assert_eq!(
-        rs_text,
-        sqlite_text,
-        "differential mismatch for `{sql}` on {}",
-        db_path.display()
-    );
+    if rs.rows.is_empty() && !rs.columns.is_empty() {
+        // SQLite 3.51+ `-header -list` emits column headers even for 0-row PRAGMA results,
+        // whereas older system `sqlite3` binaries (e.g. 3.43/3.45 on Linux/macOS CI) emit "".
+        assert!(
+            sqlite_text == rs_text || sqlite_text.is_empty(),
+            "differential mismatch for empty `{sql}` on {}: sqlite-rs=`{rs_text}` sqlite3=`{sqlite_text}`",
+            db_path.display()
+        );
+    } else {
+        assert_eq!(
+            rs_text,
+            sqlite_text,
+            "differential mismatch for `{sql}` on {}",
+            db_path.display()
+        );
+    }
 }
 
 #[test]
