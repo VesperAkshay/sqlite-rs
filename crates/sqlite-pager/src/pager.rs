@@ -1600,6 +1600,25 @@ impl<S: WritablePageStore> Pager<S> {
         self.change_counter_updated = false;
     }
 
+    /// Clears all cached frames after a full-database compaction (`VACUUM`), updates
+    /// logical page count to `committed_page_count`, and records the committed version snapshot.
+    ///
+    /// # Errors
+    /// Returns [`PagerError`] if any cached frame is pinned/busy or reading the new header fails.
+    pub fn clear_cache_for_committed_count(
+        &mut self,
+        committed_page_count: u32,
+    ) -> Result<(), PagerError> {
+        let mut guard = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.clear_all_frames(committed_page_count)?;
+        drop(guard);
+        self.change_counter_updated = false;
+        self.record_committed_snapshot()
+    }
+
     /// Gives mutable access to the underlying storage backend (for recovery/truncation).
     pub fn store_mut(&mut self) -> &mut S {
         &mut self.store

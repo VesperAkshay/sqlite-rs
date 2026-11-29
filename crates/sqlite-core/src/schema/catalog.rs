@@ -236,6 +236,62 @@ impl Catalog {
         self.create_table_inner(tx, name, columns, raw_sql)
     }
 
+    /// Creates a table inside a shadow `VACUUM` rebuild database, preserving `sqlite_*`
+    /// system tables (like `sqlite_stat1`) and SQLite constraint-backed `UNIQUE` columns.
+    pub(crate) fn create_table_for_vacuum<S: LockableStore + WritablePageStore, J: JournalStore>(
+        &mut self,
+        tx: &mut WriteTransaction<'_, S, J>,
+        name: String,
+        columns: Vec<ColumnDef>,
+        raw_sql: String,
+    ) -> Result<&TableSchema, SchemaError> {
+        self.create_table_inner(tx, name, columns, raw_sql)
+    }
+
+    /// Reconstructs an existing `sql IS NULL` constraint auto-index into a shadow `VACUUM`
+    /// database with freshly allocated B-tree storage and `sqlite_schema` registration.
+    pub(crate) fn create_autoindex_for_vacuum<
+        S: LockableStore + WritablePageStore,
+        J: JournalStore,
+    >(
+        &mut self,
+        tx: &mut WriteTransaction<'_, S, J>,
+        name: String,
+        table_name: String,
+        specs: &[sqlite_types::IndexColumnSpec],
+        entries: Vec<Vec<Value>>,
+    ) -> Result<(), SchemaError> {
+        let root_page = tx.allocate_index_leaf_page()?;
+        let mut ops = Vec::with_capacity(entries.len() + 1);
+        for entry in entries {
+            ops.push(BtreeMutation::IndexInsert {
+                root_page,
+                specs: specs.to_vec(),
+                unique: true,
+                entry,
+            });
+        }
+        let schema_rowid = self.next_schema_rowid;
+        ops.push(BtreeMutation::TableInsert {
+            root_page: PageId::new(SQLITE_SCHEMA_ROOT_PAGE)?,
+            rowid: schema_rowid,
+            values: vec![
+                Value::Text("index".to_owned()),
+                Value::Text(name),
+                Value::Text(table_name),
+                Value::Integer(i64::from(root_page.get())),
+                Value::Null,
+            ],
+        });
+        tx.execute_mutations(&ops)?;
+        tx.mark_schema_modified();
+        self.next_schema_rowid = schema_rowid.checked_add(1).ok_or_else(|| {
+            SchemaError::InvalidCatalogRow("sqlite_schema rowid overflow".to_owned())
+        })?;
+        self.version = self.version.wrapping_add(1);
+        Ok(())
+    }
+
     fn create_table_inner<S: LockableStore + WritablePageStore, J: JournalStore>(
         &mut self,
         tx: &mut WriteTransaction<'_, S, J>,

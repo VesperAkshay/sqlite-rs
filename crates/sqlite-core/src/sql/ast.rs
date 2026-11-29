@@ -95,6 +95,11 @@ pub enum Statement {
         /// Optional pragma value or argument.
         arg: Option<PragmaArg>,
     },
+    /// `VACUUM [schema]`
+    Vacuum {
+        /// Optional target schema qualifier (`main`).
+        schema: Option<String>,
+    },
 }
 
 /// Argument or value passed to a `PRAGMA` statement.

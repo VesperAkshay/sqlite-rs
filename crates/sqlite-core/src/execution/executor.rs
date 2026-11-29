@@ -28,6 +28,7 @@ use crate::execution::prepared::{
     CompiledPreparedPlan, PlanSchemaStamp, PreparedStatement, validate_preparable_statement,
 };
 use crate::execution::scan::{materialize_row, materialize_row_owned};
+use crate::execution::vacuum::build_vacuum_shadow_pages;
 use crate::execution::{EngineError, ExecutionResult, ExecutionStats, QueryResult};
 use crate::planner::{
     DeletePlan, InsertPlan, InsertPlanCache, PhysicalOperator, PhysicalPlan, PhysicalPlanner,
@@ -303,6 +304,10 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
         if is_read_only {
             return self.execute_prepared_read(stmt);
         }
+        if let Statement::Vacuum { schema } = &stmt.statement {
+            let db_schema = schema.clone();
+            return self.execute_vacuum(db_schema.as_deref());
+        }
 
         let mut ops = Vec::new();
         let outcome = {
@@ -481,6 +486,9 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
                     ref name, ref arg, ..
                 } if !is_mutating_pragma(name, arg.as_ref()) => {
                     results.push(self.execute_shared_read_statement(stmt)?);
+                }
+                Statement::Vacuum { schema } => {
+                    results.push(self.execute_vacuum(schema.as_deref())?);
                 }
                 write_stmt => {
                     let outcome = self.execute_autocommit_write(write_stmt)?;
@@ -1166,6 +1174,39 @@ fn execute_in_tx_ref<S: LockableStore + WritablePageStore, J: JournalStore>(
             name,
             arg.as_ref(),
         ),
+        PhysicalPlan::Vacuum { .. } => Err(EngineError::Execution(
+            "cannot VACUUM from within a transaction".to_owned(),
+        )),
+    }
+}
+
+impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
+    fn execute_vacuum(
+        &mut self,
+        schema_name: Option<&str>,
+    ) -> Result<ExecutionResult, EngineError> {
+        if let Some(name) = schema_name
+            && !name.eq_ignore_ascii_case("main")
+        {
+            return Err(EngineError::Execution(format!("unknown database {name}")));
+        }
+
+        let schema = &mut self.schema;
+        let result = self.tx_manager.run_vacuum(|pager, validation_cookie| {
+            schema.refresh_from_pager(pager, validation_cookie)?;
+            build_vacuum_shadow_pages(pager, &schema.catalog)
+        });
+        match result {
+            Ok(()) => {
+                self.schema.reload(&mut self.tx_manager)?;
+                Ok(ExecutionResult::Ok)
+            }
+            Err(err) => {
+                self.schema.loaded_schema_cookie = None;
+                self.schema.bump_generation();
+                Err(err)
+            }
+        }
     }
 }
 

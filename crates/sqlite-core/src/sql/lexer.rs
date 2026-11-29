@@ -117,6 +117,8 @@ pub enum Keyword {
     Unique,
     /// `UPDATE`
     Update,
+    /// `VACUUM`
+    Vacuum,
     /// `VALUES`
     Values,
     /// `WHERE`
@@ -142,6 +144,7 @@ impl Keyword {
                 | Self::Query
                 | Self::Rename
                 | Self::To
+                | Self::Vacuum
         )
     }
 }
@@ -543,6 +546,7 @@ fn keyword_from_str(word: &str) -> Option<Keyword> {
         "TRUE" => Some(Keyword::True),
         "UNIQUE" => Some(Keyword::Unique),
         "UPDATE" => Some(Keyword::Update),
+        "VACUUM" => Some(Keyword::Vacuum),
         "VALUES" => Some(Keyword::Values),
         "WHERE" => Some(Keyword::Where),
         _ => None,

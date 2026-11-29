@@ -104,6 +104,11 @@ pub enum PhysicalPlan {
         /// Optional argument passed with `= ...` or `(...)`.
         arg: Option<crate::sql::PragmaArg>,
     },
+    /// Rebuild and compact the database file (`VACUUM [schema]`).
+    Vacuum {
+        /// Optional schema qualifier (`main`).
+        schema: Option<String>,
+    },
 }
 
 /// Composable physical query-execution operators.
@@ -287,6 +292,7 @@ impl PhysicalPlanner {
             }
             LogicalPlan::Analyze { target } => PhysicalPlan::Analyze { target },
             LogicalPlan::Pragma { schema, name, arg } => PhysicalPlan::Pragma { schema, name, arg },
+            LogicalPlan::Vacuum { schema } => PhysicalPlan::Vacuum { schema },
             LogicalPlan::Select(select) => {
                 PhysicalPlan::Query(Self::plan_select_op(*select, stats))
             }
@@ -490,6 +496,7 @@ pub fn explain_physical_plan(plan: &PhysicalPlan) -> Vec<Vec<Value>> {
             None => lines.push("ANALYZE".to_owned()),
         },
         PhysicalPlan::Pragma { name, .. } => lines.push(format!("PRAGMA {name}")),
+        PhysicalPlan::Vacuum { .. } => lines.push("VACUUM".to_owned()),
     }
     lines
         .into_iter()

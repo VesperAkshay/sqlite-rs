@@ -420,6 +420,207 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
             schema_modified: false,
         })
     }
+
+    /// Executes an atomic `VACUUM` transaction using SQLite's lock-first, shadow-rebuild,
+    /// and rollback-journal copy-back + truncation protocol.
+    ///
+    /// # Errors
+    /// Returns `E` on read-only stores, lock contention, shadow build failure, journal/storage I/O
+    /// failures, or cache refresh failures.
+    #[allow(clippy::too_many_lines)]
+    pub fn run_vacuum<E, F>(&mut self, build_shadow: F) -> Result<(), E>
+    where
+        E: From<TransactionError>,
+        F: FnOnce(&Pager<S>, Option<[u8; 4]>) -> Result<Option<Vec<Vec<u8>>>, E>,
+    {
+        if !self.pager.store().is_writable() {
+            return Err(TransactionError::Storage(StorageError::ReadOnly).into());
+        }
+
+        let timeout = self.busy_timeout;
+        let deadline = Instant::now() + timeout;
+        let mut backoff = Duration::from_millis(1);
+
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            self.pager
+                .store_mut()
+                .acquire_lock_with_timeout(LockLevel::Shared, remaining)
+                .map_err(TransactionError::from)?;
+
+            let attempt = (|| -> Result<(), TransactionError> {
+                if self.journal.exists()? {
+                    self.pager.store_mut().acquire_lock_with_timeout(
+                        LockLevel::Pending,
+                        deadline.saturating_duration_since(Instant::now()),
+                    )?;
+                    self.pager.store_mut().acquire_lock_with_timeout(
+                        LockLevel::Exclusive,
+                        deadline.saturating_duration_since(Instant::now()),
+                    )?;
+                    if self.journal.exists()? {
+                        recover_hot_journal(self.pager.store_mut(), &mut self.journal)?;
+                        self.pager.mark_unvalidated();
+                    }
+                    self.pager.store_mut().acquire_lock(LockLevel::Shared)?;
+                }
+                self.pager.store_mut().acquire_lock(LockLevel::Reserved)?;
+                Ok(())
+            })();
+
+            match attempt {
+                Ok(()) => break,
+                Err(TransactionError::Storage(StorageError::Busy)) if Instant::now() < deadline => {
+                    let _ = self.pager.store_mut().release_lock();
+                    std::thread::sleep(backoff);
+                    backoff = (backoff * 2).min(Duration::from_millis(10));
+                }
+                Err(err) => {
+                    let _ = self.pager.store_mut().release_lock();
+                    return Err(err.into());
+                }
+            }
+        }
+
+        let validation = match self.pager.validate_cache() {
+            Ok(v) => v,
+            Err(err) => {
+                let _ = self.pager.store_mut().release_lock();
+                return Err(TransactionError::from(err).into());
+            }
+        };
+
+        let compacted_pages = match build_shadow(&self.pager, validation.schema_cookie) {
+            Ok(Some(pages)) => pages,
+            Ok(None) => {
+                let _ = self.pager.store_mut().release_lock();
+                return Ok(());
+            }
+            Err(err) => {
+                let _ = self.pager.store_mut().release_lock();
+                return Err(err);
+            }
+        };
+
+        let copy_res = self.commit_vacuum_copy_back(&compacted_pages);
+        if copy_res.is_err() {
+            let _ = self.pager.store_mut().release_lock();
+        }
+        copy_res.map_err(Into::into)
+    }
+
+    fn commit_vacuum_copy_back(
+        &mut self,
+        compacted_pages: &[Vec<u8>],
+    ) -> Result<(), TransactionError> {
+        let old_page_count = self.pager.page_count();
+        let new_page_count =
+            u32::try_from(compacted_pages.len()).map_err(|_| JournalError::InvalidHeader)?;
+        if old_page_count == 0 || new_page_count == 0 {
+            let _ = self.pager.store_mut().release_lock();
+            return Ok(());
+        }
+
+        let page_size_usize = self.pager.page_size().as_usize();
+        let page_size = self.pager.page_size().get();
+        let mut pre_images = Vec::with_capacity(usize::try_from(old_page_count).unwrap_or(0));
+        for raw_id in 1..=old_page_count {
+            let page_id = PageId::new(raw_id)?;
+            let mut buf = vec![0_u8; page_size_usize];
+            self.pager.store().read_page(page_id, &mut buf)?;
+            pre_images.push((page_id, buf));
+        }
+
+        let timeout = self.busy_timeout;
+        let deadline = Instant::now() + timeout;
+        self.pager
+            .store_mut()
+            .acquire_lock_with_timeout(LockLevel::Pending, timeout)?;
+        self.pager.store_mut().acquire_lock_with_timeout(
+            LockLevel::Exclusive,
+            deadline.saturating_duration_since(Instant::now()),
+        )?;
+
+        self.nonce_counter = self.nonce_counter.wrapping_add(0x9E37_79B9);
+        let nonce = self.nonce_counter;
+        let initial_header = encode_journal_header(&JournalHeader {
+            record_count: 0,
+            nonce,
+            initial_db_pages: old_page_count,
+            sector_size: DEFAULT_SECTOR_SIZE,
+            page_size,
+        })?;
+        self.journal.create_with_header(&initial_header)?;
+        self.io_stats.journal_writes += 1;
+        self.io_stats.journal_bytes += u64::try_from(initial_header.len()).unwrap_or(0);
+        for (page_id, orig) in &pre_images {
+            let rec = encode_journal_record(*page_id, orig, nonce);
+            self.journal.append(&rec)?;
+            self.io_stats.journal_writes += 1;
+            self.io_stats.journal_bytes += u64::try_from(rec.len()).unwrap_or(0);
+        }
+        self.journal.sync()?;
+        self.io_stats.journal_syncs += 1;
+
+        let final_header = encode_journal_header(&JournalHeader {
+            record_count: old_page_count,
+            nonce,
+            initial_db_pages: old_page_count,
+            sector_size: DEFAULT_SECTOR_SIZE,
+            page_size,
+        })?;
+        self.journal.write_at_start(&final_header)?;
+        self.io_stats.journal_writes += 1;
+        self.io_stats.journal_bytes += u64::try_from(final_header.len()).unwrap_or(0);
+        self.journal.sync()?;
+        self.io_stats.journal_syncs += 1;
+
+        // Journal is now hot; if overwriting/truncating fails, keep journal intact and invalidate pager.
+        if let Err(err) =
+            self.write_and_sync_vacuum_pages(compacted_pages, old_page_count, new_page_count)
+        {
+            self.pager.mark_unvalidated();
+            return Err(err);
+        }
+
+        self.journal.remove()?;
+        let cache_res = self.pager.clear_cache_for_committed_count(new_page_count);
+        let _ = self.pager.store_mut().release_lock();
+        cache_res?;
+        Ok(())
+    }
+
+    fn write_and_sync_vacuum_pages(
+        &mut self,
+        compacted_pages: &[Vec<u8>],
+        old_page_count: u32,
+        new_page_count: u32,
+    ) -> Result<(), TransactionError> {
+        let store = self.pager.store_mut();
+        if new_page_count > old_page_count {
+            store.allocate_pages(new_page_count - old_page_count)?;
+        }
+        let mut written = 0_u64;
+        for raw_id in 2..=new_page_count {
+            let idx = usize::try_from(raw_id - 1).map_err(|_| JournalError::InvalidHeader)?;
+            store.write_page(PageId::new(raw_id)?, &compacted_pages[idx])?;
+            written += 1;
+        }
+        if new_page_count < old_page_count {
+            store.sync()?;
+            self.io_stats.db_syncs += 1;
+            store.truncate_pages(new_page_count, Some(&compacted_pages[0]))?;
+            written += 1;
+        } else {
+            store.write_page(PageId::new(1)?, &compacted_pages[0])?;
+            written += 1;
+        }
+        store.sync()?;
+        self.io_stats.db_pages_written += written;
+        self.io_stats.db_syncs += 1;
+        self.io_stats.commits += 1;
+        Ok(())
+    }
 }
 
 /// An active write transaction with 5-state locking and rollback-journal durability.

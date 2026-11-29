@@ -237,6 +237,19 @@ impl Parser<'_> {
                 _ => None,
             };
             Ok(Statement::Analyze { target })
+        } else if self.consume_keyword(Keyword::Vacuum) {
+            let schema = match self.peek() {
+                Some(Token {
+                    kind: TokenKind::Identifier(_),
+                    ..
+                }) => Some(self.expect_identifier()?),
+                Some(Token {
+                    kind: TokenKind::Keyword(kw),
+                    ..
+                }) if kw.is_non_reserved_ident() => Some(self.expect_identifier()?),
+                _ => None,
+            };
+            Ok(Statement::Vacuum { schema })
         } else {
             Err(self.error_here("unsupported or invalid SQL statement"))
         }
@@ -429,6 +442,9 @@ impl Parser<'_> {
         let mut names = Vec::new();
         loop {
             names.push(self.expect_identifier()?);
+            if self.consume_keyword(Keyword::Collate) {
+                let _ = self.expect_identifier()?;
+            }
             let _ = self.consume_keyword(Keyword::Asc) || self.consume_keyword(Keyword::Desc);
             if !self.consume_kind(&TokenKind::Comma) {
                 break;
@@ -454,7 +470,13 @@ impl Parser<'_> {
                 TokenKind::Keyword(Keyword::Primary) => {
                     self.advance();
                     self.expect_keyword(Keyword::Key)?;
+                    let _ =
+                        self.consume_keyword(Keyword::Asc) || self.consume_keyword(Keyword::Desc);
                     primary_key = true;
+                }
+                TokenKind::Keyword(Keyword::Collate) => {
+                    self.advance();
+                    let _ = self.expect_identifier()?;
                 }
                 TokenKind::Keyword(Keyword::Not) => {
                     self.advance();

@@ -153,6 +153,9 @@ fn replay_segment<S: WritablePageStore>(
 
     if state.initial_db_pages.is_none() {
         state.initial_db_pages = Some(header.initial_db_pages);
+        if header.initial_db_pages > store.page_count() {
+            store.allocate_pages(header.initial_db_pages - store.page_count())?;
+        }
     }
     state.headers_replayed += 1;
     state.cursor += sector_len;
@@ -178,11 +181,7 @@ fn replay_segment<S: WritablePageStore>(
             continue;
         }
 
-        if record.page_id.get() == 1
-            && state
-                .initial_db_pages
-                .is_some_and(|init| store.page_count() != init)
-        {
+        if record.page_id.get() == 1 {
             state.deferred_page_one = Some((record.page_id, record.data));
         } else {
             store.write_page(record.page_id, &record.data)?;
@@ -302,5 +301,56 @@ mod tests {
         let mut after = vec![0_u8; 512];
         store.read_page(p2, &mut after).unwrap();
         assert_eq!(after, committed_p2);
+    }
+
+    #[test]
+    fn restores_database_after_post_truncation_crash() {
+        let mut store = base_store();
+        let p1 = PageId::new(1).unwrap();
+        let p2 = PageId::new(2).unwrap();
+        store.allocate_pages(1).unwrap();
+        let p3 = PageId::new(3).unwrap();
+        let orig_p2 = vec![0x22_u8; 512];
+        let orig_p3 = vec![0x33_u8; 512];
+        store.write_page(p2, &orig_p2).unwrap();
+        store.write_page(p3, &orig_p3).unwrap();
+        let mut orig_p1 = vec![0_u8; 512];
+        store.read_page(p1, &mut orig_p1).unwrap();
+
+        // Journal all 3 pages before shrinking from 3 -> 1.
+        let mut jrnl_bytes = encode_journal_header(&JournalHeader {
+            record_count: 3,
+            nonce: 0xABCD_1234,
+            initial_db_pages: 3,
+            sector_size: DEFAULT_SECTOR_SIZE,
+            page_size: 512,
+        })
+        .unwrap();
+        jrnl_bytes.extend_from_slice(&encode_journal_record(p1, &orig_p1, 0xABCD_1234));
+        jrnl_bytes.extend_from_slice(&encode_journal_record(p2, &orig_p2, 0xABCD_1234));
+        jrnl_bytes.extend_from_slice(&encode_journal_record(p3, &orig_p3, 0xABCD_1234));
+
+        // Simulate crash *after* VACUUM truncated DB to 1 page and patched Page 1 header.
+        let mut shrunk_p1 = orig_p1.clone();
+        shrunk_p1[28..32].copy_from_slice(&1_u32.to_be_bytes());
+        store.truncate_pages(1, Some(&shrunk_p1)).unwrap();
+        assert_eq!(store.page_count(), 1);
+
+        let mut jrnl = MemoryJournalStore::new();
+        jrnl.create_with_header(&jrnl_bytes).unwrap();
+
+        let report = recover_hot_journal(&mut store, &mut jrnl).unwrap();
+        assert_eq!(report.pages_restored, 3);
+        assert_eq!(store.page_count(), 3);
+
+        let mut restored_p1 = vec![0_u8; 512];
+        let mut restored_p2 = vec![0_u8; 512];
+        let mut restored_p3 = vec![0_u8; 512];
+        store.read_page(p1, &mut restored_p1).unwrap();
+        store.read_page(p2, &mut restored_p2).unwrap();
+        store.read_page(p3, &mut restored_p3).unwrap();
+        assert_eq!(restored_p1, orig_p1);
+        assert_eq!(restored_p2, orig_p2);
+        assert_eq!(restored_p3, orig_p3);
     }
 }

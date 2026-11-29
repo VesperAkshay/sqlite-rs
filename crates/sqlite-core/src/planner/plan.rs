@@ -91,6 +91,11 @@ pub enum LogicalPlan {
         /// Optional argument passed with `= ...` or `(...)`.
         arg: Option<PragmaArg>,
     },
+    /// Rebuild and compact the database file (`VACUUM [schema]`).
+    Vacuum {
+        /// Optional schema qualifier (`main`).
+        schema: Option<String>,
+    },
 }
 
 /// Pre-resolved secondary index schema and cached [`IndexColumnSpec`] ordering metadata.
@@ -448,6 +453,7 @@ impl PlanBuilder {
             Statement::Pragma { schema, name, arg } => {
                 Ok(LogicalPlan::Pragma { schema, name, arg })
             }
+            Statement::Vacuum { schema } => Ok(LogicalPlan::Vacuum { schema }),
             Statement::Insert {
                 table,
                 columns,
