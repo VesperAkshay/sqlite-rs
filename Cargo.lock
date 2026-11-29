@@ -36,6 +36,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "sqlite-sim"
+version = "0.3.0-dev"
+dependencies = [
+ "sqlite-core",
+ "sqlite-journal",
+ "sqlite-storage",
+ "sqlite-types",
+]
+
+[[package]]
 name = "sqlite-storage"
 version = "0.3.0-dev"
 dependencies = [

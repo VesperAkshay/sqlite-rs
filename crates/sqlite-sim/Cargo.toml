@@ -1,0 +1,24 @@
+[package]
+name = "sqlite-sim"
+description = "Deterministic simulation, differential oracle, and trace-shrinking harness for sqlite-rs"
+publish = false
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+keywords.workspace = true
+categories = ["development-tools::testing"]
+
+[[bin]]
+name = "sqlite-sim"
+path = "src/main.rs"
+
+[dependencies]
+sqlite-core = { path = "../sqlite-core" }
+sqlite-journal = { path = "../sqlite-journal" }
+sqlite-storage = { path = "../sqlite-storage" }
+sqlite-types = { path = "../sqlite-types" }
+
+[lints]
+workspace = true

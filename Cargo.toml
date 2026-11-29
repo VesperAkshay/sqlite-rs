@@ -7,6 +7,7 @@ members = [
     "crates/sqlite-journal",
     "crates/sqlite-core",
     "crates/sqlite-cli",
+    "crates/sqlite-sim",
 ]
 
 [workspace.package]

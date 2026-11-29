@@ -1,0 +1,824 @@
+//! Stateful deterministic workload generator producing [`SimOp`] sequences.
+
+use sqlite_types::Value;
+
+use crate::model::{ShadowIndex, ShadowPrepared, ShadowState, ShadowTable};
+use crate::op::{
+    ColumnSpec, ParityPolicy, PreparedBinding, SimOp, SimProfile, StoreMode, format_sql_literal,
+};
+use crate::rng::SimRng;
+
+const NUM_PREPARE_SLOTS: usize = 4;
+
+/// Generates a deterministic sequence of simulation steps for `(seed, profile, mode, steps)`.
+///
+/// Running with identical arguments produces bit-identical [`SimOp`] vectors across Windows,
+/// Linux, and macOS.
+#[must_use]
+pub fn generate_trace(seed: u64, profile: SimProfile, mode: StoreMode, steps: usize) -> Vec<SimOp> {
+    let mut rng = SimRng::from_seed(seed);
+    let mut state = ShadowState::new();
+    let mut ops = Vec::with_capacity(steps.saturating_add(4));
+
+    if steps == 0 {
+        return ops;
+    }
+
+    // Bootstrap first table so early steps have targets immediately.
+    let init_op = gen_create_table(&mut rng, &mut state);
+    ops.push(init_op);
+
+    while ops.len() < steps {
+        let remaining = steps - ops.len();
+        if remaining == 1 && state.in_tx {
+            let op = if rng.chance_pct(25) {
+                state.rollback_tx();
+                SimOp::Rollback
+            } else {
+                state.commit_tx();
+                SimOp::Commit
+            };
+            ops.push(op);
+            break;
+        }
+
+        let was_in_tx = state.in_tx;
+        let next = pick_next_op(&mut rng, &mut state, profile, mode);
+        let push_extra_post_vacuum = !was_in_tx
+            && matches!(
+                &next,
+                SimOp::ExecSql { sql, policy: ParityPolicy::Strict } if sql.starts_with("VACUUM")
+            )
+            && remaining >= 3;
+
+        ops.push(next);
+
+        if push_extra_post_vacuum {
+            ops.push(SimOp::ExecSql {
+                sql: "PRAGMA freelist_count;".to_owned(),
+                policy: ParityPolicy::PostVacuumFreelistZero,
+            });
+            ops.push(SimOp::ExecSql {
+                sql: "PRAGMA integrity_check;".to_owned(),
+                policy: ParityPolicy::IntegrityOk,
+            });
+        }
+    }
+
+    if state.in_tx {
+        state.commit_tx();
+        ops.push(SimOp::Commit);
+    }
+
+    ops
+}
+
+fn profile_weights(profile: SimProfile) -> [u32; 12] {
+    // [Insert, Update, Delete, Select, Prepare, BindExec, DDL, Alter, Pragma, Vacuum, TxCtl, Lifecycle]
+    match profile {
+        SimProfile::DmlHeavy => [30, 14, 10, 22, 4, 6, 3, 2, 2, 1, 4, 2],
+        SimProfile::DdlChurn => [14, 6, 6, 12, 4, 4, 20, 14, 8, 5, 4, 3],
+        SimProfile::PreparedAndSchema => [10, 6, 4, 8, 18, 28, 8, 8, 3, 2, 3, 2],
+        SimProfile::FullMix => [20, 10, 7, 16, 8, 12, 8, 6, 5, 2, 3, 3],
+    }
+}
+
+fn pick_next_op(
+    rng: &mut SimRng,
+    state: &mut ShadowState,
+    profile: SimProfile,
+    mode: StoreMode,
+) -> SimOp {
+    if state.tables.is_empty() {
+        return gen_create_table(rng, state);
+    }
+
+    let weights = profile_weights(profile);
+    for _ in 0..4 {
+        match rng.choose_weighted(&weights) {
+            0 => return gen_insert(rng, state),
+            1 => return gen_update(rng, state),
+            2 => return gen_delete(rng, state),
+            3 => return gen_select(rng, state),
+            4 => return gen_prepare(rng, state),
+            5 if !state.prepared.is_empty() => return gen_bind_and_exec(rng, state),
+            6 => return gen_ddl_create_drop(rng, state),
+            7 => return gen_alter_table(rng, state),
+            8 => return gen_pragma(rng, state),
+            9 if !state.in_tx => return gen_vacuum(rng, mode),
+            10 => return gen_tx_control(rng, state),
+            11 if !state.in_tx => return gen_lifecycle(rng, state, mode),
+            _ => {}
+        }
+    }
+    gen_select(rng, state)
+}
+
+fn gen_create_table(rng: &mut SimRng, state: &mut ShadowState) -> SimOp {
+    let id = state.alloc_id();
+    let table_name = format!("t_{id}");
+    let default_num = match rng.gen_usize(3) {
+        0 => "0".to_owned(),
+        1 => "-7".to_owned(),
+        _ => "42".to_owned(),
+    };
+    let cols = vec![
+        ColumnSpec {
+            name: "id".to_owned(),
+            col_type: "INTEGER".to_owned(),
+            not_null: false,
+            is_pk: true,
+            default_sql: None,
+        },
+        ColumnSpec {
+            name: "code".to_owned(),
+            col_type: "INT".to_owned(),
+            not_null: rng.chance_pct(40),
+            is_pk: false,
+            default_sql: Some(default_num),
+        },
+        ColumnSpec {
+            name: "label".to_owned(),
+            col_type: "TEXT".to_owned(),
+            not_null: false,
+            is_pk: false,
+            default_sql: Some("'init'".to_owned()),
+        },
+        ColumnSpec {
+            name: "score".to_owned(),
+            col_type: "REAL".to_owned(),
+            not_null: false,
+            is_pk: false,
+            default_sql: Some("1.5".to_owned()),
+        },
+        ColumnSpec {
+            name: "payload".to_owned(),
+            col_type: "BLOB".to_owned(),
+            not_null: false,
+            is_pk: false,
+            default_sql: Some("X'CAFE'".to_owned()),
+        },
+    ];
+
+    let col_defs: Vec<String> = cols
+        .iter()
+        .map(|c| {
+            let mut s = format!("{} {}", c.name, c.col_type);
+            if c.is_pk {
+                s.push_str(" PRIMARY KEY");
+            }
+            if c.not_null {
+                s.push_str(" NOT NULL");
+            }
+            if let Some(def) = &c.default_sql {
+                s.push_str(" DEFAULT ");
+                s.push_str(def);
+            }
+            s
+        })
+        .collect();
+
+    let sql = format!("CREATE TABLE {table_name} ({});", col_defs.join(", "));
+    state.create_table(ShadowTable {
+        name: table_name,
+        columns: cols,
+        next_rowid: 1,
+        sample_rowids: Vec::new(),
+    });
+    SimOp::ExecSql {
+        sql,
+        policy: ParityPolicy::Strict,
+    }
+}
+
+fn pick_table(rng: &mut SimRng, state: &ShadowState) -> ShadowTable {
+    let keys: Vec<&String> = state.tables.keys().collect();
+    let key = keys[rng.gen_usize(keys.len())];
+    state.tables[key].clone()
+}
+
+fn gen_insert(rng: &mut SimRng, state: &mut ShadowState) -> SimOp {
+    let key = {
+        let keys: Vec<String> = state.tables.keys().cloned().collect();
+        keys[rng.gen_usize(keys.len())].clone()
+    };
+    let negative_probe = rng.chance_pct(10);
+
+    let Some(tbl) = state.tables.get_mut(&key) else {
+        return SimOp::ExecSql {
+            sql: "SELECT 1;".to_owned(),
+            policy: ParityPolicy::Strict,
+        };
+    };
+
+    if negative_probe && !tbl.sample_rowids.is_empty() && rng.chance_pct(55) {
+        let dup_id = tbl.sample_rowids[rng.gen_usize(tbl.sample_rowids.len())];
+        let sql = format!("INSERT INTO {} (id, code) VALUES ({dup_id}, 99);", tbl.name);
+        return SimOp::ExecSql {
+            sql,
+            policy: ParityPolicy::Strict,
+        };
+    }
+
+    if negative_probe && let Some(nn_col) = tbl.columns.iter().find(|c| c.not_null && !c.is_pk) {
+        let rid = tbl.next_rowid;
+        tbl.next_rowid = tbl.next_rowid.saturating_add(1);
+        let sql = format!(
+            "INSERT INTO {} (id, {}) VALUES ({rid}, NULL);",
+            tbl.name, nn_col.name
+        );
+        return SimOp::ExecSql {
+            sql,
+            policy: ParityPolicy::Strict,
+        };
+    }
+
+    // Mix full-row, omitted-default, multi-row, extreme-rowid, and overflow inserts.
+    let overflow = rng.chance_pct(8);
+    let row_count = if overflow || rng.chance_pct(75) { 1 } else { 2 };
+    let omit_trailing = row_count == 1 && tbl.columns.len() >= 3 && rng.chance_pct(30);
+
+    if omit_trailing {
+        let rid = pick_next_rowid(rng, tbl);
+        let sql = format!("INSERT INTO {} (id) VALUES ({rid});", tbl.name);
+        return SimOp::ExecSql {
+            sql,
+            policy: ParityPolicy::Strict,
+        };
+    }
+
+    let col_names: Vec<String> = tbl.columns.iter().map(|c| c.name.clone()).collect();
+    let mut tuple_sqls = Vec::with_capacity(row_count);
+    for _ in 0..row_count {
+        let rid = pick_next_rowid(rng, tbl);
+        let mut vals = Vec::with_capacity(tbl.columns.len());
+        vals.push(format_sql_literal(&Value::Integer(rid)));
+        for col in tbl.columns.iter().skip(1) {
+            let v = if col.not_null {
+                rng.gen_value_for_type(&col.col_type, false, overflow && vals.len() == 2)
+            } else {
+                rng.gen_value_for_type(&col.col_type, true, overflow && vals.len() == 2)
+            };
+            vals.push(format_sql_literal(&v));
+        }
+        tuple_sqls.push(format!("({})", vals.join(", ")));
+    }
+
+    let sql = format!(
+        "INSERT INTO {} ({}) VALUES {};",
+        tbl.name,
+        col_names.join(", "),
+        tuple_sqls.join(", ")
+    );
+    SimOp::ExecSql {
+        sql,
+        policy: ParityPolicy::Strict,
+    }
+}
+
+fn pick_next_rowid(rng: &mut SimRng, tbl: &mut ShadowTable) -> i64 {
+    let rid = match rng.gen_usize(16) {
+        0 if !tbl.sample_rowids.contains(&i64::MAX) => i64::MAX,
+        1 => -1000 - tbl.next_rowid,
+        _ => {
+            let id = tbl.next_rowid;
+            tbl.next_rowid = tbl.next_rowid.saturating_add(1);
+            id
+        }
+    };
+    if tbl.sample_rowids.len() < 32 {
+        tbl.sample_rowids.push(rid);
+    }
+    rid
+}
+
+fn gen_update(rng: &mut SimRng, state: &ShadowState) -> SimOp {
+    let tbl = pick_table(rng, state);
+    if tbl.columns.len() < 2 {
+        return gen_select(rng, state);
+    }
+    let target_col = &tbl.columns[1 + rng.gen_usize(tbl.columns.len() - 1)];
+    let new_val = rng.gen_value_for_type(&target_col.col_type, !target_col.not_null, false);
+    let where_clause = if let Some(&rid) = rng.choose(&tbl.sample_rowids) {
+        format!("WHERE id = {}", format_sql_literal(&Value::Integer(rid)))
+    } else {
+        "WHERE id > 0".to_owned()
+    };
+    let sql = format!(
+        "UPDATE {} SET {} = {} {where_clause};",
+        tbl.name,
+        target_col.name,
+        format_sql_literal(&new_val)
+    );
+    SimOp::ExecSql {
+        sql,
+        policy: ParityPolicy::Strict,
+    }
+}
+
+fn gen_delete(rng: &mut SimRng, state: &ShadowState) -> SimOp {
+    let tbl = pick_table(rng, state);
+    let sql = if let Some(&rid) = rng.choose(&tbl.sample_rowids) {
+        format!(
+            "DELETE FROM {} WHERE id = {};",
+            tbl.name,
+            format_sql_literal(&Value::Integer(rid))
+        )
+    } else {
+        format!("DELETE FROM {} WHERE id < -999999;", tbl.name)
+    };
+    SimOp::ExecSql {
+        sql,
+        policy: ParityPolicy::Strict,
+    }
+}
+
+fn gen_select(rng: &mut SimRng, state: &ShadowState) -> SimOp {
+    let tbl = pick_table(rng, state);
+    if rng.chance_pct(8) {
+        return SimOp::ExecSql {
+            sql: "SELECT * FROM missing_sim_tbl;".to_owned(),
+            policy: ParityPolicy::Strict,
+        };
+    }
+
+    let proj: Vec<&str> = tbl.columns.iter().map(|c| c.name.as_str()).collect();
+    let col_list = proj.join(", ");
+    let c1 = tbl.columns.get(1).map_or("id", |c| c.name.as_str());
+
+    match rng.gen_usize(6) {
+        0 => {
+            let limit = 1 + rng.gen_usize(8);
+            let offset = rng.gen_usize(3);
+            SimOp::ExecSql {
+                sql: format!(
+                    "SELECT {col_list} FROM {} ORDER BY id ASC LIMIT {limit} OFFSET {offset};",
+                    tbl.name
+                ),
+                policy: ParityPolicy::Strict,
+            }
+        }
+        1 => {
+            let not_kw = if rng.chance_pct(40) { "NOT " } else { "" };
+            SimOp::ExecSql {
+                sql: format!(
+                    "SELECT {col_list} FROM {} WHERE {c1} {not_kw}IN (0, 42, -7, NULL) ORDER BY id DESC;",
+                    tbl.name
+                ),
+                policy: ParityPolicy::Strict,
+            }
+        }
+        2 => SimOp::ExecSql {
+            sql: format!(
+                "SELECT {col_list} FROM {} WHERE id BETWEEN -50 AND 50 ORDER BY id ASC;",
+                tbl.name
+            ),
+            policy: ParityPolicy::Strict,
+        },
+        3 => SimOp::ExecSql {
+            sql: format!(
+                "SELECT {c1}, COUNT(*), COUNT({c1}) FROM {} GROUP BY {c1} HAVING COUNT(*) >= 1 ORDER BY {c1} ASC;",
+                tbl.name
+            ),
+            policy: ParityPolicy::Unordered,
+        },
+        4 if state.tables.len() >= 2 => {
+            let keys: Vec<&String> = state.tables.keys().collect();
+            let k2 = keys[rng.gen_usize(keys.len())];
+            let tbl2 = &state.tables[k2];
+            if tbl.name == tbl2.name {
+                SimOp::ExecSql {
+                    sql: format!("SELECT COUNT(*) FROM {};", tbl.name),
+                    policy: ParityPolicy::Strict,
+                }
+            } else {
+                SimOp::ExecSql {
+                    sql: format!(
+                        "SELECT a.id, b.id FROM {} AS a INNER JOIN {} AS b ON a.id = b.id ORDER BY a.id ASC, b.id ASC;",
+                        tbl.name, tbl2.name
+                    ),
+                    policy: ParityPolicy::Strict,
+                }
+            }
+        }
+        _ => SimOp::ExecSql {
+            sql: format!("SELECT COUNT(*) FROM {};", tbl.name),
+            policy: ParityPolicy::Strict,
+        },
+    }
+}
+
+fn gen_ddl_create_drop(rng: &mut SimRng, state: &mut ShadowState) -> SimOp {
+    match rng.gen_usize(5) {
+        0 if state.tables.len() < 5 => gen_create_table(rng, state),
+        1 => {
+            let tbl = pick_table(rng, state);
+            if tbl.columns.len() < 2 {
+                return gen_create_table(rng, state);
+            }
+            let col = &tbl.columns[1 + rng.gen_usize(tbl.columns.len() - 1)];
+            let idx_id = state.alloc_id();
+            let idx_name = format!("idx_{}_{}", tbl.name, idx_id);
+            let unique = rng.chance_pct(25) && !tbl.name.is_empty() && tbl.sample_rowids.is_empty();
+            let dir = if rng.chance_pct(50) { "ASC" } else { "DESC" };
+            let collate = if col.col_type.eq_ignore_ascii_case("TEXT") && rng.chance_pct(40) {
+                " COLLATE NOCASE"
+            } else {
+                ""
+            };
+            let uniq_kw = if unique { "UNIQUE " } else { "" };
+            let sql = format!(
+                "CREATE {uniq_kw}INDEX {idx_name} ON {}({}{collate} {dir});",
+                tbl.name, col.name
+            );
+            state.create_index(ShadowIndex {
+                name: idx_name,
+                table: tbl.name,
+                column: col.name.clone(),
+                unique,
+            });
+            SimOp::ExecSql {
+                sql,
+                policy: ParityPolicy::Strict,
+            }
+        }
+        2 if !state.indexes.is_empty() => {
+            let keys: Vec<String> = state.indexes.keys().cloned().collect();
+            let idx_key = &keys[rng.gen_usize(keys.len())];
+            let idx_name = state.indexes[idx_key].name.clone();
+            let if_exists = if rng.chance_pct(50) { "IF EXISTS " } else { "" };
+            state.drop_index(&idx_name);
+            SimOp::ExecSql {
+                sql: format!("DROP INDEX {if_exists}{idx_name};"),
+                policy: ParityPolicy::Strict,
+            }
+        }
+        3 if state.tables.len() > 1 => {
+            let tbl = pick_table(rng, state);
+            let if_exists = if rng.chance_pct(50) { "IF EXISTS " } else { "" };
+            state.drop_table(&tbl.name);
+            SimOp::ExecSql {
+                sql: format!("DROP TABLE {if_exists}{};", tbl.name),
+                policy: ParityPolicy::Strict,
+            }
+        }
+        _ => {
+            let if_exists = if rng.chance_pct(65) { "IF EXISTS " } else { "" };
+            let kind = if rng.chance_pct(50) { "TABLE" } else { "INDEX" };
+            SimOp::ExecSql {
+                sql: format!("DROP {kind} {if_exists}no_such_sim_obj;"),
+                policy: ParityPolicy::Strict,
+            }
+        }
+    }
+}
+
+fn gen_alter_table(rng: &mut SimRng, state: &mut ShadowState) -> SimOp {
+    let tbl = pick_table(rng, state);
+    match rng.gen_usize(3) {
+        0 => {
+            let new_id = state.alloc_id();
+            let new_name = format!("t_{new_id}");
+            let sql = format!("ALTER TABLE {} RENAME TO {new_name};", tbl.name);
+            state.rename_table(&tbl.name, &new_name);
+            SimOp::ExecSql {
+                sql,
+                policy: ParityPolicy::Strict,
+            }
+        }
+        1 if tbl.columns.len() >= 2 => {
+            let idx = 1 + rng.gen_usize(tbl.columns.len() - 1);
+            let old_col = tbl.columns[idx].name.clone();
+            let col_id = state.alloc_id();
+            let new_col = format!("c_{col_id}");
+            let sql = format!(
+                "ALTER TABLE {} RENAME COLUMN {old_col} TO {new_col};",
+                tbl.name
+            );
+            state.rename_column(&tbl.name, &old_col, &new_col);
+            SimOp::ExecSql {
+                sql,
+                policy: ParityPolicy::Strict,
+            }
+        }
+        _ => {
+            let col_id = state.alloc_id();
+            let new_col = format!("c_{col_id}");
+            let (col_type, default_sql) = match rng.gen_usize(4) {
+                0 => ("INT", "-99".to_owned()),
+                1 => ("TEXT", "'added'".to_owned()),
+                2 => ("BLOB", "X'BEEF'".to_owned()),
+                _ => ("REAL", "3.25".to_owned()),
+            };
+            let not_null = rng.chance_pct(50);
+            let nn_kw = if not_null { " NOT NULL" } else { "" };
+            let sql = format!(
+                "ALTER TABLE {} ADD COLUMN {new_col} {col_type}{nn_kw} DEFAULT {default_sql};",
+                tbl.name
+            );
+            state.add_column(
+                &tbl.name,
+                ColumnSpec {
+                    name: new_col,
+                    col_type: col_type.to_owned(),
+                    not_null,
+                    is_pk: false,
+                    default_sql: Some(default_sql),
+                },
+            );
+            SimOp::ExecSql {
+                sql,
+                policy: ParityPolicy::Strict,
+            }
+        }
+    }
+}
+
+fn gen_prepare(rng: &mut SimRng, state: &mut ShadowState) -> SimOp {
+    let slot = rng.gen_usize(NUM_PREPARE_SLOTS);
+    if rng.chance_pct(8) {
+        return SimOp::Prepare {
+            slot,
+            sql: "SELECT FROM WHERE;".to_owned(),
+            param_names: Vec::new(),
+            expect_ok: false,
+        };
+    }
+
+    let tbl = pick_table(rng, state);
+    let col1 = tbl.columns.get(1).cloned().unwrap_or(ColumnSpec {
+        name: "id".to_owned(),
+        col_type: "INTEGER".to_owned(),
+        not_null: false,
+        is_pk: true,
+        default_sql: None,
+    });
+    let col2 = tbl.columns.get(2).cloned();
+
+    let (sql, param_names, param_types, is_query, ordered_query) = match (rng.gen_usize(4), col2) {
+        (0, Some(c2)) => (
+            format!(
+                "INSERT INTO {} (id, {}, {}) VALUES (?, :v1, @v2);",
+                tbl.name, col1.name, c2.name
+            ),
+            vec![String::new(), ":v1".to_owned(), "@v2".to_owned()],
+            vec!["INTEGER".to_owned(), col1.col_type, c2.col_type],
+            false,
+            false,
+        ),
+        (1, _) => (
+            format!(
+                "UPDATE {} SET {} = $val WHERE id = ?1;",
+                tbl.name, col1.name
+            ),
+            vec!["$val".to_owned(), String::new()],
+            vec![col1.col_type, "INTEGER".to_owned()],
+            false,
+            false,
+        ),
+        (2, _) => (
+            format!("DELETE FROM {} WHERE id = :id;", tbl.name),
+            vec![":id".to_owned()],
+            vec!["INTEGER".to_owned()],
+            false,
+            false,
+        ),
+        _ => (
+            format!(
+                "SELECT id, {} FROM {} WHERE {} = :target OR id IN (?2, ?3) ORDER BY id ASC;",
+                col1.name, tbl.name, col1.name
+            ),
+            vec![":target".to_owned(), String::new(), String::new()],
+            vec![col1.col_type, "INTEGER".to_owned(), "INTEGER".to_owned()],
+            true,
+            true,
+        ),
+    };
+
+    state.prepared.insert(
+        slot,
+        ShadowPrepared {
+            target_table: tbl.name,
+            sql: sql.clone(),
+            param_names: param_names.clone(),
+            param_types,
+            is_query,
+            ordered_query,
+        },
+    );
+
+    SimOp::Prepare {
+        slot,
+        sql,
+        param_names,
+        expect_ok: true,
+    }
+}
+
+fn gen_bind_and_exec(rng: &mut SimRng, state: &mut ShadowState) -> SimOp {
+    let slots: Vec<usize> = state.prepared.keys().copied().collect();
+    let slot = slots[rng.gen_usize(slots.len())];
+    let prep = state.prepared[&slot].clone();
+
+    let mut bindings = Vec::new();
+    let clear_before = rng.chance_pct(35);
+    let use_reset = rng.chance_pct(60);
+
+    for (idx, name) in prep.param_names.iter().enumerate() {
+        // Occasionally omit a binding when not clearing to exercise reset() / unbound NULLs.
+        if !clear_before && idx > 0 && rng.chance_pct(15) {
+            continue;
+        }
+        let col_type = prep.param_types.get(idx).map_or("TEXT", String::as_str);
+        let value = if idx == 0 && prep.sql.starts_with("INSERT") {
+            let mut rid = i64::try_from(state.next_ident_id).unwrap_or(1000) * 100
+                + i64::try_from(rng.gen_usize(90)).unwrap_or(1);
+            if let Some(tbl) = state
+                .tables
+                .get_mut(&prep.target_table.to_ascii_lowercase())
+            {
+                rid = pick_next_rowid(rng, tbl);
+            }
+            Value::Integer(rid)
+        } else {
+            rng.gen_value_for_type(col_type, true, false)
+        };
+
+        if name.is_empty() {
+            bindings.push(PreparedBinding::Positional {
+                index: idx + 1,
+                value,
+            });
+        } else {
+            bindings.push(PreparedBinding::Named {
+                name: name.clone(),
+                value,
+            });
+        }
+    }
+
+    let policy = if !prep.is_query || prep.ordered_query {
+        ParityPolicy::Strict
+    } else {
+        ParityPolicy::Unordered
+    };
+
+    SimOp::BindAndExec {
+        slot,
+        clear_before,
+        use_reset,
+        bindings,
+        policy,
+    }
+}
+
+fn gen_pragma(rng: &mut SimRng, state: &mut ShadowState) -> SimOp {
+    let tbl = pick_table(rng, state);
+    match rng.gen_usize(12) {
+        0 => SimOp::ExecSql {
+            sql: format!("PRAGMA table_info({});", tbl.name),
+            policy: ParityPolicy::Strict,
+        },
+        1 => SimOp::ExecSql {
+            sql: format!("PRAGMA index_list({});", tbl.name),
+            policy: ParityPolicy::Strict,
+        },
+        2 if !state.indexes.is_empty() => {
+            let keys: Vec<&String> = state.indexes.keys().collect();
+            let idx_name = &state.indexes[keys[rng.gen_usize(keys.len())]].name;
+            SimOp::ExecSql {
+                sql: format!("PRAGMA index_info({idx_name});"),
+                policy: ParityPolicy::Strict,
+            }
+        }
+        3 => SimOp::ExecSql {
+            sql: "PRAGMA page_size;".to_owned(),
+            policy: ParityPolicy::Strict,
+        },
+        4 => SimOp::ExecSql {
+            sql: "PRAGMA page_count;".to_owned(),
+            policy: ParityPolicy::OkOnly,
+        },
+        5 => SimOp::ExecSql {
+            sql: "PRAGMA freelist_count;".to_owned(),
+            policy: ParityPolicy::OkOnly,
+        },
+        6 => SimOp::ExecSql {
+            sql: "PRAGMA schema_version;".to_owned(),
+            policy: ParityPolicy::OkOnly,
+        },
+        7 => {
+            let uv = i32::try_from(rng.gen_usize(5000)).unwrap_or(0) - 500;
+            state.user_version = uv;
+            SimOp::ExecSql {
+                sql: format!("PRAGMA user_version = {uv};"),
+                policy: ParityPolicy::Strict,
+            }
+        }
+        8 => SimOp::ExecSql {
+            sql: "PRAGMA user_version;".to_owned(),
+            policy: ParityPolicy::Strict,
+        },
+        9 => {
+            let aid = i32::try_from(rng.gen_usize(5000)).unwrap_or(0) - 500;
+            state.application_id = aid;
+            SimOp::ExecSql {
+                sql: format!("PRAGMA application_id = {aid};"),
+                policy: ParityPolicy::Strict,
+            }
+        }
+        10 => match rng.gen_usize(4) {
+            0 => SimOp::ExecSql {
+                sql: "PRAGMA journal_mode = WAL;".to_owned(),
+                policy: ParityPolicy::RsOnlyErr,
+            },
+            1 => SimOp::ExecSql {
+                sql: "PRAGMA synchronous = OFF;".to_owned(),
+                policy: ParityPolicy::RsOnlyErr,
+            },
+            2 => SimOp::ExecSql {
+                sql: "PRAGMA user_version = 9999999999;".to_owned(),
+                policy: ParityPolicy::RsOnlyErr,
+            },
+            _ => SimOp::ExecSql {
+                sql: "PRAGMA quick_check;".to_owned(),
+                policy: ParityPolicy::IntegrityOk,
+            },
+        },
+        _ => SimOp::ExecSql {
+            sql: "PRAGMA integrity_check;".to_owned(),
+            policy: ParityPolicy::IntegrityOk,
+        },
+    }
+}
+
+fn gen_vacuum(rng: &mut SimRng, _mode: StoreMode) -> SimOp {
+    let schema_arg = if rng.chance_pct(35) { " main" } else { "" };
+    SimOp::ExecSql {
+        sql: format!("VACUUM{schema_arg};"),
+        policy: ParityPolicy::Strict,
+    }
+}
+
+fn gen_tx_control(rng: &mut SimRng, state: &mut ShadowState) -> SimOp {
+    if state.in_tx {
+        if rng.chance_pct(15) {
+            return SimOp::ExecSql {
+                sql: "VACUUM;".to_owned(),
+                policy: ParityPolicy::Strict,
+            };
+        }
+        if rng.chance_pct(35) {
+            state.rollback_tx();
+            SimOp::Rollback
+        } else {
+            state.commit_tx();
+            SimOp::Commit
+        }
+    } else if rng.chance_pct(45) {
+        state.enter_tx();
+        let batch_len = 1 + rng.gen_usize(4);
+        let mut inner = Vec::with_capacity(batch_len);
+        for _ in 0..batch_len {
+            let op = match rng.gen_usize(4) {
+                0 => gen_insert(rng, state),
+                1 => gen_update(rng, state),
+                2 if !state.prepared.is_empty() => gen_bind_and_exec(rng, state),
+                _ => gen_select(rng, state),
+            };
+            inner.push(op);
+        }
+        let abort = rng.chance_pct(30);
+        if abort {
+            state.rollback_tx();
+        } else {
+            state.commit_tx();
+        }
+        SimOp::WithTransactionBatch {
+            ops: inner,
+            abort_intentionally: abort,
+        }
+    } else {
+        state.enter_tx();
+        SimOp::Begin
+    }
+}
+
+fn gen_lifecycle(rng: &mut SimRng, state: &mut ShadowState, _mode: StoreMode) -> SimOp {
+    if rng.chance_pct(50) {
+        SimOp::ReopenMainHandle
+    } else {
+        let tbl = pick_table(rng, state);
+        if rng.chance_pct(50) {
+            SimOp::PeerHandleRead {
+                sql: format!("SELECT id FROM {} ORDER BY id ASC;", tbl.name),
+                policy: ParityPolicy::Strict,
+            }
+        } else {
+            SimOp::PeerHandleRead {
+                sql: "PRAGMA user_version;".to_owned(),
+                policy: ParityPolicy::Strict,
+            }
+        }
+    }
+}
