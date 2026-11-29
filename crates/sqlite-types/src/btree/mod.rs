@@ -214,3 +214,61 @@ where
 
     Ok(collected)
 }
+
+/// Validates complete single-page B-tree layout, including header bounds, cell pointer
+/// bounds, freeblock intervals, and non-overlapping `(start, end)` byte spans across
+/// header + pointer array, every cell payload, and every freeblock.
+///
+/// # Errors
+/// Returns [`BtreeError`] on malformed headers, out-of-range pointers, corrupt cells, or
+/// overlapping byte intervals.
+pub fn validate_btree_page_layout(
+    page: &[u8],
+    page_number: u32,
+    usable_size: usize,
+) -> Result<BtreePageView<'_>, BtreeError> {
+    let view = BtreePageView::parse_with_usable(page, page_number, usable_size)?;
+    let mut intervals = view.freeblock_intervals()?;
+    intervals.push((0, view.pointer_end()));
+
+    let count = view.cell_count();
+    intervals.reserve(count);
+    for i in 0..count {
+        let start = usize::from(view.cell_pointer(i)?);
+        let slice = view.cell_slice(i)?;
+        let cell_len = match view.page_type() {
+            BtreePageType::InteriorTable => {
+                let (_, len) = decode_table_interior_cell(slice)?;
+                len
+            }
+            BtreePageType::LeafTable => {
+                let (_, len) = decode_raw_table_leaf_cell(slice, Some(usable_size))?;
+                len
+            }
+            BtreePageType::InteriorIndex => {
+                let (_, len) = decode_raw_index_cell(slice, true, Some(usable_size))?;
+                len
+            }
+            BtreePageType::LeafIndex => {
+                let (_, len) = decode_raw_index_cell(slice, false, Some(usable_size))?;
+                len
+            }
+        };
+        let end = start
+            .checked_add(cell_len)
+            .filter(|&e| e <= usable_size)
+            .ok_or(BtreeError::PayloadLengthOverflow)?;
+        intervals.push((start, end));
+    }
+
+    intervals.sort_unstable_by_key(|&(start, _)| start);
+    for pair in intervals.windows(2) {
+        let (a_start, a_end) = pair[0];
+        let (b_start, _b_end) = pair[1];
+        if a_end > b_start || a_start >= a_end {
+            return Err(BtreeError::InvalidPageHeader);
+        }
+    }
+
+    Ok(view)
+}

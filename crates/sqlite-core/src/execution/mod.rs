@@ -3,6 +3,7 @@
 pub mod aggregate;
 pub mod executor;
 pub mod expression;
+pub mod pragma;
 pub mod prepared;
 pub mod scan;
 
@@ -47,7 +48,7 @@ pub struct ExecutionStats {
 }
 
 /// Tabular rows returned by a `SELECT` statement.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct QueryResult {
     /// Ordered column header names.
     pub columns: Vec<String>,

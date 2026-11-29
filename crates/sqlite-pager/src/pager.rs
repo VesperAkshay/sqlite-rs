@@ -266,6 +266,12 @@ impl<S: PageStore> Pager<S> {
         self.store.usable_size()
     }
 
+    /// Returns `true` when backed by an in-memory store (`:memory:`).
+    #[must_use]
+    pub fn is_in_memory(&self) -> bool {
+        self.store.is_in_memory()
+    }
+
     /// Returns the total number of pages in the database (including pending allocated pages).
     #[must_use]
     pub fn page_count(&self) -> u32 {
@@ -274,6 +280,32 @@ impl<S: PageStore> Pager<S> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.logical_page_count()
+    }
+
+    /// Returns the raw bytes of Page 1 (`Vec::new()` when the database has 0 pages).
+    ///
+    /// # Errors
+    /// Returns [`PagerError`] if Page 1 cannot be acquired.
+    pub fn read_page_one_bytes(&self) -> Result<Vec<u8>, PagerError> {
+        if self.page_count() == 0 {
+            return Ok(Vec::new());
+        }
+        let p1 = PageId::new(1).map_err(PagerError::Storage)?;
+        let page = self.acquire(p1)?;
+        Ok(page.as_slice().to_vec())
+    }
+
+    /// Borrows `page_id` from the cache and runs `f` over its exact page bytes.
+    ///
+    /// # Errors
+    /// Returns [`PagerError`] if `page_id` cannot be acquired.
+    pub fn with_page<R>(
+        &self,
+        page_id: PageId,
+        f: impl FnOnce(&[u8]) -> R,
+    ) -> Result<R, PagerError> {
+        let page = self.acquire(page_id)?;
+        Ok(f(page.as_slice()))
     }
 
     /// Acquires and pins `page_id` in the cache, reading from storage on a cache miss.
@@ -1401,6 +1433,38 @@ impl<S: WritablePageStore> Pager<S> {
             self.change_counter_updated = true;
         }
         Ok(new_id)
+    }
+
+    /// Updates a signed 32-bit big-endian integer field in Page 1's header at byte
+    /// offset `offset..offset + 4` in the dirty cache, initializing Page 1 cleanly first
+    /// if the store currently has 0 pages.
+    ///
+    /// # Errors
+    /// Returns [`PagerError`] if the store is read-only or caching the dirty page fails.
+    pub fn update_page_one_i32(&mut self, offset: usize, value: i32) -> Result<(), PagerError> {
+        if !self.store.is_writable() {
+            return Err(PagerError::Storage(StorageError::ReadOnly));
+        }
+        let page_len = self.store.page_size().as_usize();
+        if offset.saturating_add(4) > page_len {
+            return Err(PagerError::Btree(BtreeError::InvalidPageHeader));
+        }
+        let p1 = PageId::new(1).map_err(PagerError::Storage)?;
+        let old_count = self.page_count();
+        let (mut p1_buf, new_count) = if old_count == 0 {
+            let mut buf = vec![0_u8; page_len];
+            sqlite_storage::init_empty_database_page_one(&mut buf, self.store.page_size());
+            (buf, 1)
+        } else {
+            (self.acquire(p1)?.as_slice().to_vec(), old_count)
+        };
+        p1_buf[offset..offset + 4].copy_from_slice(&value.to_be_bytes());
+        let mut guard = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.apply_dirty_batch(vec![(p1, p1_buf)], new_count)?;
+        Ok(())
     }
 
     /// Writes all dirty cached pages to the underlying store, syncs storage,

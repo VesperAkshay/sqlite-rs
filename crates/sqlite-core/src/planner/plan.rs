@@ -9,8 +9,8 @@ use sqlite_types::{Affinity, IndexColumnSpec};
 use crate::planner::PlanError;
 use crate::schema::{BoundColumn, Catalog, ColumnSchema, IndexSchema, TableSchema};
 use crate::sql::{
-    AlterTableAction, ColumnDef, Expr, IndexColumnDef, JoinType, OrderByItem, SelectItem,
-    SelectStatement, Statement,
+    AlterTableAction, ColumnDef, Expr, IndexColumnDef, JoinType, OrderByItem, PragmaArg,
+    SelectItem, SelectStatement, Statement,
 };
 
 /// Logical plan for a single SQL statement.
@@ -81,6 +81,15 @@ pub enum LogicalPlan {
     Analyze {
         /// Optional table or index name (`None` = all user tables and indexes).
         target: Option<String>,
+    },
+    /// Inspect or update SQLite database metadata/settings (`PRAGMA ...`).
+    Pragma {
+        /// Optional schema qualifier (`main`, etc.).
+        schema: Option<String>,
+        /// PRAGMA directive name.
+        name: String,
+        /// Optional argument passed with `= ...` or `(...)`.
+        arg: Option<PragmaArg>,
     },
 }
 
@@ -435,6 +444,9 @@ impl PlanBuilder {
             }
             Statement::AlterTable { table, action } => {
                 Ok(LogicalPlan::AlterTable { table, action })
+            }
+            Statement::Pragma { schema, name, arg } => {
+                Ok(LogicalPlan::Pragma { schema, name, arg })
             }
             Statement::Insert {
                 table,
@@ -794,9 +806,12 @@ fn sqlite_schema_virtual_table() -> TableSchema {
         data_type: data_type.to_owned(),
         affinity,
         primary_key: false,
+        pk_ordinal: 0,
         not_null: false,
+        unique: false,
         is_rowid_alias: false,
         default_value: crate::Value::Null,
+        default_sql: None,
     };
     TableSchema {
         name: "sqlite_schema".to_owned(),

@@ -213,6 +213,44 @@ impl<'a> BtreePageView<'a> {
         self.fragmented_free_bytes
     }
 
+    /// Returns the end byte offset of the header and cell pointer array.
+    #[must_use]
+    pub const fn pointer_end(&self) -> usize {
+        self.pointer_end
+    }
+
+    /// Collects validated `[start..end)` byte intervals for every freeblock on this page.
+    ///
+    /// # Errors
+    /// Returns [`BtreeError::InvalidFreeblock`] if any freeblock extends past `usable_end`
+    /// or violates chain ordering.
+    pub fn freeblock_intervals(&self) -> Result<Vec<(usize, usize)>, BtreeError> {
+        let mut intervals = Vec::new();
+        let mut current = usize::from(self.first_freeblock);
+        while current != 0 {
+            let next = usize::from(read_u16_be(self.page, current)?);
+            let size = usize::from(read_u16_be(self.page, current + 2)?);
+            let end = current
+                .checked_add(size)
+                .ok_or(BtreeError::InvalidFreeblock(
+                    u16::try_from(current).unwrap_or(u16::MAX),
+                ))?;
+            if current < self.effective_content_start || size < 4 || end > self.usable_end {
+                return Err(BtreeError::InvalidFreeblock(
+                    u16::try_from(current).unwrap_or(u16::MAX),
+                ));
+            }
+            if next != 0 && next < end {
+                return Err(BtreeError::InvalidFreeblock(
+                    u16::try_from(next).unwrap_or(u16::MAX),
+                ));
+            }
+            intervals.push((current, end));
+            current = next;
+        }
+        Ok(intervals)
+    }
+
     /// Returns the rightmost child page pointer on interior pages.
     #[must_use]
     pub const fn rightmost_child(&self) -> Option<u32> {

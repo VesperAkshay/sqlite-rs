@@ -11,7 +11,7 @@ use sqlite_pager::{
     BtreeMutation, BtreeScanMetrics, CacheStats, CacheValidationOutcome, Pager, PagerError,
     PagerStreamError,
 };
-use sqlite_storage::{LockLevel, LockableStore, PageId, StorageError, WritablePageStore};
+use sqlite_storage::{LockLevel, LockableStore, PageId, PageSize, StorageError, WritablePageStore};
 use sqlite_types::{IndexColumnSpec, IndexRangeBound, ScanControl, TableLeafCell, Value};
 
 /// Lifecycle state of a write transaction.
@@ -461,6 +461,63 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> WriteTransaction<'_,
     /// Marks this transaction as modifying schema metadata (`[40..44)` `schema_cookie`).
     pub(crate) fn mark_schema_modified(&mut self) {
         self.schema_modified = true;
+    }
+
+    #[must_use]
+    pub(crate) fn page_count(&self) -> u32 {
+        self.manager.pager.page_count()
+    }
+
+    #[must_use]
+    pub(crate) fn page_size(&self) -> PageSize {
+        self.manager.pager.page_size()
+    }
+
+    #[must_use]
+    pub(crate) fn is_in_memory(&self) -> bool {
+        self.manager.pager.is_in_memory()
+    }
+
+    pub(crate) fn read_page_one_bytes(&self) -> Result<Vec<u8>, TransactionError> {
+        Ok(self.manager.pager.read_page_one_bytes()?)
+    }
+
+    pub(crate) fn with_page<R>(
+        &self,
+        page_id: PageId,
+        f: impl FnOnce(&[u8]) -> R,
+    ) -> Result<R, TransactionError> {
+        Ok(self.manager.pager.with_page(page_id, f)?)
+    }
+
+    /// Updates `user_version` (Page 1 `[60..64)`) inside this write transaction without
+    /// modifying `schema_cookie`.
+    ///
+    /// # Errors
+    /// Returns [`TransactionError`] if the transaction is not active, locking fails, or
+    /// writing fails (e.g. read-only store).
+    pub fn set_user_version(&mut self, version: i32) -> Result<(), TransactionError> {
+        self.set_header_i32_field(60, version)
+    }
+
+    /// Updates `application_id` (Page 1 `[68..72)`) inside this write transaction without
+    /// modifying `schema_cookie`.
+    ///
+    /// # Errors
+    /// Returns [`TransactionError`] if the transaction is not active, locking fails, or
+    /// writing fails (e.g. read-only store).
+    pub fn set_application_id(&mut self, app_id: i32) -> Result<(), TransactionError> {
+        self.set_header_i32_field(68, app_id)
+    }
+
+    fn set_header_i32_field(&mut self, offset: usize, value: i32) -> Result<(), TransactionError> {
+        self.prepare_btree_mutation()?;
+        let page_size = self.manager.pager.page_size().as_usize();
+        if self.initial_db_pages >= 1 {
+            self.snapshot_pre_image(PageId::new(1).map_err(PagerError::from)?, page_size)?;
+        }
+        self.manager.pager.update_page_one_i32(offset, value)?;
+        Ok(())
     }
 
     /// Reads all rows visible inside the current transaction (including uncommitted dirty pages).

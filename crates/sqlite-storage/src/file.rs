@@ -27,6 +27,11 @@ pub trait PageStore {
         self.header().page_count
     }
 
+    /// Returns `true` when this store is strictly in-memory (`:memory:`).
+    fn is_in_memory(&self) -> bool {
+        false
+    }
+
     /// Reads the exact bytes of `page_id` into `buf`.
     ///
     /// # Errors
@@ -236,6 +241,16 @@ impl DatabaseFile {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let file_len = file.metadata()?.len();
+        if file_len == 0 {
+            let page_size = PageSize::new(4096)?;
+            self.header = DatabaseHeader {
+                page_size: page_size.get(),
+                page_count: 0,
+            };
+            self.usable_size = page_size.as_usize();
+            self.page_size = page_size;
+            return Ok(());
+        }
         let mut header_bytes = [0_u8; 100];
         file.seek(SeekFrom::Start(0))?;
         file.read_exact(&mut header_bytes)?;
@@ -253,6 +268,25 @@ impl DatabaseFile {
         allow_hot_size_mismatch: bool,
     ) -> Result<Self, StorageError> {
         let file_len = file.metadata()?.len();
+        if file_len == 0 {
+            let page_size = PageSize::new(4096)?;
+            let header = DatabaseHeader {
+                page_size: page_size.get(),
+                page_count: 0,
+            };
+            let lock_file = file.try_clone()?;
+            return Ok(Self {
+                file: Mutex::new(file),
+                lock_file,
+                lock_key: LockKey::File(canonical_path),
+                lock_handle_id: next_lock_id(),
+                lock_level: LockLevel::Unlocked,
+                writable,
+                header,
+                page_size,
+                usable_size: page_size.as_usize(),
+            });
+        }
 
         let mut header_bytes = [0_u8; 100];
         file.read_exact(&mut header_bytes)?;
@@ -336,6 +370,10 @@ impl PageStore for DatabaseFile {
 
     fn usable_size(&self) -> usize {
         self.usable_size
+    }
+
+    fn is_in_memory(&self) -> bool {
+        false
     }
 
     fn read_page(&self, page_id: PageId, buf: &mut [u8]) -> Result<(), StorageError> {
@@ -444,8 +482,14 @@ impl WritablePageStore for DatabaseFile {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
         let mut old_header = [0_u8; 100];
-        file.seek(SeekFrom::Start(0))?;
-        file.read_exact(&mut old_header)?;
+        if old_count == 0 {
+            let mut init_p1 = vec![0_u8; self.page_size.as_usize()];
+            init_empty_database_page_one(&mut init_p1, self.page_size);
+            old_header.copy_from_slice(&init_p1[..100]);
+        } else {
+            file.seek(SeekFrom::Start(0))?;
+            file.read_exact(&mut old_header)?;
+        }
 
         let write_result: Result<(), StorageError> = (|| {
             file.seek(SeekFrom::Start(old_len))?;
@@ -531,7 +575,9 @@ fn patch_header_page_count(header: &mut [u8], new_page_count: u32) {
     header[92..96].copy_from_slice(&next_counter.to_be_bytes());
 }
 
-fn init_empty_database_page_one(page1: &mut [u8], page_size: PageSize) {
+/// Initializes `page1` (100-byte database header + empty `sqlite_schema` leaf B-tree root)
+/// for a brand-new 1-page SQLite Format 3 database.
+pub fn init_empty_database_page_one(page1: &mut [u8], page_size: PageSize) {
     page1.fill(0);
     page1[0..16].copy_from_slice(b"SQLite format 3\0");
     let encoded_size: u16 = if page_size.get() == 65_536 {
@@ -624,6 +670,21 @@ impl MemoryPageStore {
         let file_len = u64::try_from(bytes.len()).map_err(|_| {
             StorageError::InvalidDatabase(sqlite_types::DatabaseError::InvalidFileSize)
         })?;
+        if file_len == 0 {
+            let page_size = PageSize::new(4096)?;
+            return Ok(Self {
+                bytes: Arc::new(Mutex::new(bytes)),
+                lock_key: LockKey::Memory(next_lock_id()),
+                lock_handle_id: next_lock_id(),
+                lock_level: LockLevel::Unlocked,
+                header: DatabaseHeader {
+                    page_size: page_size.get(),
+                    page_count: 0,
+                },
+                page_size,
+                usable_size: page_size.as_usize(),
+            });
+        }
         let (header, usable_size) = decode_database_header_with_file_len(&bytes, file_len)?;
         let page_size = PageSize::new(header.page_size)?;
 
@@ -704,6 +765,10 @@ impl PageStore for MemoryPageStore {
 
     fn usable_size(&self) -> usize {
         self.usable_size
+    }
+
+    fn is_in_memory(&self) -> bool {
+        true
     }
 
     fn read_page(&self, page_id: PageId, buf: &mut [u8]) -> Result<(), StorageError> {
@@ -828,6 +893,9 @@ impl WritablePageStore for MemoryPageStore {
             .ok_or(StorageError::InvalidPageId(u32::MAX))?;
 
         guard.resize(new_len, 0);
+        if old_count == 0 {
+            init_empty_database_page_one(&mut guard, self.page_size);
+        }
         patch_header_page_count(&mut guard[..100], new_count);
         self.header.page_count = new_count;
         Ok(ids)

@@ -91,6 +91,8 @@ pub enum Keyword {
     Outer,
     /// `PLAN`
     Plan,
+    /// `PRAGMA`
+    Pragma,
     /// `PRIMARY`
     Primary,
     /// `QUERY`
@@ -136,6 +138,7 @@ impl Keyword {
                 | Self::If
                 | Self::Key
                 | Self::Plan
+                | Self::Pragma
                 | Self::Query
                 | Self::Rename
                 | Self::To
@@ -527,6 +530,7 @@ fn keyword_from_str(word: &str) -> Option<Keyword> {
         "ORDER" => Some(Keyword::Order),
         "OUTER" => Some(Keyword::Outer),
         "PLAN" => Some(Keyword::Plan),
+        "PRAGMA" => Some(Keyword::Pragma),
         "PRIMARY" => Some(Keyword::Primary),
         "QUERY" => Some(Keyword::Query),
         "RENAME" => Some(Keyword::Rename),

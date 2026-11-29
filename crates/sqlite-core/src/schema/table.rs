@@ -13,6 +13,7 @@ use crate::sql::{
 
 /// Column definition resolved with SQLite type affinity and rowid-alias status.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct ColumnSchema {
     /// Declared column name.
     pub name: String,
@@ -22,12 +23,18 @@ pub struct ColumnSchema {
     pub affinity: Affinity,
     /// Whether `PRIMARY KEY` was specified on the column.
     pub primary_key: bool,
+    /// 1-based ordinal within `PRIMARY KEY` (`0` if not in PK).
+    pub pk_ordinal: u16,
     /// Whether `NOT NULL` was specified on the column.
     pub not_null: bool,
+    /// Whether `UNIQUE` was specified on the column.
+    pub unique: bool,
     /// Whether this column aliases the table's B-tree `rowid` (`INTEGER PRIMARY KEY`).
     pub is_rowid_alias: bool,
     /// Constant `DEFAULT` value pre-coerced by column affinity (`Value::Null` if omitted).
     pub default_value: Value,
+    /// Uncoerced SQL representation of the `DEFAULT` value for `PRAGMA table_info`.
+    pub default_sql: Option<String>,
 }
 
 impl ColumnSchema {
@@ -35,6 +42,11 @@ impl ColumnSchema {
     #[must_use]
     pub fn from_def(def: ColumnDef) -> Self {
         let affinity = Affinity::from_declared_type(&def.data_type);
+        let pk_ordinal = if def.pk_ordinal > 0 {
+            def.pk_ordinal
+        } else {
+            u16::from(def.primary_key)
+        };
         let is_rowid_alias = def.primary_key && def.data_type.eq_ignore_ascii_case("INTEGER");
         let raw_default = match def.default_value {
             None | Some(Literal::Null) => Value::Null,
@@ -49,9 +61,12 @@ impl ColumnSchema {
             data_type: def.data_type,
             affinity,
             primary_key: def.primary_key,
+            pk_ordinal,
             not_null: def.not_null,
+            unique: def.unique,
             is_rowid_alias,
             default_value,
+            default_sql: def.default_sql,
         }
     }
 
@@ -187,6 +202,14 @@ impl TableSchema {
             return Err(SchemaError::InvalidTableDefinition(format!(
                 "table '{name}' has multiple column-level PRIMARY KEY declarations"
             )));
+        }
+
+        // Composite PRIMARY KEY (a, b) is NOT a rowid alias in SQLite.
+        let total_pk_cols = resolved.iter().filter(|c| c.pk_ordinal > 0).count();
+        if total_pk_cols > 1 {
+            for col in &mut resolved {
+                col.is_rowid_alias = false;
+            }
         }
 
         Ok(Self {

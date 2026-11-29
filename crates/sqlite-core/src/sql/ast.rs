@@ -86,6 +86,26 @@ pub enum Statement {
         /// Optional target table or index name (`None` = entire database).
         target: Option<String>,
     },
+    /// `PRAGMA [schema.]<name>[ = <arg> | (<arg>)]`
+    Pragma {
+        /// Optional schema qualifier (e.g. `main`).
+        schema: Option<String>,
+        /// Pragma name.
+        name: String,
+        /// Optional pragma value or argument.
+        arg: Option<PragmaArg>,
+    },
+}
+
+/// Argument or value passed to a `PRAGMA` statement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PragmaArg {
+    /// Unquoted identifier or keyword (e.g. `delete`, `full`, `table_name`).
+    Ident(String),
+    /// Single-quoted string literal (e.g. `'table_name'`).
+    String(String),
+    /// Signed 64-bit integer literal.
+    Integer(i64),
 }
 
 /// Single indexed column specification inside a `CREATE INDEX` statement.
@@ -132,12 +152,16 @@ pub struct ColumnDef {
     pub data_type: String,
     /// Whether `PRIMARY KEY` was specified on this column.
     pub primary_key: bool,
+    /// 1-based ordinal within the table's `PRIMARY KEY` (`0` if not in PK).
+    pub pk_ordinal: u16,
     /// Whether `NOT NULL` was specified on this column.
     pub not_null: bool,
     /// Whether `UNIQUE` was specified on this column.
     pub unique: bool,
     /// Optional constant `DEFAULT` literal specified on this column.
     pub default_value: Option<Literal>,
+    /// Uncoerced SQL representation of the `DEFAULT` value for `PRAGMA table_info.dflt_value`.
+    pub default_sql: Option<String>,
 }
 
 /// Parsed body of a `SELECT` statement.

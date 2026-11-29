@@ -139,6 +139,9 @@ impl Catalog {
     pub fn load<S: LockableStore + WritablePageStore, J: JournalStore>(
         tx_mgr: &mut TransactionManager<S, J>,
     ) -> Result<Self, SchemaError> {
+        if tx_mgr.pager().page_count() == 0 {
+            return Ok(Self::default());
+        }
         let cells = tx_mgr.read_table(PageId::new(SQLITE_SCHEMA_ROOT_PAGE)?)?;
         Self::load_from_cells(&cells)
     }
@@ -148,6 +151,9 @@ impl Catalog {
     /// # Errors
     /// Returns [`SchemaError`] if page 1 cannot be read or decoded.
     pub fn load_from_pager<S: PageStore>(pager: &Pager<S>) -> Result<Self, SchemaError> {
+        if pager.page_count() == 0 {
+            return Ok(Self::default());
+        }
         let cells = pager
             .read_table(PageId::new(SQLITE_SCHEMA_ROOT_PAGE)?)
             .map_err(crate::transaction::TransactionError::from)?;
@@ -161,6 +167,9 @@ impl Catalog {
     pub fn load_in_tx<S: LockableStore + WritablePageStore, J: JournalStore>(
         tx: &WriteTransaction<'_, S, J>,
     ) -> Result<Self, SchemaError> {
+        if tx.page_count() == 0 {
+            return Ok(Self::default());
+        }
         let cells = tx.read_table(PageId::new(SQLITE_SCHEMA_ROOT_PAGE)?)?;
         Self::load_from_cells(&cells)
     }

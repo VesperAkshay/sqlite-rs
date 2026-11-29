@@ -279,7 +279,8 @@ pub(crate) fn validate_preparable_statement(stmt: &Statement) -> Result<(), Engi
         | Statement::Update { .. }
         | Statement::Delete { .. }
         | Statement::Select(_)
-        | Statement::Analyze { .. } => Ok(()),
+        | Statement::Analyze { .. }
+        | Statement::Pragma { .. } => Ok(()),
     }
 }
 
@@ -293,7 +294,8 @@ fn statement_contains_parameter(stmt: &Statement) -> bool {
         | Statement::Begin
         | Statement::Commit
         | Statement::Rollback
-        | Statement::Analyze { .. } => false,
+        | Statement::Analyze { .. }
+        | Statement::Pragma { .. } => false,
         Statement::ExplainQueryPlan(inner) => statement_contains_parameter(inner),
         Statement::Insert { values, .. } => {
             values.iter().any(|row| row.iter().any(expr_contains_param))

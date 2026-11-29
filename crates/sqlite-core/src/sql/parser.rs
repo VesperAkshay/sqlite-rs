@@ -2,7 +2,8 @@
 
 use crate::sql::ast::{
     AlterTableAction, BinaryOp, ColumnDef, Expr, IndexColumnDef, JoinClause, JoinType, Literal,
-    OrderByItem, SelectItem, SelectStatement, SortDirection, Statement, TableRef, UnaryOp,
+    OrderByItem, PragmaArg, SelectItem, SelectStatement, SortDirection, Statement, TableRef,
+    UnaryOp,
 };
 use crate::sql::error::SqlError;
 use crate::sql::lexer::{Keyword, ParameterToken, Token, TokenKind, tokenize};
@@ -199,6 +200,8 @@ impl Parser<'_> {
             self.parse_drop()
         } else if self.consume_keyword(Keyword::Alter) {
             self.parse_alter()
+        } else if self.consume_keyword(Keyword::Pragma) {
+            self.parse_pragma()
         } else if self.consume_keyword(Keyword::Insert) {
             self.parse_insert()
         } else if self.consume_keyword(Keyword::Update) {
@@ -370,12 +373,16 @@ impl Parser<'_> {
             if self.consume_keyword(Keyword::Primary) {
                 self.expect_keyword(Keyword::Key)?;
                 let target_cols = self.parse_parenthesized_ident_list()?;
-                for col_ref in target_cols {
+                let single_col_pk = target_cols.len() == 1;
+                for (ord, col_ref) in target_cols.into_iter().enumerate() {
                     if let Some(col) = columns
                         .iter_mut()
                         .find(|c| c.name.eq_ignore_ascii_case(&col_ref))
                     {
-                        col.primary_key = true;
+                        col.pk_ordinal = u16::try_from(ord + 1).unwrap_or(u16::MAX);
+                        if single_col_pk {
+                            col.primary_key = true;
+                        }
                     }
                 }
             } else if self.consume_keyword(Keyword::Unique) {
@@ -439,6 +446,7 @@ impl Parser<'_> {
         let mut not_null = false;
         let mut unique = false;
         let mut default_value = None;
+        let mut default_sql = None;
 
         while let Some(tok) = self.peek() {
             match &tok.kind {
@@ -459,7 +467,9 @@ impl Parser<'_> {
                 }
                 TokenKind::Keyword(Keyword::Default) => {
                     self.advance();
-                    default_value = Some(self.parse_default_literal()?);
+                    let (lit, raw_dflt) = self.parse_default_literal()?;
+                    default_value = Some(lit);
+                    default_sql = Some(raw_dflt);
                 }
                 TokenKind::Identifier(part) => {
                     type_parts.push(part.clone());
@@ -506,17 +516,20 @@ impl Parser<'_> {
                 name: col_name,
                 data_type: type_parts.join(" "),
                 primary_key,
+                pk_ordinal: u16::from(primary_key),
                 not_null,
                 unique,
                 default_value,
+                default_sql,
             },
             raw_col_def,
         ))
     }
 
-    fn parse_default_literal(&mut self) -> Result<Literal, SqlError> {
+    fn parse_default_literal(&mut self) -> Result<(Literal, String), SqlError> {
         let wrapped = self.consume_kind(&TokenKind::LParen);
-        let offset = self.current_offset();
+        let inner_start = self.current_offset();
+        let offset = inner_start;
         let lit = match self.advance().map(|t| t.kind.clone()) {
             Some(TokenKind::Keyword(Keyword::Null)) => Literal::Null,
             Some(TokenKind::Keyword(Keyword::True)) => Literal::Integer(1),
@@ -557,10 +570,90 @@ impl Parser<'_> {
                 ));
             }
         };
+        let inner_end = self
+            .pos
+            .checked_sub(1)
+            .and_then(|idx| self.tokens.get(idx))
+            .map_or(self.sql.len(), |t| t.end);
+        let raw_dflt = self.sql[inner_start..inner_end].trim().to_owned();
         if wrapped {
             self.expect_kind(&TokenKind::RParen)?;
         }
-        Ok(lit)
+        Ok((lit, raw_dflt))
+    }
+
+    fn expect_pragma_ident(&mut self) -> Result<String, SqlError> {
+        let offset = self.current_offset();
+        let sql = self.sql;
+        match self.advance() {
+            Some(tok) => match &tok.kind {
+                TokenKind::Identifier(name) => Ok(name.clone()),
+                TokenKind::Keyword(_) => Ok(sql[tok.start..tok.end].to_owned()),
+                _ => Err(SqlError::new(offset, "expected pragma identifier")),
+            },
+            None => Err(SqlError::new(offset, "expected pragma identifier")),
+        }
+    }
+
+    fn parse_pragma(&mut self) -> Result<Statement, SqlError> {
+        let first = self.expect_pragma_ident()?;
+        let (schema, name) = if self.consume_kind(&TokenKind::Dot) {
+            (Some(first), self.expect_pragma_ident()?)
+        } else {
+            (None, first)
+        };
+
+        let arg = if self.consume_kind(&TokenKind::Eq) {
+            Some(self.parse_pragma_arg()?)
+        } else if self.consume_kind(&TokenKind::LParen) {
+            let val = self.parse_pragma_arg()?;
+            self.expect_kind(&TokenKind::RParen)?;
+            Some(val)
+        } else {
+            None
+        };
+
+        Ok(Statement::Pragma { schema, name, arg })
+    }
+
+    fn parse_pragma_arg(&mut self) -> Result<PragmaArg, SqlError> {
+        let offset = self.current_offset();
+        let sql = self.sql;
+        let Some(tok) = self.advance() else {
+            return Err(SqlError::new(offset, "expected PRAGMA value"));
+        };
+        let start = tok.start;
+        let end = tok.end;
+        match tok.kind.clone() {
+            TokenKind::Parameter(_) => Err(SqlError::new(
+                offset,
+                "parameter placeholders are not allowed in PRAGMA",
+            )),
+            TokenKind::Integer(n) => Ok(PragmaArg::Integer(n)),
+            TokenKind::Plus => match self.advance().map(|t| t.kind.clone()) {
+                Some(TokenKind::Integer(n)) => Ok(PragmaArg::Integer(n)),
+                _ => Err(SqlError::new(
+                    offset,
+                    "expected integer after '+' in PRAGMA",
+                )),
+            },
+            TokenKind::Minus => match self.advance().map(|t| t.kind.clone()) {
+                Some(TokenKind::Integer(n)) => {
+                    let negated = n
+                        .checked_neg()
+                        .ok_or_else(|| SqlError::new(offset, "PRAGMA integer out of i64 range"))?;
+                    Ok(PragmaArg::Integer(negated))
+                }
+                _ => Err(SqlError::new(
+                    offset,
+                    "expected integer after '-' in PRAGMA",
+                )),
+            },
+            TokenKind::String(s) => Ok(PragmaArg::String(s)),
+            TokenKind::Identifier(s) => Ok(PragmaArg::Ident(s)),
+            TokenKind::Keyword(_) => Ok(PragmaArg::Ident(sql[start..end].to_owned())),
+            _ => Err(SqlError::new(offset, "invalid PRAGMA argument")),
+        }
     }
 
     fn parse_insert(&mut self) -> Result<Statement, SqlError> {

@@ -555,3 +555,59 @@ fn blob_mode_rendering_variants() {
     );
     assert_eq!(summary, "[{\"k\":null,\"raw\":\"<blob 5 bytes>\"}]");
 }
+
+#[test]
+fn pragma_cli_smoke_and_readonly() {
+    let dir = TempDir::new("pragma_cli");
+    let db_path = dir.child("pragma_cli.db");
+    let db_str = db_path.to_str().expect("utf-8 path");
+
+    let script = "\
+        CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT DEFAULT 'item');\n\
+        PRAGMA user_version = 123;\n\
+        PRAGMA user_version;\n\
+        PRAGMA table_info(items);\n\
+        PRAGMA journal_mode;\n\
+        PRAGMA integrity_check;\n";
+    let (out, err) =
+        run_in_process(&[db_str, "--mode", "list"], script, false).expect("cli pragma write/read");
+    let out = normalize_newlines(&out);
+    assert!(err.is_empty(), "unexpected stderr: {err}");
+    assert!(out.contains("user_version\n123\n"), "out: {out}");
+    assert!(
+        out.contains(
+            "cid|name|type|notnull|dflt_value|pk\n0|id|INTEGER|0||1\n1|name|TEXT|0|'item'|0\n"
+        ),
+        "out: {out}"
+    );
+    assert!(out.contains("journal_mode\ndelete\n"), "out: {out}");
+    assert!(out.contains("integrity_check\nok\n"), "out: {out}");
+
+    // Read-only CLI allows PRAGMA reads and blocks PRAGMA writes.
+    let (ro_out, ro_err) = run_in_process(
+        &[
+            db_str,
+            "--readonly",
+            "--mode",
+            "list",
+            "PRAGMA user_version; PRAGMA quick_check;",
+        ],
+        "",
+        false,
+    )
+    .expect("readonly pragma reads");
+    assert_eq!(ro_err, "");
+    let ro_out = normalize_newlines(&ro_out);
+    assert!(ro_out.contains("user_version\n123\n"));
+    assert!(ro_out.contains("quick_check\nok\n"));
+
+    let ro_write = run_in_process(
+        &[db_str, "--readonly", "PRAGMA user_version = 999;"],
+        "",
+        false,
+    );
+    assert!(
+        ro_write.is_err(),
+        "readonly PRAGMA user_version = N must fail"
+    );
+}

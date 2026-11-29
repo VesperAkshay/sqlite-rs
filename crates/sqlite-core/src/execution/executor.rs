@@ -23,6 +23,7 @@ use crate::execution::expression::{
     eval_bound_expr_with_params, eval_expr_with_params, is_truthy, is_truthy_ref,
     max_record_cols_needed, resolve_bound_column_index,
 };
+use crate::execution::pragma::{execute_read_pragma, execute_write_pragma, is_mutating_pragma};
 use crate::execution::prepared::{
     CompiledPreparedPlan, PlanSchemaStamp, PreparedStatement, validate_preparable_statement,
 };
@@ -292,10 +293,14 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
             ));
         }
 
-        if matches!(
-            stmt.statement,
+        let is_read_only = matches!(
+            &stmt.statement,
             Statement::Select(_) | Statement::ExplainQueryPlan(_)
-        ) {
+        ) || matches!(
+            &stmt.statement,
+            Statement::Pragma { name, arg, .. } if !is_mutating_pragma(name, arg.as_ref())
+        );
+        if is_read_only {
             return self.execute_prepared_read(stmt);
         }
 
@@ -367,6 +372,20 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
                         }),
                         None,
                     )),
+                    PhysicalPlan::Pragma {
+                        schema: db_schema,
+                        name,
+                        arg,
+                    } => {
+                        let res = execute_read_pragma(
+                            pager,
+                            &schema.catalog,
+                            db_schema.as_deref(),
+                            name,
+                            arg.as_ref(),
+                        )?;
+                        Ok((res, None))
+                    }
                     _ => Err(EngineError::Execution(
                         "unexpected non-query plan during shared read".to_owned(),
                     )),
@@ -392,12 +411,17 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
                 "prepared statement belongs to a different Database instance".to_owned(),
             ));
         }
-        if !matches!(
-            stmt.statement,
+        let is_query_stmt = matches!(
+            &stmt.statement,
             Statement::Select(_) | Statement::ExplainQueryPlan(_)
-        ) {
+        ) || matches!(
+            &stmt.statement,
+            Statement::Pragma { name, arg, .. } if !is_mutating_pragma(name, arg.as_ref())
+        );
+        if !is_query_stmt {
             return Err(EngineError::Execution(
-                "query_prepared() requires a SELECT or EXPLAIN QUERY PLAN statement".to_owned(),
+                "query_prepared() requires a SELECT, EXPLAIN QUERY PLAN, or read PRAGMA statement"
+                    .to_owned(),
             ));
         }
         match self.execute_prepared_read(stmt)? {
@@ -451,37 +475,12 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
                     ));
                 }
                 Statement::Select(_) | Statement::ExplainQueryPlan(_) => {
-                    let schema = &mut self.schema;
-                    let tx_manager = &mut self.tx_manager;
-                    let (outcome, exec_stats) =
-                        tx_manager.with_shared_read_validated(|pager, validation| {
-                            schema.refresh_from_pager(pager, validation.schema_cookie)?;
-                            let physical = PhysicalPlanner::plan_with_stats(
-                                PlanBuilder::build(stmt, &schema.catalog)?,
-                                &schema.stats,
-                            );
-                            match physical {
-                                PhysicalPlan::Query(op) => {
-                                    let (query, exec_stats) =
-                                        run_query_with_metrics(&op, &mut &*pager, &[])?;
-                                    Ok((ExecutionResult::Query(query), Some(exec_stats)))
-                                }
-                                PhysicalPlan::ExplainQueryPlan(inner) => Ok((
-                                    ExecutionResult::Query(QueryResult {
-                                        columns: vec!["detail".to_owned()],
-                                        rows: explain_physical_plan(&inner),
-                                    }),
-                                    None,
-                                )),
-                                _ => Err(EngineError::Execution(
-                                    "unexpected non-query plan during shared read".to_owned(),
-                                )),
-                            }
-                        })?;
-                    if let Some(exec_stats) = exec_stats {
-                        self.last_execution_stats = exec_stats;
-                    }
-                    results.push(outcome);
+                    results.push(self.execute_shared_read_statement(stmt)?);
+                }
+                Statement::Pragma {
+                    ref name, ref arg, ..
+                } if !is_mutating_pragma(name, arg.as_ref()) => {
+                    results.push(self.execute_shared_read_statement(stmt)?);
                 }
                 write_stmt => {
                     let outcome = self.execute_autocommit_write(write_stmt)?;
@@ -491,6 +490,56 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
         }
 
         Ok(results)
+    }
+
+    fn execute_shared_read_statement(
+        &mut self,
+        stmt: Statement,
+    ) -> Result<ExecutionResult, EngineError> {
+        let schema = &mut self.schema;
+        let tx_manager = &mut self.tx_manager;
+        let (outcome, exec_stats) =
+            tx_manager.with_shared_read_validated(|pager, validation| {
+                schema.refresh_from_pager(pager, validation.schema_cookie)?;
+                let physical = PhysicalPlanner::plan_with_stats(
+                    PlanBuilder::build(stmt, &schema.catalog)?,
+                    &schema.stats,
+                );
+                match physical {
+                    PhysicalPlan::Query(op) => {
+                        let (query, exec_stats) = run_query_with_metrics(&op, &mut &*pager, &[])?;
+                        Ok((ExecutionResult::Query(query), Some(exec_stats)))
+                    }
+                    PhysicalPlan::ExplainQueryPlan(inner) => Ok((
+                        ExecutionResult::Query(QueryResult {
+                            columns: vec!["detail".to_owned()],
+                            rows: explain_physical_plan(&inner),
+                        }),
+                        None,
+                    )),
+                    PhysicalPlan::Pragma {
+                        schema: db_schema,
+                        name,
+                        arg,
+                    } => {
+                        let res = execute_read_pragma(
+                            pager,
+                            &schema.catalog,
+                            db_schema.as_deref(),
+                            &name,
+                            arg.as_ref(),
+                        )?;
+                        Ok((res, None))
+                    }
+                    _ => Err(EngineError::Execution(
+                        "unexpected non-query plan during shared read".to_owned(),
+                    )),
+                }
+            })?;
+        if let Some(exec_stats) = exec_stats {
+            self.last_execution_stats = exec_stats;
+        }
+        Ok(outcome)
     }
 
     fn execute_autocommit_write(
@@ -869,12 +918,17 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> TransactionSession<'
         &mut self,
         stmt: &mut PreparedStatement,
     ) -> Result<QueryResult, EngineError> {
-        if !matches!(
-            stmt.statement,
+        let is_query_stmt = matches!(
+            &stmt.statement,
             Statement::Select(_) | Statement::ExplainQueryPlan(_)
-        ) {
+        ) || matches!(
+            &stmt.statement,
+            Statement::Pragma { name, arg, .. } if !is_mutating_pragma(name, arg.as_ref())
+        );
+        if !is_query_stmt {
             return Err(EngineError::Execution(
-                "query_prepared() requires a SELECT or EXPLAIN QUERY PLAN statement".to_owned(),
+                "query_prepared() requires a SELECT, EXPLAIN QUERY PLAN, or read PRAGMA statement"
+                    .to_owned(),
             ));
         }
         match self.execute_prepared(stmt)? {
@@ -1101,6 +1155,17 @@ fn execute_in_tx_ref<S: LockableStore + WritablePageStore, J: JournalStore>(
             schema.bump_generation();
             Ok(ExecutionResult::Ok)
         }
+        PhysicalPlan::Pragma {
+            schema: db_schema,
+            name,
+            arg,
+        } => execute_write_pragma(
+            tx,
+            &schema.catalog,
+            db_schema.as_deref(),
+            name,
+            arg.as_ref(),
+        ),
     }
 }
 

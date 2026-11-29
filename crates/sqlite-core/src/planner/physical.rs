@@ -95,6 +95,15 @@ pub enum PhysicalPlan {
         /// Optional table or index name (`None` = all tables).
         target: Option<String>,
     },
+    /// Execute a diagnostic or metadata `PRAGMA`.
+    Pragma {
+        /// Optional schema qualifier (`main`, etc.).
+        schema: Option<String>,
+        /// PRAGMA directive name.
+        name: String,
+        /// Optional argument passed with `= ...` or `(...)`.
+        arg: Option<crate::sql::PragmaArg>,
+    },
 }
 
 /// Composable physical query-execution operators.
@@ -277,6 +286,7 @@ impl PhysicalPlanner {
                 PhysicalPlan::ExplainQueryPlan(Box::new(Self::plan_with_stats(*inner, stats)))
             }
             LogicalPlan::Analyze { target } => PhysicalPlan::Analyze { target },
+            LogicalPlan::Pragma { schema, name, arg } => PhysicalPlan::Pragma { schema, name, arg },
             LogicalPlan::Select(select) => {
                 PhysicalPlan::Query(Self::plan_select_op(*select, stats))
             }
@@ -479,6 +489,7 @@ pub fn explain_physical_plan(plan: &PhysicalPlan) -> Vec<Vec<Value>> {
             Some(name) => lines.push(format!("ANALYZE {name}")),
             None => lines.push("ANALYZE".to_owned()),
         },
+        PhysicalPlan::Pragma { name, .. } => lines.push(format!("PRAGMA {name}")),
     }
     lines
         .into_iter()

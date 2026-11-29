@@ -10,6 +10,9 @@ mod lock;
 mod page;
 
 pub use error::StorageError;
-pub use file::{DatabaseFile, LockableStore, MemoryPageStore, PageStore, WritablePageStore};
+pub use file::{
+    DatabaseFile, LockableStore, MemoryPageStore, PageStore, WritablePageStore,
+    init_empty_database_page_one,
+};
 pub use lock::LockLevel;
 pub use page::{PageId, PageSize};
