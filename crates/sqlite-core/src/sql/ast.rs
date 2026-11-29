@@ -39,6 +39,13 @@ pub enum Statement {
         /// Whether `IF EXISTS` was specified.
         if_exists: bool,
     },
+    /// `ALTER TABLE <table> RENAME ... | ADD [COLUMN] ...`
+    AlterTable {
+        /// Target table name.
+        table: String,
+        /// Specific schema alteration.
+        action: AlterTableAction,
+    },
     /// `INSERT INTO <table> [(columns...)] VALUES (...), ...`
     Insert {
         /// Target table name.
@@ -92,8 +99,32 @@ pub struct IndexColumnDef {
     pub direction: SortDirection,
 }
 
-/// Column definition inside a `CREATE TABLE` statement.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Action inside an `ALTER TABLE` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AlterTableAction {
+    /// `RENAME TO <new_name>`
+    RenameTable {
+        /// New table name.
+        new_name: String,
+    },
+    /// `RENAME [COLUMN] <old_name> TO <new_name>`
+    RenameColumn {
+        /// Existing column name.
+        old_name: String,
+        /// New column name.
+        new_name: String,
+    },
+    /// `ADD [COLUMN] <column_def>`
+    AddColumn {
+        /// Parsed column definition.
+        column: ColumnDef,
+        /// Original SQL fragment for the added column definition.
+        raw_col_def: String,
+    },
+}
+
+/// Column definition inside a `CREATE TABLE` or `ALTER TABLE ... ADD COLUMN` statement.
+#[derive(Debug, Clone, PartialEq)]
 pub struct ColumnDef {
     /// Column name.
     pub name: String,
@@ -103,6 +134,10 @@ pub struct ColumnDef {
     pub primary_key: bool,
     /// Whether `NOT NULL` was specified on this column.
     pub not_null: bool,
+    /// Whether `UNIQUE` was specified on this column.
+    pub unique: bool,
+    /// Optional constant `DEFAULT` literal specified on this column.
+    pub default_value: Option<Literal>,
 }
 
 /// Parsed body of a `SELECT` statement.
@@ -273,6 +308,8 @@ pub enum Literal {
     Real(f64),
     /// UTF-8 string literal.
     Text(String),
+    /// Binary blob literal (`X'...'`).
+    Blob(Vec<u8>),
 }
 
 /// Unary SQL operators.

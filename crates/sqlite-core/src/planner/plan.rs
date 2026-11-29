@@ -9,7 +9,8 @@ use sqlite_types::{Affinity, IndexColumnSpec};
 use crate::planner::PlanError;
 use crate::schema::{BoundColumn, Catalog, ColumnSchema, IndexSchema, TableSchema};
 use crate::sql::{
-    ColumnDef, Expr, IndexColumnDef, JoinType, OrderByItem, SelectItem, SelectStatement, Statement,
+    AlterTableAction, ColumnDef, Expr, IndexColumnDef, JoinType, OrderByItem, SelectItem,
+    SelectStatement, Statement,
 };
 
 /// Logical plan for a single SQL statement.
@@ -51,6 +52,13 @@ pub enum LogicalPlan {
         /// Whether `IF EXISTS` was specified.
         if_exists: bool,
     },
+    /// Alter an existing table (`RENAME TO`, `RENAME COLUMN`, `ADD COLUMN`).
+    AlterTable {
+        /// Target table name.
+        table: String,
+        /// Alteration action.
+        action: AlterTableAction,
+    },
     /// Insert one or more rows into an existing table.
     Insert(InsertPlan),
     /// Update matching rows in an existing table.
@@ -86,7 +94,7 @@ pub struct CachedIndexTarget {
 }
 
 /// Shared resolved metadata for repeated `INSERT INTO <table>` statements with a fixed column list.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedInsertTarget {
     /// Resolved schema of the destination table.
     pub schema: TableSchema,
@@ -424,6 +432,9 @@ impl PlanBuilder {
             }
             Statement::DropIndex { name, if_exists } => {
                 Ok(LogicalPlan::DropIndex { name, if_exists })
+            }
+            Statement::AlterTable { table, action } => {
+                Ok(LogicalPlan::AlterTable { table, action })
             }
             Statement::Insert {
                 table,
@@ -785,6 +796,7 @@ fn sqlite_schema_virtual_table() -> TableSchema {
         primary_key: false,
         not_null: false,
         is_rowid_alias: false,
+        default_value: crate::Value::Null,
     };
     TableSchema {
         name: "sqlite_schema".to_owned(),

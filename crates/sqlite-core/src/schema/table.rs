@@ -6,10 +6,13 @@ use sqlite_storage::PageId;
 use sqlite_types::{Affinity, Collation, IndexColumnSpec, Value};
 
 use crate::schema::SchemaError;
-use crate::sql::{ColumnDef, IndexColumnDef, SortDirection, Statement, parse_statement};
+use crate::sql::{
+    ColumnDef, IndexColumnDef, Keyword, Literal, SortDirection, Statement, Token, TokenKind,
+    parse_statement, tokenize,
+};
 
 /// Column definition resolved with SQLite type affinity and rowid-alias status.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ColumnSchema {
     /// Declared column name.
     pub name: String,
@@ -23,6 +26,8 @@ pub struct ColumnSchema {
     pub not_null: bool,
     /// Whether this column aliases the table's B-tree `rowid` (`INTEGER PRIMARY KEY`).
     pub is_rowid_alias: bool,
+    /// Constant `DEFAULT` value pre-coerced by column affinity (`Value::Null` if omitted).
+    pub default_value: Value,
 }
 
 impl ColumnSchema {
@@ -31,6 +36,14 @@ impl ColumnSchema {
     pub fn from_def(def: ColumnDef) -> Self {
         let affinity = Affinity::from_declared_type(&def.data_type);
         let is_rowid_alias = def.primary_key && def.data_type.eq_ignore_ascii_case("INTEGER");
+        let raw_default = match def.default_value {
+            None | Some(Literal::Null) => Value::Null,
+            Some(Literal::Integer(i)) => Value::Integer(i),
+            Some(Literal::Real(f)) => Value::Real(f),
+            Some(Literal::Text(s)) => Value::Text(s),
+            Some(Literal::Blob(b)) => Value::Blob(b),
+        };
+        let default_value = apply_value_affinity(affinity, raw_default);
         Self {
             name: def.name,
             data_type: def.data_type,
@@ -38,6 +51,7 @@ impl ColumnSchema {
             primary_key: def.primary_key,
             not_null: def.not_null,
             is_rowid_alias,
+            default_value,
         }
     }
 
@@ -49,7 +63,7 @@ impl ColumnSchema {
 }
 
 /// Column binding pairing a [`ColumnSchema`] with its active table/alias qualifier.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct BoundColumn {
     /// Active table qualifier (`FROM` / `JOIN` alias, or base table name if unaliased).
     pub qualifier: String,
@@ -121,7 +135,7 @@ pub(crate) fn real_to_exact_i64(num: f64) -> Option<i64> {
 }
 
 /// Resolved table metadata stored in `sqlite_schema`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TableSchema {
     /// Table name as declared.
     pub name: String,
@@ -351,5 +365,342 @@ impl IndexSchema {
         }
         entry.push(Value::Integer(rowid));
         entry
+    }
+}
+
+/// Formats `ident` as a safe SQL identifier, double-quoting when it contains special
+/// characters, does not start with `[A-Za-z_]`, or collides with an SQL keyword.
+pub(crate) fn format_sql_ident(ident: &str) -> String {
+    if !ident.is_empty()
+        && let Ok(tokens) = tokenize(ident)
+        && matches!(
+            tokens.as_slice(),
+            [Token {
+                kind: TokenKind::Identifier(parsed),
+                start: 0,
+                end,
+            }] if end == &ident.len() && parsed == ident
+        )
+    {
+        return ident.to_owned();
+    }
+    let escaped = ident.replace('"', "\"\"");
+    format!("\"{escaped}\"")
+}
+
+fn token_ident_name<'a>(sql: &'a str, tok: &'a Token) -> Option<&'a str> {
+    match &tok.kind {
+        TokenKind::Identifier(name) => Some(name.as_str()),
+        TokenKind::Keyword(kw) if kw.is_non_reserved_ident() => Some(&sql[tok.start..tok.end]),
+        _ => None,
+    }
+}
+
+fn apply_span_edits(src: &str, mut edits: Vec<(usize, usize)>, replacement: &str) -> String {
+    edits.sort_by_key(|&(start, _)| std::cmp::Reverse(start));
+    let mut out = src.to_owned();
+    for (start, end) in edits {
+        out.replace_range(start..end, replacement);
+    }
+    out
+}
+
+/// Rewrites `CREATE TABLE <old> (...)` DDL to rename the table, validating the rewritten SQL
+/// by round-trip parsing before returning.
+pub(crate) fn rewrite_rename_table_in_table_sql(
+    raw_sql: &str,
+    new_table: &str,
+) -> Result<String, SchemaError> {
+    let tokens = tokenize(raw_sql)?;
+    let Some(target) = (match tokens.as_slice() {
+        [
+            Token {
+                kind: TokenKind::Keyword(Keyword::Create),
+                ..
+            },
+            Token {
+                kind: TokenKind::Keyword(Keyword::Table),
+                ..
+            },
+            target,
+            ..,
+        ] => Some(target),
+        _ => None,
+    }) else {
+        return Err(SchemaError::InvalidAlterTable(format!(
+            "cannot rewrite table name in malformed CREATE TABLE SQL: {raw_sql}"
+        )));
+    };
+    if token_ident_name(raw_sql, target).is_none() {
+        return Err(SchemaError::InvalidAlterTable(format!(
+            "expected table identifier in CREATE TABLE SQL: {raw_sql}"
+        )));
+    }
+    let formatted = format_sql_ident(new_table);
+    let rewritten = apply_span_edits(raw_sql, vec![(target.start, target.end)], &formatted);
+    validate_rewritten_table_ddl(&rewritten)?;
+    Ok(rewritten)
+}
+
+/// Rewrites `CREATE [UNIQUE] INDEX <idx> ON <old> (...)` DDL to target `new_table`, validating
+/// the rewritten SQL by round-trip parsing before returning.
+pub(crate) fn rewrite_rename_table_in_index_sql(
+    raw_sql: &str,
+    new_table: &str,
+) -> Result<String, SchemaError> {
+    let tokens = tokenize(raw_sql)?;
+    let on_pos = tokens
+        .iter()
+        .position(|t| matches!(t.kind, TokenKind::Keyword(Keyword::On)))
+        .ok_or_else(|| {
+            SchemaError::InvalidAlterTable(format!(
+                "missing ON clause in CREATE INDEX SQL: {raw_sql}"
+            ))
+        })?;
+    let target = tokens.get(on_pos + 1).ok_or_else(|| {
+        SchemaError::InvalidAlterTable(format!(
+            "missing table identifier after ON in CREATE INDEX SQL: {raw_sql}"
+        ))
+    })?;
+    if token_ident_name(raw_sql, target).is_none() {
+        return Err(SchemaError::InvalidAlterTable(format!(
+            "expected table identifier in CREATE INDEX SQL: {raw_sql}"
+        )));
+    }
+    let formatted = format_sql_ident(new_table);
+    let rewritten = apply_span_edits(raw_sql, vec![(target.start, target.end)], &formatted);
+    validate_rewritten_index_ddl(&rewritten)?;
+    Ok(rewritten)
+}
+
+/// Appends `, <raw_col_def>` before the closing `)` of `CREATE TABLE`, validating the rewritten
+/// SQL by round-trip parsing before returning.
+pub(crate) fn rewrite_add_column_sql(
+    raw_sql: &str,
+    raw_col_def: &str,
+) -> Result<String, SchemaError> {
+    let tokens = tokenize(raw_sql)?;
+    let lparen_idx = tokens
+        .iter()
+        .position(|t| matches!(t.kind, TokenKind::LParen))
+        .ok_or_else(|| {
+            SchemaError::InvalidAlterTable(format!(
+                "missing column list in CREATE TABLE SQL: {raw_sql}"
+            ))
+        })?;
+    let mut depth = 0_usize;
+    let mut close_pos = None;
+    for tok in &tokens[lparen_idx..] {
+        match tok.kind {
+            TokenKind::LParen => depth += 1,
+            TokenKind::RParen => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    close_pos = Some(tok.start);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(insert_pos) = close_pos else {
+        return Err(SchemaError::InvalidAlterTable(format!(
+            "unterminated CREATE TABLE SQL: {raw_sql}"
+        )));
+    };
+    let mut rewritten = String::with_capacity(raw_sql.len() + raw_col_def.len() + 2);
+    rewritten.push_str(&raw_sql[..insert_pos]);
+    rewritten.push_str(", ");
+    rewritten.push_str(raw_col_def.trim());
+    rewritten.push_str(&raw_sql[insert_pos..]);
+    validate_rewritten_table_ddl(&rewritten)?;
+    Ok(rewritten)
+}
+
+/// Rewrites `old_col` -> `new_col` across column declarations and table-level
+/// `PRIMARY KEY(...)` / `UNIQUE(...)` constraint lists inside `CREATE TABLE` DDL,
+/// rejecting unsupported table-level constraint expressions and validating round-trip parsing.
+pub(crate) fn rewrite_rename_column_in_table_sql(
+    raw_sql: &str,
+    old_col: &str,
+    new_col: &str,
+) -> Result<String, SchemaError> {
+    let tokens = tokenize(raw_sql)?;
+    let lparen_idx = tokens
+        .iter()
+        .position(|t| matches!(t.kind, TokenKind::LParen))
+        .ok_or_else(|| {
+            SchemaError::InvalidAlterTable(format!(
+                "missing column list in CREATE TABLE SQL: {raw_sql}"
+            ))
+        })?;
+
+    let mut edits = Vec::new();
+    let mut idx = lparen_idx + 1;
+    let mut depth = 1_usize;
+    let mut at_item_start = true;
+    let mut in_table_constraint_list = false;
+
+    while idx < tokens.len() && depth > 0 {
+        let tok = &tokens[idx];
+        match &tok.kind {
+            TokenKind::LParen => {
+                depth += 1;
+                if in_table_constraint_list && depth == 2 {
+                    at_item_start = true;
+                }
+                idx += 1;
+                continue;
+            }
+            TokenKind::RParen => {
+                depth -= 1;
+                if depth == 1 {
+                    in_table_constraint_list = false;
+                    at_item_start = false;
+                }
+                idx += 1;
+                continue;
+            }
+            TokenKind::Comma => {
+                if depth == 1 || (in_table_constraint_list && depth == 2) {
+                    at_item_start = true;
+                }
+                idx += 1;
+                continue;
+            }
+            _ => {}
+        }
+
+        if depth == 1 && at_item_start {
+            at_item_start = false;
+            match &tok.kind {
+                TokenKind::Keyword(Keyword::Primary | Keyword::Unique) => {
+                    in_table_constraint_list = true;
+                    idx += 1;
+                    continue;
+                }
+                TokenKind::Identifier(word)
+                    if matches!(
+                        word.to_ascii_uppercase().as_str(),
+                        "CONSTRAINT" | "CHECK" | "FOREIGN"
+                    ) =>
+                {
+                    return Err(SchemaError::InvalidAlterTable(format!(
+                        "ALTER TABLE RENAME COLUMN does not support table-level {word} constraints"
+                    )));
+                }
+                _ => {
+                    if let Some(ident) = token_ident_name(raw_sql, tok)
+                        && ident.eq_ignore_ascii_case(old_col)
+                    {
+                        edits.push((tok.start, tok.end));
+                    }
+                }
+            }
+        } else if in_table_constraint_list && depth == 2 && at_item_start {
+            at_item_start = false;
+            if let Some(ident) = token_ident_name(raw_sql, tok)
+                && ident.eq_ignore_ascii_case(old_col)
+            {
+                edits.push((tok.start, tok.end));
+            }
+        }
+
+        idx += 1;
+    }
+
+    if edits.is_empty() {
+        return Err(SchemaError::ColumnNotFound {
+            table: String::new(),
+            column: old_col.to_owned(),
+        });
+    }
+
+    let formatted = format_sql_ident(new_col);
+    let rewritten = apply_span_edits(raw_sql, edits, &formatted);
+    validate_rewritten_table_ddl(&rewritten)?;
+    Ok(rewritten)
+}
+
+/// Rewrites `old_col` -> `new_col` in a `CREATE [UNIQUE] INDEX` column list without touching
+/// index name, `ON <table>` target, collations, or sort directions, validating round-trip parsing.
+pub(crate) fn rewrite_rename_column_in_index_sql(
+    raw_sql: &str,
+    old_col: &str,
+    new_col: &str,
+) -> Result<(String, bool), SchemaError> {
+    let tokens = tokenize(raw_sql)?;
+    let on_pos = tokens
+        .iter()
+        .position(|t| matches!(t.kind, TokenKind::Keyword(Keyword::On)))
+        .ok_or_else(|| {
+            SchemaError::InvalidAlterTable(format!(
+                "missing ON clause in CREATE INDEX SQL: {raw_sql}"
+            ))
+        })?;
+    let lparen_idx = tokens[on_pos + 1..]
+        .iter()
+        .position(|t| matches!(t.kind, TokenKind::LParen))
+        .map(|rel| on_pos + 1 + rel)
+        .ok_or_else(|| {
+            SchemaError::InvalidAlterTable(format!(
+                "missing column list in CREATE INDEX SQL: {raw_sql}"
+            ))
+        })?;
+
+    let mut edits = Vec::new();
+    let mut depth = 1_usize;
+    let mut at_item_start = true;
+    for tok in &tokens[lparen_idx + 1..] {
+        match &tok.kind {
+            TokenKind::LParen => {
+                depth += 1;
+            }
+            TokenKind::RParen => {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            TokenKind::Comma if depth == 1 => {
+                at_item_start = true;
+            }
+            _ if depth == 1 && at_item_start => {
+                at_item_start = false;
+                if let Some(ident) = token_ident_name(raw_sql, tok)
+                    && ident.eq_ignore_ascii_case(old_col)
+                {
+                    edits.push((tok.start, tok.end));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if edits.is_empty() {
+        return Ok((raw_sql.to_owned(), false));
+    }
+
+    let formatted = format_sql_ident(new_col);
+    let rewritten = apply_span_edits(raw_sql, edits, &formatted);
+    validate_rewritten_index_ddl(&rewritten)?;
+    Ok((rewritten, true))
+}
+
+fn validate_rewritten_table_ddl(sql: &str) -> Result<(), SchemaError> {
+    match parse_statement(sql)? {
+        Statement::CreateTable { .. } => Ok(()),
+        _ => Err(SchemaError::InvalidAlterTable(format!(
+            "rewritten DDL is not a valid CREATE TABLE statement: {sql}"
+        ))),
+    }
+}
+
+fn validate_rewritten_index_ddl(sql: &str) -> Result<(), SchemaError> {
+    match parse_statement(sql)? {
+        Statement::CreateIndex { .. } => Ok(()),
+        _ => Err(SchemaError::InvalidAlterTable(format!(
+            "rewritten DDL is not a valid CREATE INDEX statement: {sql}"
+        ))),
     }
 }

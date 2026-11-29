@@ -71,6 +71,13 @@ pub enum PhysicalPlan {
         /// Whether `IF EXISTS` was specified.
         if_exists: bool,
     },
+    /// Alter an existing table schema (`RENAME TO`, `RENAME COLUMN`, `ADD COLUMN`).
+    AlterTable {
+        /// Target table name.
+        table: String,
+        /// Alteration action.
+        action: crate::sql::AlterTableAction,
+    },
     /// Batch-validated table + index insertion.
     TableInsert(InsertPlan),
     /// Filtered B-tree table + index update.
@@ -259,6 +266,7 @@ impl PhysicalPlanner {
             LogicalPlan::DropIndex { name, if_exists } => {
                 PhysicalPlan::DropIndex { name, if_exists }
             }
+            LogicalPlan::AlterTable { table, action } => PhysicalPlan::AlterTable { table, action },
             LogicalPlan::Insert(insert) => PhysicalPlan::TableInsert(insert),
             LogicalPlan::Update(update) => PhysicalPlan::TableUpdate(update),
             LogicalPlan::Delete(delete) => PhysicalPlan::TableDelete(delete),
@@ -462,6 +470,7 @@ pub fn explain_physical_plan(plan: &PhysicalPlan) -> Vec<Vec<Value>> {
         }
         PhysicalPlan::DropTable { name, .. } => lines.push(format!("DROP TABLE {name}")),
         PhysicalPlan::DropIndex { name, .. } => lines.push(format!("DROP INDEX {name}")),
+        PhysicalPlan::AlterTable { table, .. } => lines.push(format!("ALTER TABLE {table}")),
         PhysicalPlan::TableInsert(p) => lines.push(format!("INSERT INTO {}", p.target.schema.name)),
         PhysicalPlan::TableUpdate(p) => lines.push(format!("UPDATE {}", p.schema.name)),
         PhysicalPlan::TableDelete(p) => lines.push(format!("DELETE FROM {}", p.schema.name)),

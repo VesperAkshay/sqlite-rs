@@ -529,6 +529,27 @@ impl<'buf> BorrowedRecord<'buf, '_> {
 
     /// Lazily decodes column `col_idx` directly into a borrowed [`ValueRef`].
     ///
+    /// Returns `Ok(None)` when the full header was parsed and `col_idx >= parsed_column_count()`
+    /// (allowing table readers to distinguish a truncated short-record tail from an explicit
+    /// stored `NULL`).
+    ///
+    /// # Errors
+    /// Returns [`RecordError`] if the payload bytes or UTF-8 text are malformed, or if `col_idx`
+    /// lies beyond a partially parsed header prefix.
+    pub fn get_column(&self, col_idx: usize) -> Result<Option<ValueRef<'buf>>, RecordError> {
+        if let Some(&(serial, offset)) = self.columns.get(col_idx) {
+            let mut cursor = offset;
+            return decode_value_ref(serial, self.input, &mut cursor).map(Some);
+        }
+        if self.complete {
+            Ok(None)
+        } else {
+            Err(RecordError::InvalidHeaderSize)
+        }
+    }
+
+    /// Lazily decodes column `col_idx` directly into a borrowed [`ValueRef`].
+    ///
     /// If the full header was parsed and `col_idx >= parsed_column_count()`, returns
     /// [`ValueRef::Null`] (matching SQLite's short-record `NULL` / schema-tail semantics).
     ///
@@ -536,15 +557,8 @@ impl<'buf> BorrowedRecord<'buf, '_> {
     /// Returns [`RecordError`] if the payload bytes or UTF-8 text are malformed, or if `col_idx`
     /// lies beyond a partially parsed header prefix.
     pub fn column(&self, col_idx: usize) -> Result<ValueRef<'buf>, RecordError> {
-        if let Some(&(serial, offset)) = self.columns.get(col_idx) {
-            let mut cursor = offset;
-            return decode_value_ref(serial, self.input, &mut cursor);
-        }
-        if self.complete {
-            Ok(ValueRef::Null)
-        } else {
-            Err(RecordError::InvalidHeaderSize)
-        }
+        self.get_column(col_idx)
+            .map(|maybe| maybe.unwrap_or(ValueRef::Null))
     }
 }
 

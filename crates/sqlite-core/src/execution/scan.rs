@@ -15,7 +15,12 @@ pub fn materialize_row(schema: &TableSchema, cell: &TableLeafCell) -> Vec<Value>
         if col.is_rowid_alias {
             row.push(Value::Integer(cell.rowid));
         } else {
-            row.push(cell.values.get(idx).cloned().unwrap_or(Value::Null));
+            row.push(
+                cell.values
+                    .get(idx)
+                    .cloned()
+                    .unwrap_or_else(|| col.default_value.clone()),
+            );
         }
     }
     row
@@ -29,7 +34,9 @@ pub fn materialize_row_owned(schema: &TableSchema, cell: TableLeafCell) -> Vec<V
     let rowid = cell.rowid;
     let mut values = cell.values;
     if values.len() < col_count {
-        values.resize(col_count, Value::Null);
+        for col in &schema.columns[values.len()..col_count] {
+            values.push(col.default_value.clone());
+        }
     } else if values.len() > col_count {
         values.truncate(col_count);
     }

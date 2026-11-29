@@ -1095,6 +1095,12 @@ fn execute_in_tx_ref<S: LockableStore + WritablePageStore, J: JournalStore>(
             }
             Ok(ExecutionResult::Ok)
         }
+        PhysicalPlan::AlterTable { table, action } => {
+            schema.catalog.alter_table(tx, table, action.clone())?;
+            schema.stats = schema.catalog.load_stats_in_tx(tx)?;
+            schema.bump_generation();
+            Ok(ExecutionResult::Ok)
+        }
     }
 }
 
@@ -1125,7 +1131,7 @@ fn execute_insert_with_ops<S: LockableStore + WritablePageStore, J: JournalStore
         for (col, maybe_expr) in schema.columns.iter().zip(row_exprs) {
             let raw_val = match maybe_expr {
                 Some(expr) => eval_expr_with_params(expr, &schema.columns, &[], &[], params)?,
-                None => Value::Null,
+                None => col.default_value.clone(),
             };
             coerced.push(col.apply_affinity(raw_val));
         }
@@ -1140,10 +1146,13 @@ fn execute_insert_direct<S: LockableStore + WritablePageStore, J: JournalStore>(
     ops: &mut Vec<BtreeMutation>,
 ) -> Result<usize, EngineError> {
     let schema = &target.schema;
-    let ncols = schema.columns.len();
     execute_insert_rows(tx, target, rows.len(), ops, |row_idx| {
         let row_exprs = &rows[row_idx];
-        let mut coerced = vec![Value::Null; ncols];
+        let mut coerced: Vec<Value> = schema
+            .columns
+            .iter()
+            .map(|col| col.default_value.clone())
+            .collect();
         for (&col_idx, expr) in target.column_mapping.iter().zip(row_exprs) {
             let raw_val = eval_expr_with_params(expr, &schema.columns, &[], &[], &[])?;
             coerced[col_idx] = schema.columns[col_idx].apply_affinity(raw_val);
@@ -1893,7 +1902,7 @@ fn parse_filtered_record<'buf, 'scratch>(
         let rec = scratch
             .parse(payload, Some(filter_max_cols))
             .map_err(|e| EngineError::Execution(format!("corrupt record header: {e}")))?;
-        let lazy = LazyTableRow::new(rowid, rowid_alias, rec, decoded_cell);
+        let lazy = LazyTableRow::new(rowid, rowid_alias, rec, row_columns, decoded_cell);
         let cond = eval_bound_expr_ref(pred, row_columns, &lazy, &[], &[], params)?;
         if !is_truthy_ref(cond.as_ref()) {
             return Ok(None);
@@ -2005,7 +2014,7 @@ fn eval_streaming_projection<R: QueryReader>(
             return Ok(ScanControl::Continue);
         }
 
-        let lazy = LazyTableRow::new(rowid, rowid_alias, record, &decoded_cell);
+        let lazy = LazyTableRow::new(rowid, rowid_alias, record, row_columns, &decoded_cell);
         let mut projected = Vec::with_capacity(columns.len());
         for proj in columns {
             let val = eval_bound_expr_ref(&proj.expr, row_columns, &lazy, &[], &[], params)?;
@@ -2128,7 +2137,7 @@ fn eval_streaming_sort<R: QueryReader>(
             return Ok(ScanControl::Continue);
         };
 
-        let lazy = LazyTableRow::new(rowid, rowid_alias, record, &decoded_cell);
+        let lazy = LazyTableRow::new(rowid, rowid_alias, record, row_columns, &decoded_cell);
         let mut projected = Vec::with_capacity(projections.len());
         for proj in projections {
             let val = eval_bound_expr_ref(&proj.expr, row_columns, &lazy, &[], &[], params)?;
@@ -2259,7 +2268,7 @@ fn eval_streaming_aggregate<R: QueryReader>(
             return Ok(ScanControl::Continue);
         };
 
-        let lazy = LazyTableRow::new(rowid, rowid_alias, record, &decoded_cell);
+        let lazy = LazyTableRow::new(rowid, rowid_alias, record, row_columns, &decoded_cell);
         aggregator.step_row(&lazy, params, &mut owned_allocs)?;
         Ok(ScanControl::Continue)
     };

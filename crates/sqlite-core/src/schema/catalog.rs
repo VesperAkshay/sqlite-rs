@@ -5,16 +5,23 @@ use sqlite_pager::{BtreeMutation, Pager};
 use sqlite_storage::{LockableStore, PageId, PageStore, WritablePageStore};
 use sqlite_types::{TableLeafCell, Value};
 
-use crate::schema::{
-    DatabaseStats, IndexSchema, SQLITE_STAT1_SQL, SQLITE_STAT1_TABLE, SchemaError, TableSchema,
+use crate::schema::table::{
+    rewrite_add_column_sql, rewrite_rename_column_in_index_sql, rewrite_rename_column_in_table_sql,
+    rewrite_rename_table_in_index_sql, rewrite_rename_table_in_table_sql,
 };
-use crate::sql::{ColumnDef, IndexColumnDef, parse_statement};
+use crate::schema::{
+    ColumnSchema, DatabaseStats, IndexSchema, SQLITE_STAT1_SQL, SQLITE_STAT1_TABLE, SchemaError,
+    TableSchema,
+};
+use crate::sql::{AlterTableAction, ColumnDef, IndexColumnDef, parse_statement};
 use crate::transaction::{TransactionManager, WriteTransaction};
 
 const SQLITE_SCHEMA_ROOT_PAGE: u32 = 1;
 
+type RenameColumnOps = (Vec<BtreeMutation>, Vec<(usize, String)>);
+
 /// Catalog of user tables and indexes stored in `sqlite_schema` (rooted at page 1).
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Catalog {
     tables: Vec<TableSchema>,
     indexes: Vec<IndexSchema>,
@@ -211,6 +218,12 @@ impl Catalog {
         if name.to_ascii_lowercase().starts_with("sqlite_") {
             return Err(SchemaError::ReservedTableName(name));
         }
+        if columns.iter().any(|c| c.unique) {
+            return Err(SchemaError::InvalidTableDefinition(
+                "column-level UNIQUE constraint in CREATE TABLE is not supported yet; use CREATE UNIQUE INDEX"
+                    .to_owned(),
+            ));
+        }
         self.create_table_inner(tx, name, columns, raw_sql)
     }
 
@@ -299,11 +312,16 @@ impl Catalog {
 
         for cell in existing_rows {
             let mut full_row = Vec::with_capacity(table.columns.len());
-            for (idx, _) in table.columns.iter().enumerate() {
+            for (idx, col) in table.columns.iter().enumerate() {
                 if Some(idx) == rowid_alias_idx {
                     full_row.push(Value::Integer(cell.rowid));
                 } else {
-                    full_row.push(cell.values.get(idx).cloned().unwrap_or(Value::Null));
+                    full_row.push(
+                        cell.values
+                            .get(idx)
+                            .cloned()
+                            .unwrap_or_else(|| col.default_value.clone()),
+                    );
                 }
             }
             entries.push(preview_schema.build_entry(&full_row, cell.rowid));
@@ -932,6 +950,382 @@ impl Catalog {
         Ok(())
     }
 
+    /// Applies an `ALTER TABLE` schema mutation atomically in `sqlite_schema` (and `sqlite_stat1`
+    /// when applicable), validating rewritten DDL statements before mutating storage or catalog.
+    ///
+    /// # Errors
+    /// Returns [`SchemaError`] if the table is missing or reserved, constraints/collisions fail,
+    /// rewritten DDL fails round-trip parsing, or the underlying transaction fails.
+    pub fn alter_table<S: LockableStore + WritablePageStore, J: JournalStore>(
+        &mut self,
+        tx: &mut WriteTransaction<'_, S, J>,
+        table_name: &str,
+        action: AlterTableAction,
+    ) -> Result<(), SchemaError> {
+        if table_name.to_ascii_lowercase().starts_with("sqlite_") {
+            return Err(SchemaError::ReservedTableName(table_name.to_owned()));
+        }
+
+        let Some(tbl_pos) = self
+            .tables
+            .iter()
+            .position(|t| t.name.eq_ignore_ascii_case(table_name))
+        else {
+            return Err(SchemaError::TableNotFound(table_name.to_owned()));
+        };
+
+        match action {
+            AlterTableAction::RenameTable { new_name } => {
+                self.alter_rename_table(tx, tbl_pos, new_name)
+            }
+            AlterTableAction::RenameColumn { old_name, new_name } => {
+                self.alter_rename_column(tx, tbl_pos, old_name, new_name)
+            }
+            AlterTableAction::AddColumn {
+                column,
+                raw_col_def,
+            } => self.alter_add_column(tx, tbl_pos, column, &raw_col_def),
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn alter_rename_table<S: LockableStore + WritablePageStore, J: JournalStore>(
+        &mut self,
+        tx: &mut WriteTransaction<'_, S, J>,
+        tbl_pos: usize,
+        new_name: String,
+    ) -> Result<(), SchemaError> {
+        if new_name.to_ascii_lowercase().starts_with("sqlite_") {
+            return Err(SchemaError::ReservedTableName(new_name));
+        }
+        if self.get_table(&new_name).is_some() || self.get_index(&new_name).is_some() {
+            return Err(SchemaError::InvalidAlterTable(format!(
+                "there is already another table or index with this name: {new_name}"
+            )));
+        }
+
+        let old_table = self.tables[tbl_pos].clone();
+        let schema_root = PageId::new(SQLITE_SCHEMA_ROOT_PAGE)?;
+        let schema_cells = tx.read_table(schema_root)?;
+
+        let new_table_sql = rewrite_rename_table_in_table_sql(&old_table.raw_sql, &new_name)?;
+        let mut ops: Vec<BtreeMutation> = Vec::new();
+        let mut rewritten_indexes: Vec<(usize, String)> = Vec::new();
+
+        for cell in &schema_cells {
+            if cell.values.len() < 5 {
+                continue;
+            }
+            let Some(Value::Text(obj_type)) = cell.values.first() else {
+                continue;
+            };
+            let Some(Value::Text(obj_name)) = cell.values.get(1) else {
+                continue;
+            };
+            let Some(Value::Text(tbl_name)) = cell.values.get(2) else {
+                continue;
+            };
+
+            if obj_type.eq_ignore_ascii_case("table")
+                && obj_name.eq_ignore_ascii_case(&old_table.name)
+            {
+                let mut updated_row = cell.values.clone();
+                updated_row[1] = Value::Text(new_name.clone());
+                updated_row[2] = Value::Text(new_name.clone());
+                updated_row[4] = Value::Text(new_table_sql.clone());
+                ops.push(BtreeMutation::TableUpdate {
+                    root_page: schema_root,
+                    old_rowid: cell.rowid,
+                    new_rowid: cell.rowid,
+                    values: updated_row,
+                });
+            } else if obj_type.eq_ignore_ascii_case("index")
+                && tbl_name.eq_ignore_ascii_case(&old_table.name)
+            {
+                let mut updated_row = cell.values.clone();
+                updated_row[2] = Value::Text(new_name.clone());
+                match &cell.values[4] {
+                    Value::Null => {
+                        let new_auto = rename_autoindex_name(obj_name, &old_table.name, &new_name);
+                        updated_row[1] = Value::Text(new_auto);
+                    }
+                    Value::Text(idx_sql) => {
+                        let rewritten_idx_sql =
+                            rewrite_rename_table_in_index_sql(idx_sql, &new_name)?;
+                        updated_row[4] = Value::Text(rewritten_idx_sql.clone());
+                        if let Some(pos) = self
+                            .indexes
+                            .iter()
+                            .position(|i| i.name.eq_ignore_ascii_case(obj_name))
+                        {
+                            rewritten_indexes.push((pos, rewritten_idx_sql));
+                        }
+                    }
+                    _ => continue,
+                }
+                ops.push(BtreeMutation::TableUpdate {
+                    root_page: schema_root,
+                    old_rowid: cell.rowid,
+                    new_rowid: cell.rowid,
+                    values: updated_row,
+                });
+            }
+        }
+
+        if let Some(stat1) = self.get_table(SQLITE_STAT1_TABLE) {
+            let stat1_cells = tx.read_table(stat1.root_page)?;
+            for cell in &stat1_cells {
+                let Some(Value::Text(tbl)) = cell.values.first() else {
+                    continue;
+                };
+                if !tbl.eq_ignore_ascii_case(&old_table.name) {
+                    continue;
+                }
+                let mut updated = cell.values.clone();
+                updated[0] = Value::Text(new_name.clone());
+                if let Some(Value::Text(idx_name)) = cell.values.get(1)
+                    && idx_name
+                        .to_ascii_lowercase()
+                        .starts_with("sqlite_autoindex_")
+                {
+                    updated[1] =
+                        Value::Text(rename_autoindex_name(idx_name, &old_table.name, &new_name));
+                }
+                ops.push(BtreeMutation::TableUpdate {
+                    root_page: stat1.root_page,
+                    old_rowid: cell.rowid,
+                    new_rowid: cell.rowid,
+                    values: updated,
+                });
+            }
+        }
+
+        tx.execute_mutations(&ops)?;
+        tx.mark_schema_modified();
+
+        self.tables[tbl_pos].name.clone_from(&new_name);
+        self.tables[tbl_pos].raw_sql = new_table_sql;
+        for (pos, idx_sql) in rewritten_indexes {
+            self.indexes[pos].table_name.clone_from(&new_name);
+            self.indexes[pos].raw_sql = idx_sql;
+        }
+        self.version = self.version.wrapping_add(1);
+        Ok(())
+    }
+
+    fn alter_rename_column<S: LockableStore + WritablePageStore, J: JournalStore>(
+        &mut self,
+        tx: &mut WriteTransaction<'_, S, J>,
+        tbl_pos: usize,
+        old_name: String,
+        new_name: String,
+    ) -> Result<(), SchemaError> {
+        let table = self.tables[tbl_pos].clone();
+        if is_implicit_rowid_name(&old_name) {
+            return Err(SchemaError::InvalidAlterTable(format!(
+                "cannot rename rowid alias: {old_name}"
+            )));
+        }
+        if is_implicit_rowid_name(&new_name) {
+            return Err(SchemaError::InvalidAlterTable(format!(
+                "cannot rename to rowid alias: {new_name}"
+            )));
+        }
+        let Some(old_idx) = table.column_index(&old_name) else {
+            return Err(SchemaError::ColumnNotFound {
+                table: table.name,
+                column: old_name,
+            });
+        };
+        if self.tables[tbl_pos]
+            .columns
+            .iter()
+            .enumerate()
+            .any(|(idx, c)| idx != old_idx && c.name.eq_ignore_ascii_case(&new_name))
+        {
+            return Err(SchemaError::DuplicateColumn {
+                table: table.name,
+                column: new_name,
+            });
+        }
+
+        let new_table_sql =
+            rewrite_rename_column_in_table_sql(&table.raw_sql, &old_name, &new_name).map_err(
+                |err| match err {
+                    SchemaError::ColumnNotFound { column, .. } => SchemaError::ColumnNotFound {
+                        table: table.name.clone(),
+                        column,
+                    },
+                    other => other,
+                },
+            )?;
+
+        let schema_cells = tx.read_table(PageId::new(SQLITE_SCHEMA_ROOT_PAGE)?)?;
+        let (ops, rewritten_indexes) = self.build_rename_column_ops(
+            &schema_cells,
+            &table.name,
+            &old_name,
+            &new_name,
+            &new_table_sql,
+        )?;
+
+        tx.execute_mutations(&ops)?;
+        tx.mark_schema_modified();
+
+        self.tables[tbl_pos].columns[old_idx]
+            .name
+            .clone_from(&new_name);
+        self.tables[tbl_pos].raw_sql = new_table_sql;
+        for (pos, idx_sql) in rewritten_indexes {
+            for col in &mut self.indexes[pos].columns {
+                if col.column_index == old_idx {
+                    col.column_name.clone_from(&new_name);
+                }
+            }
+            self.indexes[pos].raw_sql = idx_sql;
+        }
+        self.version = self.version.wrapping_add(1);
+        Ok(())
+    }
+
+    fn build_rename_column_ops(
+        &self,
+        schema_cells: &[TableLeafCell],
+        table_name: &str,
+        old_name: &str,
+        new_name: &str,
+        new_table_sql: &str,
+    ) -> Result<RenameColumnOps, SchemaError> {
+        let schema_root = PageId::new(SQLITE_SCHEMA_ROOT_PAGE)?;
+        let mut ops: Vec<BtreeMutation> = Vec::new();
+        let mut rewritten_indexes: Vec<(usize, String)> = Vec::new();
+
+        for cell in schema_cells {
+            if cell.values.len() < 5 {
+                continue;
+            }
+            let Some(Value::Text(obj_type)) = cell.values.first() else {
+                continue;
+            };
+            let Some(Value::Text(obj_name)) = cell.values.get(1) else {
+                continue;
+            };
+            let Some(Value::Text(tbl_name)) = cell.values.get(2) else {
+                continue;
+            };
+
+            if obj_type.eq_ignore_ascii_case("table") && obj_name.eq_ignore_ascii_case(table_name) {
+                let mut updated = cell.values.clone();
+                updated[4] = Value::Text(new_table_sql.to_owned());
+                ops.push(BtreeMutation::TableUpdate {
+                    root_page: schema_root,
+                    old_rowid: cell.rowid,
+                    new_rowid: cell.rowid,
+                    values: updated,
+                });
+            } else if obj_type.eq_ignore_ascii_case("index")
+                && tbl_name.eq_ignore_ascii_case(table_name)
+                && let Value::Text(idx_sql) = &cell.values[4]
+            {
+                let (rewritten_idx_sql, changed) =
+                    rewrite_rename_column_in_index_sql(idx_sql, old_name, new_name)?;
+                if changed {
+                    let mut updated = cell.values.clone();
+                    updated[4] = Value::Text(rewritten_idx_sql.clone());
+                    ops.push(BtreeMutation::TableUpdate {
+                        root_page: schema_root,
+                        old_rowid: cell.rowid,
+                        new_rowid: cell.rowid,
+                        values: updated,
+                    });
+                    if let Some(pos) = self
+                        .indexes
+                        .iter()
+                        .position(|i| i.name.eq_ignore_ascii_case(obj_name))
+                    {
+                        rewritten_indexes.push((pos, rewritten_idx_sql));
+                    }
+                }
+            }
+        }
+
+        Ok((ops, rewritten_indexes))
+    }
+
+    fn alter_add_column<S: LockableStore + WritablePageStore, J: JournalStore>(
+        &mut self,
+        tx: &mut WriteTransaction<'_, S, J>,
+        tbl_pos: usize,
+        column: ColumnDef,
+        raw_col_def: &str,
+    ) -> Result<(), SchemaError> {
+        let table_name = self.tables[tbl_pos].name.clone();
+        if column.primary_key {
+            return Err(SchemaError::InvalidAlterTable(
+                "Cannot add a PRIMARY KEY column".to_owned(),
+            ));
+        }
+        if column.unique {
+            return Err(SchemaError::InvalidAlterTable(
+                "Cannot add a UNIQUE column".to_owned(),
+            ));
+        }
+        if is_implicit_rowid_name(&column.name) {
+            return Err(SchemaError::InvalidAlterTable(format!(
+                "cannot add rowid alias: {}",
+                column.name
+            )));
+        }
+        if self.tables[tbl_pos].column_index(&column.name).is_some() {
+            return Err(SchemaError::DuplicateColumn {
+                table: table_name,
+                column: column.name,
+            });
+        }
+
+        let col_schema = ColumnSchema::from_def(column);
+        if col_schema.not_null && matches!(col_schema.default_value, Value::Null) {
+            return Err(SchemaError::InvalidAlterTable(
+                "Cannot add a NOT NULL column with default value NULL".to_owned(),
+            ));
+        }
+
+        let new_table_sql = rewrite_add_column_sql(&self.tables[tbl_pos].raw_sql, raw_col_def)?;
+        let schema_root = PageId::new(SQLITE_SCHEMA_ROOT_PAGE)?;
+        let schema_cells = tx.read_table(schema_root)?;
+        let mut ops = Vec::new();
+        for cell in &schema_cells {
+            if cell.values.len() < 5 {
+                continue;
+            }
+            let Some(Value::Text(obj_type)) = cell.values.first() else {
+                continue;
+            };
+            let Some(Value::Text(obj_name)) = cell.values.get(1) else {
+                continue;
+            };
+            if obj_type.eq_ignore_ascii_case("table") && obj_name.eq_ignore_ascii_case(&table_name)
+            {
+                let mut updated = cell.values.clone();
+                updated[4] = Value::Text(new_table_sql.clone());
+                ops.push(BtreeMutation::TableUpdate {
+                    root_page: schema_root,
+                    old_rowid: cell.rowid,
+                    new_rowid: cell.rowid,
+                    values: updated,
+                });
+            }
+        }
+
+        tx.execute_mutations(&ops)?;
+        tx.mark_schema_modified();
+
+        self.tables[tbl_pos].columns.push(col_schema);
+        self.tables[tbl_pos].raw_sql = new_table_sql;
+        self.version = self.version.wrapping_add(1);
+        Ok(())
+    }
+
     fn resolve_analyze_targets(
         &self,
         target: Option<&str>,
@@ -992,4 +1386,24 @@ fn compute_index_stat1(index: &IndexSchema, sorted_entries: &[Vec<Value>]) -> St
         .map(|d| total.div_ceil(d).max(1))
         .collect();
     crate::schema::IndexStats::format_stat1(total, &prefix_averages)
+}
+
+fn is_implicit_rowid_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("rowid")
+        || name.eq_ignore_ascii_case("_rowid_")
+        || name.eq_ignore_ascii_case("oid")
+}
+
+fn rename_autoindex_name(current_name: &str, old_table: &str, new_table: &str) -> String {
+    let prefix_len = "sqlite_autoindex_".len() + old_table.len();
+    let lower = current_name.to_ascii_lowercase();
+    let expected_prefix = format!("sqlite_autoindex_{}", old_table.to_ascii_lowercase());
+    if lower.starts_with(&expected_prefix) && current_name.len() >= prefix_len {
+        format!(
+            "sqlite_autoindex_{new_table}{}",
+            &current_name[prefix_len..]
+        )
+    } else {
+        current_name.to_owned()
+    }
 }

@@ -5,6 +5,10 @@ use crate::sql::SqlError;
 /// SQL reserved keywords recognized by the lexer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Keyword {
+    /// `ADD`
+    Add,
+    /// `ALTER`
+    Alter,
     /// `ANALYZE`
     Analyze,
     /// `AND`
@@ -21,10 +25,14 @@ pub enum Keyword {
     By,
     /// `COLLATE`
     Collate,
+    /// `COLUMN`
+    Column,
     /// `COMMIT`
     Commit,
     /// `CREATE`
     Create,
+    /// `DEFAULT`
+    Default,
     /// `DELETE`
     Delete,
     /// `DESC`
@@ -87,6 +95,8 @@ pub enum Keyword {
     Primary,
     /// `QUERY`
     Query,
+    /// `RENAME`
+    Rename,
     /// `ROLLBACK`
     Rollback,
     /// `SELECT`
@@ -95,6 +105,8 @@ pub enum Keyword {
     Set,
     /// `TABLE`
     Table,
+    /// `TO`
+    To,
     /// `TRANSACTION`
     Transaction,
     /// `TRUE`
@@ -107,6 +119,28 @@ pub enum Keyword {
     Values,
     /// `WHERE`
     Where,
+}
+
+impl Keyword {
+    /// Returns `true` when this keyword may also be used as an unquoted identifier in
+    /// identifier/column slots without ambiguity.
+    #[must_use]
+    pub const fn is_non_reserved_ident(self) -> bool {
+        matches!(
+            self,
+            Self::Add
+                | Self::Alter
+                | Self::Analyze
+                | Self::Column
+                | Self::Default
+                | Self::If
+                | Self::Key
+                | Self::Plan
+                | Self::Query
+                | Self::Rename
+                | Self::To
+        )
+    }
 }
 
 /// Parameter placeholder token produced by [`tokenize`].
@@ -135,6 +169,8 @@ pub enum TokenKind {
     Real(f64),
     /// Single-quoted string literal.
     String(String),
+    /// Hex blob literal (`X'...'` or `x'...'`).
+    Blob(Vec<u8>),
     /// `(`
     LParen,
     /// `)`
@@ -230,6 +266,11 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>, SqlError> {
                     let (num_kind, next_pos) = scan_number(input, pos)?;
                     pos = next_pos;
                     num_kind
+                }
+                b'x' | b'X' if bytes.get(pos + 1) == Some(&b'\'') => {
+                    let (blob, next_pos) = scan_blob_literal(input, pos)?;
+                    pos = next_pos;
+                    TokenKind::Blob(blob)
                 }
                 c if is_ident_start(c) => {
                     pos += 1;
@@ -404,8 +445,47 @@ const fn is_ident_continue(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
+fn scan_blob_literal(input: &str, start: usize) -> Result<(Vec<u8>, usize), SqlError> {
+    let bytes = input.as_bytes();
+    let mut pos = start + 2; // Skip leading `X'` or `x'`.
+    let hex_start = pos;
+    while pos < bytes.len() && bytes[pos] != b'\'' {
+        pos += 1;
+    }
+    if pos >= bytes.len() {
+        return Err(SqlError::new(start, "unterminated blob literal"));
+    }
+    let hex_slice = &input[hex_start..pos];
+    if !hex_slice.len().is_multiple_of(2) {
+        return Err(SqlError::new(
+            start,
+            "unrecognized token: blob literal must contain an even number of hex digits",
+        ));
+    }
+    let mut out = Vec::with_capacity(hex_slice.len() / 2);
+    for &[hi_b, lo_b] in hex_slice.as_bytes().as_chunks::<2>().0 {
+        let hi = hex_nibble(hi_b)
+            .ok_or_else(|| SqlError::new(start, "invalid hex digit in blob literal"))?;
+        let lo = hex_nibble(lo_b)
+            .ok_or_else(|| SqlError::new(start, "invalid hex digit in blob literal"))?;
+        out.push((hi << 4) | lo);
+    }
+    Ok((out, pos + 1))
+}
+
+const fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 fn keyword_from_str(word: &str) -> Option<Keyword> {
     match word.to_ascii_uppercase().as_str() {
+        "ADD" => Some(Keyword::Add),
+        "ALTER" => Some(Keyword::Alter),
         "ANALYZE" => Some(Keyword::Analyze),
         "AND" => Some(Keyword::And),
         "AS" => Some(Keyword::As),
@@ -414,8 +494,10 @@ fn keyword_from_str(word: &str) -> Option<Keyword> {
         "BETWEEN" => Some(Keyword::Between),
         "BY" => Some(Keyword::By),
         "COLLATE" => Some(Keyword::Collate),
+        "COLUMN" => Some(Keyword::Column),
         "COMMIT" => Some(Keyword::Commit),
         "CREATE" => Some(Keyword::Create),
+        "DEFAULT" => Some(Keyword::Default),
         "DELETE" => Some(Keyword::Delete),
         "DESC" => Some(Keyword::Desc),
         "DISTINCT" => Some(Keyword::Distinct),
@@ -447,10 +529,12 @@ fn keyword_from_str(word: &str) -> Option<Keyword> {
         "PLAN" => Some(Keyword::Plan),
         "PRIMARY" => Some(Keyword::Primary),
         "QUERY" => Some(Keyword::Query),
+        "RENAME" => Some(Keyword::Rename),
         "ROLLBACK" => Some(Keyword::Rollback),
         "SELECT" => Some(Keyword::Select),
         "SET" => Some(Keyword::Set),
         "TABLE" => Some(Keyword::Table),
+        "TO" => Some(Keyword::To),
         "TRANSACTION" => Some(Keyword::Transaction),
         "TRUE" => Some(Keyword::True),
         "UNIQUE" => Some(Keyword::Unique),

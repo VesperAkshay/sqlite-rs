@@ -65,44 +65,58 @@ impl<'a> BorrowedRowAccess<'a> for &'a [Value] {
     }
 }
 
-/// Zero-copy lazy row view backed by [`BorrowedRecord`] and B-tree `rowid` alias resolution.
-pub(crate) struct LazyTableRow<'buf, 'scratch, 'm> {
+/// Zero-copy lazy row view backed by [`BorrowedRecord`], B-tree `rowid` alias resolution,
+/// and schema `DEFAULT` fallback for short pre-`ADD COLUMN` records.
+pub(crate) struct LazyTableRow<'buf, 'scratch, 'schema, 'm> {
     rowid: i64,
     rowid_alias_index: Option<usize>,
     record: BorrowedRecord<'buf, 'scratch>,
+    row_columns: &'schema [BoundColumn],
     values_decoded: &'m Cell<u64>,
 }
 
-impl<'buf, 'scratch, 'm> LazyTableRow<'buf, 'scratch, 'm> {
+impl<'buf, 'scratch, 'schema, 'm> LazyTableRow<'buf, 'scratch, 'schema, 'm> {
     #[inline]
     pub(crate) const fn new(
         rowid: i64,
         rowid_alias_index: Option<usize>,
         record: BorrowedRecord<'buf, 'scratch>,
+        row_columns: &'schema [BoundColumn],
         values_decoded: &'m Cell<u64>,
     ) -> Self {
         Self {
             rowid,
             rowid_alias_index,
             record,
+            row_columns,
             values_decoded,
         }
     }
 }
 
-impl<'buf> BorrowedRowAccess<'buf> for LazyTableRow<'buf, '_, '_> {
+impl<'a, 'buf, 'schema> BorrowedRowAccess<'a> for LazyTableRow<'buf, '_, 'schema, '_>
+where
+    'buf: 'a,
+    'schema: 'a,
+{
     #[inline]
-    fn col_ref(&self, idx: usize) -> Result<ValueRef<'buf>, EngineError> {
+    fn col_ref(&self, idx: usize) -> Result<ValueRef<'a>, EngineError> {
         if self.rowid_alias_index == Some(idx) {
             return Ok(ValueRef::Integer(self.rowid));
         }
         let val = self
             .record
-            .column(idx)
+            .get_column(idx)
             .map_err(|err| EngineError::Execution(format!("corrupt record column {idx}: {err}")))?;
         self.values_decoded
             .set(self.values_decoded.get().saturating_add(1));
-        Ok(val)
+        match val {
+            Some(v) => Ok(v),
+            None => Ok(self
+                .row_columns
+                .get(idx)
+                .map_or(ValueRef::Null, |bc| bc.column.default_value.as_ref())),
+        }
     }
 }
 
@@ -339,6 +353,7 @@ fn eval_literal_ref(lit: &Literal) -> ValueRef<'_> {
         Literal::Integer(i) => ValueRef::Integer(*i),
         Literal::Real(f) => ValueRef::Real(*f),
         Literal::Text(s) => ValueRef::Text(s.as_str()),
+        Literal::Blob(b) => ValueRef::Blob(b.as_slice()),
     }
 }
 
@@ -894,6 +909,7 @@ mod tests {
                 primary_key: false,
                 not_null: false,
                 is_rowid_alias: false,
+                default_value: Value::Null,
             },
             ColumnSchema {
                 name: "note".to_owned(),
@@ -902,6 +918,7 @@ mod tests {
                 primary_key: false,
                 not_null: false,
                 is_rowid_alias: false,
+                default_value: Value::Null,
             },
         ]
     }

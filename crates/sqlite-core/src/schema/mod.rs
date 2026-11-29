@@ -49,6 +49,22 @@ pub enum SchemaError {
     IndexNotFound(String),
     /// Attempted to drop an auto-index backing a UNIQUE or PRIMARY KEY constraint.
     AutoIndexCannotBeDropped(String),
+    /// Referenced column does not exist on the target table.
+    ColumnNotFound {
+        /// Table name.
+        table: String,
+        /// Column name.
+        column: String,
+    },
+    /// Column name already exists on the target table.
+    DuplicateColumn {
+        /// Table name.
+        table: String,
+        /// Column name.
+        column: String,
+    },
+    /// Invalid or unsupported `ALTER TABLE` operation.
+    InvalidAlterTable(String),
 }
 
 impl fmt::Display for SchemaError {
@@ -76,6 +92,13 @@ impl fmt::Display for SchemaError {
                     "index '{name}' is an auto-index and cannot be dropped manually"
                 )
             }
+            Self::ColumnNotFound { table, column } => {
+                write!(f, "no such column: {table}.{column}")
+            }
+            Self::DuplicateColumn { table, column } => {
+                write!(f, "duplicate column name: {table}.{column}")
+            }
+            Self::InvalidAlterTable(msg) => write!(f, "{msg}"),
         }
     }
 }
@@ -95,7 +118,10 @@ impl std::error::Error for SchemaError {
             | Self::InvalidCatalogRow(_)
             | Self::NotNullViolation { .. }
             | Self::IndexNotFound(_)
-            | Self::AutoIndexCannotBeDropped(_) => None,
+            | Self::AutoIndexCannotBeDropped(_)
+            | Self::ColumnNotFound { .. }
+            | Self::DuplicateColumn { .. }
+            | Self::InvalidAlterTable(_) => None,
         }
     }
 }

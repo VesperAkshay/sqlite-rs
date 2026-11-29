@@ -265,7 +265,8 @@ pub(crate) fn validate_preparable_statement(stmt: &Statement) -> Result<(), Engi
         Statement::CreateTable { .. }
         | Statement::CreateIndex { .. }
         | Statement::DropTable { .. }
-        | Statement::DropIndex { .. } => {
+        | Statement::DropIndex { .. }
+        | Statement::AlterTable { .. } => {
             if statement_contains_parameter(stmt) {
                 return Err(EngineError::Execution(
                     "DDL statements cannot contain parameter placeholders".to_owned(),
@@ -288,6 +289,7 @@ fn statement_contains_parameter(stmt: &Statement) -> bool {
         | Statement::CreateIndex { .. }
         | Statement::DropTable { .. }
         | Statement::DropIndex { .. }
+        | Statement::AlterTable { .. }
         | Statement::Begin
         | Statement::Commit
         | Statement::Rollback

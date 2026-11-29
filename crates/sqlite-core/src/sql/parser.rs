@@ -1,8 +1,8 @@
 //! Recursive-descent SQL parser producing [`Statement`] ASTs.
 
 use crate::sql::ast::{
-    BinaryOp, ColumnDef, Expr, IndexColumnDef, JoinClause, JoinType, Literal, OrderByItem,
-    SelectItem, SelectStatement, SortDirection, Statement, TableRef, UnaryOp,
+    AlterTableAction, BinaryOp, ColumnDef, Expr, IndexColumnDef, JoinClause, JoinType, Literal,
+    OrderByItem, SelectItem, SelectStatement, SortDirection, Statement, TableRef, UnaryOp,
 };
 use crate::sql::error::SqlError;
 use crate::sql::lexer::{Keyword, ParameterToken, Token, TokenKind, tokenize};
@@ -178,9 +178,16 @@ impl Parser<'_> {
 
     fn expect_identifier(&mut self) -> Result<String, SqlError> {
         let offset = self.current_offset();
-        match self.advance().map(|t| &t.kind) {
-            Some(TokenKind::Identifier(name)) => Ok(name.clone()),
-            _ => Err(SqlError::new(offset, "expected identifier")),
+        let sql = self.sql;
+        match self.advance() {
+            Some(tok) => match &tok.kind {
+                TokenKind::Identifier(name) => Ok(name.clone()),
+                TokenKind::Keyword(kw) if kw.is_non_reserved_ident() => {
+                    Ok(sql[tok.start..tok.end].to_owned())
+                }
+                _ => Err(SqlError::new(offset, "expected identifier")),
+            },
+            None => Err(SqlError::new(offset, "expected identifier")),
         }
     }
 
@@ -190,6 +197,8 @@ impl Parser<'_> {
             self.parse_create(start_byte)
         } else if self.consume_keyword(Keyword::Drop) {
             self.parse_drop()
+        } else if self.consume_keyword(Keyword::Alter) {
+            self.parse_alter()
         } else if self.consume_keyword(Keyword::Insert) {
             self.parse_insert()
         } else if self.consume_keyword(Keyword::Update) {
@@ -213,16 +222,16 @@ impl Parser<'_> {
             let inner = self.parse_statement()?;
             Ok(Statement::ExplainQueryPlan(Box::new(inner)))
         } else if self.consume_keyword(Keyword::Analyze) {
-            let target = if matches!(
-                self.peek(),
+            let target = match self.peek() {
                 Some(Token {
                     kind: TokenKind::Identifier(_),
                     ..
-                })
-            ) {
-                Some(self.expect_identifier()?)
-            } else {
-                None
+                }) => Some(self.expect_identifier()?),
+                Some(Token {
+                    kind: TokenKind::Keyword(kw),
+                    ..
+                }) if kw.is_non_reserved_ident() => Some(self.expect_identifier()?),
+                _ => None,
             };
             Ok(Statement::Analyze { target })
         } else {
@@ -261,6 +270,43 @@ impl Parser<'_> {
         } else {
             Statement::DropIndex { name, if_exists }
         })
+    }
+
+    fn parse_alter(&mut self) -> Result<Statement, SqlError> {
+        self.expect_keyword(Keyword::Table)?;
+        let table = self.expect_identifier()?;
+
+        if self.consume_keyword(Keyword::Rename) {
+            if self.consume_keyword(Keyword::To) {
+                let new_name = self.expect_identifier()?;
+                return Ok(Statement::AlterTable {
+                    table,
+                    action: AlterTableAction::RenameTable { new_name },
+                });
+            }
+            let _ = self.consume_keyword(Keyword::Column);
+            let old_name = self.expect_identifier()?;
+            self.expect_keyword(Keyword::To)?;
+            let new_name = self.expect_identifier()?;
+            return Ok(Statement::AlterTable {
+                table,
+                action: AlterTableAction::RenameColumn { old_name, new_name },
+            });
+        }
+
+        if self.consume_keyword(Keyword::Add) {
+            let _ = self.consume_keyword(Keyword::Column);
+            let (column, raw_col_def) = self.parse_column_def()?;
+            return Ok(Statement::AlterTable {
+                table,
+                action: AlterTableAction::AddColumn {
+                    column,
+                    raw_col_def,
+                },
+            });
+        }
+
+        Err(self.error_here("expected RENAME or ADD after ALTER TABLE"))
     }
 
     fn parse_create_index(
@@ -319,65 +365,33 @@ impl Parser<'_> {
         let name = self.expect_identifier()?;
         self.expect_kind(&TokenKind::LParen)?;
 
-        let mut columns = Vec::new();
+        let mut columns: Vec<ColumnDef> = Vec::new();
         loop {
-            let col_name = self.expect_identifier()?;
-            let mut type_parts = Vec::new();
-            let mut primary_key = false;
-            let mut not_null = false;
-
-            while let Some(tok) = self.peek() {
-                match &tok.kind {
-                    TokenKind::Comma | TokenKind::RParen => break,
-                    TokenKind::Keyword(Keyword::Primary) => {
-                        self.advance();
-                        self.expect_keyword(Keyword::Key)?;
-                        primary_key = true;
-                    }
-                    TokenKind::Keyword(Keyword::Not) => {
-                        self.advance();
-                        self.expect_keyword(Keyword::Null)?;
-                        not_null = true;
-                    }
-                    TokenKind::Identifier(part) => {
-                        type_parts.push(part.clone());
-                        self.advance();
-                    }
-                    TokenKind::LParen => {
-                        // Consume optional type parameters like VARCHAR(255) or DECIMAL(10, 2).
-                        self.advance();
-                        let mut params = String::from("(");
-                        while let Some(inner) = self.peek() {
-                            if inner.kind == TokenKind::RParen {
-                                self.advance();
-                                params.push(')');
-                                break;
-                            }
-                            match &inner.kind {
-                                TokenKind::Integer(n) => params.push_str(&n.to_string()),
-                                TokenKind::Comma => params.push(','),
-                                _ => {
-                                    return Err(self.error_here("unexpected token in column type"));
-                                }
-                            }
-                            self.advance();
-                        }
-                        if let Some(last) = type_parts.last_mut() {
-                            last.push_str(&params);
-                        }
-                    }
-                    _ => {
-                        return Err(self.error_here("unexpected token in column definition"));
+            if self.consume_keyword(Keyword::Primary) {
+                self.expect_keyword(Keyword::Key)?;
+                let target_cols = self.parse_parenthesized_ident_list()?;
+                for col_ref in target_cols {
+                    if let Some(col) = columns
+                        .iter_mut()
+                        .find(|c| c.name.eq_ignore_ascii_case(&col_ref))
+                    {
+                        col.primary_key = true;
                     }
                 }
+            } else if self.consume_keyword(Keyword::Unique) {
+                let target_cols = self.parse_parenthesized_ident_list()?;
+                for col_ref in target_cols {
+                    if let Some(col) = columns
+                        .iter_mut()
+                        .find(|c| c.name.eq_ignore_ascii_case(&col_ref))
+                    {
+                        col.unique = true;
+                    }
+                }
+            } else {
+                let (col, _) = self.parse_column_def()?;
+                columns.push(col);
             }
-
-            columns.push(ColumnDef {
-                name: col_name,
-                data_type: type_parts.join(" "),
-                primary_key,
-                not_null,
-            });
 
             if !self.consume_kind(&TokenKind::Comma) {
                 break;
@@ -401,6 +415,152 @@ impl Parser<'_> {
             columns,
             raw_sql,
         })
+    }
+
+    fn parse_parenthesized_ident_list(&mut self) -> Result<Vec<String>, SqlError> {
+        self.expect_kind(&TokenKind::LParen)?;
+        let mut names = Vec::new();
+        loop {
+            names.push(self.expect_identifier()?);
+            let _ = self.consume_keyword(Keyword::Asc) || self.consume_keyword(Keyword::Desc);
+            if !self.consume_kind(&TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect_kind(&TokenKind::RParen)?;
+        Ok(names)
+    }
+
+    fn parse_column_def(&mut self) -> Result<(ColumnDef, String), SqlError> {
+        let start_byte = self.current_offset();
+        let col_name = self.expect_identifier()?;
+        let mut type_parts = Vec::new();
+        let mut primary_key = false;
+        let mut not_null = false;
+        let mut unique = false;
+        let mut default_value = None;
+
+        while let Some(tok) = self.peek() {
+            match &tok.kind {
+                TokenKind::Comma | TokenKind::RParen | TokenKind::Semicolon => break,
+                TokenKind::Keyword(Keyword::Primary) => {
+                    self.advance();
+                    self.expect_keyword(Keyword::Key)?;
+                    primary_key = true;
+                }
+                TokenKind::Keyword(Keyword::Not) => {
+                    self.advance();
+                    self.expect_keyword(Keyword::Null)?;
+                    not_null = true;
+                }
+                TokenKind::Keyword(Keyword::Unique) => {
+                    self.advance();
+                    unique = true;
+                }
+                TokenKind::Keyword(Keyword::Default) => {
+                    self.advance();
+                    default_value = Some(self.parse_default_literal()?);
+                }
+                TokenKind::Identifier(part) => {
+                    type_parts.push(part.clone());
+                    self.advance();
+                }
+                TokenKind::LParen => {
+                    // Consume optional type parameters like VARCHAR(255) or DECIMAL(10, 2).
+                    self.advance();
+                    let mut params = String::from("(");
+                    while let Some(inner) = self.peek() {
+                        if inner.kind == TokenKind::RParen {
+                            self.advance();
+                            params.push(')');
+                            break;
+                        }
+                        match &inner.kind {
+                            TokenKind::Integer(n) => params.push_str(&n.to_string()),
+                            TokenKind::Comma => params.push(','),
+                            _ => {
+                                return Err(self.error_here("unexpected token in column type"));
+                            }
+                        }
+                        self.advance();
+                    }
+                    if let Some(last) = type_parts.last_mut() {
+                        last.push_str(&params);
+                    }
+                }
+                _ => {
+                    return Err(self.error_here("unexpected token in column definition"));
+                }
+            }
+        }
+
+        let end_byte = self
+            .pos
+            .checked_sub(1)
+            .and_then(|idx| self.tokens.get(idx))
+            .map_or(self.sql.len(), |t| t.end);
+        let raw_col_def = self.sql[start_byte..end_byte].trim().to_owned();
+
+        Ok((
+            ColumnDef {
+                name: col_name,
+                data_type: type_parts.join(" "),
+                primary_key,
+                not_null,
+                unique,
+                default_value,
+            },
+            raw_col_def,
+        ))
+    }
+
+    fn parse_default_literal(&mut self) -> Result<Literal, SqlError> {
+        let wrapped = self.consume_kind(&TokenKind::LParen);
+        let offset = self.current_offset();
+        let lit = match self.advance().map(|t| t.kind.clone()) {
+            Some(TokenKind::Keyword(Keyword::Null)) => Literal::Null,
+            Some(TokenKind::Keyword(Keyword::True)) => Literal::Integer(1),
+            Some(TokenKind::Keyword(Keyword::False)) => Literal::Integer(0),
+            Some(TokenKind::Integer(n)) => Literal::Integer(n),
+            Some(TokenKind::Real(f)) => Literal::Real(f),
+            Some(TokenKind::String(s)) => Literal::Text(s),
+            Some(TokenKind::Blob(b)) => Literal::Blob(b),
+            Some(TokenKind::Plus) => match self.advance().map(|t| t.kind.clone()) {
+                Some(TokenKind::Integer(n)) => Literal::Integer(n),
+                Some(TokenKind::Real(f)) => Literal::Real(f),
+                _ => {
+                    return Err(SqlError::new(
+                        offset,
+                        "Cannot add a column with non-constant default",
+                    ));
+                }
+            },
+            Some(TokenKind::Minus) => match self.advance().map(|t| t.kind.clone()) {
+                Some(TokenKind::Integer(n)) => {
+                    let negated = n.checked_neg().ok_or_else(|| {
+                        SqlError::new(offset, "integer default literal out of i64 range")
+                    })?;
+                    Literal::Integer(negated)
+                }
+                Some(TokenKind::Real(f)) => Literal::Real(-f),
+                _ => {
+                    return Err(SqlError::new(
+                        offset,
+                        "Cannot add a column with non-constant default",
+                    ));
+                }
+            },
+            _ => {
+                return Err(SqlError::new(
+                    offset,
+                    "Cannot add a column with non-constant default",
+                ));
+            }
+        };
+        if wrapped {
+            self.expect_kind(&TokenKind::RParen)?;
+        }
+        Ok(lit)
     }
 
     fn parse_insert(&mut self) -> Result<Statement, SqlError> {
@@ -868,7 +1028,24 @@ impl Parser<'_> {
             Some(TokenKind::Integer(n)) => Ok(Expr::Literal(Literal::Integer(n))),
             Some(TokenKind::Real(f)) => Ok(Expr::Literal(Literal::Real(f))),
             Some(TokenKind::String(s)) => Ok(Expr::Literal(Literal::Text(s))),
+            Some(TokenKind::Blob(b)) => Ok(Expr::Literal(Literal::Blob(b))),
             Some(TokenKind::Parameter(param)) => self.register_parameter(param, offset),
+            Some(TokenKind::Keyword(kw)) if kw.is_non_reserved_ident() => {
+                let ident_tok = &self.tokens[self.pos - 1];
+                let first = self.sql[ident_tok.start..ident_tok.end].to_owned();
+                if self.consume_kind(&TokenKind::Dot) {
+                    let col = self.expect_identifier()?;
+                    Ok(Expr::Column {
+                        table: Some(first),
+                        name: col,
+                    })
+                } else {
+                    Ok(Expr::Column {
+                        table: None,
+                        name: first,
+                    })
+                }
+            }
             Some(TokenKind::Identifier(first)) => {
                 if self.consume_kind(&TokenKind::LParen) {
                     if self.consume_kind(&TokenKind::Star) {
