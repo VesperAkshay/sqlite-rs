@@ -1449,15 +1449,8 @@ fn exec_trace_unit<B: SimBackend>(
                     ctrl.lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .set_step(*step);
-                    exec_single_op(inner_op, &mut target, slots);
                     *step += 1;
-                    if ctrl
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .is_crashed()
-                    {
-                        return Err(EngineError::Execution("crashed".to_owned()));
-                    }
+                    exec_tx_op_with_fault_check(inner_op, &mut target, slots, ctrl)?;
                 }
                 if let Some(c_idx) = close_idx {
                     ctrl.lock()
@@ -1485,14 +1478,7 @@ fn exec_trace_unit<B: SimBackend>(
             let _ = db.with_transaction(|session| {
                 let mut target = Target::Tx(session);
                 for inner_op in inner {
-                    exec_single_op(inner_op, &mut target, slots);
-                    if ctrl
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .is_crashed()
-                    {
-                        return Err(EngineError::Execution("crashed".to_owned()));
-                    }
+                    exec_tx_op_with_fault_check(inner_op, &mut target, slots, ctrl)?;
                 }
                 if *abort_intentionally {
                     Err(EngineError::Execution("intentional abort".to_owned()))
@@ -1520,27 +1506,50 @@ fn exec_trace_unit<B: SimBackend>(
         }
         op => {
             let mut target = Target::Db(db);
-            exec_single_op(op, &mut target, slots);
+            let _ = exec_single_op(op, &mut target, slots);
             *step += 1;
             idx + 1
         }
     }
 }
 
+fn exec_tx_op_with_fault_check<S: LockableStore + WritablePageStore, J: JournalStore>(
+    op: &SimOp,
+    target: &mut Target<'_, '_, S, J>,
+    slots: &mut BTreeMap<usize, (PreparedStatement, bool)>,
+    ctrl: &Arc<Mutex<FaultController>>,
+) -> Result<(), EngineError> {
+    let op_res = exec_single_op(op, target, slots);
+    let (triggered, crashed) = {
+        let guard = ctrl
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (guard.telemetry().triggered, guard.is_crashed())
+    };
+    if crashed {
+        return Err(op_res
+            .err()
+            .unwrap_or_else(|| EngineError::Execution("crashed".to_owned())));
+    }
+    if triggered && let Err(err) = op_res {
+        return Err(err);
+    }
+    Ok(())
+}
+
 fn exec_single_op<S: LockableStore + WritablePageStore, J: JournalStore>(
     op: &SimOp,
     target: &mut Target<'_, '_, S, J>,
     slots: &mut BTreeMap<usize, (PreparedStatement, bool)>,
-) {
+) -> Result<(), EngineError> {
     match op {
         SimOp::ExecSql { sql, .. } => {
-            let _ = target.execute(sql);
+            target.execute(sql)?;
         }
         SimOp::Prepare { slot, sql, .. } => {
-            if let Ok(stmt) = target.prepare(sql) {
-                let is_q = sql.trim_start().to_ascii_uppercase().starts_with("SELECT");
-                slots.insert(*slot, (stmt, is_q));
-            }
+            let stmt = target.prepare(sql)?;
+            let is_q = sql.trim_start().to_ascii_uppercase().starts_with("SELECT");
+            slots.insert(*slot, (stmt, is_q));
         }
         SimOp::BindAndExec {
             slot,
@@ -1559,16 +1568,17 @@ fn exec_single_op<S: LockableStore + WritablePageStore, J: JournalStore>(
                 for b in bindings {
                     match b {
                         PreparedBinding::Positional { index, value } => {
-                            let _ = stmt.bind(*index, value.clone());
+                            stmt.bind(*index, value.clone())?;
                         }
                         PreparedBinding::Named { name, value } => {
-                            let _ = stmt.bind_named(name, value.clone());
+                            stmt.bind_named(name, value.clone())?;
                         }
                     }
                 }
-                let _ = target.execute_prepared(stmt);
+                target.execute_prepared(stmt)?;
             }
         }
         _ => {}
     }
+    Ok(())
 }

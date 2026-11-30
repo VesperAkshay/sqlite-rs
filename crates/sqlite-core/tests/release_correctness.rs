@@ -869,22 +869,29 @@ fn m2_3_insert_metadata_cache_ddl_rollback_and_max_rowid_invariants() {
         );
         // After failed inserts above, derived max_rowid must still be 13 -> next NULL = 14.
         session.execute("INSERT INTO items VALUES (NULL, 'auto14_reused', 14);")?;
-        // Explicit i64::MAX succeeds, then auto-rowid reports rowid exhaustion while smaller explicit succeeds.
+        // Explicit i64::MAX succeeds, then auto-rowid probes an unused positive rowid (SQLite OP_NewRowid parity)
+        // while smaller explicit inserts also continue to succeed.
         session.execute(&format!(
             "INSERT INTO items VALUES ({}, 'imax', 15);",
             i64::MAX
         ))?;
-        assert!(
-            session
-                .execute("INSERT INTO items VALUES (NULL, 'overflow_auto', 16);")
-                .is_err(),
-            "auto-rowid after i64::MAX must fail"
-        );
+        session.execute("INSERT INTO items VALUES (NULL, 'fallback_auto', 16);")?;
         session.execute("INSERT INTO items VALUES (20, 'explicit_below_max', 20);")?;
         Ok(())
     })
     .expect("rowid invariants session commit");
 
+    let fallback_qr = db
+        .query("SELECT id FROM items WHERE code = 'fallback_auto';")
+        .expect("verify fallback_auto rowid");
+    assert_eq!(fallback_qr.rows.len(), 1);
+    let Value::Integer(fallback_id) = fallback_qr.rows[0][0] else {
+        panic!("expected integer fallback rowid");
+    };
+    assert!(
+        (1..i64::MAX).contains(&fallback_id),
+        "fallback rowid must be positive and below i64::MAX, got {fallback_id}"
+    );
     assert_eq!(
         db.query("SELECT id FROM items WHERE id = 14 OR id = 20 ORDER BY id;")
             .expect("verify 14 and 20")

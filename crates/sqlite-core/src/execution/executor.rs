@@ -1428,14 +1428,34 @@ where
     } else {
         None
     };
+    let mut fallback_rng_state = if next_auto_rowid.is_none() {
+        tx.next_fallback_rowid_seed(target.schema.root_page)
+    } else {
+        0
+    };
 
     for row_idx in 0..row_count {
         let mut coerced = eval_row(row_idx)?;
-        let rowid = resolve_insert_rowid(
+        if next_auto_rowid.is_none() && fallback_rng_state == 0 {
+            fallback_rng_state = tx.next_fallback_rowid_seed(target.schema.root_page);
+        }
+        let (rowid, checked_non_duplicate) = resolve_insert_rowid(
             &target.schema,
             target.rowid_alias_idx,
             &mut coerced,
             &mut next_auto_rowid,
+            &mut fallback_rng_state,
+            |candidate| {
+                if batch_rowids
+                    .as_ref()
+                    .is_some_and(|seen| seen.contains(&candidate))
+                {
+                    return Ok(true);
+                }
+                Ok(tx
+                    .lookup_table_row(target.schema.root_page, candidate)?
+                    .is_some())
+            },
         )?;
         if let Some(ref mut seen) = batch_rowids
             && !seen.insert(rowid)
@@ -1444,7 +1464,8 @@ where
                 "UNIQUE constraint failed: duplicate primary key rowid {rowid}"
             )));
         }
-        if highest_existing.is_some_and(|m| rowid <= m)
+        if !checked_non_duplicate
+            && highest_existing.is_some_and(|m| rowid <= m)
             && tx
                 .lookup_table_row(target.schema.root_page, rowid)?
                 .is_some()
@@ -1455,37 +1476,7 @@ where
         }
 
         validate_not_null(&target.schema, target.rowid_alias_idx, &coerced)?;
-
-        if target.indexes.is_empty() {
-            ops.push(BtreeMutation::TableInsert {
-                root_page: target.schema.root_page,
-                rowid,
-                values: coerced,
-            });
-        } else {
-            let table_op_idx = ops.len();
-            ops.push(BtreeMutation::TableInsert {
-                root_page: target.schema.root_page,
-                rowid,
-                values: Vec::new(),
-            });
-            for index in &target.indexes {
-                ops.push(BtreeMutation::IndexInsert {
-                    root_page: index.schema.root_page,
-                    specs: index.specs.clone(),
-                    unique: index.schema.unique,
-                    entry: build_index_entry_without_row_clone(
-                        &index.schema,
-                        &coerced,
-                        target.rowid_alias_idx,
-                        rowid,
-                    ),
-                });
-            }
-            if let BtreeMutation::TableInsert { values, .. } = &mut ops[table_op_idx] {
-                *values = coerced;
-            }
-        }
+        push_insert_row_ops(target, rowid, coerced, ops);
     }
 
     #[cfg(feature = "write-profile")]
@@ -1498,6 +1489,45 @@ where
     tx.execute_mutations(ops)?;
     ops.clear();
     Ok(row_count)
+}
+
+#[inline]
+fn push_insert_row_ops(
+    target: &ResolvedInsertTarget,
+    rowid: i64,
+    coerced: Vec<Value>,
+    ops: &mut Vec<BtreeMutation>,
+) {
+    if target.indexes.is_empty() {
+        ops.push(BtreeMutation::TableInsert {
+            root_page: target.schema.root_page,
+            rowid,
+            values: coerced,
+        });
+        return;
+    }
+    let table_op_idx = ops.len();
+    ops.push(BtreeMutation::TableInsert {
+        root_page: target.schema.root_page,
+        rowid,
+        values: Vec::new(),
+    });
+    for index in &target.indexes {
+        ops.push(BtreeMutation::IndexInsert {
+            root_page: index.schema.root_page,
+            specs: index.specs.clone(),
+            unique: index.schema.unique,
+            entry: build_index_entry_without_row_clone(
+                &index.schema,
+                &coerced,
+                target.rowid_alias_idx,
+                rowid,
+            ),
+        });
+    }
+    if let BtreeMutation::TableInsert { values, .. } = &mut ops[table_op_idx] {
+        *values = coerced;
+    }
 }
 
 fn build_index_entry_without_row_clone(
@@ -2136,21 +2166,62 @@ fn validate_not_null(
     Ok(())
 }
 
-fn resolve_insert_rowid(
+const MAX_RANDOM_ROWID_ATTEMPTS: usize = 100;
+
+fn next_splitmix64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+fn next_positive_candidate_rowid(rng_state: &mut u64) -> i64 {
+    loop {
+        let raw = next_splitmix64(rng_state) & (i64::MAX as u64);
+        if raw != 0 {
+            return i64::try_from(raw).expect("63-bit candidate fits in positive i64");
+        }
+    }
+}
+
+fn allocate_auto_rowid<F>(
+    next_auto_rowid: &mut Option<i64>,
+    fallback_rng_state: &mut u64,
+    mut rowid_exists: F,
+) -> Result<(i64, bool), EngineError>
+where
+    F: FnMut(i64) -> Result<bool, EngineError>,
+{
+    if let Some(rowid) = *next_auto_rowid {
+        *next_auto_rowid = rowid.checked_add(1);
+        return Ok((rowid, false));
+    }
+    for _ in 0..MAX_RANDOM_ROWID_ATTEMPTS {
+        let candidate = next_positive_candidate_rowid(fallback_rng_state);
+        if !rowid_exists(candidate)? {
+            return Ok((candidate, true));
+        }
+    }
+    Err(EngineError::Execution(
+        "table rowid space exhausted".to_owned(),
+    ))
+}
+
+fn resolve_insert_rowid<F>(
     schema: &TableSchema,
     rowid_alias_idx: Option<usize>,
     record_values: &mut [Value],
     next_auto_rowid: &mut Option<i64>,
-) -> Result<i64, EngineError> {
+    fallback_rng_state: &mut u64,
+    rowid_exists: F,
+) -> Result<(i64, bool), EngineError>
+where
+    F: FnMut(i64) -> Result<bool, EngineError>,
+{
     if let Some(alias_idx) = rowid_alias_idx {
         match &record_values[alias_idx] {
-            Value::Null => {
-                let rowid = next_auto_rowid.ok_or_else(|| {
-                    EngineError::Execution("table rowid space exhausted".to_owned())
-                })?;
-                *next_auto_rowid = rowid.checked_add(1);
-                Ok(rowid)
-            }
+            Value::Null => allocate_auto_rowid(next_auto_rowid, fallback_rng_state, rowid_exists),
             Value::Integer(explicit) => {
                 let rowid = *explicit;
                 if next_auto_rowid.is_some_and(|next| rowid >= next) {
@@ -2158,7 +2229,7 @@ fn resolve_insert_rowid(
                 }
                 // SQLite stores NULL in the record slot of an INTEGER PRIMARY KEY column.
                 record_values[alias_idx] = Value::Null;
-                Ok(rowid)
+                Ok((rowid, false))
             }
             _ => Err(EngineError::Execution(format!(
                 "datatype mismatch for INTEGER PRIMARY KEY column '{}'",
@@ -2166,10 +2237,7 @@ fn resolve_insert_rowid(
             ))),
         }
     } else {
-        let rowid = next_auto_rowid
-            .ok_or_else(|| EngineError::Execution("table rowid space exhausted".to_owned()))?;
-        *next_auto_rowid = rowid.checked_add(1);
-        Ok(rowid)
+        allocate_auto_rowid(next_auto_rowid, fallback_rng_state, rowid_exists)
     }
 }
 

@@ -105,6 +105,7 @@ pub struct TransactionManager<S, J> {
     journal: J,
     last_recovery: RecoveryReport,
     nonce_counter: u32,
+    rowid_probe_seq: u64,
     busy_timeout: Duration,
     io_stats: TransactionIoStats,
     journal_batch_buf: Vec<u8>,
@@ -148,6 +149,7 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
             journal,
             last_recovery,
             nonce_counter: 0x517C_C1B7,
+            rowid_probe_seq: 0,
             busy_timeout: Duration::ZERO,
             io_stats: TransactionIoStats::default(),
             journal_batch_buf: Vec::new(),
@@ -704,6 +706,13 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> WriteTransaction<'_,
     /// Marks this transaction as modifying schema metadata (`[40..44)` `schema_cookie`).
     pub(crate) fn mark_schema_modified(&mut self) {
         self.schema_modified = true;
+    }
+
+    pub(crate) fn next_fallback_rowid_seed(&mut self, root_page: PageId) -> u64 {
+        self.manager.rowid_probe_seq = self.manager.rowid_probe_seq.wrapping_add(1);
+        (u64::from(self.nonce) << 32)
+            ^ (u64::from(root_page.get()) << 16)
+            ^ self.manager.rowid_probe_seq
     }
 
     #[must_use]

@@ -546,3 +546,75 @@ fn ci_fault_contiguous_four_outcomes_and_torn_prefix_sweeps() {
         }
     }
 }
+
+#[test]
+fn ci_transient_io_in_multi_statement_begin_rolls_back_atomically() {
+    let ps = default_ps();
+    let oracle = resolve_sqlite3_bin().is_file();
+    let long_label = "j".repeat(900);
+    let ops = vec![
+        sql_op(
+            "CREATE TABLE t_5 (id INTEGER PRIMARY KEY, code INT DEFAULT 0, label TEXT DEFAULT 'init', score REAL DEFAULT 1.5, payload BLOB DEFAULT X'CAFE', c_6 INT NOT NULL DEFAULT -99);",
+        ),
+        sql_op(
+            "INSERT INTO t_5 (id, code, label, score, payload, c_6) VALUES (2, 3076, 'row2', 956.375, X'36', -99), (3, 1359, NULL, NULL, NULL, -99);",
+        ),
+        SimOp::Begin,
+        // Ordinary constraint error inside BEGIN must NOT abort the rest of the transaction.
+        sql_op(
+            "INSERT INTO t_5 (id, code, label, score, payload, c_6) VALUES (2, 0, 'dup', 0.0, NULL, 0);",
+        ),
+        sql_op("UPDATE t_5 SET c_6 = 2553 WHERE id = 2;"),
+        sql_op(&format!(
+            "INSERT INTO t_5 (id, code, label, score, payload, c_6) VALUES (7, 1, '{long_label}', -323.625, X'6A', -47);"
+        )),
+        SimOp::Commit,
+    ];
+
+    let boundaries = discover_boundaries(&ops, None, ps).expect("discover boundaries");
+    let update_read_occ = boundaries
+        .iter()
+        .find(|b| b.sim_step == 4 && b.op == FaultOp::StoreReadPage)
+        .expect("expected StoreReadPage boundary during UPDATE inside BEGIN")
+        .global_occurrence;
+
+    for pos in [FaultPosition::Before, FaultPosition::After] {
+        let cfg = FaultRunConfig {
+            spec: FaultSpec {
+                mode: FaultMode::TransientIo,
+                op: FaultOp::StoreReadPage,
+                target_occurrence: update_read_occ,
+                position: pos,
+                phase: FaultPhase::Normal,
+                torn_policy: TornWritePolicy::DropUnsynced,
+                recovery_spec: None,
+            },
+            step_filter: None,
+            page_size: ps,
+            external_sqlite_check: oracle,
+        };
+        let ok = run_fault_scenario(&ops, &cfg)
+            .unwrap_or_else(|e| panic!("StoreReadPage {pos:?} inside BEGIN failed: {e}"));
+        assert!(
+            !ok.committed_post_tx,
+            "TransientIo {pos:?} during UPDATE inside BEGIN must roll back atomically (pre-tx snapshot + integrity_check ok)"
+        );
+    }
+
+    // Confirm without fault that the ordinary duplicate-key error is absorbed and both following writes commit.
+    let clean_cfg = FaultRunConfig {
+        spec: FaultSpec {
+            mode: FaultMode::None,
+            op: FaultOp::StoreReadPage,
+            target_occurrence: 1,
+            position: FaultPosition::Before,
+            phase: FaultPhase::Normal,
+            torn_policy: TornWritePolicy::DropUnsynced,
+            recovery_spec: None,
+        },
+        step_filter: None,
+        page_size: ps,
+        external_sqlite_check: oracle,
+    };
+    run_fault_scenario(&ops, &clean_cfg).expect("unfaulted negative probe inside BEGIN succeeds");
+}

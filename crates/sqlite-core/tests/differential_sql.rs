@@ -1331,3 +1331,81 @@ fn differential_aggregates_group_by_having_and_distinct() {
         "SELECT DISTINCT role FROM employees ORDER BY role;",
     ]);
 }
+
+#[test]
+fn differential_i64_max_rowid_fallback_and_integrity() {
+    let mut h = DifferentialHarness::new("i64_max_rowid", PageSize::new(4096).unwrap());
+
+    h.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT NOT NULL);");
+    h.exec("INSERT INTO items (id, label) VALUES (9223372036854775807, 'max_row');");
+    h.exec("INSERT INTO items (id, label) VALUES (NULL, 'fallback_single');");
+
+    let mut stmt = h
+        .db_mut()
+        .prepare("INSERT INTO items (id, label) VALUES (?1, ?2);")
+        .expect("prepare NULL fallback insert");
+    stmt.bind(1, Value::Null).expect("bind NULL id");
+    stmt.bind(2, "fallback_prepared").expect("bind label");
+    h.db_mut()
+        .execute_prepared(&mut stmt)
+        .expect("prepared NULL insert after i64::MAX should succeed");
+    run_sqlite_raw(
+        &h.sqlite_path,
+        &["-bail"],
+        "INSERT INTO items (id, label) VALUES (NULL, 'fallback_prepared');",
+    )
+    .expect("sqlite fallback prepared equivalent should succeed");
+
+    // Multi-row batch crossing i64::MAX within the same statement.
+    h.exec("CREATE TABLE batch_items (id INTEGER PRIMARY KEY, tag TEXT NOT NULL);");
+    h.exec("INSERT INTO batch_items (id, tag) VALUES (9223372036854775807, 'b_max'), (NULL, 'b_fallback');");
+
+    let qr = h
+        .db_mut()
+        .query("SELECT id, label FROM items ORDER BY id;")
+        .expect("select items from rust");
+    assert_eq!(qr.rows.len(), 3);
+    let mut labels: Vec<String> = Vec::new();
+    for row in &qr.rows {
+        let Value::Integer(rowid) = row[0] else {
+            panic!("expected integer id, got {:?}", row[0]);
+        };
+        assert!(rowid > 0, "fallback rowid must be positive, got {rowid}");
+        let Value::Text(ref label) = row[1] else {
+            panic!("expected text label, got {:?}", row[1]);
+        };
+        labels.push(label.clone());
+    }
+    labels.sort();
+    assert_eq!(
+        labels,
+        vec![
+            "fallback_prepared".to_owned(),
+            "fallback_single".to_owned(),
+            "max_row".to_owned(),
+        ]
+    );
+    assert_eq!(qr.rows[2][0], Value::Integer(i64::MAX));
+    assert_eq!(qr.rows[2][1], Value::Text("max_row".to_owned()));
+
+    // Deterministic values except random rowids match identically on both engines.
+    h.assert_query("SELECT COUNT(*), MAX(id) FROM items;");
+    h.assert_query("SELECT label FROM items WHERE id = 9223372036854775807;");
+    h.assert_query("SELECT tag FROM batch_items ORDER BY tag;");
+
+    // Check PRAGMA integrity_check in sqlite-rs and external SQLite 3.55.0 on both files.
+    let rs_integrity = h
+        .db_mut()
+        .query("PRAGMA integrity_check;")
+        .expect("rust integrity_check");
+    assert_eq!(rs_integrity.rows, vec![vec![Value::Text("ok".to_owned())]]);
+    let ref_integrity = run_sqlite_raw(&h.sqlite_path, &[], "PRAGMA integrity_check;")
+        .expect("sqlite ref integrity_check");
+    assert_eq!(ref_integrity.trim(), "ok");
+
+    h.reopen_and_check(&[
+        "SELECT COUNT(*), MAX(id) FROM items;",
+        "SELECT label FROM items WHERE id = 9223372036854775807;",
+        "SELECT tag FROM batch_items ORDER BY tag;",
+    ]);
+}
