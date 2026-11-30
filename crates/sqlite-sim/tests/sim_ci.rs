@@ -167,6 +167,7 @@ fn ci_fault_multipage_indexed_commit_boundaries() {
         FaultOp::JournalSync,
         FaultOp::StoreAllocatePages,
         FaultOp::StoreWritePage,
+        FaultOp::StoreWriteContiguous,
         FaultOp::StoreSync,
         FaultOp::JournalRemove,
     ];
@@ -325,11 +326,11 @@ fn ci_fault_torn_write_and_subset_barriers() {
             TornWritePolicy::DurablePlusTornPrefix { keep_bytes: 12 },
         ),
         (
-            FaultOp::StoreWritePage,
+            FaultOp::StoreWriteContiguous,
             TornWritePolicy::DurablePlusTornPrefix { keep_bytes: 512 },
         ),
         (
-            FaultOp::StoreWritePage,
+            FaultOp::StoreWriteContiguous,
             TornWritePolicy::DurablePlusSubset { mask: 0b10101 },
         ),
     ];
@@ -457,4 +458,91 @@ fn ci_fault_shrinker_preserves_signature() {
     let shrunk = shrink_fault_failure(&synthetic, &cfg);
     assert_eq!(shrunk.failure.signature, synthetic.signature);
     assert_eq!(shrunk.failure.trace.len(), 1);
+}
+
+#[test]
+fn ci_fault_contiguous_four_outcomes_and_torn_prefix_sweeps() {
+    let ps = default_ps();
+    let ps_usize = ps.as_usize();
+    let oracle = resolve_sqlite3_bin().is_file();
+    let pad = "C".repeat(900);
+    // Step 2 forces a multi-page contiguous flush starting at Page 1 (schema + multi-page root/leaves).
+    let ops = vec![
+        sql_op("CREATE TABLE c_t (id INTEGER PRIMARY KEY, code TEXT, body TEXT);"),
+        sql_op("CREATE INDEX idx_ct_code ON c_t(code);"),
+        sql_op(&format!(
+            "INSERT INTO c_t VALUES (1,'a','{pad}'),(2,'b','{pad}'),(3,'c','{pad}'),(4,'d','{pad}'),(5,'e','{pad}'),(6,'f','{pad}');"
+        )),
+    ];
+
+    let step = 2;
+    let boundaries =
+        discover_boundaries(&ops, Some(step), ps).expect("discover contiguous write boundaries");
+    let contig_ev = boundaries
+        .iter()
+        .find(|b| b.op == FaultOp::StoreWriteContiguous)
+        .expect("expected StoreWriteContiguous boundary in multi-page commit");
+
+    // Outcomes 1 & 2: Before (0 bytes written) and After (unsynced dropped) under PowerLossCrash & TransientIo.
+    for (pos, mode) in [
+        (FaultPosition::Before, FaultMode::PowerLossCrash),
+        (FaultPosition::Before, FaultMode::TransientIo),
+        (FaultPosition::After, FaultMode::PowerLossCrash),
+    ] {
+        let cfg = FaultRunConfig {
+            spec: FaultSpec {
+                mode,
+                op: FaultOp::StoreWriteContiguous,
+                target_occurrence: contig_ev.step_occurrence,
+                position: pos,
+                phase: FaultPhase::Normal,
+                torn_policy: TornWritePolicy::DropUnsynced,
+                recovery_spec: None,
+            },
+            step_filter: Some(step),
+            page_size: ps,
+            external_sqlite_check: oracle,
+        };
+        let ok = run_fault_scenario(&ops, &cfg)
+            .unwrap_or_else(|e| panic!("contiguous {pos:?} {mode:?}: {e}"));
+        assert!(!ok.committed_post_tx);
+    }
+
+    // Outcomes 3 & 4: Torn crash prefix (After) AND Partial physical write + mid-write Io Err (Before + TransientIo)
+    // across inside Page 1, exact page boundary, and inside Page 2+.
+    let cut_points = [
+        512_usize,
+        ps_usize / 2,
+        ps_usize,
+        ps_usize + 512,
+        2 * ps_usize - 17,
+    ];
+    for keep_bytes in cut_points {
+        for (mode, pos, label) in [
+            (FaultMode::TornCrash, FaultPosition::After, "torn-crash"),
+            (
+                FaultMode::TransientIo,
+                FaultPosition::Before,
+                "partial-write-io-err",
+            ),
+        ] {
+            let cfg = FaultRunConfig {
+                spec: FaultSpec {
+                    mode,
+                    op: FaultOp::StoreWriteContiguous,
+                    target_occurrence: contig_ev.step_occurrence,
+                    position: pos,
+                    phase: FaultPhase::Normal,
+                    torn_policy: TornWritePolicy::DurablePlusTornPrefix { keep_bytes },
+                    recovery_spec: None,
+                },
+                step_filter: Some(step),
+                page_size: ps,
+                external_sqlite_check: oracle,
+            };
+            let ok = run_fault_scenario(&ops, &cfg)
+                .unwrap_or_else(|e| panic!("contiguous {label} keep_bytes={keep_bytes}: {e}"));
+            assert!(!ok.committed_post_tx);
+        }
+    }
 }

@@ -912,3 +912,95 @@ fn n35a_hint_invalidation_across_ddl_vacuum_and_external_reload() {
     db.execute("DROP TABLE temp_drop;").unwrap();
     assert_integrity_ok_both(&mut db, &tmp.db_path);
 }
+
+#[test]
+fn n35b_contiguous_and_non_contiguous_growth_and_buffered_journal_integrity() {
+    let tmp = TempDirGuard::new("n35b_coalesce");
+    drop(Database::create(&tmp.db_path, PageSize::new(4096).unwrap()).unwrap());
+    let mut db = Database::from_parts(
+        DatabaseFile::open_read_write(&tmp.db_path).unwrap(),
+        FileJournalStore::for_database(&tmp.db_path),
+        256,
+    )
+    .unwrap();
+    db.execute(
+        "CREATE TABLE bulk (
+            id INTEGER PRIMARY KEY,
+            grp INTEGER NOT NULL,
+            body TEXT NOT NULL
+        );
+        CREATE INDEX idx_bulk_grp ON bulk (grp);",
+    )
+    .unwrap();
+
+    // 1. Contiguous growth commit (~70+ 4KB pages -> > 256 KiB rollback journal pre-images too!).
+    let pad = "M".repeat(900);
+    let mut ins = db
+        .prepare("INSERT INTO bulk (id, grp, body) VALUES (?1, ?2, ?3);")
+        .unwrap();
+    #[cfg(feature = "write-profile")]
+    sqlite_core::write_profile::reset_write_profile();
+    db.with_transaction(|tx| {
+        for i in 1_i64..=320 {
+            ins.bind(1, i)?;
+            ins.bind(2, i % 10)?;
+            ins.bind(3, pad.as_str())?;
+            ins.reset();
+            tx.execute_prepared(&mut ins)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+
+    #[cfg(feature = "write-profile")]
+    {
+        let prof = sqlite_core::write_profile::snapshot_write_profile();
+        assert!(
+            prof.dirty_pages_total >= 40,
+            "expected substantial page growth, got {prof:?}"
+        );
+        assert!(
+            prof.commit_write_calls < prof.dirty_pages_total,
+            "contiguous coalescing should issue fewer write calls than dirty pages: {prof:?}"
+        );
+        assert!(prof.commit_contiguous_runs > 0);
+        assert!(prof.journal_append_calls > 0);
+    }
+
+    // 2. Second transaction updating EVERY existing row (>70 pre-images => >256 KiB journal => >= 2 chunk appends)
+    // AND adding non-contiguous scattered updates/inserts + growth.
+    #[cfg(feature = "write-profile")]
+    sqlite_core::write_profile::reset_write_profile();
+    db.execute("UPDATE bulk SET grp = grp + 10 WHERE grp >= 0;")
+        .unwrap();
+    db.with_transaction(|tx| {
+        for i in 321_i64..=360 {
+            ins.bind(1, i)?;
+            ins.bind(2, 99_i64)?;
+            ins.bind(3, pad.as_str())?;
+            ins.reset();
+            tx.execute_prepared(&mut ins)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+
+    #[cfg(feature = "write-profile")]
+    {
+        let prof = sqlite_core::write_profile::snapshot_write_profile();
+        assert!(
+            prof.journal_append_calls >= 2,
+            "expected multi-chunk / batched journal appends across commits, got {prof:?}"
+        );
+        assert!(
+            prof.commit_write_calls < prof.dirty_pages_total,
+            "expected coalesced DB write calls, got {prof:?}"
+        );
+    }
+
+    assert_eq!(
+        query_rows(&mut db, "SELECT COUNT(*) FROM bulk;"),
+        vec![vec![Value::Integer(360)]]
+    );
+    assert_integrity_ok_both(&mut db, &tmp.db_path);
+}

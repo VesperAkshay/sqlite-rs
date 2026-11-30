@@ -40,12 +40,24 @@ pub fn pager_checksum(page_data: &[u8], nonce: u32) -> u32 {
 /// Encodes a rollback journal page record (`page_no: u32 || page_data || checksum: u32`).
 #[must_use]
 pub fn encode_journal_record(page_id: PageId, page_data: &[u8], nonce: u32) -> Vec<u8> {
-    let cksum = pager_checksum(page_data, nonce);
     let mut out = Vec::with_capacity(8 + page_data.len());
+    encode_journal_record_into(page_id, page_data, nonce, &mut out);
+    out
+}
+
+/// Appends an encoded rollback journal page record (`page_no: u32 || page_data || checksum: u32`)
+/// into `out`.
+pub fn encode_journal_record_into(
+    page_id: PageId,
+    page_data: &[u8],
+    nonce: u32,
+    out: &mut Vec<u8>,
+) {
+    let cksum = pager_checksum(page_data, nonce);
+    out.reserve(8 + page_data.len());
     out.extend_from_slice(&page_id.get().to_be_bytes());
     out.extend_from_slice(page_data);
     out.extend_from_slice(&cksum.to_be_bytes());
-    out
 }
 
 /// Decodes and checksum-verifies a single rollback journal record of `page_size` bytes.

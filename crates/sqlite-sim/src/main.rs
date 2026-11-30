@@ -41,7 +41,8 @@ fn print_usage() {
          \n\
          Fault Injection Options (N3.2):\n\
          \x20 --fault-mode <mode>             none|io|crash|torn|recovery-crash\n\
-         \x20 --fault-op <op>                 store-read|store-write|store-alloc|store-truncate|store-sync|\n\
+         \x20 --fault-op <op>                 store-read|store-write|store-write-contiguous|\n\
+         \x20                                 store-alloc|store-truncate|store-sync|\n\
          \x20                                 journal-create|journal-append|journal-write-start|\n\
          \x20                                 journal-sync|journal-remove|journal-read\n\
          \x20 --fault-at <N>                  1-based occurrence index (default: 1)\n\

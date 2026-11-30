@@ -14,5 +14,8 @@ pub use header::{
     read_super_journal_trailer,
 };
 pub use journal::{FileJournalStore, JournalStore, MemoryJournalStore, journal_path_for};
-pub use record::{JournalRecord, decode_journal_record, encode_journal_record, pager_checksum};
+pub use record::{
+    JournalRecord, decode_journal_record, encode_journal_record, encode_journal_record_into,
+    pager_checksum,
+};
 pub use recovery::{RecoveryReport, recover_hot_journal};

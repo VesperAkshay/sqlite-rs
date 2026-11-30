@@ -122,6 +122,7 @@ pub struct Pager<S> {
     batch_undo_ranges: Vec<UndoByteRange>,
     batch_undo_arena: Vec<u8>,
     batch_scratch: Vec<u8>,
+    flush_run_buf: Vec<u8>,
     rightmost_table_hints: Vec<(u32, RightmostLeafHint)>,
 }
 
@@ -143,6 +144,7 @@ impl<S: PageStore> Pager<S> {
             batch_undo_ranges: Vec::new(),
             batch_undo_arena: Vec::new(),
             batch_scratch: Vec::new(),
+            flush_run_buf: Vec::new(),
             rightmost_table_hints: Vec::new(),
         })
     }
@@ -1877,6 +1879,8 @@ impl<S: WritablePageStore> Pager<S> {
             });
         }
 
+        let dirty_page_count = dirty.len();
+        let page_size = self.store.page_size().as_usize();
         let p1 = PageId::new(1).map_err(PagerError::Storage)?;
         let mut extra_p1: Option<Vec<u8>> = None;
         let mut p1_cached_refresh: Option<Vec<u8>> = None;
@@ -1890,7 +1894,7 @@ impl<S: WritablePageStore> Pager<S> {
                 let mut p1_buf = match self.acquire(p1) {
                     Ok(page) => page.as_slice().to_vec(),
                     Err(PagerError::NoEvictableFrame) => {
-                        let mut raw = vec![0_u8; self.store.page_size().as_usize()];
+                        let mut raw = vec![0_u8; page_size];
                         self.store.read_page(p1, &mut raw)?;
                         raw
                     }
@@ -1902,36 +1906,24 @@ impl<S: WritablePageStore> Pager<S> {
             }
         }
 
+        let has_extra_p1 = extra_p1.is_some();
+        if let Some(p1_buf) = extra_p1 {
+            dirty.insert(0, (p1, Arc::new(p1_buf)));
+        }
+
         #[cfg(feature = "write-profile")]
         let db_write_t0 = std::time::Instant::now();
-        let mut flushed_ids = Vec::with_capacity(dirty.len());
-        for (page_id, data) in &dirty {
-            self.store.write_page(*page_id, data)?;
-            flushed_ids.push(*page_id);
-        }
-        let mut extra_written = 0_usize;
-        if let Some(ref p1_buf) = extra_p1 {
-            self.store.write_page(p1, p1_buf)?;
-            extra_written = 1;
-        }
+        let (flushed_ids, write_calls, runs) =
+            self.flush_dirty_runs(&dirty, has_extra_p1, p1, dirty_page_count)?;
+        let total_pages_written = dirty.len();
+        #[cfg(not(feature = "write-profile"))]
+        let _ = (write_calls, runs);
         #[cfg(feature = "write-profile")]
         crate::write_profile::with_write_profile_mut(|p| {
             p.db_write_ns += db_write_t0.elapsed().as_nanos();
-            p.dirty_pages_total += u64::try_from(dirty.len()).unwrap_or(0);
-            p.db_write_calls += u64::try_from(flushed_ids.len() + extra_written).unwrap_or(0);
-            let mut runs = 0_u64;
-            let mut prev_id: Option<u32> = None;
-            for (page_id, _) in &dirty {
-                let cur = page_id.get();
-                if prev_id.is_none_or(|prev| prev + 1 != cur) {
-                    runs += 1;
-                }
-                prev_id = Some(cur);
-            }
-            if extra_written > 0 {
-                runs += 1;
-            }
-            p.contiguous_page_runs += runs;
+            p.dirty_pages_total += u64::try_from(dirty_page_count).unwrap_or(0);
+            p.commit_write_calls += write_calls;
+            p.commit_contiguous_runs += runs;
         });
 
         #[cfg(feature = "write-profile")]
@@ -1955,7 +1947,51 @@ impl<S: WritablePageStore> Pager<S> {
         drop(guard);
 
         self.change_counter_updated = false;
-        Ok(flushed_ids.len() + extra_written)
+        Ok(total_pages_written)
+    }
+
+    fn flush_dirty_runs(
+        &mut self,
+        dirty: &[(PageId, Arc<Vec<u8>>)],
+        has_extra_p1: bool,
+        p1: PageId,
+        dirty_page_count: usize,
+    ) -> Result<(Vec<PageId>, u64, u64), PagerError> {
+        let page_size = self.store.page_size().as_usize();
+        let mut flushed_ids = Vec::with_capacity(dirty_page_count);
+        let mut write_calls = 0_u64;
+        let mut runs = 0_u64;
+        let mut idx = 0usize;
+        while idx < dirty.len() {
+            let run_start_id = dirty[idx].0;
+            let mut run_end = idx + 1;
+            while run_end < dirty.len()
+                && dirty[run_end - 1].0.get().saturating_add(1) == dirty[run_end].0.get()
+            {
+                run_end += 1;
+            }
+            let run_len = run_end - idx;
+            if run_len == 1 {
+                self.store.write_page(run_start_id, &dirty[idx].1)?;
+            } else {
+                self.flush_run_buf.clear();
+                self.flush_run_buf.reserve(run_len * page_size);
+                for (_, data) in &dirty[idx..run_end] {
+                    self.flush_run_buf.extend_from_slice(data);
+                }
+                self.store
+                    .write_contiguous_pages(run_start_id, &self.flush_run_buf)?;
+            }
+            write_calls += 1;
+            runs += 1;
+            for (pid, _) in &dirty[idx..run_end] {
+                if !has_extra_p1 || *pid != p1 {
+                    flushed_ids.push(*pid);
+                }
+            }
+            idx = run_end;
+        }
+        Ok((flushed_ids, write_calls, runs))
     }
 
     /// Discards all uncommitted dirty frames from the cache without writing them to storage.
@@ -3431,5 +3467,77 @@ mod tests {
             .unwrap();
         assert_eq!(tbl_after, tbl_before);
         assert!(still_dirty);
+    }
+
+    #[test]
+    fn contiguous_flush_coalesces_extra_p1_and_non_contiguous_runs() {
+        let store = MemoryPageStore::from_bytes(init_empty_4k_btree_db(0x0D, 0x0A)).unwrap();
+        let mut pager = Pager::open(store, 64).unwrap();
+        let p2 = PageId::new(2).unwrap();
+        let p3 = PageId::new(3).unwrap();
+
+        // 1. Growth commit with non-dirty Page 1 (`extra_p1`): dirty `[2, 3]` + newly allocated `[4, 5]`
+        // coalesces with prepended Page 1 into 1 contiguous run `[1..=5]`.
+        let mut g2 = pager.acquire_mut(p2).unwrap();
+        g2.as_mut_slice()[120] = 0xAA;
+        pager.commit(g2);
+        let mut g3 = pager.acquire_mut(p3).unwrap();
+        g3.as_mut_slice()[120] = 0xBB;
+        pager.commit(g3);
+
+        let p4 = pager.allocate_table_leaf_page().unwrap();
+        let p5 = pager.allocate_table_leaf_page().unwrap();
+        let mut g5 = pager.acquire_mut(p5).unwrap();
+        g5.as_mut_slice()[120] = 0x55;
+        pager.commit(g5);
+        assert_eq!(p4.get(), 4);
+
+        #[cfg(feature = "write-profile")]
+        sqlite_types::write_profile::reset_write_profile();
+
+        let flushed_growth = pager.flush_for_commit(false).unwrap();
+        assert_eq!(flushed_growth, 5);
+
+        #[cfg(feature = "write-profile")]
+        {
+            let prof = sqlite_types::write_profile::snapshot_write_profile();
+            assert_eq!(prof.dirty_pages_total, 5);
+            assert_eq!(prof.commit_contiguous_runs, 1);
+            assert_eq!(prof.commit_write_calls, 1);
+        }
+
+        // 2. Non-contiguous dirty commit with `extra_p1` (`[2, 4, 5]` -> runs `[1, 2]` and `[4, 5]`).
+        let mut g2b = pager.acquire_mut(p2).unwrap();
+        g2b.as_mut_slice()[121] = 0x11;
+        pager.commit(g2b);
+        let mut g4b = pager.acquire_mut(p4).unwrap();
+        g4b.as_mut_slice()[121] = 0x22;
+        pager.commit(g4b);
+        let mut g5b = pager.acquire_mut(p5).unwrap();
+        g5b.as_mut_slice()[121] = 0x33;
+        pager.commit(g5b);
+
+        #[cfg(feature = "write-profile")]
+        sqlite_types::write_profile::reset_write_profile();
+
+        let flushed_noncontig = pager.flush_for_commit(false).unwrap();
+        assert_eq!(flushed_noncontig, 4);
+
+        #[cfg(feature = "write-profile")]
+        {
+            let prof = sqlite_types::write_profile::snapshot_write_profile();
+            assert_eq!(prof.dirty_pages_total, 3);
+            assert_eq!(prof.commit_contiguous_runs, 2);
+            assert_eq!(prof.commit_write_calls, 2);
+        }
+
+        // Verify store page count and written payloads.
+        assert_eq!(pager.page_count(), 5);
+        assert_eq!(read_page_vec(&pager, p2)[120], 0xAA);
+        assert_eq!(read_page_vec(&pager, p2)[121], 0x11);
+        assert_eq!(read_page_vec(&pager, p3)[120], 0xBB);
+        assert_eq!(read_page_vec(&pager, p4)[121], 0x22);
+        assert_eq!(read_page_vec(&pager, p5)[120], 0x55);
+        assert_eq!(read_page_vec(&pager, p5)[121], 0x33);
     }
 }

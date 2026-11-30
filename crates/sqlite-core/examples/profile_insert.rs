@@ -332,10 +332,11 @@ fn print_commit_breakdown(
         ns_to_ms(commit_other_ns)
     );
     println!(
-        "    Page/I/O telemetry       : dirty_pages={} write_calls={} contig_runs={} db_syncs={} j_bytes={} j_syncs={}",
+        "    Page/I/O telemetry       : dirty_pages={} commit_write_calls={} commit_contiguous_runs={} journal_append_calls={} db_syncs={} j_bytes={} j_syncs={} (store/journal API calls)",
         p.dirty_pages_total,
-        p.db_write_calls,
-        p.contiguous_page_runs,
+        p.commit_write_calls,
+        p.commit_contiguous_runs,
+        p.journal_append_calls,
         p.db_sync_calls,
         io.journal_bytes,
         io.journal_syncs

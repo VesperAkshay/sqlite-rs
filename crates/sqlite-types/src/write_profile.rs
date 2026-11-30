@@ -125,16 +125,20 @@ pub struct WriteProfileData {
     pub journal_bytes_written: u64,
     /// Total rollback journal `sync()` calls.
     pub journal_sync_calls: u64,
+    /// Number of `JournalStore::append` calls issued during commit pre-image logging.
+    /// Counts store API calls (each calling `Write::write_all`), not guaranteed OS syscalls.
+    pub journal_append_calls: u64,
     /// Time in `store.allocate_pages()` during flush.
     pub db_alloc_ns: u128,
-    /// Time in dirty `store.write_page()` loop + extra Page 1 write.
+    /// Time in dirty page flush (`write_page` / `write_contiguous_pages`).
     pub db_write_ns: u128,
-    /// Number of `store.write_page()` calls.
-    pub db_write_calls: u64,
+    /// Number of `write_page` / `write_contiguous_pages` calls during commit flush.
+    /// Counts store API calls (each calling `Write::write_all`), not guaranteed OS syscalls.
+    pub commit_write_calls: u64,
     /// Number of dirty pages snapshotted in `flush_inner`.
     pub dirty_pages_total: u64,
-    /// Derived number of contiguous ascending page runs written during `flush_inner`.
-    pub contiguous_page_runs: u64,
+    /// Number of contiguous ascending page runs written during `flush_inner`.
+    pub commit_contiguous_runs: u64,
     /// Time in `store.sync()`.
     pub db_sync_ns: u128,
     /// Number of database `store.sync()` calls.

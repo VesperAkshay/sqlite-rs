@@ -42,6 +42,8 @@ pub enum FaultOp {
     StoreReadPage,
     /// `WritablePageStore::write_page`
     StoreWritePage,
+    /// `WritablePageStore::write_contiguous_pages`
+    StoreWriteContiguous,
     /// `WritablePageStore::allocate_pages`
     StoreAllocatePages,
     /// `WritablePageStore::truncate_pages`
@@ -65,10 +67,11 @@ pub enum FaultOp {
 impl FaultOp {
     /// Returns all injectable boundary variants in canonical order.
     #[must_use]
-    pub const fn all() -> [Self; 11] {
+    pub const fn all() -> [Self; 12] {
         [
             Self::StoreReadPage,
             Self::StoreWritePage,
+            Self::StoreWriteContiguous,
             Self::StoreAllocatePages,
             Self::StoreTruncatePages,
             Self::StoreSync,
@@ -87,6 +90,7 @@ impl FaultOp {
         match self {
             Self::StoreReadPage => "store-read",
             Self::StoreWritePage => "store-write",
+            Self::StoreWriteContiguous => "store-write-contiguous",
             Self::StoreAllocatePages => "store-alloc",
             Self::StoreTruncatePages => "store-truncate",
             Self::StoreSync => "store-sync",
@@ -113,6 +117,9 @@ impl FromStr for FaultOp {
         match s.trim().to_ascii_lowercase().as_str() {
             "store-read" | "store_read" | "read-page" => Ok(Self::StoreReadPage),
             "store-write" | "store_write" | "write-page" => Ok(Self::StoreWritePage),
+            "store-write-contiguous" | "store_write_contiguous" | "write-contiguous" => {
+                Ok(Self::StoreWriteContiguous)
+            }
             "store-alloc" | "store_alloc" | "allocate-pages" => Ok(Self::StoreAllocatePages),
             "store-truncate" | "store_truncate" | "truncate-pages" => Ok(Self::StoreTruncatePages),
             "store-sync" | "store_sync" => Ok(Self::StoreSync),
@@ -555,6 +562,7 @@ impl FileBufferModel {
                     last_target,
                     Some(
                         FaultOp::StoreWritePage
+                            | FaultOp::StoreWriteContiguous
                             | FaultOp::StoreAllocatePages
                             | FaultOp::StoreTruncatePages
                     )
@@ -657,7 +665,7 @@ impl CrashImage {
 // Shared FaultController
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InternalFaultKind {
     TransientIo,
     CrashInjected,
@@ -880,8 +888,7 @@ impl FaultController {
         }
     }
 
-    /// Runs `Before` boundary accounting and checks if a pre-effect fault should fire.
-    fn before_op(&mut self, op: FaultOp) -> Result<usize, io::Error> {
+    fn advance_boundary(&mut self, op: FaultOp) -> Result<usize, io::Error> {
         if self.is_crashed() {
             return Err(io::Error::other("frozen post-crash handle"));
         }
@@ -910,11 +917,68 @@ impl FaultController {
         } else {
             global_occ
         };
+        Ok(match_occ)
+    }
 
+    /// Runs `Before` boundary accounting and checks if a pre-effect fault should fire.
+    fn before_op(&mut self, op: FaultOp) -> Result<usize, io::Error> {
+        let match_occ = self.advance_boundary(op)?;
+        if matches!(self.trigger, TriggerState::Setup) {
+            return Ok(0);
+        }
         if let Some(kind) = self.matches_spec(op, match_occ, FaultPosition::Before) {
             return Err(self.trigger_fault(kind, op, match_occ, FaultPosition::Before, false));
         }
         Ok(match_occ)
+    }
+
+    /// Runs `Before` check for `write_contiguous_pages`, distinguishing 0-byte `Abort` from
+    /// partial physical write followed by mid-write `TransientIo` failure.
+    fn before_write_contiguous_op(&mut self) -> Result<BeforeContiguousDecision, io::Error> {
+        let match_occ = self.advance_boundary(FaultOp::StoreWriteContiguous)?;
+        if matches!(self.trigger, TriggerState::Setup) {
+            return Ok(BeforeContiguousDecision::Proceed(0));
+        }
+        if let Some(kind) = self.matches_spec(
+            FaultOp::StoreWriteContiguous,
+            match_occ,
+            FaultPosition::Before,
+        ) {
+            if kind == InternalFaultKind::TransientIo
+                && let Some(spec) = self.spec.as_ref()
+                && let TornWritePolicy::DurablePlusTornPrefix { keep_bytes } = spec.torn_policy
+            {
+                return Ok(BeforeContiguousDecision::PartialPhysicalThenFail {
+                    occurrence: match_occ,
+                    keep_bytes,
+                });
+            }
+            return Err(self.trigger_fault(
+                kind,
+                FaultOp::StoreWriteContiguous,
+                match_occ,
+                FaultPosition::Before,
+                false,
+            ));
+        }
+        Ok(BeforeContiguousDecision::Proceed(match_occ))
+    }
+
+    /// Records a partial physical write into `FileBufferModel` and injects the mid-write error.
+    fn fail_after_partial_write_op(
+        &mut self,
+        op: FaultOp,
+        occurrence: usize,
+        apply_partial_model: impl FnOnce(&mut FileBufferModel),
+    ) -> io::Error {
+        apply_partial_model(&mut self.model);
+        self.trigger_fault(
+            InternalFaultKind::TransientIo,
+            op,
+            occurrence,
+            FaultPosition::Before,
+            true,
+        )
     }
 
     /// Updates `FileBufferModel` on `op` completion and checks for `After` fault.
@@ -933,6 +997,14 @@ impl FaultController {
         }
         Ok(())
     }
+}
+
+enum BeforeContiguousDecision {
+    Proceed(usize),
+    PartialPhysicalThenFail {
+        occurrence: usize,
+        keep_bytes: usize,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -1037,6 +1109,57 @@ impl<S: WritablePageStore> WritablePageStore for FaultInjectingStore<S> {
                 .map_err(StorageError::Io)?;
         }
         res
+    }
+
+    fn write_contiguous_pages(
+        &mut self,
+        start_page: PageId,
+        pages: &[u8],
+    ) -> Result<(), StorageError> {
+        let ps = self.inner.page_size().as_usize();
+        let offset = usize::try_from(start_page.zero_based_index())
+            .unwrap_or(0)
+            .saturating_mul(ps);
+        let decision = self
+            .lock_ctrl()
+            .before_write_contiguous_op()
+            .map_err(StorageError::Io)?;
+        match decision {
+            BeforeContiguousDecision::Proceed(occ) => {
+                let res = self.inner.write_contiguous_pages(start_page, pages);
+                if res.is_ok() {
+                    self.lock_ctrl()
+                        .finish_after_op(FaultOp::StoreWriteContiguous, occ, |m| {
+                            m.record_db_write(PendingWrite::DbWrite {
+                                offset,
+                                data: pages.to_vec(),
+                            });
+                        })
+                        .map_err(StorageError::Io)?;
+                }
+                res
+            }
+            BeforeContiguousDecision::PartialPhysicalThenFail {
+                occurrence,
+                keep_bytes,
+            } => {
+                let take = keep_bytes.min(pages.len());
+                write_partial_prefix(&mut self.inner, start_page, pages, take)?;
+                let err = self.lock_ctrl().fail_after_partial_write_op(
+                    FaultOp::StoreWriteContiguous,
+                    occurrence,
+                    |m| {
+                        if take > 0 {
+                            m.record_db_write(PendingWrite::DbWrite {
+                                offset,
+                                data: pages[..take].to_vec(),
+                            });
+                        }
+                    },
+                );
+                Err(StorageError::Io(err))
+            }
+        }
     }
 
     fn allocate_pages(&mut self, count: u32) -> Result<Vec<PageId>, StorageError> {
@@ -1244,4 +1367,32 @@ impl<J: JournalStore> JournalStore for FaultInjectingJournal<J> {
         }
         res
     }
+}
+
+fn write_partial_prefix<S: WritablePageStore>(
+    inner: &mut S,
+    start_page: PageId,
+    pages: &[u8],
+    take: usize,
+) -> Result<(), StorageError> {
+    if take == 0 {
+        return Ok(());
+    }
+    let ps = inner.page_size().as_usize();
+    let full_pages = take / ps;
+    for i in 0..full_pages {
+        let off = i * ps;
+        let pid = PageId::new(start_page.get() + u32::try_from(i).unwrap_or(0))?;
+        inner.write_page(pid, &pages[off..off + ps])?;
+    }
+    let rem = take % ps;
+    if rem > 0 {
+        let off = full_pages * ps;
+        let pid = PageId::new(start_page.get() + u32::try_from(full_pages).unwrap_or(0))?;
+        let mut page_buf = vec![0_u8; ps];
+        inner.read_page(pid, &mut page_buf)?;
+        page_buf[..rem].copy_from_slice(&pages[off..off + rem]);
+        inner.write_page(pid, &page_buf)?;
+    }
+    Ok(())
 }

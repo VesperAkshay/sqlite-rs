@@ -181,3 +181,81 @@ fn exhaustive_torn_prefix_subset_and_mode_c_recovery_sweep() {
         rec_rep.failures
     );
 }
+
+#[test]
+#[ignore = "Tier 2 exhaustive N3.2 sweep (run with --ignored)"]
+fn exhaustive_contiguous_write_torn_and_partial_io_sweep() {
+    let oracle = resolve_sqlite3_bin().is_file();
+    let ps = default_ps();
+    let ps_usize = ps.as_usize();
+    let pad = "Q".repeat(900);
+    let ops = vec![
+        sql_op("CREATE TABLE ec_t (id INTEGER PRIMARY KEY, code TEXT, body TEXT);"),
+        sql_op("CREATE INDEX idx_ec_code ON ec_t(code);"),
+        sql_op("INSERT INTO ec_t VALUES (1, 'seed', 'init');"),
+        sql_op(&format!(
+            "INSERT INTO ec_t VALUES (2,'b','{pad}'),(3,'c','{pad}'),(4,'d','{pad}'),(5,'e','{pad}'),(6,'f','{pad}'),(7,'g','{pad}');"
+        )),
+    ];
+
+    let step = ops.len() - 1;
+    let boundaries = sqlite_sim::fault_runner::discover_boundaries(&ops, Some(step), ps)
+        .expect("discover contiguous boundaries");
+    let contig_occ = boundaries
+        .iter()
+        .find(|b| b.op == FaultOp::StoreWriteContiguous)
+        .expect("expected StoreWriteContiguous")
+        .step_occurrence;
+
+    // 1. Exhaustive torn-prefix sweeps (Before partial IO error & After torn crash) across Page 1, boundary, and Page 2+.
+    for keep_bytes in [
+        128_usize,
+        512,
+        ps_usize / 2,
+        ps_usize,
+        ps_usize + 512,
+        2 * ps_usize - 17,
+    ] {
+        for (mode, pos) in [
+            (FaultMode::TornCrash, FaultPosition::After),
+            (FaultMode::TransientIo, FaultPosition::Before),
+        ] {
+            let cfg = sqlite_sim::fault_runner::FaultRunConfig {
+                spec: FaultSpec {
+                    mode,
+                    op: FaultOp::StoreWriteContiguous,
+                    target_occurrence: contig_occ,
+                    position: pos,
+                    phase: FaultPhase::Normal,
+                    torn_policy: TornWritePolicy::DurablePlusTornPrefix { keep_bytes },
+                    recovery_spec: None,
+                },
+                step_filter: Some(step),
+                page_size: ps,
+                external_sqlite_check: oracle,
+            };
+            let ok = sqlite_sim::fault_runner::run_fault_scenario(&ops, &cfg)
+                .unwrap_or_else(|e| panic!("contiguous sweep {mode:?} keep={keep_bytes}: {e}"));
+            assert!(!ok.committed_post_tx);
+        }
+    }
+
+    // 2. Mode C secondary crash during recovery after contiguous torn write on Page 2+.
+    let primary_spec = FaultSpec {
+        mode: FaultMode::TornCrash,
+        op: FaultOp::StoreWriteContiguous,
+        target_occurrence: contig_occ,
+        position: FaultPosition::After,
+        phase: FaultPhase::Normal,
+        torn_policy: TornWritePolicy::DurablePlusTornPrefix {
+            keep_bytes: ps_usize + 512,
+        },
+        recovery_spec: None,
+    };
+    let rec_rep = run_recovery_sweep(&ops, &primary_spec, Some(step), ps, oracle);
+    assert!(
+        rec_rep.failures.is_empty(),
+        "contiguous Mode C recovery sweep failed: {:?}",
+        rec_rep.failures
+    );
+}

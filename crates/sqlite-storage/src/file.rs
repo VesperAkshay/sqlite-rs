@@ -109,6 +109,36 @@ pub trait WritablePageStore: PageStore {
     /// exceeds `page_count`, or [`StorageError::Io`] on write failure.
     fn write_page(&mut self, page_id: PageId, data: &[u8]) -> Result<(), StorageError>;
 
+    /// Writes a contiguous multi-page buffer `pages` starting at `start_page`.
+    ///
+    /// The default implementation validates non-empty page-size alignment and range,
+    /// then delegates page-by-page to [`WritablePageStore::write_page`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::ReadOnly`] if opened read-only,
+    /// [`StorageError::BufferLengthMismatch`] if `pages` is empty or not aligned to
+    /// [`PageStore::page_size`], [`StorageError::PageOutOfRange`] if any page in the run
+    /// exceeds `page_count`, [`StorageError::InvalidDatabase`] if a candidate Page 1 header
+    /// is invalid, or [`StorageError::Io`] on write failure.
+    fn write_contiguous_pages(
+        &mut self,
+        start_page: PageId,
+        pages: &[u8],
+    ) -> Result<(), StorageError> {
+        let (page_size, _) =
+            validate_contiguous_range(self.page_size(), self.page_count(), start_page, pages)?;
+        for (idx, chunk) in pages.chunks_exact(page_size).enumerate() {
+            let offset = u32::try_from(idx).map_err(|_| StorageError::InvalidPageId(u32::MAX))?;
+            let page_num = start_page
+                .get()
+                .checked_add(offset)
+                .ok_or(StorageError::InvalidPageId(u32::MAX))?;
+            self.write_page(PageId::new(page_num)?, chunk)?;
+        }
+        Ok(())
+    }
+
     /// Appends `count` zeroed pages atomically, updates the header page count once,
     /// and returns the newly allocated [`PageId`]s in ascending order.
     ///
@@ -348,6 +378,70 @@ impl DatabaseFile {
     }
 }
 
+fn validate_contiguous_range(
+    page_size: PageSize,
+    page_count: u32,
+    start_page: PageId,
+    pages: &[u8],
+) -> Result<(usize, PageId), StorageError> {
+    let expected = page_size.as_usize();
+    if pages.is_empty() || !pages.len().is_multiple_of(expected) {
+        return Err(StorageError::BufferLengthMismatch {
+            expected,
+            actual: pages.len(),
+        });
+    }
+    if start_page.get() > page_count {
+        return Err(StorageError::PageOutOfRange {
+            page_id: start_page,
+            page_count,
+        });
+    }
+    let num_pages =
+        u32::try_from(pages.len() / expected).map_err(|_| StorageError::InvalidPageId(u32::MAX))?;
+    let end_page_num = start_page
+        .get()
+        .checked_add(num_pages - 1)
+        .ok_or(StorageError::InvalidPageId(u32::MAX))?;
+    let end_page = PageId::new(end_page_num)?;
+    if end_page.get() > page_count {
+        return Err(StorageError::PageOutOfRange {
+            page_id: end_page,
+            page_count,
+        });
+    }
+    Ok((expected, end_page))
+}
+
+fn validate_page_one_candidate(
+    page_one: &[u8],
+    expected_page_size: PageSize,
+    target_page_count: u32,
+) -> Result<(DatabaseHeader, usize), StorageError> {
+    if target_page_count == 0 {
+        return Err(StorageError::InvalidDatabase(
+            sqlite_types::DatabaseError::InvalidFileSize,
+        ));
+    }
+    let expected_file_len = u64::from(target_page_count)
+        .checked_mul(u64::from(expected_page_size.get()))
+        .ok_or(StorageError::InvalidDatabase(
+            sqlite_types::DatabaseError::InvalidFileSize,
+        ))?;
+    let (header, usable_size) = decode_database_header_with_file_len(page_one, expected_file_len)?;
+    if header.page_size != expected_page_size.get() {
+        return Err(StorageError::InvalidDatabase(
+            sqlite_types::DatabaseError::InvalidPageSize(header.page_size),
+        ));
+    }
+    if header.page_count != target_page_count {
+        return Err(StorageError::InvalidDatabase(
+            sqlite_types::DatabaseError::InvalidFileSize,
+        ));
+    }
+    Ok((header, usable_size))
+}
+
 impl Drop for DatabaseFile {
     fn drop(&mut self) {
         let _ = transition_lock(
@@ -436,6 +530,15 @@ impl WritablePageStore for DatabaseFile {
         }
         self.validate_buf_len(data.len())?;
         let offset = self.page_byte_offset(page_id)?;
+        let pending_header = if page_id.get() == 1 {
+            Some(validate_page_one_candidate(
+                data,
+                self.page_size,
+                self.header.page_count,
+            )?)
+        } else {
+            None
+        };
 
         let mut file = self
             .file
@@ -444,9 +547,43 @@ impl WritablePageStore for DatabaseFile {
         file.seek(SeekFrom::Start(offset))?;
         file.write_all(data)?;
 
-        if page_id.get() == 1 {
-            let file_len = file.metadata()?.len();
-            let (header, usable_size) = decode_database_header_with_file_len(data, file_len)?;
+        if let Some((header, usable_size)) = pending_header {
+            self.header = header;
+            self.usable_size = usable_size;
+        }
+
+        Ok(())
+    }
+
+    fn write_contiguous_pages(
+        &mut self,
+        start_page: PageId,
+        pages: &[u8],
+    ) -> Result<(), StorageError> {
+        if !self.writable {
+            return Err(StorageError::ReadOnly);
+        }
+        let (page_size, _) =
+            validate_contiguous_range(self.page_size, self.header.page_count, start_page, pages)?;
+        let offset = self.page_byte_offset(start_page)?;
+        let pending_header = if start_page.get() == 1 {
+            Some(validate_page_one_candidate(
+                &pages[..page_size],
+                self.page_size,
+                self.header.page_count,
+            )?)
+        } else {
+            None
+        };
+
+        let mut file = self
+            .file
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        file.seek(SeekFrom::Start(offset))?;
+        file.write_all(pages)?;
+
+        if let Some((header, usable_size)) = pending_header {
             self.header = header;
             self.usable_size = usable_size;
         }
@@ -849,13 +986,51 @@ impl WritablePageStore for MemoryPageStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (start, end) = self.page_range(guard.len(), page_id)?;
+        let pending_header = if page_id.get() == 1 {
+            Some(validate_page_one_candidate(
+                data,
+                self.page_size,
+                self.header.page_count,
+            )?)
+        } else {
+            None
+        };
         guard[start..end].copy_from_slice(data);
 
-        if page_id.get() == 1 {
-            let file_len = u64::try_from(guard.len()).map_err(|_| {
-                StorageError::InvalidDatabase(sqlite_types::DatabaseError::InvalidFileSize)
-            })?;
-            let (header, usable_size) = decode_database_header_with_file_len(data, file_len)?;
+        if let Some((header, usable_size)) = pending_header {
+            self.header = header;
+            self.usable_size = usable_size;
+        }
+
+        Ok(())
+    }
+
+    fn write_contiguous_pages(
+        &mut self,
+        start_page: PageId,
+        pages: &[u8],
+    ) -> Result<(), StorageError> {
+        let (page_size, end_page) =
+            validate_contiguous_range(self.page_size, self.header.page_count, start_page, pages)?;
+        let pending_header = if start_page.get() == 1 {
+            Some(validate_page_one_candidate(
+                &pages[..page_size],
+                self.page_size,
+                self.header.page_count,
+            )?)
+        } else {
+            None
+        };
+
+        let mut guard = self
+            .bytes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (start, _) = self.page_range(guard.len(), start_page)?;
+        let (_, end) = self.page_range(guard.len(), end_page)?;
+        guard[start..end].copy_from_slice(pages);
+
+        if let Some((header, usable_size)) = pending_header {
             self.header = header;
             self.usable_size = usable_size;
         }
@@ -1093,5 +1268,124 @@ mod tests {
         // Release writer -> new reader succeeds.
         w1.release_lock().unwrap();
         r3.acquire_lock(LockLevel::Shared).unwrap();
+    }
+
+    #[test]
+    fn contiguous_and_non_contiguous_growth_and_prewrite_page_one_validation() {
+        let temp_path =
+            std::env::temp_dir().join(format!("sqlite_rs_contig_growth_{}.db", std::process::id()));
+        let src = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/record-oracle.db"
+        );
+        std::fs::copy(src, &temp_path).unwrap();
+
+        {
+            let mut db = DatabaseFile::open_read_write(&temp_path).unwrap();
+            let ps = db.page_size().as_usize();
+            assert_eq!(ps, 512);
+            assert_eq!(db.page_count(), 2);
+
+            // 1. Contiguous growth commit: allocate 3 pages (total 5) and write [1..=5] at once.
+            let ids = db.allocate_pages(3).unwrap();
+            assert_eq!(ids.len(), 3);
+            let mut batch = vec![0_u8; ps * 5];
+            db.read_page(PageId::new(1).unwrap(), &mut batch[..ps])
+                .unwrap();
+            db.read_page(PageId::new(2).unwrap(), &mut batch[ps..2 * ps])
+                .unwrap();
+            // Mark page 3..5 with distinct bytes and bump Page 1 change_counter == version_valid_for == 7.
+            batch[24..28].copy_from_slice(&7_u32.to_be_bytes());
+            batch[92..96].copy_from_slice(&7_u32.to_be_bytes());
+            batch[28..32].copy_from_slice(&5_u32.to_be_bytes());
+            for p_idx in 2..5 {
+                batch[p_idx * ps] = 0x0D;
+                batch[p_idx * ps + 5..p_idx * ps + 7]
+                    .copy_from_slice(&u16::try_from(ps).unwrap().to_be_bytes());
+                batch[p_idx * ps + 100] = u8::try_from(p_idx).unwrap() + 0x10;
+            }
+            db.write_contiguous_pages(PageId::new(1).unwrap(), &batch)
+                .unwrap();
+            assert_eq!(db.page_count(), 5);
+            db.sync().unwrap();
+
+            // 2. Non-contiguous growth: allocate 3 more (total 8), update Page 1 alone and [7..=8] together.
+            let _ = db.allocate_pages(3).unwrap();
+            assert_eq!(db.page_count(), 8);
+            let mut p1_solo = batch[..ps].to_vec();
+            p1_solo[24..28].copy_from_slice(&8_u32.to_be_bytes());
+            p1_solo[92..96].copy_from_slice(&8_u32.to_be_bytes());
+            p1_solo[28..32].copy_from_slice(&8_u32.to_be_bytes());
+            db.write_page(PageId::new(1).unwrap(), &p1_solo).unwrap();
+            let mut tail_pair = vec![0_u8; ps * 2];
+            tail_pair[10] = 0x77;
+            tail_pair[ps + 10] = 0x88;
+            db.write_contiguous_pages(PageId::new(7).unwrap(), &tail_pair)
+                .unwrap();
+            db.sync().unwrap();
+
+            // 3. Invalid Page 1 rejection MUST modify ZERO bytes on disk.
+            let snapshot_before = std::fs::read(&temp_path).unwrap();
+
+            // 3a. Corrupt magic header.
+            let mut bad_magic = vec![0_u8; ps * 2];
+            bad_magic[..ps].copy_from_slice(&p1_solo);
+            bad_magic[0..4].copy_from_slice(b"BAD!");
+            assert!(matches!(
+                db.write_contiguous_pages(PageId::new(1).unwrap(), &bad_magic),
+                Err(StorageError::InvalidDatabase(_))
+            ));
+            assert_eq!(std::fs::read(&temp_path).unwrap(), snapshot_before);
+
+            // 3b. Mismatched header_page_count (99 != 8 when version_valid_for == change_counter).
+            let mut bad_count = bad_magic;
+            bad_count[..ps].copy_from_slice(&p1_solo);
+            bad_count[28..32].copy_from_slice(&99_u32.to_be_bytes());
+            assert!(matches!(
+                db.write_contiguous_pages(PageId::new(1).unwrap(), &bad_count),
+                Err(StorageError::InvalidDatabase(_))
+            ));
+            assert_eq!(std::fs::read(&temp_path).unwrap(), snapshot_before);
+
+            // 3c. Excessive reserved space leaving usable_size < 480.
+            let mut bad_reserved = bad_count;
+            bad_reserved[..ps].copy_from_slice(&p1_solo);
+            bad_reserved[20] = 200;
+            assert!(matches!(
+                db.write_contiguous_pages(PageId::new(1).unwrap(), &bad_reserved),
+                Err(StorageError::InvalidDatabase(_))
+            ));
+            assert_eq!(std::fs::read(&temp_path).unwrap(), snapshot_before);
+
+            // 3d. Empty, misaligned, and out-of-range contiguous slices.
+            assert!(matches!(
+                db.write_contiguous_pages(PageId::new(1).unwrap(), &[]),
+                Err(StorageError::BufferLengthMismatch { .. })
+            ));
+            assert!(matches!(
+                db.write_contiguous_pages(PageId::new(1).unwrap(), &vec![0_u8; ps + 1]),
+                Err(StorageError::BufferLengthMismatch { .. })
+            ));
+            assert!(matches!(
+                db.write_contiguous_pages(PageId::new(7).unwrap(), &vec![0_u8; ps * 3]),
+                Err(StorageError::PageOutOfRange { page_count: 8, .. })
+            ));
+            assert_eq!(std::fs::read(&temp_path).unwrap(), snapshot_before);
+        }
+
+        let reopened = DatabaseFile::open(&temp_path).unwrap();
+        assert_eq!(reopened.page_count(), 8);
+        assert_eq!(std::fs::metadata(&temp_path).unwrap().len(), 8 * 512);
+        let mut verify = [0_u8; 512];
+        reopened
+            .read_page(PageId::new(7).unwrap(), &mut verify)
+            .unwrap();
+        assert_eq!(verify[10], 0x77);
+        reopened
+            .read_page(PageId::new(8).unwrap(), &mut verify)
+            .unwrap();
+        assert_eq!(verify[10], 0x88);
+        drop(reopened);
+        let _ = std::fs::remove_file(&temp_path);
     }
 }

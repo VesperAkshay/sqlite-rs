@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use sqlite_journal::{
     DEFAULT_SECTOR_SIZE, JournalError, JournalHeader, JournalStore, RecoveryReport,
-    encode_journal_header, encode_journal_record, recover_hot_journal,
+    encode_journal_header, encode_journal_record_into, recover_hot_journal,
 };
 use sqlite_pager::{
     BtreeMutation, BtreeScanMetrics, CacheStats, CacheValidationOutcome, Pager, PagerError,
@@ -95,6 +95,8 @@ pub struct TransactionIoStats {
     pub db_syncs: u64,
 }
 
+const JOURNAL_APPEND_CHUNK_CAP: usize = 256 * 1024;
+
 /// Coordinates 5-state locked, crash-safe transactional reads and writes over a
 /// [`Pager`] and [`JournalStore`].
 #[derive(Debug)]
@@ -105,6 +107,7 @@ pub struct TransactionManager<S, J> {
     nonce_counter: u32,
     busy_timeout: Duration,
     io_stats: TransactionIoStats,
+    journal_batch_buf: Vec<u8>,
 }
 
 impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S, J> {
@@ -147,7 +150,46 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
             nonce_counter: 0x517C_C1B7,
             busy_timeout: Duration::ZERO,
             io_stats: TransactionIoStats::default(),
+            journal_batch_buf: Vec::new(),
         })
+    }
+
+    fn append_pre_images_chunked<'a>(
+        &mut self,
+        records: impl IntoIterator<Item = (PageId, &'a [u8])>,
+        nonce: u32,
+    ) -> Result<(u64, u64), TransactionError> {
+        self.journal_batch_buf.clear();
+        let mut appended_bytes = 0_u64;
+        let mut append_calls = 0_u64;
+
+        for (page_id, orig_bytes) in records {
+            let rec_len = 8 + orig_bytes.len();
+            if !self.journal_batch_buf.is_empty()
+                && self.journal_batch_buf.len() + rec_len > JOURNAL_APPEND_CHUNK_CAP
+            {
+                let chunk_len = u64::try_from(self.journal_batch_buf.len()).unwrap_or(0);
+                self.journal.append(&self.journal_batch_buf)?;
+                self.io_stats.journal_writes += 1;
+                self.io_stats.journal_bytes += chunk_len;
+                appended_bytes += chunk_len;
+                append_calls += 1;
+                self.journal_batch_buf.clear();
+            }
+            encode_journal_record_into(page_id, orig_bytes, nonce, &mut self.journal_batch_buf);
+        }
+
+        if !self.journal_batch_buf.is_empty() {
+            let chunk_len = u64::try_from(self.journal_batch_buf.len()).unwrap_or(0);
+            self.journal.append(&self.journal_batch_buf)?;
+            self.io_stats.journal_writes += 1;
+            self.io_stats.journal_bytes += chunk_len;
+            appended_bytes += chunk_len;
+            append_calls += 1;
+            self.journal_batch_buf.clear();
+        }
+
+        Ok((appended_bytes, append_calls))
     }
 
     /// Sets the duration to wait on lock contention (`SQLITE_BUSY`) before failing.
@@ -553,12 +595,12 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
         self.journal.create_with_header(&initial_header)?;
         self.io_stats.journal_writes += 1;
         self.io_stats.journal_bytes += u64::try_from(initial_header.len()).unwrap_or(0);
-        for (page_id, orig) in &pre_images {
-            let rec = encode_journal_record(*page_id, orig, nonce);
-            self.journal.append(&rec)?;
-            self.io_stats.journal_writes += 1;
-            self.io_stats.journal_bytes += u64::try_from(rec.len()).unwrap_or(0);
-        }
+        let _ = self.append_pre_images_chunked(
+            pre_images
+                .iter()
+                .map(|(page_id, orig)| (*page_id, orig.as_slice())),
+            nonce,
+        )?;
         self.journal.sync()?;
         self.io_stats.journal_syncs += 1;
 
@@ -1202,19 +1244,16 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> WriteTransaction<'_,
         let initial_len = u64::try_from(initial_header.len()).unwrap_or(0);
         self.manager.io_stats.journal_writes += 1;
         self.manager.io_stats.journal_bytes += initial_len;
+        let (appended_bytes, append_calls) = self.manager.append_pre_images_chunked(
+            self.pre_images
+                .iter()
+                .map(|(&page_id, orig_bytes)| (page_id, orig_bytes.as_slice())),
+            self.nonce,
+        )?;
         #[cfg(feature = "write-profile")]
-        let mut profiled_journal_bytes = initial_len;
-        for (&page_id, orig_bytes) in &self.pre_images {
-            let rec = encode_journal_record(page_id, orig_bytes, self.nonce);
-            self.manager.journal.append(&rec)?;
-            let rec_len = u64::try_from(rec.len()).unwrap_or(0);
-            self.manager.io_stats.journal_writes += 1;
-            self.manager.io_stats.journal_bytes += rec_len;
-            #[cfg(feature = "write-profile")]
-            {
-                profiled_journal_bytes += rec_len;
-            }
-        }
+        let mut profiled_journal_bytes = initial_len + appended_bytes;
+        #[cfg(not(feature = "write-profile"))]
+        let _ = (appended_bytes, append_calls);
         #[cfg(feature = "write-profile")]
         let jwrite1_ns = jwrite1_started.elapsed().as_nanos();
 
@@ -1284,6 +1323,7 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> WriteTransaction<'_,
                 p.journal_sync2_ns += jsync2_ns;
                 p.journal_bytes_written += profiled_journal_bytes;
                 p.journal_sync_calls += 2;
+                p.journal_append_calls += append_calls;
                 p.journal_remove_unlock_ns += remove_ns;
             });
         }
