@@ -67,6 +67,18 @@ pub struct WriteProfileData {
     pub table_btree_calls: u64,
     /// Number of table leaf splits (`write_or_split_leaf` overflow path).
     pub table_splits: u64,
+    /// Number of sequential table appends handled by the rightmost-leaf fast path.
+    pub table_append_fast_hits: u64,
+    /// Number of table inserts that fell back to root-to-leaf descent.
+    pub table_append_fast_misses: u64,
+    /// Number of right-biased sequential leaf splits (`balance_quick`).
+    pub table_quick_splits: u64,
+    /// Number of table `UPDATE` mutations applied via equal-length in-place overwrite.
+    pub table_inplace_updates: u64,
+    /// Number of table `DELETE` mutations applied via in-place sorted-freeblock deletion.
+    pub table_inplace_deletes: u64,
+    /// Number of secondary-index update pairs skipped on `UPDATE` (unchanged index columns).
+    pub update_skipped_indexes: u64,
     /// Inclusive wall time of `apply_index_*` calls inside `Pager::execute_mutations_with_preimages`.
     pub index_btree_total_ns: u128,
     /// Number of index B-tree mutation ops.

@@ -5,12 +5,12 @@ use std::sync::{Arc, Mutex};
 use sqlite_storage::{PageId, PageSize, PageStore, StorageError, WritablePageStore};
 use sqlite_types::{
     BtreeError, BtreeScanMetrics, BtreeWorkspace, DatabaseHeader, IndexColumnSpec, IndexRangeBound,
-    LeafPatchRecorder, LeafPointerShift, NoopPatchRecorder, ScanControl, StreamScanError,
-    TableLeafCell, Value, apply_index_delete, apply_index_insert, apply_table_delete,
-    apply_table_insert, apply_table_update, collect_btree_pages, count_table_btree_with_metrics,
-    insert_table_leaf_cell, lookup_table_row_with_metrics, max_table_rowid, scan_index_btree,
-    scan_table_btree_with_metrics, seek_index_eq, seek_index_range_with_metrics,
-    visit_table_btree_stream,
+    LeafPatchRecorder, LeafPointerShift, NoopPatchRecorder, RightmostLeafHint, ScanControl,
+    StreamScanError, TableLeafCell, Value, apply_index_delete, apply_index_insert,
+    apply_table_delete, apply_table_insert, apply_table_update, collect_btree_pages,
+    count_table_btree_with_metrics, insert_table_leaf_cell, lookup_table_row_with_metrics,
+    max_table_rowid, scan_index_btree, scan_table_btree_with_metrics, seek_index_eq,
+    seek_index_range_with_metrics, visit_table_btree_range_stream, visit_table_btree_stream,
 };
 
 /// Error returned by [`Pager::visit_table_stream_with_metrics`].
@@ -122,6 +122,7 @@ pub struct Pager<S> {
     batch_undo_ranges: Vec<UndoByteRange>,
     batch_undo_arena: Vec<u8>,
     batch_scratch: Vec<u8>,
+    rightmost_table_hints: Vec<(u32, RightmostLeafHint)>,
 }
 
 impl<S: PageStore> Pager<S> {
@@ -142,6 +143,7 @@ impl<S: PageStore> Pager<S> {
             batch_undo_ranges: Vec::new(),
             batch_undo_arena: Vec::new(),
             batch_scratch: Vec::new(),
+            rightmost_table_hints: Vec::new(),
         })
     }
 
@@ -168,6 +170,7 @@ impl<S: PageStore> Pager<S> {
     pub fn mark_unvalidated(&mut self) {
         self.validation = CacheValidationState::Unvalidated;
         self.change_counter_updated = false;
+        self.rightmost_table_hints.clear();
     }
 
     /// Validates clean cached pages against storage offsets `[24..44)` and physical
@@ -249,6 +252,7 @@ impl<S: PageStore> Pager<S> {
         drop(guard);
         self.validation = CacheValidationState::Unvalidated;
         self.change_counter_updated = false;
+        self.rightmost_table_hints.clear();
     }
 
     /// Returns a shared reference to the underlying storage backend.
@@ -455,6 +459,25 @@ impl<S: PageStore> Pager<S> {
     where
         F: FnMut(i64, &[u8]) -> Result<ScanControl, E>,
     {
+        self.visit_table_range_stream_with_metrics(root_page, None, None, on_row)
+    }
+
+    /// Streams raw `(rowid, payload)` records within optional inclusive `[lower, upper]` rowid
+    /// bounds from table B-tree `root_page`.
+    ///
+    /// # Errors
+    /// Returns [`PagerStreamError::Pager`] on pager/B-tree errors or
+    /// [`PagerStreamError::Callback`] if `on_row` returns an error.
+    pub fn visit_table_range_stream_with_metrics<E, F>(
+        &self,
+        root_page: PageId,
+        lower_inclusive: Option<i64>,
+        upper_inclusive: Option<i64>,
+        on_row: F,
+    ) -> Result<BtreeScanMetrics, PagerStreamError<E>>
+    where
+        F: FnMut(i64, &[u8]) -> Result<ScanControl, E>,
+    {
         if root_page.get() > self.page_count() {
             return Err(PagerStreamError::Pager(PagerError::PageOutOfRange(
                 root_page,
@@ -478,13 +501,25 @@ impl<S: PageStore> Pager<S> {
         };
 
         let mut metrics = BtreeScanMetrics::default();
-        let res = visit_table_btree_stream(
-            root_page.get(),
-            self.store.usable_size(),
-            &mut reader,
-            &mut metrics,
-            on_row,
-        );
+        let res = if lower_inclusive.is_some() || upper_inclusive.is_some() {
+            visit_table_btree_range_stream(
+                root_page.get(),
+                self.store.usable_size(),
+                lower_inclusive,
+                upper_inclusive,
+                &mut reader,
+                &mut metrics,
+                on_row,
+            )
+        } else {
+            visit_table_btree_stream(
+                root_page.get(),
+                self.store.usable_size(),
+                &mut reader,
+                &mut metrics,
+                on_row,
+            )
+        };
         if let Some(err) = deferred_error {
             return Err(PagerStreamError::Pager(err));
         }
@@ -893,6 +928,8 @@ impl<S: WritablePageStore> Pager<S> {
         batch_undo_arena.clear();
         let mut batch_scratch = std::mem::take(&mut self.batch_scratch);
         batch_scratch.clear();
+        let saved_rightmost_hints = self.rightmost_table_hints.clone();
+        let rightmost_hints = std::mem::take(&mut self.rightmost_table_hints);
 
         let mut ws = PagerBatchWorkspace {
             store: &mut self.store,
@@ -909,6 +946,7 @@ impl<S: WritablePageStore> Pager<S> {
             freed: Vec::new(),
             reused_freelist: false,
             scratch: batch_scratch,
+            rightmost_hints,
             deferred_error: None,
         };
 
@@ -1036,7 +1074,14 @@ impl<S: WritablePageStore> Pager<S> {
                 initial_logical_count,
             );
             drop(guard);
-            restore_pager_batch_scratch(self, undo, undo_ranges, undo_arena, scratch);
+            restore_pager_batch_scratch(
+                self,
+                undo,
+                undo_ranges,
+                undo_arena,
+                scratch,
+                saved_rightmost_hints,
+            );
             return Err(err);
         }
 
@@ -1048,6 +1093,7 @@ impl<S: WritablePageStore> Pager<S> {
             undo_ranges,
             undo_arena,
             scratch,
+            rightmost_hints,
             ..
         } = ws;
         for op in undo.drain(..) {
@@ -1068,7 +1114,14 @@ impl<S: WritablePageStore> Pager<S> {
             p.undo_recycle_ns += recycle_t0.elapsed().as_nanos();
         });
         drop(guard);
-        restore_pager_batch_scratch(self, undo, undo_ranges, undo_arena, scratch);
+        restore_pager_batch_scratch(
+            self,
+            undo,
+            undo_ranges,
+            undo_arena,
+            scratch,
+            rightmost_hints,
+        );
         if patched_header {
             self.change_counter_updated = true;
         }
@@ -1083,6 +1136,7 @@ fn restore_pager_batch_scratch<S>(
     mut undo_ranges: Vec<UndoByteRange>,
     mut undo_arena: Vec<u8>,
     mut scratch: Vec<u8>,
+    rightmost_hints: Vec<(u32, RightmostLeafHint)>,
 ) {
     const MAX_RETAINED_ARENA: usize = 65_536;
     undo.clear();
@@ -1099,6 +1153,7 @@ fn restore_pager_batch_scratch<S>(
     pager.batch_undo_ranges = undo_ranges;
     pager.batch_undo_arena = undo_arena;
     pager.batch_scratch = scratch;
+    pager.rightmost_table_hints = rightmost_hints;
 }
 
 struct PagerBatchWorkspace<'a, S: WritablePageStore> {
@@ -1116,6 +1171,7 @@ struct PagerBatchWorkspace<'a, S: WritablePageStore> {
     freed: Vec<u32>,
     reused_freelist: bool,
     scratch: Vec<u8>,
+    rightmost_hints: Vec<(u32, RightmostLeafHint)>,
     deferred_error: Option<PagerError>,
 }
 
@@ -1443,6 +1499,29 @@ impl<S: WritablePageStore> BtreeWorkspace for PagerBatchWorkspace<'_, S> {
     fn return_scratch(&mut self, buf: Vec<u8>) {
         self.scratch = buf;
     }
+
+    fn rightmost_table_hint(&self, root_page: u32) -> Option<RightmostLeafHint> {
+        self.rightmost_hints
+            .iter()
+            .find(|(root, _)| *root == root_page)
+            .map(|(_, hint)| *hint)
+    }
+
+    fn set_rightmost_table_hint(&mut self, root_page: u32, hint: RightmostLeafHint) {
+        if let Some((_, slot)) = self
+            .rightmost_hints
+            .iter_mut()
+            .find(|(root, _)| *root == root_page)
+        {
+            *slot = hint;
+        } else {
+            self.rightmost_hints.push((root_page, hint));
+        }
+    }
+
+    fn invalidate_rightmost_table_hint(&mut self, root_page: u32) {
+        self.rightmost_hints.retain(|(root, _)| *root != root_page);
+    }
 }
 
 fn map_ws_err(
@@ -1463,6 +1542,7 @@ fn apply_free_tree<S: WritablePageStore>(
     ws: &mut PagerBatchWorkspace<'_, S>,
     root_page: u32,
 ) -> Result<(), BtreeError> {
+    ws.invalidate_rightmost_table_hint(root_page);
     let usable_size = ws.usable_size;
     let page_count = ws.next_free.saturating_sub(1);
     let pages = collect_btree_pages(root_page, usable_size, page_count, |pgno, visit| {
@@ -1889,6 +1969,7 @@ impl<S: WritablePageStore> Pager<S> {
         drop(guard);
         self.validation = CacheValidationState::Unvalidated;
         self.change_counter_updated = false;
+        self.rightmost_table_hints.clear();
     }
 
     /// Clears all cached frames after a full-database compaction (`VACUUM`), updates
@@ -1907,12 +1988,21 @@ impl<S: WritablePageStore> Pager<S> {
         guard.clear_all_frames(committed_page_count)?;
         drop(guard);
         self.change_counter_updated = false;
+        self.rightmost_table_hints.clear();
         self.record_committed_snapshot()
     }
 
     /// Gives mutable access to the underlying storage backend (for recovery/truncation).
     pub fn store_mut(&mut self) -> &mut S {
         &mut self.store
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_rightmost_hint(&self, root_page: u32) -> Option<RightmostLeafHint> {
+        self.rightmost_table_hints
+            .iter()
+            .find(|(root, _)| *root == root_page)
+            .map(|(_, hint)| *hint)
     }
 }
 
@@ -3124,5 +3214,222 @@ mod tests {
         assert_eq!(idx_post_escalate, idx_pre_escalate);
         assert!(still_dirty);
         assert_eq!(pager.page_count(), pages_pre_escalate);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn rightmost_hint_hits_and_invalidations() {
+        let store = MemoryPageStore::from_bytes(init_empty_4k_btree_db(0x0D, 0x0A)).unwrap();
+        let mut pager = Pager::open(store, 64).unwrap();
+        let tbl_root = PageId::new(2).unwrap();
+        assert_eq!(pager.test_rightmost_hint(tbl_root.get()), None);
+
+        // Ascending inserts populate and advance hint (`rowid = 100..=3000`).
+        for rowid in 1_i64..=30 {
+            pager
+                .execute_mutations(&[BtreeMutation::TableInsert {
+                    root_page: tbl_root,
+                    rowid: rowid * 100,
+                    values: vec![Value::Integer(rowid), Value::Text("a".repeat(200))],
+                }])
+                .unwrap();
+        }
+        let hint_after_split = pager
+            .test_rightmost_hint(tbl_root.get())
+            .expect("hint populated after ascending inserts and split");
+        assert_eq!(hint_after_split.max_rowid, 3000);
+        assert_ne!(
+            hint_after_split.leaf_page,
+            tbl_root.get(),
+            "30 * 200B rows on 4KB page split root onto new rightmost leaf"
+        );
+
+        // Non-rightmost insert into an earlier leaf preserves the rightmost-leaf hint.
+        pager
+            .execute_mutations(&[BtreeMutation::TableInsert {
+                root_page: tbl_root,
+                rowid: 150,
+                values: vec![Value::Integer(150), Value::Text("mid".to_owned())],
+            }])
+            .unwrap();
+        assert_eq!(
+            pager.test_rightmost_hint(tbl_root.get()),
+            Some(hint_after_split)
+        );
+
+        // Filling the rightmost leaf non-monotonically (`2951..=2970` < `max_rowid`) until it
+        // performs a 50/50 split invalidates the rightmost hint.
+        for mid in 1_i64..=25 {
+            pager
+                .execute_mutations(&[BtreeMutation::TableInsert {
+                    root_page: tbl_root,
+                    rowid: 2950 + mid,
+                    values: vec![Value::Integer(2950 + mid), Value::Text("s".repeat(200))],
+                }])
+                .unwrap();
+        }
+        assert_eq!(pager.test_rightmost_hint(tbl_root.get()), None);
+
+        // Next ascending insert repopulates hint cleanly.
+        pager
+            .execute_mutations(&[BtreeMutation::TableInsert {
+                root_page: tbl_root,
+                rowid: 3100,
+                values: vec![Value::Integer(3100), Value::Text("top".to_owned())],
+            }])
+            .unwrap();
+        let saved_hint = pager.test_rightmost_hint(tbl_root.get()).unwrap();
+        assert_eq!(saved_hint.max_rowid, 3100);
+
+        // Failed batch that changes hint -> rollback restores `saved_hint`.
+        let err = pager
+            .execute_mutations(&[
+                BtreeMutation::TableInsert {
+                    root_page: tbl_root,
+                    rowid: 3200,
+                    values: vec![Value::Integer(3200), Value::Text("ok".to_owned())],
+                },
+                BtreeMutation::TableInsert {
+                    root_page: tbl_root,
+                    rowid: 150,
+                    values: vec![Value::Integer(150), Value::Text("dup".to_owned())],
+                },
+            ])
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            PagerError::Btree(sqlite_types::BtreeError::DuplicateRowid(150))
+        ));
+        assert_eq!(pager.test_rightmost_hint(tbl_root.get()), Some(saved_hint));
+
+        // TableUpdate, TableDelete, FreeTree, invalidate_clean_pages, discard_dirty_pages,
+        // and clear_cache_for_committed_count all clear the hint.
+        pager
+            .execute_mutations(&[BtreeMutation::TableUpdate {
+                root_page: tbl_root,
+                old_rowid: 3100,
+                new_rowid: 3100,
+                values: vec![Value::Integer(3100), Value::Text("upd".to_owned())],
+            }])
+            .unwrap();
+        assert_eq!(pager.test_rightmost_hint(tbl_root.get()), None);
+
+        pager
+            .execute_mutations(&[BtreeMutation::TableInsert {
+                root_page: tbl_root,
+                rowid: 3200,
+                values: vec![Value::Integer(3200), Value::Text("re".to_owned())],
+            }])
+            .unwrap();
+        assert!(pager.test_rightmost_hint(tbl_root.get()).is_some());
+        pager
+            .execute_mutations(&[BtreeMutation::TableDelete {
+                root_page: tbl_root,
+                rowid: 3200,
+            }])
+            .unwrap();
+        assert_eq!(pager.test_rightmost_hint(tbl_root.get()), None);
+
+        pager
+            .execute_mutations(&[BtreeMutation::TableInsert {
+                root_page: tbl_root,
+                rowid: 3300,
+                values: vec![Value::Integer(3300), Value::Text("x".to_owned())],
+            }])
+            .unwrap();
+        assert!(pager.test_rightmost_hint(tbl_root.get()).is_some());
+        pager.discard_dirty_pages();
+        assert_eq!(pager.test_rightmost_hint(tbl_root.get()), None);
+
+        pager
+            .execute_mutations(&[BtreeMutation::TableInsert {
+                root_page: tbl_root,
+                rowid: 3400,
+                values: vec![Value::Integer(3400), Value::Text("y".to_owned())],
+            }])
+            .unwrap();
+        pager.flush().unwrap();
+        assert!(pager.test_rightmost_hint(tbl_root.get()).is_some());
+        pager.invalidate_clean_pages();
+        assert_eq!(pager.test_rightmost_hint(tbl_root.get()), None);
+
+        pager
+            .execute_mutations(&[BtreeMutation::TableInsert {
+                root_page: tbl_root,
+                rowid: 3500,
+                values: vec![Value::Integer(3500), Value::Text("z".to_owned())],
+            }])
+            .unwrap();
+        pager.flush().unwrap();
+        pager
+            .clear_cache_for_committed_count(pager.page_count())
+            .unwrap();
+        assert_eq!(pager.test_rightmost_hint(tbl_root.get()), None);
+    }
+
+    #[test]
+    fn patch_undo_bit_for_bit_rollback_table_inplace_update_and_delete() {
+        let store = MemoryPageStore::from_bytes(init_empty_4k_btree_db(0x0D, 0x0A)).unwrap();
+        let mut pager = Pager::open(store, 64).unwrap();
+        let tbl_root = PageId::new(2).unwrap();
+
+        for i in 1_i64..=10 {
+            pager
+                .execute_mutations(&[BtreeMutation::TableInsert {
+                    root_page: tbl_root,
+                    rowid: i * 10,
+                    values: vec![Value::Integer(i), Value::Text(format!("row_{i:02}_fixed"))],
+                }])
+                .unwrap();
+        }
+        // Leave an initial freeblock at rowid=30, so a subsequent delete coalesces/links.
+        pager
+            .execute_mutations(&[BtreeMutation::TableDelete {
+                root_page: tbl_root,
+                rowid: 30,
+            }])
+            .unwrap();
+
+        let (tbl_before, is_dirty) = pager
+            .cache
+            .lock()
+            .unwrap()
+            .test_frame_bytes_and_dirty(tbl_root)
+            .unwrap();
+        assert!(is_dirty);
+
+        // Execute in-place equal-length TableUpdate + in-place TableDelete, then fail on duplicate rowid.
+        let err = pager
+            .execute_mutations(&[
+                BtreeMutation::TableUpdate {
+                    root_page: tbl_root,
+                    old_rowid: 50,
+                    new_rowid: 50,
+                    values: vec![Value::Integer(99), Value::Text("upd_05_fixed".to_owned())],
+                },
+                BtreeMutation::TableDelete {
+                    root_page: tbl_root,
+                    rowid: 40,
+                },
+                BtreeMutation::TableInsert {
+                    root_page: tbl_root,
+                    rowid: 10,
+                    values: vec![Value::Integer(1), Value::Text("dup".to_owned())],
+                },
+            ])
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            PagerError::Btree(sqlite_types::BtreeError::DuplicateRowid(10))
+        ));
+
+        let (tbl_after, still_dirty) = pager
+            .cache
+            .lock()
+            .unwrap()
+            .test_frame_bytes_and_dirty(tbl_root)
+            .unwrap();
+        assert_eq!(tbl_after, tbl_before);
+        assert!(still_dirty);
     }
 }

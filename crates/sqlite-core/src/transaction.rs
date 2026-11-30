@@ -779,14 +779,37 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> WriteTransaction<'_,
     where
         F: FnMut(i64, &[u8]) -> Result<ScanControl, E>,
     {
+        self.visit_table_range_stream_with_metrics(root_page, None, None, on_row)
+    }
+
+    /// Streams raw `(rowid, payload)` records within optional inclusive `[lower, upper]` rowid
+    /// bounds visible inside this transaction without decoding full owned rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PagerStreamError::Pager`] on inactive transaction or B-tree/pager failure,
+    /// or [`PagerStreamError::Callback`] if `on_row` fails.
+    pub fn visit_table_range_stream_with_metrics<E, F>(
+        &self,
+        root_page: PageId,
+        lower_inclusive: Option<i64>,
+        upper_inclusive: Option<i64>,
+        on_row: F,
+    ) -> Result<BtreeScanMetrics, PagerStreamError<E>>
+    where
+        F: FnMut(i64, &[u8]) -> Result<ScanControl, E>,
+    {
         if self.state != TransactionState::Active {
             return Err(PagerStreamError::Pager(PagerError::Storage(
                 StorageError::Io(std::io::Error::other("transaction is not active")),
             )));
         }
-        self.manager
-            .pager
-            .visit_table_stream_with_metrics(root_page, on_row)
+        self.manager.pager.visit_table_range_stream_with_metrics(
+            root_page,
+            lower_inclusive,
+            upper_inclusive,
+            on_row,
+        )
     }
 
     /// Reads all entries visible inside the current transaction from index `root_page`.

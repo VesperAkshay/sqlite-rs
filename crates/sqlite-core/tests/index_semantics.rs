@@ -616,3 +616,299 @@ fn bounded_undo_copies_on_2000_2idx_prepared_inserts() {
     assert_eq!(prof.index_decode_alloc_calls, 0);
     assert_integrity_ok_both(&mut db, &tmp.db_path);
 }
+
+#[test]
+fn n35a_append_balance_quick_and_overflow_integrity() {
+    for (label, page_size, count, overflow_every) in [
+        ("n35a_512", 512_u32, 420_i64, 37_i64),
+        ("n35a_4096", 4096_u32, 2_500_i64, 251_i64),
+    ] {
+        let tmp = TempDirGuard::new(label);
+        let mut db = Database::create(&tmp.db_path, PageSize::new(page_size).unwrap()).unwrap();
+        db.execute(
+            "CREATE TABLE items (
+                id INTEGER PRIMARY KEY,
+                score INTEGER NOT NULL,
+                payload TEXT NOT NULL
+            );
+            CREATE INDEX idx_items_score ON items (score);",
+        )
+        .unwrap();
+
+        let mut stmt = db
+            .prepare("INSERT INTO items (id, score, payload) VALUES (?1, ?2, ?3);")
+            .unwrap();
+
+        #[cfg(feature = "write-profile")]
+        sqlite_core::write_profile::reset_write_profile();
+
+        let batch_size = if page_size <= 512 { 50_i64 } else { 500_i64 };
+        let mut start = 1_i64;
+        while start <= count {
+            let end = (start + batch_size - 1).min(count);
+            db.with_transaction(|tx| {
+                for i in start..=end {
+                    let body = if i % overflow_every == 0 {
+                        format!("ovf_{i:04}_{}", "Z".repeat(1_500))
+                    } else {
+                        format!("row_{i:04}_{}", "a".repeat(28))
+                    };
+                    stmt.bind(1, i)?;
+                    stmt.bind(2, (i * 19) % 500)?;
+                    stmt.bind(3, body.as_str())?;
+                    stmt.reset();
+                    let res = tx.execute_prepared(&mut stmt)?;
+                    assert!(matches!(res, ExecutionResult::RowsAffected(1)));
+                }
+                Ok(())
+            })
+            .unwrap();
+            start = end + 1;
+        }
+
+        #[cfg(feature = "write-profile")]
+        {
+            let prof = sqlite_core::write_profile::snapshot_write_profile();
+            assert!(
+                prof.table_append_fast_hits > count.cast_unsigned() / 2,
+                "{label}: expected rightmost fast-append hits, got {prof:?}"
+            );
+            assert!(
+                prof.table_quick_splits > 0,
+                "{label}: expected balance_quick splits > 0, got {prof:?}"
+            );
+        }
+
+        assert_integrity_ok_both(&mut db, &tmp.db_path);
+        assert_eq!(
+            query_rows(&mut db, "SELECT COUNT(*) FROM items;"),
+            vec![vec![Value::Integer(count)]]
+        );
+        // Delete every 11th row (creating freeblocks), then append more ascending rows.
+        db.execute("DELETE FROM items WHERE score = 0;").unwrap();
+        let mut max_id = count;
+        db.with_transaction(|tx| {
+            for _ in 0..25 {
+                max_id += 1;
+                stmt.bind(1, max_id)?;
+                stmt.bind(2, 42_i64)?;
+                stmt.bind(3, "tail_after_freeblock")?;
+                stmt.reset();
+                tx.execute_prepared(&mut stmt)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_integrity_ok_both(&mut db, &tmp.db_path);
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn n35a_dml_access_paths_halloween_and_unchanged_index_skips() {
+    let tmp = TempDirGuard::new("n35a_dml");
+    let mut db = Database::create(&tmp.db_path, PageSize::new(4096).unwrap()).unwrap();
+    db.execute(
+        "CREATE TABLE items (
+            id INTEGER PRIMARY KEY,
+            score INTEGER NOT NULL,
+            name TEXT NOT NULL,
+            nocase_lbl TEXT NOT NULL COLLATE NOCASE,
+            raw_val
+        );
+        CREATE INDEX idx_items_score ON items (score);
+        CREATE INDEX idx_items_name ON items (name);
+        CREATE INDEX idx_items_nocase ON items (nocase_lbl);
+        CREATE INDEX idx_items_raw ON items (raw_val);",
+    )
+    .unwrap();
+
+    db.with_transaction(|tx| {
+        let mut ins = tx.prepare(
+            "INSERT INTO items (id, score, name, nocase_lbl, raw_val) VALUES (?1, ?2, ?3, ?4, ?5);",
+        )?;
+        for i in 1_i64..=100 {
+            ins.bind(1, i)?;
+            ins.bind(2, i * 10)?;
+            ins.bind(3, format!("n_{i:03}").as_str())?;
+            ins.bind(4, if i == 1 { "alice" } else { "bob" })?;
+            if i == 2 {
+                ins.bind(5, 1_i64)?;
+            } else {
+                ins.bind(5, i)?;
+            }
+            ins.reset();
+            tx.execute_prepared(&mut ins)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+
+    // Verify planner picks RowidEq, RowidRange, IndexSeek, and TableScan on UPDATE/DELETE.
+    assert!(
+        query_rows(
+            &mut db,
+            "EXPLAIN QUERY PLAN UPDATE items SET name = 'x' WHERE id = 5;"
+        )
+        .iter()
+        .any(|r| matches!(&r[0], Value::Text(s) if s.contains("INTEGER PRIMARY KEY (rowid=?)")))
+    );
+    assert!(
+        query_rows(&mut db, "EXPLAIN QUERY PLAN DELETE FROM items WHERE id <= 10;")
+            .iter()
+            .any(|r| matches!(&r[0], Value::Text(s) if s.contains("INTEGER PRIMARY KEY (rowid_lower=false, rowid_upper=true)")))
+    );
+    assert!(
+        query_rows(
+            &mut db,
+            "EXPLAIN QUERY PLAN UPDATE items SET name = 'y' WHERE score >= 950;"
+        )
+        .iter()
+        .any(|r| matches!(&r[0], Value::Text(s) if s.contains("USING INDEX idx_items_score")))
+    );
+    assert!(
+        query_rows(&mut db, "EXPLAIN QUERY PLAN UPDATE items SET name = 'z';")
+            .iter()
+            .any(|r| matches!(&r[0], Value::Text(s) if s.contains("SCAN TABLE items")))
+    );
+
+    // RowidRange SQLite edge semantics: NULL, Text, and fractional floats never mis-prune.
+    assert!(matches!(
+        db.execute("UPDATE items SET score = score + 1 WHERE id <= NULL;")
+            .unwrap()
+            .as_slice(),
+        [ExecutionResult::RowsAffected(0)]
+    ));
+    assert!(matches!(
+        db.execute("UPDATE items SET score = score + 1 WHERE id >= 'abc';")
+            .unwrap()
+            .as_slice(),
+        [ExecutionResult::RowsAffected(0)]
+    ));
+    assert!(matches!(
+        db.execute("UPDATE items SET score = score WHERE id <= 'abc';")
+            .unwrap()
+            .as_slice(),
+        [ExecutionResult::RowsAffected(100)]
+    ));
+    assert!(matches!(
+        db.execute("DELETE FROM items WHERE id <= 3.5 AND id < 3.0;")
+            .unwrap()
+            .as_slice(),
+        [ExecutionResult::RowsAffected(2)]
+    ));
+    assert_eq!(
+        query_rows(&mut db, "SELECT MIN(id) FROM items;"),
+        vec![vec![Value::Integer(3)]]
+    );
+
+    // COLLATEnocase & INTEGER->REAL non-skip checks: structural bytes differ even if collation/numeric eq!
+    // NOTE: COLLATE NOCASE index lookup uses NOCASE comparison, wait: sqlite-core planner only
+    // seeks Binary indexes (`col_is_index_compatible`), while `sqlite3` integrity_check verifies
+    // exact index entry storage class & bytes!
+    db.execute("UPDATE items SET nocase_lbl = 'ALICE' WHERE id = 3;")
+        .unwrap();
+    db.execute("UPDATE items SET raw_val = 1.0 WHERE id = 4;")
+        .unwrap();
+    assert_integrity_ok_both(&mut db, &tmp.db_path);
+
+    // Test static untouched-index skip & equal-length in-place overwrite + delete telemetry.
+    #[cfg(feature = "write-profile")]
+    sqlite_core::write_profile::reset_write_profile();
+
+    // Update fixed-length column `name` on ids 10..=20: idx_items_score / idx_items_nocase / idx_items_raw are skipped!
+    db.execute("UPDATE items SET name = 'n_fix' WHERE id >= 10 AND id <= 20;")
+        .unwrap();
+    // Next update same width in-place:
+    db.execute("UPDATE items SET name = 'n_fiy' WHERE id >= 10 AND id <= 20;")
+        .unwrap();
+    db.execute("DELETE FROM items WHERE id >= 10 AND id <= 15;")
+        .unwrap();
+
+    #[cfg(feature = "write-profile")]
+    {
+        let prof = sqlite_core::write_profile::snapshot_write_profile();
+        assert!(
+            prof.update_skipped_indexes >= 60,
+            "expected static index skips, got {prof:?}"
+        );
+        assert!(
+            prof.table_inplace_updates > 0,
+            "expected equal-length table inplace updates, got {prof:?}"
+        );
+        assert!(
+            prof.table_inplace_deletes > 0,
+            "expected table inplace deletes, got {prof:?}"
+        );
+    }
+
+    // Halloween problem checks:
+    // 1. Overlapping secondary-index range update (`score = score + 10 WHERE score >= 500`):
+    let count_ge_500 =
+        query_rows(&mut db, "SELECT COUNT(*) FROM items WHERE score >= 500;")[0][0].clone();
+    assert!(matches!(
+        db.execute("UPDATE items SET score = score + 10 WHERE score >= 500;")
+            .unwrap()
+            .as_slice(),
+        [ExecutionResult::RowsAffected(n)] if Value::Integer(i64::try_from(*n).unwrap()) == count_ge_500
+    ));
+    // 2. Colliding PK shift fails atomically:
+    assert!(
+        db.execute("UPDATE items SET id = id + 1 WHERE id <= 25;")
+            .is_err()
+    );
+    // 3. Disjoint PK shift succeeds and updates all indexes consistently:
+    db.execute("UPDATE items SET id = id + 1000 WHERE id <= 25;")
+        .unwrap();
+    assert_integrity_ok_both(&mut db, &tmp.db_path);
+}
+
+#[test]
+fn n35a_hint_invalidation_across_ddl_vacuum_and_external_reload() {
+    let tmp = TempDirGuard::new("n35a_invalid");
+    let mut db = Database::create(&tmp.db_path, PageSize::new(4096).unwrap()).unwrap();
+    db.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT);")
+        .unwrap();
+
+    let mut ins = db
+        .prepare("INSERT INTO items (id, val) VALUES (?1, ?2);")
+        .unwrap();
+    for i in 1_i64..=20 {
+        ins.bind(1, i).unwrap();
+        ins.bind(2, "seed").unwrap();
+        ins.reset();
+        db.execute_prepared(&mut ins).unwrap();
+    }
+
+    // Explicit BEGIN .. ROLLBACK must invalidate/restore hint so re-inserting 21 succeeds.
+    db.execute("BEGIN; INSERT INTO items VALUES (21, 'uncommitted'); ROLLBACK;")
+        .unwrap();
+    db.execute("INSERT INTO items VALUES (21, 'after_rollback');")
+        .unwrap();
+
+    // External SQLite 3.55.0 inserts rowid 9999 -> db must invalidate cached pages & rightmost hint.
+    run_sqlite_cli(&tmp.db_path, "INSERT INTO items VALUES (9999, 'ext');");
+    assert_eq!(
+        query_rows(&mut db, "SELECT val FROM items WHERE id = 9999;"),
+        vec![vec![Value::Text("ext".to_owned())]]
+    );
+    db.execute("INSERT INTO items VALUES (10000, 'after_ext');")
+        .unwrap();
+
+    // ALTER TABLE, VACUUM, and DROP TABLE must leave tree and hints consistent.
+    db.execute("ALTER TABLE items ADD COLUMN tag TEXT DEFAULT 'v1';")
+        .unwrap();
+    db.execute("INSERT INTO items VALUES (10001, 'post_alter', 'v2');")
+        .unwrap();
+    db.execute("VACUUM;").unwrap();
+    db.execute("INSERT INTO items VALUES (10002, 'post_vacuum', 'v3');")
+        .unwrap();
+    assert_integrity_ok_both(&mut db, &tmp.db_path);
+
+    db.execute("CREATE TABLE temp_drop (id INTEGER PRIMARY KEY, x INT);")
+        .unwrap();
+    db.execute("INSERT INTO temp_drop VALUES (1, 10), (2, 20);")
+        .unwrap();
+    db.execute("DROP TABLE temp_drop;").unwrap();
+    assert_integrity_ok_both(&mut db, &tmp.db_path);
+}

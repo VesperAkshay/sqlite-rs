@@ -18,15 +18,15 @@ pub use cursor::{
     count_table_btree_with_metrics, lookup_table_row, lookup_table_row_with_metrics,
     max_table_rowid, scan_index_btree, scan_index_btree_with_metrics, scan_table_btree,
     scan_table_btree_with_metrics, seek_index_eq, seek_index_range, seek_index_range_with_metrics,
-    visit_table_btree_stream,
+    visit_table_btree_range_stream, visit_table_btree_stream,
 };
 pub use index_mutate::{
     apply_index_delete, apply_index_insert, plan_index_delete, plan_index_insert,
 };
 pub use mutate::{
     BtreeWorkspace, BtreeWritePlan, LeafPatchRecorder, LeafPointerShift, NoopPatchRecorder,
-    apply_table_delete, apply_table_insert, apply_table_update, plan_table_delete,
-    plan_table_insert, plan_table_update,
+    RightmostLeafHint, apply_table_delete, apply_table_insert, apply_table_update,
+    plan_table_delete, plan_table_insert, plan_table_update,
 };
 pub use page::{BtreePage, BtreePageType, BtreePageView, decode_btree_page};
 

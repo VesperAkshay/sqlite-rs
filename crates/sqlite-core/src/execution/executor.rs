@@ -11,7 +11,8 @@ use sqlite_storage::{
     DatabaseFile, LockableStore, MemoryPageStore, PageId, PageSize, PageStore, WritablePageStore,
 };
 use sqlite_types::{
-    IndexColumnSpec, IndexRangeBound, RecordScratch, ScanControl, TableLeafCell, Value,
+    Affinity, IndexColumnSpec, IndexRangeBound, RecordScratch, ScanControl, TableLeafCell, Value,
+    decode_record,
 };
 
 use crate::execution::aggregate::{
@@ -31,9 +32,9 @@ use crate::execution::scan::{materialize_row, materialize_row_owned};
 use crate::execution::vacuum::build_vacuum_shadow_pages;
 use crate::execution::{EngineError, ExecutionResult, ExecutionStats, QueryResult};
 use crate::planner::{
-    DeletePlan, InsertPlan, InsertPlanCache, PhysicalOperator, PhysicalPlan, PhysicalPlanner,
-    PlanBuilder, ProjectedColumn, RangeBoundExpr, ResolvedInsertTarget, TxControlOp, UpdatePlan,
-    explain_physical_plan, validate_insert_values,
+    DeletePlan, DmlAccessPlan, InsertPlan, InsertPlanCache, PhysicalOperator, PhysicalPlan,
+    PhysicalPlanner, PlanBuilder, ProjectedColumn, RangeBoundExpr, ResolvedInsertTarget,
+    TxControlOp, UpdatePlan, explain_physical_plan, validate_insert_values,
 };
 use crate::schema::table::apply_value_affinity;
 use crate::schema::{BoundColumn, Catalog, DatabaseStats, IndexSchema, SchemaError, TableSchema};
@@ -1241,12 +1242,12 @@ fn execute_in_tx_ref<S: LockableStore + WritablePageStore, J: JournalStore>(
             let inserted = execute_insert_with_ops(tx, insert, insert_ops, params)?;
             Ok(ExecutionResult::RowsAffected(inserted))
         }
-        PhysicalPlan::TableUpdate(update) => {
-            let updated = execute_update(tx, update, params)?;
+        PhysicalPlan::TableUpdate { plan, access } => {
+            let updated = execute_update(tx, plan, access, params)?;
             Ok(ExecutionResult::RowsAffected(updated))
         }
-        PhysicalPlan::TableDelete(delete) => {
-            let deleted = execute_delete(tx, delete, params)?;
+        PhysicalPlan::TableDelete { plan, access } => {
+            let deleted = execute_delete(tx, plan, access, params)?;
             Ok(ExecutionResult::RowsAffected(deleted))
         }
         PhysicalPlan::Query(op) => {
@@ -1533,25 +1534,22 @@ struct PendingUpdate {
 fn execute_update<S: LockableStore + WritablePageStore, J: JournalStore>(
     tx: &mut WriteTransaction<'_, S, J>,
     plan: &UpdatePlan,
+    access: &DmlAccessPlan,
     params: &[Value],
 ) -> Result<usize, EngineError> {
     #[cfg(feature = "write-profile")]
     let prep_started = std::time::Instant::now();
-    let existing = tx.read_table(plan.schema.root_page)?;
-    let mut all_rowids: HashSet<i64> = existing.iter().map(|c| c.rowid).collect();
+    let target_rows =
+        collect_dml_target_rows(tx, &plan.schema, plan.filter.as_ref(), access, params)?;
     let rowid_alias_idx = plan.schema.rowid_alias_index();
+    let touches_rowid_alias = rowid_alias_idx.is_some_and(|alias| {
+        plan.assignments
+            .iter()
+            .any(|(col_idx, _)| *col_idx == alias)
+    });
 
-    let mut staged = Vec::new();
-    for cell in &existing {
-        let old_row = materialize_row(&plan.schema, cell);
-        if let Some(ref predicate) = plan.filter {
-            let cond =
-                eval_expr_with_params(predicate, &plan.schema.columns, &old_row, &[], params)?;
-            if !is_truthy(&cond) {
-                continue;
-            }
-        }
-
+    let mut staged = Vec::with_capacity(target_rows.len());
+    for (old_rowid, old_row) in target_rows {
         let mut updated = old_row.clone();
         for (col_idx, expr) in &plan.assignments {
             let raw = eval_expr_with_params(expr, &plan.schema.columns, &old_row, &[], params)?;
@@ -1580,12 +1578,12 @@ fn execute_update<S: LockableStore + WritablePageStore, J: JournalStore>(
                 }
             }
         } else {
-            cell.rowid
+            old_rowid
         };
 
         validate_not_null(&plan.schema, rowid_alias_idx, &updated)?;
         staged.push(PendingUpdate {
-            old_rowid: cell.rowid,
+            old_rowid,
             new_rowid,
             old_full_row: old_row,
             new_full_row,
@@ -1593,20 +1591,26 @@ fn execute_update<S: LockableStore + WritablePageStore, J: JournalStore>(
         });
     }
 
-    for item in &staged {
-        all_rowids.remove(&item.old_rowid);
-    }
-    for item in &staged {
-        if !all_rowids.insert(item.new_rowid) {
-            return Err(EngineError::Execution(format!(
-                "UNIQUE constraint failed: duplicate primary key rowid {}",
-                item.new_rowid
-            )));
+    if touches_rowid_alias && !staged.is_empty() {
+        let removed_rowids: HashSet<i64> = staged.iter().map(|item| item.old_rowid).collect();
+        let mut seen_new_rowids = HashSet::with_capacity(staged.len());
+        for item in &staged {
+            if !seen_new_rowids.insert(item.new_rowid)
+                || (!removed_rowids.contains(&item.new_rowid)
+                    && tx
+                        .lookup_table_row(plan.schema.root_page, item.new_rowid)?
+                        .is_some())
+            {
+                return Err(EngineError::Execution(format!(
+                    "UNIQUE constraint failed: duplicate primary key rowid {}",
+                    item.new_rowid
+                )));
+            }
         }
     }
 
     let updated_count = staged.len();
-    let ops = build_update_ops(plan, &staged);
+    let ops = build_update_ops(plan, &staged, touches_rowid_alias);
     #[cfg(feature = "write-profile")]
     {
         let prep_ns = prep_started.elapsed().as_nanos();
@@ -1618,15 +1622,83 @@ fn execute_update<S: LockableStore + WritablePageStore, J: JournalStore>(
     Ok(updated_count)
 }
 
-fn build_update_ops(plan: &UpdatePlan, staged: &[PendingUpdate]) -> Vec<BtreeMutation> {
-    let mut ops = Vec::with_capacity(staged.len() * (1 + 2 * plan.indexes.len()));
+fn values_structurally_equal(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Null, Value::Null) => true,
+        (Value::Integer(x), Value::Integer(y)) => x == y,
+        (Value::Real(x), Value::Real(y)) => x.to_bits() == y.to_bits(),
+        (Value::Text(x), Value::Text(y)) => x.as_bytes() == y.as_bytes(),
+        (Value::Blob(x), Value::Blob(y)) => x == y,
+        _ => false,
+    }
+}
+
+fn build_update_ops(
+    plan: &UpdatePlan,
+    staged: &[PendingUpdate],
+    touches_rowid_alias: bool,
+) -> Vec<BtreeMutation> {
+    if staged.is_empty() {
+        return Vec::new();
+    }
+
+    let index_count = plan.indexes.len();
+    let mut assigned_cols = vec![false; plan.schema.columns.len()];
+    for (col_idx, _) in &plan.assignments {
+        assigned_cols[*col_idx] = true;
+    }
+
+    let mut index_touched = Vec::with_capacity(index_count);
+    for index in &plan.indexes {
+        let col_assigned = index
+            .columns
+            .iter()
+            .any(|ic| assigned_cols[ic.column_index]);
+        index_touched.push(touches_rowid_alias || col_assigned);
+    }
+
+    let mut skip_index = vec![false; staged.len() * index_count];
+    #[cfg(feature = "write-profile")]
+    let mut skipped_index_ops = 0_u64;
+    for (row_i, item) in staged.iter().enumerate() {
+        for (idx_i, index) in plan.indexes.iter().enumerate() {
+            let is_unchanged = !index_touched[idx_i]
+                || (item.old_rowid == item.new_rowid
+                    && index.columns.iter().all(|ic| {
+                        values_structurally_equal(
+                            &item.old_full_row[ic.column_index],
+                            &item.new_full_row[ic.column_index],
+                        )
+                    }));
+            if is_unchanged {
+                skip_index[row_i * index_count + idx_i] = true;
+                #[cfg(feature = "write-profile")]
+                {
+                    skipped_index_ops += 1;
+                }
+            }
+        }
+    }
+    #[cfg(feature = "write-profile")]
+    if skipped_index_ops > 0 {
+        sqlite_types::write_profile::with_write_profile_mut(|p| {
+            p.update_skipped_indexes += skipped_index_ops;
+        });
+    }
+
+    let specs_by_index: Vec<Vec<IndexColumnSpec>> =
+        plan.indexes.iter().map(IndexSchema::specs).collect();
+    let mut ops = Vec::with_capacity(staged.len() * (1 + 2 * index_count));
 
     // Remove obsolete index entries first so unique-key swaps across rows execute cleanly.
-    for item in staged {
-        for index in &plan.indexes {
+    for (row_i, item) in staged.iter().enumerate() {
+        for (idx_i, index) in plan.indexes.iter().enumerate() {
+            if skip_index[row_i * index_count + idx_i] {
+                continue;
+            }
             ops.push(BtreeMutation::IndexDelete {
                 root_page: index.root_page,
-                specs: index.specs(),
+                specs: specs_by_index[idx_i].clone(),
                 entry: index.build_entry(&item.old_full_row, item.old_rowid),
             });
         }
@@ -1657,11 +1729,14 @@ fn build_update_ops(plan: &UpdatePlan, staged: &[PendingUpdate]) -> Vec<BtreeMut
         }
     }
 
-    for item in staged {
-        for index in &plan.indexes {
+    for (row_i, item) in staged.iter().enumerate() {
+        for (idx_i, index) in plan.indexes.iter().enumerate() {
+            if skip_index[row_i * index_count + idx_i] {
+                continue;
+            }
             ops.push(BtreeMutation::IndexInsert {
                 root_page: index.root_page,
-                specs: index.specs(),
+                specs: specs_by_index[idx_i].clone(),
                 unique: index.unique,
                 entry: index.build_entry(&item.new_full_row, item.new_rowid),
             });
@@ -1674,34 +1749,30 @@ fn build_update_ops(plan: &UpdatePlan, staged: &[PendingUpdate]) -> Vec<BtreeMut
 fn execute_delete<S: LockableStore + WritablePageStore, J: JournalStore>(
     tx: &mut WriteTransaction<'_, S, J>,
     plan: &DeletePlan,
+    access: &DmlAccessPlan,
     params: &[Value],
 ) -> Result<usize, EngineError> {
     #[cfg(feature = "write-profile")]
     let prep_started = std::time::Instant::now();
-    let existing = tx.read_table(plan.schema.root_page)?;
-    let mut ops = Vec::new();
-    let mut deleted = 0usize;
+    let target_rows =
+        collect_dml_target_rows(tx, &plan.schema, plan.filter.as_ref(), access, params)?;
+    let deleted = target_rows.len();
+    let specs_by_index: Vec<Vec<IndexColumnSpec>> =
+        plan.indexes.iter().map(IndexSchema::specs).collect();
+    let mut ops = Vec::with_capacity(deleted * (1 + plan.indexes.len()));
 
-    for cell in &existing {
-        let row = materialize_row(&plan.schema, cell);
-        if let Some(ref predicate) = plan.filter {
-            let cond = eval_expr_with_params(predicate, &plan.schema.columns, &row, &[], params)?;
-            if !is_truthy(&cond) {
-                continue;
-            }
-        }
+    for (rowid, row) in target_rows {
         ops.push(BtreeMutation::TableDelete {
             root_page: plan.schema.root_page,
-            rowid: cell.rowid,
+            rowid,
         });
-        for index in &plan.indexes {
+        for (idx_i, index) in plan.indexes.iter().enumerate() {
             ops.push(BtreeMutation::IndexDelete {
                 root_page: index.root_page,
-                specs: index.specs(),
-                entry: index.build_entry(&row, cell.rowid),
+                specs: specs_by_index[idx_i].clone(),
+                entry: index.build_entry(&row, rowid),
             });
         }
-        deleted += 1;
     }
 
     #[cfg(feature = "write-profile")]
@@ -1713,6 +1784,339 @@ fn execute_delete<S: LockableStore + WritablePageStore, J: JournalStore>(
     }
     tx.execute_mutations(&ops)?;
     Ok(deleted)
+}
+
+enum RowidBoundEval {
+    Empty,
+    Unbounded,
+    Inclusive(i64),
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+fn eval_rowid_bound(
+    expr: &Expr,
+    affinity: Affinity,
+    is_lower: bool,
+    inclusive: bool,
+    params: &[Value],
+) -> Result<RowidBoundEval, EngineError> {
+    let raw = eval_expr_with_params(expr, &[], &[], &[], params)?;
+    let coerced = apply_value_affinity(affinity, raw);
+    Ok(match coerced {
+        Value::Null => RowidBoundEval::Empty,
+        Value::Integer(k) => {
+            if inclusive {
+                RowidBoundEval::Inclusive(k)
+            } else if is_lower {
+                if k == i64::MAX {
+                    RowidBoundEval::Empty
+                } else {
+                    RowidBoundEval::Inclusive(k + 1)
+                }
+            } else if k == i64::MIN {
+                RowidBoundEval::Empty
+            } else {
+                RowidBoundEval::Inclusive(k - 1)
+            }
+        }
+        Value::Text(_) | Value::Blob(_) => {
+            if is_lower {
+                RowidBoundEval::Empty
+            } else {
+                RowidBoundEval::Unbounded
+            }
+        }
+        Value::Real(r) => {
+            const MIN_F64: f64 = -9_223_372_036_854_775_808.0;
+            const MAX_F64: f64 = 9_223_372_036_854_775_808.0;
+            const EXACT_INT_LIMIT: f64 = 4_503_599_627_370_496.0;
+            if r.is_nan() {
+                RowidBoundEval::Empty
+            } else if r <= MIN_F64 {
+                if is_lower {
+                    if r < MIN_F64 || inclusive {
+                        RowidBoundEval::Unbounded
+                    } else {
+                        RowidBoundEval::Inclusive(i64::MIN + 1)
+                    }
+                } else if (r - MIN_F64).abs() == 0.0 && inclusive {
+                    RowidBoundEval::Inclusive(i64::MIN)
+                } else {
+                    RowidBoundEval::Empty
+                }
+            } else if r >= MAX_F64 {
+                if is_lower {
+                    RowidBoundEval::Empty
+                } else {
+                    RowidBoundEval::Unbounded
+                }
+            } else if r.abs() >= EXACT_INT_LIMIT {
+                // Beyond 52-bit exact integer float range: scan unbounded and let `plan.filter` decide.
+                RowidBoundEval::Unbounded
+            } else if is_lower {
+                let ceil = r.ceil() as i64;
+                if inclusive || r.fract() != 0.0 {
+                    RowidBoundEval::Inclusive(ceil)
+                } else if ceil == i64::MAX {
+                    RowidBoundEval::Empty
+                } else {
+                    RowidBoundEval::Inclusive(ceil + 1)
+                }
+            } else {
+                let floor = r.floor() as i64;
+                if inclusive || r.fract() != 0.0 {
+                    RowidBoundEval::Inclusive(floor)
+                } else if floor == i64::MIN {
+                    RowidBoundEval::Empty
+                } else {
+                    RowidBoundEval::Inclusive(floor - 1)
+                }
+            }
+        }
+    })
+}
+
+struct EvalIndexSeekBounds {
+    eq_vals: Vec<Value>,
+    lower_bound: Option<IndexRangeBound>,
+    upper_bound: Option<IndexRangeBound>,
+}
+
+fn eval_index_seek_bounds(
+    schema: &TableSchema,
+    index: &crate::schema::IndexSchema,
+    eq_prefix: &[Expr],
+    range_lower: Option<&RangeBoundExpr>,
+    range_upper: Option<&RangeBoundExpr>,
+    params: &[Value],
+) -> Result<Option<EvalIndexSeekBounds>, EngineError> {
+    let mut eq_vals = Vec::with_capacity(eq_prefix.len());
+    for (idx, expr) in eq_prefix.iter().enumerate() {
+        let raw = eval_expr_with_params(expr, &[], &[], &[], params)?;
+        if matches!(raw, Value::Null) {
+            return Ok(None);
+        }
+        let col = &schema.columns[index.columns[idx].column_index];
+        eq_vals.push(apply_value_affinity(col.affinity, raw));
+    }
+
+    let range_col_affinity = if eq_prefix.len() < index.columns.len() {
+        Some(schema.columns[index.columns[eq_prefix.len()].column_index].affinity)
+    } else {
+        None
+    };
+
+    let lower_bound = if let Some(bound) = range_lower {
+        let raw = eval_expr_with_params(&bound.expr, &[], &[], &[], params)?;
+        if matches!(raw, Value::Null) {
+            return Ok(None);
+        }
+        let coerced = range_col_affinity.map_or(raw.clone(), |aff| apply_value_affinity(aff, raw));
+        Some(IndexRangeBound {
+            value: coerced,
+            inclusive: bound.inclusive,
+        })
+    } else {
+        None
+    };
+
+    let upper_bound = if let Some(bound) = range_upper {
+        let raw = eval_expr_with_params(&bound.expr, &[], &[], &[], params)?;
+        if matches!(raw, Value::Null) {
+            return Ok(None);
+        }
+        let coerced = range_col_affinity.map_or(raw.clone(), |aff| apply_value_affinity(aff, raw));
+        Some(IndexRangeBound {
+            value: coerced,
+            inclusive: bound.inclusive,
+        })
+    } else {
+        None
+    };
+
+    Ok(Some(EvalIndexSeekBounds {
+        eq_vals,
+        lower_bound,
+        upper_bound,
+    }))
+}
+
+fn collect_dml_target_rows<S: LockableStore + WritablePageStore, J: JournalStore>(
+    tx: &WriteTransaction<'_, S, J>,
+    schema: &TableSchema,
+    filter: Option<&Expr>,
+    access: &DmlAccessPlan,
+    params: &[Value],
+) -> Result<Vec<(i64, Vec<Value>)>, EngineError> {
+    match access {
+        DmlAccessPlan::RowidEq { expr } => {
+            let Some(pk_idx) = schema.rowid_alias_index() else {
+                return collect_dml_range_rows(tx, schema, filter, None, None, params);
+            };
+            let raw = eval_expr_with_params(expr, &[], &[], &[], params)?;
+            let coerced = schema.columns[pk_idx].apply_affinity(raw);
+            let Value::Integer(rowid) = coerced else {
+                return Ok(Vec::new());
+            };
+            let Some(cell) = tx.lookup_table_row(schema.root_page, rowid)? else {
+                return Ok(Vec::new());
+            };
+            let row = materialize_row_owned(schema, cell);
+            if let Some(pred) = filter {
+                let cond = eval_expr_with_params(pred, &schema.columns, &row, &[], params)?;
+                if !is_truthy(&cond) {
+                    return Ok(Vec::new());
+                }
+            }
+            Ok(vec![(rowid, row)])
+        }
+        DmlAccessPlan::RowidRange { lower, upper } => {
+            let Some(pk_idx) = schema.rowid_alias_index() else {
+                return collect_dml_range_rows(tx, schema, filter, None, None, params);
+            };
+            let aff = schema.columns[pk_idx].affinity;
+            let lower_bound = if let Some(b) = lower {
+                match eval_rowid_bound(&b.expr, aff, true, b.inclusive, params)? {
+                    RowidBoundEval::Empty => return Ok(Vec::new()),
+                    RowidBoundEval::Unbounded => None,
+                    RowidBoundEval::Inclusive(k) => Some(k),
+                }
+            } else {
+                None
+            };
+            let upper_bound = if let Some(b) = upper {
+                match eval_rowid_bound(&b.expr, aff, false, b.inclusive, params)? {
+                    RowidBoundEval::Empty => return Ok(Vec::new()),
+                    RowidBoundEval::Unbounded => None,
+                    RowidBoundEval::Inclusive(k) => Some(k),
+                }
+            } else {
+                None
+            };
+            if let (Some(lo), Some(hi)) = (lower_bound, upper_bound)
+                && lo > hi
+            {
+                return Ok(Vec::new());
+            }
+            collect_dml_range_rows(tx, schema, filter, lower_bound, upper_bound, params)
+        }
+        DmlAccessPlan::IndexSeek {
+            index,
+            eq_prefix,
+            range_lower,
+            range_upper,
+        } => collect_dml_index_seek_rows(
+            tx,
+            schema,
+            index,
+            eq_prefix,
+            range_lower.as_ref(),
+            range_upper.as_ref(),
+            filter,
+            params,
+        ),
+        DmlAccessPlan::TableScan => collect_dml_range_rows(tx, schema, filter, None, None, params),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_dml_index_seek_rows<S: LockableStore + WritablePageStore, J: JournalStore>(
+    tx: &WriteTransaction<'_, S, J>,
+    schema: &TableSchema,
+    index: &IndexSchema,
+    eq_prefix: &[Expr],
+    range_lower: Option<&RangeBoundExpr>,
+    range_upper: Option<&RangeBoundExpr>,
+    filter: Option<&Expr>,
+    params: &[Value],
+) -> Result<Vec<(i64, Vec<Value>)>, EngineError> {
+    let Some(bounds) =
+        eval_index_seek_bounds(schema, index, eq_prefix, range_lower, range_upper, params)?
+    else {
+        return Ok(Vec::new());
+    };
+    let specs = index.specs();
+    let entries = tx.seek_index_range(
+        index.root_page,
+        &specs,
+        &bounds.eq_vals,
+        bounds.lower_bound.as_ref(),
+        bounds.upper_bound.as_ref(),
+        false,
+    )?;
+    let mut rows = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let Some(&Value::Integer(rowid)) = entry.last() else {
+            return Err(EngineError::Execution(format!(
+                "corrupt index entry in '{}': missing trailing integer rowid",
+                index.name
+            )));
+        };
+        let Some(cell) = tx.lookup_table_row(schema.root_page, rowid)? else {
+            continue;
+        };
+        let row = materialize_row_owned(schema, cell);
+        if let Some(pred) = filter {
+            let cond = eval_expr_with_params(pred, &schema.columns, &row, &[], params)?;
+            if !is_truthy(&cond) {
+                continue;
+            }
+        }
+        rows.push((rowid, row));
+    }
+    Ok(rows)
+}
+
+fn collect_dml_range_rows<S: LockableStore + WritablePageStore, J: JournalStore>(
+    tx: &WriteTransaction<'_, S, J>,
+    schema: &TableSchema,
+    filter: Option<&Expr>,
+    lower_inclusive: Option<i64>,
+    upper_inclusive: Option<i64>,
+    params: &[Value],
+) -> Result<Vec<(i64, Vec<Value>)>, EngineError> {
+    let mut rows = Vec::new();
+    let rowid_alias = schema.rowid_alias_index();
+    let row_columns = BoundColumn::from_table(&schema.name, schema);
+    let filter_max_cols = if let Some(pred) = filter {
+        let mut needed = vec![false; row_columns.len()];
+        collect_expr_required_cols(pred, &row_columns, &mut needed)?;
+        max_record_cols_needed(&needed, rowid_alias)
+    } else {
+        0
+    };
+    let mut scratch = RecordScratch::new();
+    let decoded_cell = Cell::new(0_u64);
+
+    let on_row = |rowid: i64, payload: &[u8]| -> Result<ScanControl, EngineError> {
+        if let Some(pred) = filter {
+            let rec = scratch
+                .parse(payload, Some(filter_max_cols))
+                .map_err(|e| EngineError::Execution(format!("corrupt record header: {e}")))?;
+            let lazy = LazyTableRow::new(rowid, rowid_alias, rec, &row_columns, &decoded_cell);
+            let cond = eval_bound_expr_ref(pred, &row_columns, &lazy, &[], &[], params)?;
+            if !is_truthy_ref(cond.as_ref()) {
+                return Ok(ScanControl::Continue);
+            }
+        }
+        let values = decode_record(payload)
+            .map_err(|e| EngineError::Execution(format!("corrupt record payload: {e}")))?;
+        let row = materialize_row_owned(schema, TableLeafCell { rowid, values });
+        rows.push((rowid, row));
+        Ok(ScanControl::Continue)
+    };
+
+    tx.visit_table_range_stream_with_metrics(
+        schema.root_page,
+        lower_inclusive,
+        upper_inclusive,
+        on_row,
+    )
+    .map_err(|err| match err {
+        PagerStreamError::Pager(e) => EngineError::Transaction(e.into()),
+        PagerStreamError::Callback(e) => e,
+    })?;
+    Ok(rows)
 }
 
 fn validate_not_null(
@@ -2945,48 +3349,10 @@ fn eval_index_range_scan<R: QueryReader>(
     reader: &mut R,
     stats: &mut ExecutionStats,
 ) -> Result<Vec<Vec<Value>>, EngineError> {
-    let mut eq_vals = Vec::with_capacity(eq_prefix.len());
-    for (idx, expr) in eq_prefix.iter().enumerate() {
-        let raw = eval_expr_with_params(expr, &[], &[], &[], params)?;
-        if matches!(raw, Value::Null) {
-            return Ok(Vec::new());
-        }
-        let col = &schema.columns[index.columns[idx].column_index];
-        eq_vals.push(apply_value_affinity(col.affinity, raw));
-    }
-
-    let range_col_affinity = if eq_prefix.len() < index.columns.len() {
-        Some(schema.columns[index.columns[eq_prefix.len()].column_index].affinity)
-    } else {
-        None
-    };
-
-    let lower_bound = if let Some(bound) = range_lower {
-        let raw = eval_expr_with_params(&bound.expr, &[], &[], &[], params)?;
-        if matches!(raw, Value::Null) {
-            return Ok(Vec::new());
-        }
-        let coerced = range_col_affinity.map_or(raw.clone(), |aff| apply_value_affinity(aff, raw));
-        Some(IndexRangeBound {
-            value: coerced,
-            inclusive: bound.inclusive,
-        })
-    } else {
-        None
-    };
-
-    let upper_bound = if let Some(bound) = range_upper {
-        let raw = eval_expr_with_params(&bound.expr, &[], &[], &[], params)?;
-        if matches!(raw, Value::Null) {
-            return Ok(Vec::new());
-        }
-        let coerced = range_col_affinity.map_or(raw.clone(), |aff| apply_value_affinity(aff, raw));
-        Some(IndexRangeBound {
-            value: coerced,
-            inclusive: bound.inclusive,
-        })
-    } else {
-        None
+    let Some(bounds) =
+        eval_index_seek_bounds(schema, index, eq_prefix, range_lower, range_upper, params)?
+    else {
+        return Ok(Vec::new());
     };
 
     let specs = index.specs();
@@ -2994,9 +3360,9 @@ fn eval_index_range_scan<R: QueryReader>(
         IndexSeekRequest {
             root_page: index.root_page,
             specs: &specs,
-            eq_prefix: &eq_vals,
-            range_lower: lower_bound.as_ref(),
-            range_upper: upper_bound.as_ref(),
+            eq_prefix: &bounds.eq_vals,
+            range_lower: bounds.lower_bound.as_ref(),
+            range_upper: bounds.upper_bound.as_ref(),
             reverse,
         },
         stats,

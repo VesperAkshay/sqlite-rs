@@ -382,12 +382,18 @@ fn print_mutation_breakdown(p: &sqlite_core::write_profile::WriteProfileData, to
         p.record_encode_bytes
     );
     println!(
-        "  Table B-tree (excl)        : {:7.3} ms ({:5.1}%) | total={:.3} calls={} splits={}",
+        "  Table B-tree (excl)        : {:7.3} ms ({:5.1}%) | total={:.3} calls={} splits={} quick={} append_hit={} append_miss={} inpl_upd={} inpl_del={} skip_idx={}",
         ns_to_ms(table_excl_ns),
         pct(table_excl_ns),
         ns_to_ms(p.table_btree_total_ns),
         p.table_btree_calls,
-        p.table_splits
+        p.table_splits,
+        p.table_quick_splits,
+        p.table_append_fast_hits,
+        p.table_append_fast_misses,
+        p.table_inplace_updates,
+        p.table_inplace_deletes,
+        p.update_skipped_indexes
     );
     println!(
         "  Index B-tree (excl)        : {:7.3} ms ({:5.1}%) | total={:.3} calls={} cmps={} splits={} dec_allocs={} repack_allocs={} repack_bytes={}",

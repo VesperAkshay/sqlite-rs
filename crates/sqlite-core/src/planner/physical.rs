@@ -32,6 +32,36 @@ pub struct RangeBoundExpr {
     pub inclusive: bool,
 }
 
+/// Access strategy selected for filtering target rows in `UPDATE` / `DELETE`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DmlAccessPlan {
+    /// Point lookup on the table's `INTEGER PRIMARY KEY` rowid alias.
+    RowidEq {
+        /// Bind-constant expression evaluating to the target rowid.
+        expr: Expr,
+    },
+    /// Bounded range scan over the table B-tree rowid key space.
+    RowidRange {
+        /// Optional inclusive/exclusive lower rowid bound.
+        lower: Option<RangeBoundExpr>,
+        /// Optional inclusive/exclusive upper rowid bound.
+        upper: Option<RangeBoundExpr>,
+    },
+    /// Secondary index seek returning candidate table rowids.
+    IndexSeek {
+        /// Secondary index chosen for the seek.
+        index: IndexSchema,
+        /// Leading equality prefix expressions aligned to `index.columns`.
+        eq_prefix: Vec<Expr>,
+        /// Optional lower bound on the next index column after `eq_prefix`.
+        range_lower: Option<RangeBoundExpr>,
+        /// Optional upper bound on the next index column after `eq_prefix`.
+        range_upper: Option<RangeBoundExpr>,
+    },
+    /// Full table B-tree streaming scan.
+    TableScan,
+}
+
 /// Physical execution plan passed from the planner into the query executor.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PhysicalPlan {
@@ -80,10 +110,20 @@ pub enum PhysicalPlan {
     },
     /// Batch-validated table + index insertion.
     TableInsert(InsertPlan),
-    /// Filtered B-tree table + index update.
-    TableUpdate(UpdatePlan),
-    /// Filtered B-tree table + index deletion.
-    TableDelete(DeletePlan),
+    /// Filtered B-tree table + index update with planned access path.
+    TableUpdate {
+        /// Logical update plan (schema, indexes, assignments, predicate).
+        plan: UpdatePlan,
+        /// Selected access path for locating target rows.
+        access: DmlAccessPlan,
+    },
+    /// Filtered B-tree table + index deletion with planned access path.
+    TableDelete {
+        /// Logical delete plan (schema, indexes, predicate).
+        plan: DeletePlan,
+        /// Selected access path for locating target rows.
+        access: DmlAccessPlan,
+    },
     /// Read-only operator pipeline producing tabular rows.
     Query(PhysicalOperator),
     /// Transaction boundary operation.
@@ -282,8 +322,30 @@ impl PhysicalPlanner {
             }
             LogicalPlan::AlterTable { table, action } => PhysicalPlan::AlterTable { table, action },
             LogicalPlan::Insert(insert) => PhysicalPlan::TableInsert(insert),
-            LogicalPlan::Update(update) => PhysicalPlan::TableUpdate(update),
-            LogicalPlan::Delete(delete) => PhysicalPlan::TableDelete(delete),
+            LogicalPlan::Update(update) => {
+                let access = select_dml_access_plan(
+                    &update.schema,
+                    &update.indexes,
+                    update.filter.as_ref(),
+                    stats,
+                );
+                PhysicalPlan::TableUpdate {
+                    plan: update,
+                    access,
+                }
+            }
+            LogicalPlan::Delete(delete) => {
+                let access = select_dml_access_plan(
+                    &delete.schema,
+                    &delete.indexes,
+                    delete.filter.as_ref(),
+                    stats,
+                );
+                PhysicalPlan::TableDelete {
+                    plan: delete,
+                    access,
+                }
+            }
             LogicalPlan::Begin => PhysicalPlan::TransactionControl(TxControlOp::Begin),
             LogicalPlan::Commit => PhysicalPlan::TransactionControl(TxControlOp::Commit),
             LogicalPlan::Rollback => PhysicalPlan::TransactionControl(TxControlOp::Rollback),
@@ -488,8 +550,14 @@ pub fn explain_physical_plan(plan: &PhysicalPlan) -> Vec<Vec<Value>> {
         PhysicalPlan::DropIndex { name, .. } => lines.push(format!("DROP INDEX {name}")),
         PhysicalPlan::AlterTable { table, .. } => lines.push(format!("ALTER TABLE {table}")),
         PhysicalPlan::TableInsert(p) => lines.push(format!("INSERT INTO {}", p.target.schema.name)),
-        PhysicalPlan::TableUpdate(p) => lines.push(format!("UPDATE {}", p.schema.name)),
-        PhysicalPlan::TableDelete(p) => lines.push(format!("DELETE FROM {}", p.schema.name)),
+        PhysicalPlan::TableUpdate { plan, access } => {
+            lines.push(format!("UPDATE {}", plan.schema.name));
+            lines.push(format_dml_access_line(&plan.schema, access));
+        }
+        PhysicalPlan::TableDelete { plan, access } => {
+            lines.push(format!("DELETE FROM {}", plan.schema.name));
+            lines.push(format_dml_access_line(&plan.schema, access));
+        }
         PhysicalPlan::TransactionControl(op) => lines.push(format!("TRANSACTION {op:?}")),
         PhysicalPlan::Analyze { target } => match target {
             Some(name) => lines.push(format!("ANALYZE {name}")),
@@ -647,6 +715,95 @@ fn format_index_join_line(
             right_schema.name
         ),
     }
+}
+
+fn format_dml_access_line(schema: &TableSchema, access: &DmlAccessPlan) -> String {
+    match access {
+        DmlAccessPlan::RowidEq { .. } => {
+            format!(
+                "SEARCH TABLE {} USING INTEGER PRIMARY KEY (rowid=?)",
+                schema.name
+            )
+        }
+        DmlAccessPlan::RowidRange { lower, upper } => format!(
+            "SEARCH TABLE {} USING INTEGER PRIMARY KEY (rowid_lower={}, rowid_upper={})",
+            schema.name,
+            lower.is_some(),
+            upper.is_some()
+        ),
+        DmlAccessPlan::IndexSeek {
+            index,
+            eq_prefix,
+            range_lower,
+            range_upper,
+        } => format_index_scan_line(
+            schema,
+            index,
+            eq_prefix.len(),
+            range_lower.is_some() || range_upper.is_some(),
+            false,
+            false,
+        ),
+        DmlAccessPlan::TableScan => format!("SCAN TABLE {}", schema.name),
+    }
+}
+
+fn select_dml_access_plan(
+    schema: &TableSchema,
+    indexes: &[IndexSchema],
+    filter: Option<&Expr>,
+    stats: &DatabaseStats,
+) -> DmlAccessPlan {
+    let Some(predicate) = filter else {
+        return DmlAccessPlan::TableScan;
+    };
+    let mut conjuncts = Vec::new();
+    flatten_and(predicate, &mut conjuncts);
+
+    if let Some(pk_idx) = schema.rowid_alias_index() {
+        let pk_name = &schema.columns[pk_idx].name;
+        let used = vec![false; conjuncts.len()];
+        if let Some((_, expr)) = find_eq_conjunct(&conjuncts, &used, pk_name) {
+            return DmlAccessPlan::RowidEq { expr };
+        }
+        let mut lower = None;
+        let mut upper = None;
+        for conj in &conjuncts {
+            let _ = try_apply_range_conjunct(conj, pk_name, &mut lower, &mut upper);
+        }
+        if lower.is_some() || upper.is_some() {
+            return DmlAccessPlan::RowidRange { lower, upper };
+        }
+    }
+
+    if !indexes.is_empty() {
+        let dummy_select = SelectPlan {
+            schema: schema.clone(),
+            indexes: indexes.to_vec(),
+            from_qualifier: schema.name.clone(),
+            joins: Vec::new(),
+            output_columns: Vec::new(),
+            distinct: false,
+            projections: Vec::new(),
+            filter: Some(predicate.clone()),
+            group_by: Vec::new(),
+            having: None,
+            aggregates: Vec::new(),
+            order_by: Vec::new(),
+            limit: None,
+            offset: None,
+        };
+        if let Some(cand) = select_best_index(&dummy_select, &conjuncts, stats) {
+            return DmlAccessPlan::IndexSeek {
+                index: cand.index,
+                eq_prefix: cand.eq_prefix,
+                range_lower: cand.range_lower,
+                range_upper: cand.range_upper,
+            };
+        }
+    }
+
+    DmlAccessPlan::TableScan
 }
 
 pub(crate) fn plan_table_source_costed(
