@@ -145,6 +145,23 @@ pub struct WriteProfileData {
     pub db_sync_calls: u64,
     /// Time in Phase 4 `journal.remove()` + snapshot + `release_lock()`.
     pub journal_remove_unlock_ns: u128,
+
+    /// Number of `seek_index_range` calls recorded.
+    pub index_seek_calls: u64,
+    /// Total index B-tree pages visited during `seek_index_range`.
+    pub index_seek_pages_visited: u64,
+    /// Number of binary-search / sequential record key comparisons during index seeks.
+    pub index_seek_probes: u64,
+    /// Number of full `Vec<Value>` records decoded for matching (`InRange`) index cells.
+    pub index_seek_decoded_matching: u64,
+    /// Number of full `Vec<Value>` records decoded for non-matching (`Before`/`After`) index cells.
+    pub index_seek_decoded_non_matching: u64,
+    /// Total payload bytes copied into heap `Vec<u8>` during index seeks.
+    pub index_seek_payload_bytes_copied: u64,
+    /// Total heap allocations performed for cell payload copies / overflow assembly during index seeks.
+    pub index_seek_payload_allocs: u64,
+    /// Number of overflow payload chains assembled during index seeks.
+    pub index_seek_overflow_assemblies: u64,
 }
 
 thread_local! {

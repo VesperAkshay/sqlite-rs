@@ -451,6 +451,141 @@ pub fn compare_index_records(
     Ok(Ordering::Equal)
 }
 
+/// Inclusive or exclusive bound on the range-constrained column of an index seek.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IndexRangeBound {
+    /// Bound comparison value.
+    pub value: Value,
+    /// `true` for `>=` / `<=`, `false` for `>` / `<`.
+    pub inclusive: bool,
+}
+
+/// Physical B-tree position of an index record relative to an equality prefix and range bounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexSeekPos {
+    /// Entry sorts strictly before the seek target range in physical B-tree order.
+    Before,
+    /// Entry matches the equality prefix and optional range bounds.
+    InRange,
+    /// Entry sorts strictly after the seek target range in physical B-tree order.
+    After,
+}
+
+/// Single shared borrowed comparator for index range seeks, built directly on
+/// [`compare_index_valuerefs_to_record_prefix`] and [`BorrowedRecord`].
+#[derive(Debug)]
+pub struct IndexSeekComparator<'a> {
+    specs: &'a [IndexColumnSpec],
+    eq_refs: Vec<ValueRef<'a>>,
+    range_low: Option<(ValueRef<'a>, bool)>,
+    range_high: Option<(ValueRef<'a>, bool)>,
+}
+
+impl<'a> IndexSeekComparator<'a> {
+    /// Constructs a comparator for `eq_prefix` followed by optional `range_lower` / `range_upper`
+    /// bounds on column `eq_prefix.len()`.
+    #[must_use]
+    pub fn new(
+        specs: &'a [IndexColumnSpec],
+        eq_prefix: &'a [Value],
+        range_lower: Option<&'a IndexRangeBound>,
+        range_upper: Option<&'a IndexRangeBound>,
+    ) -> Self {
+        let eq_refs = if eq_prefix.is_empty() {
+            Vec::new()
+        } else {
+            eq_prefix.iter().map(Value::as_ref).collect()
+        };
+        Self {
+            specs,
+            eq_refs,
+            range_low: range_lower.map(|b| (b.value.as_ref(), b.inclusive)),
+            range_high: range_upper.map(|b| (b.value.as_ref(), b.inclusive)),
+        }
+    }
+
+    /// Returns `true` when neither an equality prefix nor any range bound is present.
+    #[must_use]
+    pub const fn is_unbounded(&self) -> bool {
+        self.eq_refs.is_empty() && self.range_low.is_none() && self.range_high.is_none()
+    }
+
+    /// Classifies an encoded index `record_bytes` payload using `scratch` without allocating
+    /// owned [`Value`]s.
+    ///
+    /// # Errors
+    /// Returns [`RecordError`] if the record header, serial types, payload bounds, or inspected
+    /// UTF-8 text slices are malformed.
+    pub fn classify_record(
+        &self,
+        record_bytes: &[u8],
+        scratch: &mut RecordScratch,
+    ) -> Result<IndexSeekPos, RecordError> {
+        let eq_len = self.eq_refs.len();
+        if eq_len > 0 {
+            match compare_index_valuerefs_to_record_prefix(
+                &self.eq_refs,
+                record_bytes,
+                self.specs,
+                scratch,
+            )? {
+                Ordering::Greater => return Ok(IndexSeekPos::Before),
+                Ordering::Less => return Ok(IndexSeekPos::After),
+                Ordering::Equal => {}
+            }
+        }
+
+        if self.range_low.is_none() && self.range_high.is_none() {
+            return Ok(IndexSeekPos::InRange);
+        }
+
+        let rec = if eq_len == 0 {
+            scratch.parse(record_bytes, Some(1))?
+        } else {
+            scratch.extend_to(record_bytes, Some(eq_len + 1))?
+        };
+        let Some(col_val) = rec.get_column(eq_len)? else {
+            return Ok(IndexSeekPos::Before);
+        };
+
+        let range_spec = self.specs[eq_len];
+        if matches!(col_val, ValueRef::Null) {
+            // SQL range comparisons (<, <=, >, >=) never match NULL.
+            return Ok(if range_spec.descending {
+                IndexSeekPos::After
+            } else {
+                IndexSeekPos::Before
+            });
+        }
+
+        if let Some((low_val, inclusive)) = self.range_low {
+            let cmp = col_val.sqlite_cmp_collation(low_val, range_spec.collation);
+            let below = cmp == Ordering::Less || (!inclusive && cmp == Ordering::Equal);
+            if below {
+                return Ok(if range_spec.descending {
+                    IndexSeekPos::After
+                } else {
+                    IndexSeekPos::Before
+                });
+            }
+        }
+
+        if let Some((high_val, inclusive)) = self.range_high {
+            let cmp = col_val.sqlite_cmp_collation(high_val, range_spec.collation);
+            let above = cmp == Ordering::Greater || (!inclusive && cmp == Ordering::Equal);
+            if above {
+                return Ok(if range_spec.descending {
+                    IndexSeekPos::Before
+                } else {
+                    IndexSeekPos::After
+                });
+            }
+        }
+
+        Ok(IndexSeekPos::InRange)
+    }
+}
+
 /// Checks via [`BorrowedRecord`] whether any of the leading `key_len` columns of
 /// an encoded SQLite index record is `NULL`, without allocating owned [`Value`]s.
 ///

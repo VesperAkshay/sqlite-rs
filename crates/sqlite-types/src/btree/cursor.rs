@@ -9,7 +9,11 @@ use super::cell::{
 };
 use super::mutate::search_table_interior_child;
 use super::page::{BtreePageType, BtreePageView, decode_btree_page, read_u32_be};
-use crate::{IndexColumnSpec, Value, compare_index_keys, decode_record};
+use crate::{
+    IndexColumnSpec, IndexSeekComparator, IndexSeekPos, RecordScratch, Value, decode_record,
+};
+
+pub use crate::record::IndexRangeBound;
 
 /// Context describing a single row emitted by [`scan_table_btree`].
 #[derive(Debug, Clone, PartialEq)]
@@ -577,22 +581,6 @@ where
     }
 }
 
-/// Inclusive or exclusive bound on the range-constrained column of an index seek.
-#[derive(Debug, Clone, PartialEq)]
-pub struct IndexRangeBound {
-    /// Bound comparison value.
-    pub value: Value,
-    /// `true` for `>=` / `<=`, `false` for `>` / `<`.
-    pub inclusive: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum EntryPos {
-    Before,
-    InRange,
-    After,
-}
-
 /// Seeks matching table `rowid`s for `key_prefix` inside the index B-tree at `root_page`.
 ///
 /// Only traverses subtrees overlapping `key_prefix` according to `specs`.
@@ -694,33 +682,40 @@ where
     }
     let mut visited = HashSet::new();
     let mut entries = Vec::new();
+    let comparator = IndexSeekComparator::new(specs, eq_prefix, range_lower, range_upper);
+    let mut scratch = SeekScratch::default();
+    #[cfg(feature = "write-profile")]
+    crate::write_profile::with_write_profile_mut(|p| p.index_seek_calls += 1);
     seek_index_range_page(
         root_page,
         usable_size,
-        specs,
-        eq_prefix,
-        range_lower,
-        range_upper,
+        &comparator,
         reverse,
         &mut read_page,
         &mut visited,
+        &mut scratch,
         &mut entries,
         metrics,
     )?;
     Ok(entries)
 }
 
+#[derive(Default)]
+struct SeekScratch {
+    record: RecordScratch,
+    overflow_buf: Vec<u8>,
+    cached_overflow: Option<(u32, usize)>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn seek_index_range_page<P, F>(
     page_number: u32,
     usable_size: usize,
-    specs: &[IndexColumnSpec],
-    eq_prefix: &[Value],
-    range_lower: Option<&IndexRangeBound>,
-    range_upper: Option<&IndexRangeBound>,
+    comparator: &IndexSeekComparator<'_>,
     reverse: bool,
     read_page: &mut F,
     visited: &mut HashSet<u32>,
+    scratch: &mut SeekScratch,
     entries: &mut Vec<Vec<Value>>,
     metrics: &mut BtreeScanMetrics,
 ) -> Result<(), BtreeError>
@@ -734,67 +729,41 @@ where
 
     let page = read_page(page_number)?;
     metrics.index_pages_visited += 1;
-    let page_bytes = page.as_ref();
-    let decoded = decode_btree_page(page_bytes, page_number)?;
+    #[cfg(feature = "write-profile")]
+    crate::write_profile::with_write_profile_mut(|p| p.index_seek_pages_visited += 1);
+    let view = BtreePageView::parse_with_usable(page.as_ref(), page_number, usable_size)?;
 
-    match decoded.page_type {
-        BtreePageType::LeafIndex => {
-            let mut raw_entries = Vec::with_capacity(decoded.cell_pointers.len());
-            for pointer in decoded.cell_pointers {
-                let cell_bytes = page_bytes
-                    .get(usize::from(pointer)..)
-                    .ok_or(BtreeError::InvalidCellPointer(pointer))?;
-                let (raw, _) = decode_raw_index_cell(cell_bytes, false, Some(usable_size))?;
-                raw_entries.push((
-                    raw.local_payload.to_vec(),
-                    raw.total_payload_size,
-                    raw.first_overflow_page,
-                ));
-            }
-            drop(page);
-            seek_leaf_range_entries(
-                raw_entries,
-                usable_size,
-                specs,
-                eq_prefix,
-                range_lower,
-                range_upper,
-                reverse,
-                read_page,
-                entries,
-                metrics,
-            )
-        }
+    match view.page_type() {
+        BtreePageType::LeafIndex => seek_leaf_range_entries(
+            &view,
+            page_number,
+            usable_size,
+            comparator,
+            reverse,
+            read_page,
+            scratch,
+            entries,
+            metrics,
+        ),
         BtreePageType::InteriorIndex => {
-            let mut children_and_raw = Vec::with_capacity(decoded.cell_pointers.len());
-            for pointer in decoded.cell_pointers {
-                let cell_bytes = page_bytes
-                    .get(usize::from(pointer)..)
-                    .ok_or(BtreeError::InvalidCellPointer(pointer))?;
-                let (raw, _) = decode_raw_index_cell(cell_bytes, true, Some(usable_size))?;
-                let left_child = raw.left_child.ok_or(BtreeError::InvalidPageHeader)?;
-                children_and_raw.push((
-                    left_child,
-                    raw.local_payload.to_vec(),
-                    raw.total_payload_size,
-                    raw.first_overflow_page,
-                ));
-            }
-            let rightmost = decoded
-                .rightmost_child
-                .ok_or(BtreeError::InvalidPageHeader)?;
-            drop(page);
-            seek_interior_range_entries(
-                children_and_raw,
-                rightmost,
+            let plan = plan_interior_range_entries(
+                &view,
+                page_number,
                 usable_size,
-                specs,
-                eq_prefix,
-                range_lower,
-                range_upper,
+                comparator,
+                read_page,
+                scratch,
+                metrics,
+            )?;
+            drop(page);
+            execute_interior_seek_plan(
+                plan,
+                usable_size,
+                comparator,
                 reverse,
                 read_page,
                 visited,
+                scratch,
                 entries,
                 metrics,
             )
@@ -805,69 +774,113 @@ where
     }
 }
 
+struct InteriorSeekPlan {
+    separators: Vec<(u32, Vec<Value>)>,
+    last_child: u32,
+}
+
 #[allow(clippy::too_many_arguments)]
-fn seek_leaf_range_entries<P, F>(
-    raw_entries: Vec<(Vec<u8>, usize, Option<u32>)>,
+fn plan_interior_range_entries<P, F>(
+    view: &BtreePageView<'_>,
+    page_number: u32,
     usable_size: usize,
-    specs: &[IndexColumnSpec],
-    eq_prefix: &[Value],
-    range_lower: Option<&IndexRangeBound>,
-    range_upper: Option<&IndexRangeBound>,
-    reverse: bool,
+    comparator: &IndexSeekComparator<'_>,
     read_page: &mut F,
-    entries: &mut Vec<Vec<Value>>,
+    scratch: &mut SeekScratch,
     metrics: &mut BtreeScanMetrics,
-) -> Result<(), BtreeError>
+) -> Result<InteriorSeekPlan, BtreeError>
 where
     P: AsRef<[u8]>,
     F: FnMut(u32) -> Result<P, BtreeError>,
 {
-    let mut decoded_cells = Vec::with_capacity(raw_entries.len());
-    for (local, total, first_ov) in raw_entries {
-        decoded_cells.push(decode_cell_record(
-            &local,
-            total,
-            first_ov,
-            usable_size,
-            read_page,
-            metrics,
-        )?);
+    let n = view.cell_count();
+    let rightmost = view
+        .rightmost_child()
+        .ok_or(BtreeError::InvalidPageHeader)?;
+    if n == 0 {
+        return Ok(InteriorSeekPlan {
+            separators: Vec::new(),
+            last_child: rightmost,
+        });
     }
 
-    if reverse {
-        for vals in decoded_cells.into_iter().rev() {
-            metrics.rows_examined += 1;
-            match classify_index_entry(&vals, specs, eq_prefix, range_lower, range_upper) {
-                EntryPos::After => {}
-                EntryPos::InRange => entries.push(vals),
-                EntryPos::Before => break,
-            }
-        }
+    let (lower, upper) = if comparator.is_unbounded() {
+        (0_usize, n)
     } else {
-        for vals in decoded_cells {
-            metrics.rows_examined += 1;
-            match classify_index_entry(&vals, specs, eq_prefix, range_lower, range_upper) {
-                EntryPos::Before => {}
-                EntryPos::InRange => entries.push(vals),
-                EntryPos::After => break,
-            }
-        }
+        let (lower, first_non_before) = find_index_lower_bound(
+            view,
+            page_number,
+            true,
+            usable_size,
+            comparator,
+            read_page,
+            scratch,
+            metrics,
+        )?;
+        let upper = if lower == n
+            || matches!(first_non_before, Some((idx, IndexSeekPos::After)) if idx == lower)
+        {
+            lower
+        } else {
+            find_index_upper_bound(
+                view,
+                page_number,
+                lower + 1,
+                n,
+                true,
+                usable_size,
+                comparator,
+                read_page,
+                scratch,
+                metrics,
+            )?
+            .0
+        };
+        (lower, upper)
+    };
+
+    let last_child = if upper < n {
+        read_interior_left_child(view, upper, usable_size)?
+    } else {
+        rightmost
+    };
+    if lower == upper {
+        return Ok(InteriorSeekPlan {
+            separators: Vec::new(),
+            last_child,
+        });
     }
-    Ok(())
+
+    let mut separators = Vec::with_capacity(upper - lower);
+    for idx in lower..upper {
+        let (vals, left_child) = decode_index_cell_at(
+            view,
+            page_number,
+            idx,
+            true,
+            usable_size,
+            read_page,
+            scratch,
+            metrics,
+        )?;
+        let child = left_child.ok_or(BtreeError::InvalidPageHeader)?;
+        separators.push((child, vals));
+    }
+    Ok(InteriorSeekPlan {
+        separators,
+        last_child,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
-fn seek_interior_range_entries<P, F>(
-    children_and_raw: Vec<(u32, Vec<u8>, usize, Option<u32>)>,
-    rightmost: u32,
+fn execute_interior_seek_plan<P, F>(
+    plan: InteriorSeekPlan,
     usable_size: usize,
-    specs: &[IndexColumnSpec],
-    eq_prefix: &[Value],
-    range_lower: Option<&IndexRangeBound>,
-    range_upper: Option<&IndexRangeBound>,
+    comparator: &IndexSeekComparator<'_>,
     reverse: bool,
     read_page: &mut F,
     visited: &mut HashSet<u32>,
+    scratch: &mut SeekScratch,
     entries: &mut Vec<Vec<Value>>,
     metrics: &mut BtreeScanMetrics,
 ) -> Result<(), BtreeError>
@@ -875,162 +888,424 @@ where
     P: AsRef<[u8]>,
     F: FnMut(u32) -> Result<P, BtreeError>,
 {
-    let mut items = Vec::with_capacity(children_and_raw.len());
-    for (left_child, local, total, first_ov) in children_and_raw {
-        let vals = decode_cell_record(&local, total, first_ov, usable_size, read_page, metrics)?;
-        let pos = classify_index_entry(&vals, specs, eq_prefix, range_lower, range_upper);
-        items.push((left_child, vals, pos));
-    }
-
-    let n = items.len();
     if reverse {
-        if n == 0 || items[n - 1].2 != EntryPos::After {
+        seek_index_range_page(
+            plan.last_child,
+            usable_size,
+            comparator,
+            true,
+            read_page,
+            visited,
+            scratch,
+            entries,
+            metrics,
+        )?;
+        for (child, vals) in plan.separators.into_iter().rev() {
+            metrics.rows_examined += 1;
+            entries.push(vals);
             seek_index_range_page(
-                rightmost,
+                child,
                 usable_size,
-                specs,
-                eq_prefix,
-                range_lower,
-                range_upper,
+                comparator,
                 true,
                 read_page,
                 visited,
+                scratch,
                 entries,
                 metrics,
             )?;
         }
-        for i in (0..n).rev() {
-            let pos = items[i].2;
-            metrics.rows_examined += 1;
-            if pos == EntryPos::InRange {
-                entries.push(items[i].1.clone());
-            }
-            let prev_ok = i == 0 || items[i - 1].2 != EntryPos::After;
-            if pos != EntryPos::Before && prev_ok {
-                seek_index_range_page(
-                    items[i].0,
-                    usable_size,
-                    specs,
-                    eq_prefix,
-                    range_lower,
-                    range_upper,
-                    true,
-                    read_page,
-                    visited,
-                    entries,
-                    metrics,
-                )?;
-            }
-            if pos == EntryPos::Before {
-                break;
-            }
-        }
     } else {
-        for i in 0..n {
-            let pos = items[i].2;
-            let prev_ok = i == 0 || items[i - 1].2 != EntryPos::After;
-            if prev_ok && pos != EntryPos::Before {
-                seek_index_range_page(
-                    items[i].0,
-                    usable_size,
-                    specs,
-                    eq_prefix,
-                    range_lower,
-                    range_upper,
-                    false,
-                    read_page,
-                    visited,
-                    entries,
-                    metrics,
-                )?;
-            }
-            metrics.rows_examined += 1;
-            if pos == EntryPos::InRange {
-                entries.push(items[i].1.clone());
-            }
-            if pos == EntryPos::After {
-                return Ok(());
-            }
-        }
-        if n == 0 || items[n - 1].2 != EntryPos::After {
+        for (child, vals) in plan.separators {
             seek_index_range_page(
-                rightmost,
+                child,
                 usable_size,
-                specs,
-                eq_prefix,
-                range_lower,
-                range_upper,
+                comparator,
                 false,
                 read_page,
                 visited,
+                scratch,
                 entries,
                 metrics,
             )?;
+            metrics.rows_examined += 1;
+            entries.push(vals);
         }
+        seek_index_range_page(
+            plan.last_child,
+            usable_size,
+            comparator,
+            false,
+            read_page,
+            visited,
+            scratch,
+            entries,
+            metrics,
+        )?;
     }
-
     Ok(())
 }
 
-fn classify_index_entry(
-    vals: &[Value],
-    specs: &[IndexColumnSpec],
-    eq_prefix: &[Value],
-    range_lower: Option<&IndexRangeBound>,
-    range_upper: Option<&IndexRangeBound>,
-) -> EntryPos {
-    let eq_len = eq_prefix.len();
-    if vals.len() < eq_len {
-        return EntryPos::Before;
-    }
-    if eq_len > 0 {
-        match compare_index_keys(&vals[..eq_len], eq_prefix, &specs[..eq_len]) {
-            Ordering::Less => return EntryPos::Before,
-            Ordering::Greater => return EntryPos::After,
-            Ordering::Equal => {}
-        }
-    }
-
-    if range_lower.is_none() && range_upper.is_none() {
-        return EntryPos::InRange;
-    }
-
-    let range_spec = specs[eq_len];
-    let col_val = &vals[eq_len];
-    if matches!(col_val, Value::Null) {
-        // SQL range comparisons (<, <=, >, >=) never match NULL.
-        return if range_spec.descending {
-            EntryPos::After
+/// Shared binary search for the first cell `i` in `0..view.cell_count()` with `pos != Before`.
+#[allow(clippy::too_many_arguments)]
+fn find_index_lower_bound<P, F>(
+    view: &BtreePageView<'_>,
+    page_number: u32,
+    is_interior: bool,
+    usable_size: usize,
+    comparator: &IndexSeekComparator<'_>,
+    read_page: &mut F,
+    scratch: &mut SeekScratch,
+    metrics: &mut BtreeScanMetrics,
+) -> Result<(usize, Option<(usize, IndexSeekPos)>), BtreeError>
+where
+    P: AsRef<[u8]>,
+    F: FnMut(u32) -> Result<P, BtreeError>,
+{
+    let mut lo = 0_usize;
+    let mut hi = view.cell_count();
+    let mut first_non_before: Option<(usize, IndexSeekPos)> = None;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let (pos, _) = classify_index_cell_at(
+            view,
+            page_number,
+            mid,
+            is_interior,
+            usable_size,
+            comparator,
+            read_page,
+            scratch,
+            metrics,
+        )?;
+        if pos == IndexSeekPos::Before {
+            lo = mid + 1;
         } else {
-            EntryPos::Before
+            first_non_before = Some((mid, pos));
+            hi = mid;
+        }
+    }
+    Ok((lo, first_non_before))
+}
+
+/// Shared binary search for the first cell `i` in `start..end` with `pos == After`.
+#[allow(clippy::too_many_arguments)]
+fn find_index_upper_bound<P, F>(
+    view: &BtreePageView<'_>,
+    page_number: u32,
+    start: usize,
+    end: usize,
+    is_interior: bool,
+    usable_size: usize,
+    comparator: &IndexSeekComparator<'_>,
+    read_page: &mut F,
+    scratch: &mut SeekScratch,
+    metrics: &mut BtreeScanMetrics,
+) -> Result<(usize, Option<(usize, IndexSeekPos)>), BtreeError>
+where
+    P: AsRef<[u8]>,
+    F: FnMut(u32) -> Result<P, BtreeError>,
+{
+    let mut lo = start;
+    let mut hi = end;
+    let mut last_not_after: Option<(usize, IndexSeekPos)> = None;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let (pos, _) = classify_index_cell_at(
+            view,
+            page_number,
+            mid,
+            is_interior,
+            usable_size,
+            comparator,
+            read_page,
+            scratch,
+            metrics,
+        )?;
+        if pos == IndexSeekPos::After {
+            hi = mid;
+        } else {
+            last_not_after = Some((mid, pos));
+            lo = mid + 1;
+        }
+    }
+    Ok((lo, last_not_after))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn seek_leaf_range_entries<P, F>(
+    view: &BtreePageView<'_>,
+    page_number: u32,
+    usable_size: usize,
+    comparator: &IndexSeekComparator<'_>,
+    reverse: bool,
+    read_page: &mut F,
+    scratch: &mut SeekScratch,
+    entries: &mut Vec<Vec<Value>>,
+    metrics: &mut BtreeScanMetrics,
+) -> Result<(), BtreeError>
+where
+    P: AsRef<[u8]>,
+    F: FnMut(u32) -> Result<P, BtreeError>,
+{
+    let n = view.cell_count();
+    if n == 0 {
+        return Ok(());
+    }
+
+    if comparator.is_unbounded() {
+        return emit_leaf_range_unbounded(
+            view,
+            page_number,
+            n,
+            usable_size,
+            reverse,
+            read_page,
+            scratch,
+            entries,
+            metrics,
+        );
+    }
+
+    let (start_bound, cached_pos) = if reverse {
+        find_index_upper_bound(
+            view,
+            page_number,
+            0,
+            n,
+            false,
+            usable_size,
+            comparator,
+            read_page,
+            scratch,
+            metrics,
+        )?
+    } else {
+        find_index_lower_bound(
+            view,
+            page_number,
+            false,
+            usable_size,
+            comparator,
+            read_page,
+            scratch,
+            metrics,
+        )?
+    };
+
+    let (stop_pos, count) = if reverse {
+        (IndexSeekPos::Before, start_bound)
+    } else {
+        (IndexSeekPos::After, n - start_bound)
+    };
+    for step in 0..count {
+        let idx = if reverse {
+            start_bound - 1 - step
+        } else {
+            start_bound + step
         };
-    }
-
-    if let Some(low) = range_lower {
-        let cmp = col_val.sqlite_cmp_collation(&low.value, range_spec.collation);
-        let below = cmp == Ordering::Less || (!low.inclusive && cmp == Ordering::Equal);
-        if below {
-            return if range_spec.descending {
-                EntryPos::After
-            } else {
-                EntryPos::Before
-            };
+        let pos = match cached_pos {
+            Some((cached_idx, pos)) if cached_idx == idx => pos,
+            _ => {
+                classify_index_cell_at(
+                    view,
+                    page_number,
+                    idx,
+                    false,
+                    usable_size,
+                    comparator,
+                    read_page,
+                    scratch,
+                    metrics,
+                )?
+                .0
+            }
+        };
+        if pos == stop_pos {
+            break;
+        }
+        if pos == IndexSeekPos::InRange {
+            metrics.rows_examined += 1;
+            let (vals, _) = decode_index_cell_at(
+                view,
+                page_number,
+                idx,
+                false,
+                usable_size,
+                read_page,
+                scratch,
+                metrics,
+            )?;
+            entries.push(vals);
         }
     }
+    Ok(())
+}
 
-    if let Some(high) = range_upper {
-        let cmp = col_val.sqlite_cmp_collation(&high.value, range_spec.collation);
-        let above = cmp == Ordering::Greater || (!high.inclusive && cmp == Ordering::Equal);
-        if above {
-            return if range_spec.descending {
-                EntryPos::Before
-            } else {
-                EntryPos::After
-            };
+#[allow(clippy::too_many_arguments)]
+fn emit_leaf_range_unbounded<P, F>(
+    view: &BtreePageView<'_>,
+    page_number: u32,
+    cell_count: usize,
+    usable_size: usize,
+    reverse: bool,
+    read_page: &mut F,
+    scratch: &mut SeekScratch,
+    entries: &mut Vec<Vec<Value>>,
+    metrics: &mut BtreeScanMetrics,
+) -> Result<(), BtreeError>
+where
+    P: AsRef<[u8]>,
+    F: FnMut(u32) -> Result<P, BtreeError>,
+{
+    if reverse {
+        for idx in (0..cell_count).rev() {
+            metrics.rows_examined += 1;
+            let (vals, _) = decode_index_cell_at(
+                view,
+                page_number,
+                idx,
+                false,
+                usable_size,
+                read_page,
+                scratch,
+                metrics,
+            )?;
+            entries.push(vals);
+        }
+    } else {
+        for idx in 0..cell_count {
+            metrics.rows_examined += 1;
+            let (vals, _) = decode_index_cell_at(
+                view,
+                page_number,
+                idx,
+                false,
+                usable_size,
+                read_page,
+                scratch,
+                metrics,
+            )?;
+            entries.push(vals);
         }
     }
+    Ok(())
+}
 
-    EntryPos::InRange
+fn read_interior_left_child(
+    view: &BtreePageView<'_>,
+    idx: usize,
+    usable_size: usize,
+) -> Result<u32, BtreeError> {
+    let cell_bytes = view.cell_slice(idx)?;
+    let (raw, _) = decode_raw_index_cell(cell_bytes, true, Some(usable_size))?;
+    raw.left_child.ok_or(BtreeError::InvalidPageHeader)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn classify_index_cell_at<P, F>(
+    view: &BtreePageView<'_>,
+    page_number: u32,
+    idx: usize,
+    is_interior: bool,
+    usable_size: usize,
+    comparator: &IndexSeekComparator<'_>,
+    read_page: &mut F,
+    scratch: &mut SeekScratch,
+    metrics: &mut BtreeScanMetrics,
+) -> Result<(IndexSeekPos, Option<u32>), BtreeError>
+where
+    P: AsRef<[u8]>,
+    F: FnMut(u32) -> Result<P, BtreeError>,
+{
+    let cell_bytes = view.cell_slice(idx)?;
+    let (raw, _) = decode_raw_index_cell(cell_bytes, is_interior, Some(usable_size))?;
+    #[cfg(feature = "write-profile")]
+    crate::write_profile::with_write_profile_mut(|p| p.index_seek_probes += 1);
+
+    let payload = match raw.first_overflow_page {
+        None => raw.local_payload,
+        Some(first_overflow) => {
+            if scratch.cached_overflow != Some((page_number, idx)) {
+                scratch.cached_overflow = None;
+                #[cfg(feature = "write-profile")]
+                let cap_before = scratch.overflow_buf.capacity();
+                assemble_overflow_payload_into(
+                    raw.local_payload,
+                    raw.total_payload_size,
+                    first_overflow,
+                    usable_size,
+                    read_page,
+                    metrics,
+                    &mut scratch.overflow_buf,
+                )?;
+                scratch.cached_overflow = Some((page_number, idx));
+                #[cfg(feature = "write-profile")]
+                crate::write_profile::with_write_profile_mut(|p| {
+                    p.index_seek_overflow_assemblies += 1;
+                    p.index_seek_payload_bytes_copied += raw.total_payload_size as u64;
+                    if scratch.overflow_buf.capacity() > cap_before {
+                        p.index_seek_payload_allocs += 1;
+                    }
+                });
+            }
+            scratch.overflow_buf.as_slice()
+        }
+    };
+
+    let pos = comparator.classify_record(payload, &mut scratch.record)?;
+    Ok((pos, raw.left_child))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_index_cell_at<P, F>(
+    view: &BtreePageView<'_>,
+    page_number: u32,
+    idx: usize,
+    is_interior: bool,
+    usable_size: usize,
+    read_page: &mut F,
+    scratch: &mut SeekScratch,
+    metrics: &mut BtreeScanMetrics,
+) -> Result<(Vec<Value>, Option<u32>), BtreeError>
+where
+    P: AsRef<[u8]>,
+    F: FnMut(u32) -> Result<P, BtreeError>,
+{
+    let cell_bytes = view.cell_slice(idx)?;
+    let (raw, _) = decode_raw_index_cell(cell_bytes, is_interior, Some(usable_size))?;
+    let values = match raw.first_overflow_page {
+        None => decode_record(raw.local_payload)?,
+        Some(first_overflow) => {
+            if scratch.cached_overflow != Some((page_number, idx)) {
+                scratch.cached_overflow = None;
+                #[cfg(feature = "write-profile")]
+                let cap_before = scratch.overflow_buf.capacity();
+                assemble_overflow_payload_into(
+                    raw.local_payload,
+                    raw.total_payload_size,
+                    first_overflow,
+                    usable_size,
+                    read_page,
+                    metrics,
+                    &mut scratch.overflow_buf,
+                )?;
+                scratch.cached_overflow = Some((page_number, idx));
+                #[cfg(feature = "write-profile")]
+                crate::write_profile::with_write_profile_mut(|p| {
+                    p.index_seek_overflow_assemblies += 1;
+                    p.index_seek_payload_bytes_copied += raw.total_payload_size as u64;
+                    if scratch.overflow_buf.capacity() > cap_before {
+                        p.index_seek_payload_allocs += 1;
+                    }
+                });
+            }
+            decode_record(&scratch.overflow_buf)?
+        }
+    };
+    #[cfg(feature = "write-profile")]
+    crate::write_profile::with_write_profile_mut(|p| p.index_seek_decoded_matching += 1);
+    Ok((values, raw.left_child))
 }
 
 /// Traverses an index B-tree starting at `root_page` in full key order.
@@ -1401,5 +1676,416 @@ mod tests {
             err,
             BtreeError::UnexpectedPageType(BtreePageType::LeafIndex)
         );
+    }
+
+    struct IndexTreeFixture {
+        root_page: u32,
+        next_free: u32,
+        usable_size: usize,
+        specs: Vec<IndexColumnSpec>,
+        pages: std::collections::HashMap<u32, Vec<u8>>,
+    }
+
+    impl IndexTreeFixture {
+        fn new(usable_size: usize, specs: Vec<IndexColumnSpec>) -> Self {
+            let mut root_buf = vec![0_u8; usable_size];
+            root_buf[0] = BtreePageType::LeafIndex as u8;
+            let cap = u16::try_from(usable_size).expect("usable_size fits u16");
+            root_buf[5..7].copy_from_slice(&cap.to_be_bytes());
+            let mut page_map = std::collections::HashMap::new();
+            page_map.insert(2, root_buf);
+            Self {
+                root_page: 2,
+                next_free: 3,
+                usable_size,
+                specs,
+                pages: page_map,
+            }
+        }
+
+        fn insert(&mut self, entry: &[Value]) {
+            let plan = crate::plan_index_insert(
+                self.root_page,
+                self.usable_size,
+                self.next_free,
+                &self.specs,
+                false,
+                entry,
+                |p| {
+                    self.pages
+                        .get(&p)
+                        .map(Vec::as_slice)
+                        .ok_or(BtreeError::InvalidPageReference(p))
+                },
+            )
+            .expect("plan_index_insert");
+            for (p, bytes) in plan.allocated_pages {
+                self.pages.insert(p, bytes);
+                if p >= self.next_free {
+                    self.next_free = p + 1;
+                }
+            }
+            for (p, bytes) in plan.modified_pages {
+                self.pages.insert(p, bytes);
+            }
+        }
+
+        fn assert_seek_matches(
+            &self,
+            eq_prefix: &[Value],
+            range_lower: Option<&IndexRangeBound>,
+            range_upper: Option<&IndexRangeBound>,
+        ) {
+            let all = scan_index_btree(self.root_page, self.usable_size, |p| {
+                self.pages
+                    .get(&p)
+                    .map(Vec::as_slice)
+                    .ok_or(BtreeError::InvalidPageReference(p))
+            })
+            .expect("scan_index_btree");
+            let cmp = IndexSeekComparator::new(&self.specs, eq_prefix, range_lower, range_upper);
+            let mut scratch = RecordScratch::new();
+            let base_expected: Vec<Vec<Value>> = all
+                .into_iter()
+                .filter(|vals| {
+                    let encoded = crate::encode_record(vals).expect("encode");
+                    cmp.classify_record(&encoded, &mut scratch)
+                        .expect("classify")
+                        == IndexSeekPos::InRange
+                })
+                .collect();
+
+            for reverse in [false, true] {
+                let actual = seek_index_range(
+                    self.root_page,
+                    self.usable_size,
+                    &self.specs,
+                    eq_prefix,
+                    range_lower,
+                    range_upper,
+                    reverse,
+                    |p| {
+                        self.pages
+                            .get(&p)
+                            .map(Vec::as_slice)
+                            .ok_or(BtreeError::InvalidPageReference(p))
+                    },
+                )
+                .expect("seek_index_range");
+                let mut expected = base_expected.clone();
+                if reverse {
+                    expected.reverse();
+                }
+                assert_eq!(
+                    actual, expected,
+                    "mismatch reverse={reverse}, eq={eq_prefix:?}, low={range_lower:?}, high={range_upper:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn index_seek_int_real_boundaries_and_collations() {
+        let mut num_tree = IndexTreeFixture::new(512, vec![IndexColumnSpec::default()]);
+        let boundary = 9_007_199_254_740_992_i64;
+        for e in [
+            [Value::Integer(boundary - 1), Value::Integer(1)],
+            [Value::Integer(boundary), Value::Integer(2)],
+            [Value::Integer(boundary + 1), Value::Integer(3)],
+            [Value::Integer(10), Value::Integer(4)],
+            [Value::Real(10.5), Value::Integer(5)],
+            [Value::Integer(11), Value::Integer(6)],
+        ] {
+            num_tree.insert(&e);
+        }
+        num_tree.assert_seek_matches(&[Value::Real(9_007_199_254_740_992.0)], None, None);
+        let low = IndexRangeBound {
+            value: Value::Real(10.0),
+            inclusive: true,
+        };
+        let high = IndexRangeBound {
+            value: Value::Integer(boundary),
+            inclusive: true,
+        };
+        num_tree.assert_seek_matches(&[], Some(&low), Some(&high));
+
+        for collation in [
+            crate::Collation::Binary,
+            crate::Collation::NoCase,
+            crate::Collation::Rtrim,
+        ] {
+            for descending in [false, true] {
+                let mut tree = IndexTreeFixture::new(
+                    512,
+                    vec![IndexColumnSpec {
+                        collation,
+                        descending,
+                    }],
+                );
+                for (idx, s) in ["alpha", "Alpha", "alpha  ", "beta", "Beta ", "gamma"]
+                    .iter()
+                    .enumerate()
+                {
+                    tree.insert(&[
+                        Value::Text((*s).to_owned()),
+                        Value::Integer(i64::try_from(idx + 1).expect("id")),
+                    ]);
+                }
+                tree.assert_seek_matches(&[Value::Text("alpha".to_owned())], None, None);
+                let lb = IndexRangeBound {
+                    value: Value::Text("alpha".to_owned()),
+                    inclusive: false,
+                };
+                let ub = IndexRangeBound {
+                    value: Value::Text("gamma".to_owned()),
+                    inclusive: false,
+                };
+                tree.assert_seek_matches(&[], Some(&lb), Some(&ub));
+            }
+        }
+    }
+
+    #[test]
+    fn index_seek_null_is_null_and_composite_asc_desc_range_inversion() {
+        let mut tree = IndexTreeFixture::new(
+            512,
+            vec![
+                IndexColumnSpec {
+                    collation: crate::Collation::NoCase,
+                    descending: false,
+                },
+                IndexColumnSpec {
+                    collation: crate::Collation::Binary,
+                    descending: true,
+                },
+            ],
+        );
+        for (i, (a, b)) in [
+            (Value::Null, Value::Null),
+            (Value::Null, Value::Integer(5)),
+            (Value::Text("Beta".into()), Value::Null),
+            (Value::Text("beta".into()), Value::Integer(5)),
+            (Value::Text("BETA".into()), Value::Integer(10)),
+            (Value::Text("beta".into()), Value::Integer(25)),
+            (Value::Text("Beta".into()), Value::Integer(50)),
+            (Value::Text("beta".into()), Value::Integer(70)),
+            (Value::Text("Alpha".into()), Value::Integer(20)),
+            (Value::Text("Gamma".into()), Value::Integer(30)),
+        ]
+        .iter()
+        .enumerate()
+        {
+            tree.insert(&[
+                a.clone(),
+                b.clone(),
+                Value::Integer(i64::try_from(i + 1).expect("id")),
+            ]);
+        }
+
+        tree.assert_seek_matches(&[Value::Null], None, None);
+        let low = IndexRangeBound {
+            value: Value::Integer(10),
+            inclusive: true,
+        };
+        let high = IndexRangeBound {
+            value: Value::Integer(50),
+            inclusive: false,
+        };
+        tree.assert_seek_matches(&[Value::Text("beta".into())], Some(&low), Some(&high));
+
+        let c_low = IndexRangeBound {
+            value: Value::Integer(50),
+            inclusive: true,
+        };
+        let c_high = IndexRangeBound {
+            value: Value::Integer(10),
+            inclusive: true,
+        };
+        tree.assert_seek_matches(&[Value::Text("beta".into())], Some(&c_low), Some(&c_high));
+    }
+
+    #[test]
+    fn index_seek_leading_desc_nulls_and_one_sided_bounds() {
+        let mut tree = IndexTreeFixture::new(
+            512,
+            vec![IndexColumnSpec {
+                collation: crate::Collation::Binary,
+                descending: true,
+            }],
+        );
+        for (i, v) in [
+            Value::Null,
+            Value::Null,
+            Value::Integer(1),
+            Value::Integer(5),
+            Value::Integer(10),
+            Value::Integer(20),
+            Value::Integer(50),
+        ]
+        .iter()
+        .enumerate()
+        {
+            tree.insert(&[v.clone(), Value::Integer(i64::try_from(i + 1).expect("id"))]);
+        }
+        tree.assert_seek_matches(&[Value::Null], None, None);
+        let ub_only = IndexRangeBound {
+            value: Value::Integer(10),
+            inclusive: false,
+        };
+        tree.assert_seek_matches(&[], None, Some(&ub_only));
+        let lb_only = IndexRangeBound {
+            value: Value::Integer(10),
+            inclusive: true,
+        };
+        tree.assert_seek_matches(&[], Some(&lb_only), None);
+    }
+
+    #[test]
+    fn index_seek_duplicates_spanning_interior_and_multi_leaf_forward_and_reverse() {
+        let mut tree = IndexTreeFixture::new(512, vec![IndexColumnSpec::default()]);
+        for i in 1..=320_i64 {
+            tree.insert(&[Value::Integer(i % 6), Value::Integer(i)]);
+        }
+        let root_decoded =
+            decode_btree_page(&tree.pages[&tree.root_page], tree.root_page).expect("decode root");
+        assert_eq!(root_decoded.page_type, BtreePageType::InteriorIndex);
+
+        for k in -1..=6_i64 {
+            tree.assert_seek_matches(&[Value::Integer(k)], None, None);
+        }
+        let low = IndexRangeBound {
+            value: Value::Integer(1),
+            inclusive: false,
+        };
+        let high = IndexRangeBound {
+            value: Value::Integer(4),
+            inclusive: true,
+        };
+        tree.assert_seek_matches(&[], Some(&low), Some(&high));
+        tree.assert_seek_matches(&[], None, None);
+    }
+
+    #[test]
+    fn index_seek_short_records_and_overflow_cells() {
+        let specs = vec![IndexColumnSpec::default(), IndexColumnSpec::default()];
+        let eq = [Value::Integer(10), Value::Integer(20)];
+        let cmp = IndexSeekComparator::new(&specs, &eq, None, None);
+        let mut scratch = RecordScratch::new();
+        let short_rec = crate::encode_record(&[Value::Integer(10)]).expect("short");
+        assert_eq!(
+            cmp.classify_record(&short_rec, &mut scratch)
+                .expect("classify short"),
+            IndexSeekPos::Before
+        );
+
+        let mut ov_tree = IndexTreeFixture::new(512, vec![IndexColumnSpec::default()]);
+        let keys: Vec<String> = (1..=24_i64)
+            .map(|i| format!("ov_{i:02}_{}", "k".repeat(420)))
+            .collect();
+        for (idx, k) in keys.iter().enumerate() {
+            ov_tree.insert(&[
+                Value::Text(k.clone()),
+                Value::Integer(i64::try_from(idx + 1).expect("id")),
+            ]);
+        }
+        let root_decoded = decode_btree_page(&ov_tree.pages[&ov_tree.root_page], ov_tree.root_page)
+            .expect("decode root");
+        assert_eq!(root_decoded.page_type, BtreePageType::InteriorIndex);
+
+        for target in [&keys[0], &keys[11], &keys[23]] {
+            ov_tree.assert_seek_matches(&[Value::Text(target.clone())], None, None);
+        }
+        let lb = IndexRangeBound {
+            value: Value::Text(keys[5].clone()),
+            inclusive: true,
+        };
+        let ub = IndexRangeBound {
+            value: Value::Text(keys[18].clone()),
+            inclusive: false,
+        };
+        ov_tree.assert_seek_matches(&[], Some(&lb), Some(&ub));
+    }
+
+    #[test]
+    fn index_seek_visited_path_corruption_checks() {
+        let specs = vec![IndexColumnSpec::default()];
+        let mut tree = IndexTreeFixture::new(512, specs.clone());
+        for i in 1..=20_i64 {
+            tree.insert(&[Value::Integer(i), Value::Integer(i)]);
+        }
+
+        let mut bad_ptr_pages = tree.pages.clone();
+        let leaf = bad_ptr_pages.get_mut(&tree.root_page).expect("leaf");
+        leaf[8..10].copy_from_slice(&511_u16.to_be_bytes());
+        let err = seek_index_range(
+            tree.root_page,
+            512,
+            &specs,
+            &[Value::Integer(1)],
+            None,
+            None,
+            false,
+            |p| {
+                bad_ptr_pages
+                    .get(&p)
+                    .map(Vec::as_slice)
+                    .ok_or(BtreeError::InvalidPageReference(p))
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            BtreeError::Record(_) | BtreeError::InvalidCellPointer(_)
+        ));
+
+        let mut bad_oob_pages = tree.pages.clone();
+        let leaf2 = bad_oob_pages.get_mut(&tree.root_page).expect("leaf");
+        leaf2[8..10].copy_from_slice(&2_u16.to_be_bytes());
+        let err_oob = seek_index_range(
+            tree.root_page,
+            512,
+            &specs,
+            &[Value::Integer(1)],
+            None,
+            None,
+            false,
+            |p| {
+                bad_oob_pages
+                    .get(&p)
+                    .map(Vec::as_slice)
+                    .ok_or(BtreeError::InvalidPageReference(p))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err_oob, BtreeError::InvalidCellPointer(2));
+
+        let mut ov_tree = IndexTreeFixture::new(512, specs.clone());
+        let big_key = format!("corrupt_{}", "x".repeat(420));
+        ov_tree.insert(&[Value::Text(big_key.clone()), Value::Integer(1)]);
+        let leaf_ov = ov_tree.pages.get_mut(&ov_tree.root_page).expect("ov leaf");
+        let cell_ptr = u16::from_be_bytes([leaf_ov[8], leaf_ov[9]]) as usize;
+        let (raw, cell_end) =
+            decode_raw_index_cell(&leaf_ov[cell_ptr..], false, Some(512)).unwrap();
+        assert!(raw.first_overflow_page.is_some());
+        leaf_ov[cell_ptr + cell_end - 4..cell_ptr + cell_end].copy_from_slice(&0_u32.to_be_bytes());
+
+        let err_ov = seek_index_range(
+            ov_tree.root_page,
+            512,
+            &specs,
+            &[Value::Text(big_key)],
+            None,
+            None,
+            false,
+            |p| {
+                ov_tree
+                    .pages
+                    .get(&p)
+                    .map(Vec::as_slice)
+                    .ok_or(BtreeError::InvalidPageReference(p))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err_ov, BtreeError::InvalidPageReference(0));
     }
 }

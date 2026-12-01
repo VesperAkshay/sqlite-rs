@@ -28,11 +28,12 @@ pub use database::{
     read_table, read_table_leaf_page,
 };
 pub use record::{
-    BorrowedRecord, RecordError, RecordScratch, append_record_into, compare_index_records,
-    compare_index_valuerefs_to_record, compare_index_valuerefs_to_record_prefix,
-    compare_index_values_to_record, compare_index_values_to_record_prefix, decode_record,
-    decode_value_ref, decode_varint, encode_record, encode_record_into, encode_varint,
-    encode_varint_into, encoded_record_size, record_has_null_prefix, serial_type, varint_len,
+    BorrowedRecord, IndexSeekComparator, IndexSeekPos, RecordError, RecordScratch,
+    append_record_into, compare_index_records, compare_index_valuerefs_to_record,
+    compare_index_valuerefs_to_record_prefix, compare_index_values_to_record,
+    compare_index_values_to_record_prefix, decode_record, decode_value_ref, decode_varint,
+    encode_record, encode_record_into, encode_varint, encode_varint_into, encoded_record_size,
+    record_has_null_prefix, serial_type, varint_len,
 };
 
 pub use value::{Affinity, Collation, IndexColumnSpec, Value, ValueRef, compare_index_keys};
