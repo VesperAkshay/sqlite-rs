@@ -8,7 +8,9 @@ use std::time::Duration;
 
 use sqlite_types::{DatabaseHeader, decode_database_header_with_file_len};
 
-use crate::lock::{LockKey, next_lock_id, retry_on_busy, transition_lock};
+use crate::lock::{
+    LockKey, next_lock_id, retry_on_busy, set_wal_checkpoint_os_lock_suspended, transition_lock,
+};
 use crate::{LockLevel, PageId, PageSize, StorageError};
 
 /// Abstraction over a random-access SQLite page store.
@@ -97,6 +99,16 @@ pub trait LockableStore: PageStore {
     /// Returns [`StorageError`] if unlocking fails.
     fn release_lock(&mut self) -> Result<(), StorageError> {
         self.acquire_lock(LockLevel::Unlocked)
+    }
+
+    /// Temporarily suspends or restores the OS whole-file shared lock during an
+    /// in-process WAL partial checkpoint backfill.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if unlocking or re-acquiring the OS lock fails.
+    fn set_wal_checkpoint_os_lock_suspended(&mut self, _suspend: bool) -> Result<(), StorageError> {
+        Ok(())
     }
 }
 
@@ -537,6 +549,10 @@ impl LockableStore for DatabaseFile {
             let _ = self.refresh_header();
         }
         Ok(())
+    }
+
+    fn set_wal_checkpoint_os_lock_suspended(&mut self, suspend: bool) -> Result<(), StorageError> {
+        set_wal_checkpoint_os_lock_suspended(&self.lock_key, Some(&self.lock_file), suspend)
     }
 }
 

@@ -160,6 +160,33 @@ impl WalIndex {
         idx.checked_sub(1).map(|i| frames[i])
     }
 
+    /// Collects `(page_id, frame_no)` pairs sorted by `page_id` ascending for the latest
+    /// committed version of each page modified in `(after_frame + 1)..=max_frame` whose
+    /// `page_id <= snapshot_db_pages(max_frame)`.
+    #[must_use]
+    pub fn latest_frames_in_range(&self, after_frame: u32, max_frame: u32) -> Vec<(PageId, u32)> {
+        let Some((effective_frame, db_pages)) = self.snapshot_commit_state(max_frame) else {
+            return Vec::new();
+        };
+        if after_frame >= effective_frame {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for (&page_id, frames) in &self.page_frames {
+            if page_id.get() > db_pages {
+                continue;
+            }
+            let idx = frames.partition_point(|&frame| frame <= effective_frame);
+            if let Some(frame) = idx.checked_sub(1).map(|i| frames[i])
+                && frame > after_frame
+            {
+                out.push((page_id, frame));
+            }
+        }
+        out.sort_unstable_by_key(|&(page_id, _)| page_id);
+        out
+    }
+
     /// Atomically publishes a contiguous committed transaction spanning
     /// `first_frame..first_frame + committed_pages.len()`.
     ///

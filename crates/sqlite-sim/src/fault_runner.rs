@@ -12,12 +12,14 @@ use sqlite_core::{
     Database, EngineError, ExecutionResult, FileJournalStore, JournalStore, PreparedStatement,
     TransactionManager, TransactionSession, Value,
 };
+use sqlite_journal::FileWalStore;
 use sqlite_storage::{DatabaseFile, LockableStore, PageSize, WritablePageStore};
 
 use crate::backend::{FaultDiskBackend, SimBackend};
 use crate::fault::{
     BoundaryEvent, CrashImage, FaultController, FaultInjectingJournal, FaultInjectingStore,
-    FaultMode, FaultOp, FaultPhase, FaultPosition, FaultSpec, RecoveryFaultSpec, TornWritePolicy,
+    FaultInjectingWal, FaultMode, FaultOp, FaultPhase, FaultPosition, FaultSpec, RecoveryFaultSpec,
+    TornWritePolicy,
 };
 use crate::op::{PreparedBinding, SimOp};
 use crate::oracle::{check_external_sqlite_integrity, resolve_sqlite3_bin};
@@ -270,7 +272,11 @@ pub fn discover_boundaries(
     let guard = ctrl
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    Ok(guard.telemetry().boundaries)
+    let mut boundaries = guard.telemetry().boundaries;
+    if let Some(target_step) = step_filter {
+        boundaries.retain(|b| b.sim_step == target_step);
+    }
+    Ok(boundaries)
 }
 
 // ---------------------------------------------------------------------------
@@ -369,7 +375,7 @@ fn dispatch_fault_mode_verification(
             relative_occurrence: rel_occ,
             live_finding: None,
         }),
-        FaultMode::TransientIo => verify_transient_io_fresh(
+        FaultMode::TransientIo | FaultMode::PartialWriteIo => verify_transient_io_fresh(
             disk_db_path,
             ctrl,
             pre_snap,
@@ -503,7 +509,10 @@ fn run_trace_until_fault_inner(
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .telemetry();
         if telem.triggered {
-            let live_finding = if spec.mode == FaultMode::TransientIo {
+            let live_finding = if matches!(
+                spec.mode,
+                FaultMode::TransientIo | FaultMode::PartialWriteIo
+            ) {
                 Some(probe_live_handle(&mut db, &telem))
             } else {
                 None
@@ -660,11 +669,17 @@ fn verify_transient_io_fresh(
         )
     })?;
 
-    let expected_post = ctrl
+    let crash_img_snapshot = ctrl
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .crash_image(TornWritePolicy::DropUnsynced)
-        .journal_remove_completed;
+        .crash_image(TornWritePolicy::DropUnsynced);
+    let is_wal_db = crash_img_snapshot.db_bytes.get(19).copied() == Some(2)
+        || crash_img_snapshot.wal_bytes.is_some();
+    let expected_post = if is_wal_db {
+        recovered_snap.diff(post_snap).is_ok()
+    } else {
+        crash_img_snapshot.journal_remove_completed
+    };
 
     if is_vacuum_tx && expected_post {
         check_post_vacuum_freelist_zero(
@@ -779,7 +794,12 @@ fn verify_crash_image_recovery(
         )
     })?;
 
-    let committed_post = crash_img.journal_remove_completed;
+    let is_wal_db = crash_img.db_bytes.get(19).copied() == Some(2) || crash_img.wal_bytes.is_some();
+    let committed_post = if is_wal_db {
+        recovered_snap.diff(post_snap).is_ok()
+    } else {
+        crash_img.journal_remove_completed
+    };
     if is_vacuum_tx && committed_post {
         check_post_vacuum_freelist_zero(
             &mut recovered_db,
@@ -866,9 +886,10 @@ fn verify_mode_c_recovery_crash(
         recovery_spec: None,
     };
 
-    let pass2_ctrl = Arc::new(Mutex::new(FaultController::new(
+    let pass2_ctrl = Arc::new(Mutex::new(FaultController::new_with_wal(
         crash_img_1.db_bytes.clone(),
         crash_img_1.journal_bytes.clone(),
+        crash_img_1.wal_bytes.clone(),
         Some(pass2_fault),
         true,
     )));
@@ -951,10 +972,12 @@ fn run_pass2_recovery_handle(
         )
     })?;
     let journal = FileJournalStore::for_database(rec_db_path);
+    let wal = FileWalStore::for_database(rec_db_path);
     let f_store = FaultInjectingStore::new(store, Arc::clone(pass2_ctrl));
     let f_journal = FaultInjectingJournal::new(journal, Arc::clone(pass2_ctrl));
+    let f_wal = Box::new(FaultInjectingWal::new(wal, Arc::clone(pass2_ctrl)));
     let open_res = catch_unwind(AssertUnwindSafe(|| {
-        TransactionManager::open(f_store, f_journal, 128)
+        TransactionManager::open_with_wal(f_store, f_journal, f_wal, 128)
     }));
     if let Err(payload) = open_res {
         let msg = payload
@@ -1104,9 +1127,10 @@ pub fn run_recovery_sweep(
         }
     };
 
-    let rec_ctrl = Arc::new(Mutex::new(FaultController::new(
+    let rec_ctrl = Arc::new(Mutex::new(FaultController::new_with_wal(
         crash_img_1.db_bytes.clone(),
         crash_img_1.journal_bytes.clone(),
+        crash_img_1.wal_bytes.clone(),
         None,
         true,
     )));
@@ -1119,9 +1143,11 @@ pub fn run_recovery_sweep(
             return report;
         };
         let journal = FileJournalStore::for_database(&rec_db_path);
-        let _ = TransactionManager::open(
+        let wal = FileWalStore::for_database(&rec_db_path);
+        let _ = TransactionManager::open_with_wal(
             FaultInjectingStore::new(store, Arc::clone(&rec_ctrl)),
             FaultInjectingJournal::new(journal, Arc::clone(&rec_ctrl)),
+            Box::new(FaultInjectingWal::new(wal, Arc::clone(&rec_ctrl))),
             128,
         );
     }

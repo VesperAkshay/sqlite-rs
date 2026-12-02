@@ -89,6 +89,41 @@ impl FromStr for StoreMode {
     }
 }
 
+/// Journal mode configured for disk-backed simulation runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SimJournalMode {
+    /// Rollback journal (`PRAGMA journal_mode = DELETE`).
+    #[default]
+    Delete,
+    /// Write-Ahead Log (`PRAGMA journal_mode = WAL`).
+    Wal,
+}
+
+impl SimJournalMode {
+    /// Returns the CLI slug for this journal mode.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Delete => "delete",
+            Self::Wal => "wal",
+        }
+    }
+}
+
+impl FromStr for SimJournalMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "delete" => Ok(Self::Delete),
+            "wal" => Ok(Self::Wal),
+            other => Err(format!(
+                "unknown journal mode '{other}'; expected delete or wal"
+            )),
+        }
+    }
+}
+
 /// Column definition tracked in [`crate::model::ShadowState`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ColumnSpec {

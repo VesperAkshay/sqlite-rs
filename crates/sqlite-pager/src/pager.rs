@@ -2282,6 +2282,9 @@ impl<S: WritablePageStore> Pager<S> {
                 wal_index,
                 prev_generation,
             )?;
+        if need_reset_index {
+            wal_index.reset_generation(WalGeneration::from(header), header.checksum);
+        }
 
         let frame_stride = WAL_FRAME_HEADER_SIZE + page_size.as_usize();
         self.wal_frame_buf.clear();
@@ -2303,9 +2306,6 @@ impl<S: WritablePageStore> Pager<S> {
             wal_store.sync()?;
         }
 
-        if need_reset_index {
-            wal_index.reset_generation(WalGeneration::from(header), header.checksum);
-        }
         let end_frame = wal_index.record_committed_transaction(
             start_frame,
             &committed_page_ids,
@@ -2395,6 +2395,9 @@ impl<S: WritablePageStore> Pager<S> {
                 wal_index,
                 prev_generation,
             )?;
+        if need_reset_index {
+            wal_index.reset_generation(WalGeneration::from(header), header.checksum);
+        }
 
         let frame_stride = WAL_FRAME_HEADER_SIZE + page_size.as_usize();
         self.wal_frame_buf.clear();
@@ -2427,9 +2430,6 @@ impl<S: WritablePageStore> Pager<S> {
             wal_store.sync()?;
         }
 
-        if need_reset_index {
-            wal_index.reset_generation(WalGeneration::from(header), header.checksum);
-        }
         let end_frame = wal_index.record_committed_transaction(
             start_frame,
             &committed_page_ids,
@@ -2471,6 +2471,57 @@ impl<S: WritablePageStore> Pager<S> {
         Ok(buf)
     }
 
+    /// Writes ascending-`PageId` raw pages directly to the underlying store in
+    /// coalesced contiguous runs (used by WAL checkpointing).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PagerError`] if writing to the underlying store fails.
+    pub fn write_raw_coalesced_pages(
+        &mut self,
+        pages: &[(PageId, Vec<u8>)],
+    ) -> Result<(), PagerError> {
+        let _ = self.write_coalesced_page_runs(pages)?;
+        Ok(())
+    }
+
+    fn write_coalesced_page_runs<T: std::borrow::Borrow<Vec<u8>>>(
+        &mut self,
+        pages: &[(PageId, T)],
+    ) -> Result<(u64, u64), PagerError> {
+        let page_size = self.store.page_size().as_usize();
+        let mut write_calls = 0_u64;
+        let mut runs = 0_u64;
+        let mut idx = 0usize;
+        while idx < pages.len() {
+            let run_start_id = pages[idx].0;
+            let mut run_end = idx + 1;
+            while run_end < pages.len()
+                && pages[run_end - 1].0.get().saturating_add(1) == pages[run_end].0.get()
+            {
+                run_end += 1;
+            }
+            let run_len = run_end - idx;
+            if run_len == 1 {
+                self.store
+                    .write_page(run_start_id, pages[idx].1.borrow().as_slice())?;
+            } else {
+                self.flush_run_buf.clear();
+                self.flush_run_buf.reserve(run_len * page_size);
+                for (_, data) in &pages[idx..run_end] {
+                    self.flush_run_buf
+                        .extend_from_slice(data.borrow().as_slice());
+                }
+                self.store
+                    .write_contiguous_pages(run_start_id, &self.flush_run_buf)?;
+            }
+            write_calls += 1;
+            runs += 1;
+            idx = run_end;
+        }
+        Ok((write_calls, runs))
+    }
+
     fn flush_dirty_runs(
         &mut self,
         dirty: &[(PageId, Arc<Vec<u8>>)],
@@ -2478,39 +2529,12 @@ impl<S: WritablePageStore> Pager<S> {
         p1: PageId,
         dirty_page_count: usize,
     ) -> Result<(Vec<PageId>, u64, u64), PagerError> {
-        let page_size = self.store.page_size().as_usize();
+        let (write_calls, runs) = self.write_coalesced_page_runs(dirty)?;
         let mut flushed_ids = Vec::with_capacity(dirty_page_count);
-        let mut write_calls = 0_u64;
-        let mut runs = 0_u64;
-        let mut idx = 0usize;
-        while idx < dirty.len() {
-            let run_start_id = dirty[idx].0;
-            let mut run_end = idx + 1;
-            while run_end < dirty.len()
-                && dirty[run_end - 1].0.get().saturating_add(1) == dirty[run_end].0.get()
-            {
-                run_end += 1;
+        for (pid, _) in dirty {
+            if !has_extra_p1 || *pid != p1 {
+                flushed_ids.push(*pid);
             }
-            let run_len = run_end - idx;
-            if run_len == 1 {
-                self.store.write_page(run_start_id, &dirty[idx].1)?;
-            } else {
-                self.flush_run_buf.clear();
-                self.flush_run_buf.reserve(run_len * page_size);
-                for (_, data) in &dirty[idx..run_end] {
-                    self.flush_run_buf.extend_from_slice(data);
-                }
-                self.store
-                    .write_contiguous_pages(run_start_id, &self.flush_run_buf)?;
-            }
-            write_calls += 1;
-            runs += 1;
-            for (pid, _) in &dirty[idx..run_end] {
-                if !has_extra_p1 || *pid != p1 {
-                    flushed_ids.push(*pid);
-                }
-            }
-            idx = run_end;
         }
         Ok((flushed_ids, write_calls, runs))
     }

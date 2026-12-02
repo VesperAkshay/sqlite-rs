@@ -12,11 +12,37 @@ use sqlite_journal::{
 use sqlite_pager::{Pager, WalSyncMode};
 use sqlite_storage::{PageSize, PageStore};
 
+/// WAL checkpoint mode matching `PRAGMA wal_checkpoint(...)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckpointMode {
+    /// Non-blocking partial or full backfill up to `min_reader_mark`.
+    Passive,
+    /// Backfill as far as possible without blocking on same-process readers.
+    Full,
+    /// Require full backfill and no active readers; mark WAL to wrap at frame 1 on next write.
+    Restart,
+    /// Require full backfill and no active readers; truncate `-wal` to 0 bytes.
+    Truncate,
+}
+
+/// Result tuple `(busy, log_frames, checkpointed_frames)` returned by `PRAGMA wal_checkpoint`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CheckpointOutcome {
+    /// `true` (`1`) if blocked by active readers or locks, `false` (`0`) otherwise.
+    pub busy: bool,
+    /// Total committed frames in WAL (`-1` when not in WAL mode, `0` after `TRUNCATE`).
+    pub log_frames: i64,
+    /// Number of backfilled frames (`-1` when not in WAL mode, `0` after `TRUNCATE`).
+    pub checkpointed_frames: i64,
+}
+
 #[derive(Debug)]
 pub(crate) struct WalCoordinationEntry {
     pub(crate) index: Arc<RwLock<WalIndex>>,
     pub(crate) generation_seq: u64,
     pub(crate) active_readers: HashMap<u64, u32>,
+    pub(crate) n_backfill: u32,
+    pub(crate) restart_pending: bool,
     pub(crate) last_observed_len: u64,
     pub(crate) last_observed_hdr: Option<[u8; WAL_HEADER_SIZE]>,
     pub(crate) last_base_window: Option<([u8; 20], u64)>,
@@ -29,6 +55,8 @@ impl WalCoordinationEntry {
             index: Arc::new(RwLock::new(WalIndex::new(page_size))),
             generation_seq: 1,
             active_readers: HashMap::new(),
+            n_backfill: 0,
+            restart_pending: false,
             last_observed_len: 0,
             last_observed_hdr: None,
             last_base_window: None,
@@ -42,6 +70,8 @@ impl WalCoordinationEntry {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = WalIndex::new(page_size);
         self.generation_seq = self.generation_seq.wrapping_add(1).max(1);
+        self.n_backfill = 0;
+        self.restart_pending = false;
         self.last_observed_len = 0;
         self.last_observed_hdr = None;
         self.last_base_window = None;
@@ -67,17 +97,24 @@ pub(crate) fn next_reader_id() -> u64 {
 pub(crate) type SharedWalStore = Arc<Mutex<Box<dyn WalStore + Send>>>;
 pub(crate) type SharedWalCoord = Arc<Mutex<WalCoordinationEntry>>;
 
+pub(crate) fn open_wal_coord<S: PageStore>(store: &S) -> SharedWalCoord {
+    let page_size = store.page_size();
+    if let Some(db_path) = store.database_path() {
+        shared_coord_for_path(db_path, page_size)
+    } else {
+        Arc::new(Mutex::new(WalCoordinationEntry::new(page_size)))
+    }
+}
+
 pub(crate) fn open_wal_store_and_coord<S: PageStore>(
     store: &S,
 ) -> (SharedWalStore, SharedWalCoord) {
-    let page_size = store.page_size();
+    let coord = open_wal_coord(store);
     if let Some(db_path) = store.database_path() {
         let wal_store: Box<dyn WalStore + Send> = Box::new(FileWalStore::for_database(db_path));
-        let coord = shared_coord_for_path(db_path, page_size);
         (Arc::new(Mutex::new(wal_store)), coord)
     } else {
         let wal_store: Box<dyn WalStore + Send> = Box::new(MemoryWalStore::new());
-        let coord = Arc::new(Mutex::new(WalCoordinationEntry::new(page_size)));
         (Arc::new(Mutex::new(wal_store)), coord)
     }
 }
@@ -159,6 +196,8 @@ pub(crate) fn sync_wal_from_store<S: PageStore>(
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = WalIndex::new(page_size);
             coord.generation_seq = coord.generation_seq.wrapping_add(1).max(1);
+            coord.n_backfill = 0;
+            coord.restart_pending = false;
         }
         coord.last_observed_len = wal_len;
         coord.last_observed_hdr = None;
@@ -223,6 +262,8 @@ pub(crate) fn sync_wal_from_store<S: PageStore>(
     if coord.last_observed_hdr.is_some() || outcome.report.max_committed_frame > 0 {
         coord.generation_seq = coord.generation_seq.wrapping_add(1).max(1);
     }
+    coord.n_backfill = 0;
+    coord.restart_pending = false;
     coord.last_observed_len = outcome.report.file_len;
     coord.last_observed_hdr = wal_hdr;
     Ok((coord.generation_seq, outcome.report.max_committed_frame))

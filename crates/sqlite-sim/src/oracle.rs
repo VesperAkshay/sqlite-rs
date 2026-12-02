@@ -8,7 +8,7 @@ use std::process::Command;
 
 use sqlite_types::Value;
 
-use crate::op::{apply_bindings_to_slots, render_bound_oracle_sql};
+use crate::op::{SimJournalMode, apply_bindings_to_slots, render_bound_oracle_sql};
 
 const STEP_START_MARKER: &str = "__SIM_EPOCH_START__";
 const STEP_END_PREFIX: &str = "__SIM_STEP_END_";
@@ -153,6 +153,7 @@ pub fn check_external_sqlite_integrity(db_path: &Path) -> Result<(), String> {
 pub struct SqliteOracle {
     db_target: Option<PathBuf>,
     script_dir: PathBuf,
+    journal_mode: SimJournalMode,
     epoch_counter: usize,
     templates: BTreeMap<usize, (String, Vec<String>)>,
     bound_slots: BTreeMap<usize, Vec<Value>>,
@@ -163,9 +164,20 @@ impl SqliteOracle {
     /// or `db_target: Some(path)` on disk.
     #[must_use]
     pub const fn new(db_target: Option<PathBuf>, script_dir: PathBuf) -> Self {
+        Self::new_with_journal_mode(db_target, script_dir, SimJournalMode::Delete)
+    }
+
+    /// Creates a new oracle driver with explicit disk journal mode (`DELETE` or `WAL`).
+    #[must_use]
+    pub const fn new_with_journal_mode(
+        db_target: Option<PathBuf>,
+        script_dir: PathBuf,
+        journal_mode: SimJournalMode,
+    ) -> Self {
         Self {
             db_target,
             script_dir,
+            journal_mode,
             epoch_counter: 0,
             templates: BTreeMap::new(),
             bound_slots: BTreeMap::new(),
@@ -220,7 +232,8 @@ impl SqliteOracle {
             .join(format!("epoch_{}.sql", self.epoch_counter));
         self.epoch_counter += 1;
 
-        let (script, line_map) = build_epoch_script(steps, self.db_target.is_some());
+        let (script, line_map) =
+            build_epoch_script(steps, self.db_target.is_some(), self.journal_mode);
         std::fs::write(&script_path, script)
             .map_err(|e| format!("failed to write oracle script: {e}"))?;
 
@@ -265,13 +278,20 @@ fn prepend_msys_path(cmd: &mut Command) {
     }
 }
 
-fn build_epoch_script(steps: &[OracleStep], is_disk: bool) -> (String, BTreeMap<usize, usize>) {
+fn build_epoch_script(
+    steps: &[OracleStep],
+    is_disk: bool,
+    journal_mode: SimJournalMode,
+) -> (String, BTreeMap<usize, usize>) {
     let mut script = String::new();
     let mut line_num = 1_usize;
     let mut line_to_step = BTreeMap::new();
 
     if is_disk {
-        script.push_str("PRAGMA journal_mode = DELETE;\n");
+        match journal_mode {
+            SimJournalMode::Delete => script.push_str("PRAGMA journal_mode = DELETE;\n"),
+            SimJournalMode::Wal => script.push_str("PRAGMA journal_mode = WAL;\n"),
+        }
         script.push_str("PRAGMA synchronous = FULL;\n");
         line_num += 2;
     }

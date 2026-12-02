@@ -14,7 +14,7 @@ use sqlite_storage::{LockableStore, PageSize, WritablePageStore};
 
 use crate::backend::{DiskBackend, InMemoryBackend, SimBackend};
 use crate::generator::generate_trace;
-use crate::op::{ParityPolicy, PreparedBinding, SimOp, SimProfile, StoreMode};
+use crate::op::{ParityPolicy, PreparedBinding, SimJournalMode, SimOp, SimProfile, StoreMode};
 use crate::oracle::{OracleOutcome, OracleStep, SqliteOracle, check_external_sqlite_integrity};
 use crate::snapshot::{rows_equal, sorted_rows};
 
@@ -120,6 +120,8 @@ pub struct SimConfig {
     pub profile: SimProfile,
     /// Backing store mode.
     pub mode: StoreMode,
+    /// Journal mode for disk-backed runs (`DELETE` or `WAL`).
+    pub journal_mode: SimJournalMode,
     /// Enable SQLite 3.55.0 differential oracle.
     pub differential: bool,
     /// Run the trace shrinker when a failure is detected.
@@ -142,6 +144,7 @@ impl SimConfig {
             steps: 200,
             profile: SimProfile::FullMix,
             mode: StoreMode::Memory,
+            journal_mode: SimJournalMode::Delete,
             differential: false,
             shrink_on_fail: false,
             page_size: PageSize::new(4096).expect("4096 is valid page size"),
@@ -193,12 +196,12 @@ struct ReplayContext {
 }
 
 impl ReplayContext {
-    fn new(oracle_db: Option<PathBuf>, script_dir: PathBuf) -> Self {
+    fn new(oracle_db: Option<PathBuf>, script_dir: PathBuf, journal_mode: SimJournalMode) -> Self {
         Self {
             step_idx: 0,
             next_oracle_id: 1,
             commits: 0,
-            oracle: SqliteOracle::new(oracle_db, script_dir),
+            oracle: SqliteOracle::new_with_journal_mode(oracle_db, script_dir, journal_mode),
             oracle_steps: Vec::new(),
             recorded: Vec::new(),
         }
@@ -407,8 +410,20 @@ fn replay_trace_inner<B: SimBackend>(
         )
     })?;
 
+    if !backend.is_in_memory() && config.journal_mode == SimJournalMode::Wal {
+        db.execute("PRAGMA journal_mode = WAL;").map_err(|e| {
+            boxed_fail(
+                seed,
+                config.profile,
+                0,
+                FailureKind::OracleError(format!("PRAGMA journal_mode = WAL failed: {e}")),
+                ops,
+            )
+        })?;
+    }
+
     let mut slots: PreparedSlots = BTreeMap::new();
-    let mut ctx = ReplayContext::new(oracle_db, script_dir);
+    let mut ctx = ReplayContext::new(oracle_db, script_dir, config.journal_mode);
 
     let mut i = 0_usize;
     while i < ops.len() {

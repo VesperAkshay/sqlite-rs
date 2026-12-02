@@ -674,7 +674,7 @@ fn gen_bind_and_exec(rng: &mut SimRng, state: &mut ShadowState) -> SimOp {
 
 fn gen_pragma(rng: &mut SimRng, state: &mut ShadowState, mode: StoreMode) -> SimOp {
     let tbl = pick_table(rng, state);
-    match rng.gen_usize(12) {
+    match rng.gen_usize(13) {
         0 => SimOp::ExecSql {
             sql: format!("PRAGMA table_info({});", tbl.name),
             policy: ParityPolicy::Strict,
@@ -748,10 +748,50 @@ fn gen_pragma(rng: &mut SimRng, state: &mut ShadowState, mode: StoreMode) -> Sim
                 policy: ParityPolicy::IntegrityOk,
             },
         },
+        11 if mode == StoreMode::Disk && !state.in_tx => gen_wal_pragma(rng),
         _ => SimOp::ExecSql {
             sql: "PRAGMA integrity_check;".to_owned(),
             policy: ParityPolicy::IntegrityOk,
         },
+    }
+}
+
+fn gen_wal_pragma(rng: &mut SimRng) -> SimOp {
+    match rng.gen_usize(6) {
+        0 => SimOp::ExecSql {
+            sql: "PRAGMA wal_checkpoint(PASSIVE);".to_owned(),
+            policy: ParityPolicy::OkOnly,
+        },
+        1 => SimOp::ExecSql {
+            sql: "PRAGMA wal_checkpoint(FULL);".to_owned(),
+            policy: ParityPolicy::OkOnly,
+        },
+        2 => SimOp::ExecSql {
+            sql: "PRAGMA wal_checkpoint(RESTART);".to_owned(),
+            policy: ParityPolicy::OkOnly,
+        },
+        3 => SimOp::ExecSql {
+            sql: "PRAGMA wal_checkpoint(TRUNCATE);".to_owned(),
+            policy: ParityPolicy::OkOnly,
+        },
+        4 => {
+            let n = [0_i32, 2, 10, 1000][rng.gen_usize(4)];
+            SimOp::ExecSql {
+                sql: format!("PRAGMA wal_autocheckpoint = {n};"),
+                policy: ParityPolicy::Strict,
+            }
+        }
+        _ => {
+            let jm = if rng.gen_usize(2) == 0 {
+                "WAL"
+            } else {
+                "DELETE"
+            };
+            SimOp::ExecSql {
+                sql: format!("PRAGMA journal_mode = {jm};"),
+                policy: ParityPolicy::Strict,
+            }
+        }
     }
 }
 

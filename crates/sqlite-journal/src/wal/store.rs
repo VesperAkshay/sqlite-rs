@@ -109,6 +109,13 @@ pub trait WalStore {
     ///
     /// Returns [`WalError`] on removal failure.
     fn remove(&mut self) -> Result<(), WalError>;
+
+    /// Writes an arbitrary byte slice at `offset` (used for torn/partial-write fault simulation).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WalError`] on I/O failure.
+    fn write_raw_at(&mut self, offset: u64, bytes: &[u8]) -> Result<(), WalError>;
 }
 
 fn validate_write_frames_args(
@@ -330,6 +337,16 @@ impl WalStore for FileWalStore {
             Err(err) => Err(WalError::Io(err)),
         }
     }
+
+    fn write_raw_at(&mut self, offset: u64, bytes: &[u8]) -> Result<(), WalError> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let f = self.ensure_writable_file(true)?;
+        f.seek(SeekFrom::Start(offset))?;
+        f.write_all(bytes)?;
+        Ok(())
+    }
 }
 
 /// In-memory [`WalStore`] for deterministic recovery and fault-injection tests.
@@ -484,6 +501,22 @@ impl WalStore for MemoryWalStore {
 
     fn remove(&mut self) -> Result<(), WalError> {
         self.bytes = None;
+        Ok(())
+    }
+
+    fn write_raw_at(&mut self, offset: u64, bytes: &[u8]) -> Result<(), WalError> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let start = usize::try_from(offset).map_err(|_| WalError::InvalidFrame)?;
+        let end = start
+            .checked_add(bytes.len())
+            .ok_or(WalError::InvalidFrame)?;
+        let buf = self.bytes.get_or_insert_with(Vec::new);
+        if end > buf.len() {
+            buf.resize(end, 0);
+        }
+        buf[start..end].copy_from_slice(bytes);
         Ok(())
     }
 }

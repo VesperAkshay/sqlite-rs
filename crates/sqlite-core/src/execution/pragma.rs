@@ -16,6 +16,7 @@ use crate::execution::{EngineError, ExecutionResult, QueryResult};
 use crate::schema::{Catalog, IndexSchema, TableSchema};
 use crate::sql::PragmaArg;
 use crate::transaction::{ReadTransaction, WriteTransaction};
+use crate::wal_coord::{CheckpointMode, CheckpointOutcome};
 
 const DEFAULT_INTEGRITY_MAX_ERRORS: usize = 100;
 const SQLITE_HEADER_MAGIC: &[u8; 16] = b"SQLite format 3\0";
@@ -155,6 +156,9 @@ pub(crate) fn execute_read_pragma<R: PragmaStoreReader>(
         "application_id" => read_i32_header_pragma(reader, "application_id", 68, arg),
         "journal_mode" => handle_journal_mode_pragma(reader, arg),
         "synchronous" => handle_synchronous_pragma(arg, sync_mode),
+        "wal_checkpoint" => Err(EngineError::Execution(
+            "cannot checkpoint from within a transaction".to_owned(),
+        )),
         "table_info" => handle_table_info_pragma(catalog, arg),
         "index_list" => handle_index_list_pragma(reader, catalog, arg),
         "index_info" => handle_index_info_pragma(reader, catalog, arg),
@@ -192,6 +196,11 @@ pub(crate) fn execute_write_pragma<S: LockableStore + WritablePageStore, J: Jour
             let mode = parse_synchronous_mode_arg(arg)?;
             tx.set_sync_mode(mode);
             return Ok(ExecutionResult::Ok);
+        }
+        if name.eq_ignore_ascii_case("wal_checkpoint") {
+            return Err(EngineError::Execution(
+                "cannot checkpoint from within a transaction".to_owned(),
+            ));
         }
     }
     let sync_mode = tx.sync_mode();
@@ -313,6 +322,63 @@ pub(crate) fn parse_journal_mode_name(arg: &PragmaArg) -> Result<String, EngineE
 
 pub(crate) fn journal_mode_query_result(mode: &str) -> ExecutionResult {
     single_cell_query("journal_mode", Value::Text(mode.to_owned()))
+}
+
+pub(crate) fn parse_wal_checkpoint_mode_arg(
+    arg: Option<&PragmaArg>,
+) -> Result<CheckpointMode, EngineError> {
+    let Some(arg) = arg else {
+        return Ok(CheckpointMode::Passive);
+    };
+    let name = extract_name_arg("wal_checkpoint", Some(arg))?;
+    if name.eq_ignore_ascii_case("passive") {
+        Ok(CheckpointMode::Passive)
+    } else if name.eq_ignore_ascii_case("full") {
+        Ok(CheckpointMode::Full)
+    } else if name.eq_ignore_ascii_case("restart") {
+        Ok(CheckpointMode::Restart)
+    } else if name.eq_ignore_ascii_case("truncate") {
+        Ok(CheckpointMode::Truncate)
+    } else {
+        Err(EngineError::Execution(format!(
+            "unsupported wal_checkpoint mode '{name}'; expected PASSIVE, FULL, RESTART, or TRUNCATE"
+        )))
+    }
+}
+
+pub(crate) fn wal_checkpoint_query_result(outcome: CheckpointOutcome) -> ExecutionResult {
+    ExecutionResult::Query(QueryResult {
+        columns: vec![
+            "busy".to_owned(),
+            "log".to_owned(),
+            "checkpointed".to_owned(),
+        ],
+        rows: vec![vec![
+            Value::Integer(i64::from(outcome.busy)),
+            Value::Integer(outcome.log_frames),
+            Value::Integer(outcome.checkpointed_frames),
+        ]],
+    })
+}
+
+pub(crate) fn parse_wal_autocheckpoint_arg(arg: &PragmaArg) -> Result<u32, EngineError> {
+    let val = match arg {
+        PragmaArg::Integer(n) => *n,
+        PragmaArg::Ident(s) | PragmaArg::String(s) => s.trim().parse::<i64>().map_err(|_| {
+            EngineError::Execution(format!(
+                "invalid integer argument '{s}' for PRAGMA wal_autocheckpoint"
+            ))
+        })?,
+    };
+    if val <= 0 {
+        Ok(0)
+    } else {
+        Ok(u32::try_from(val).unwrap_or(u32::MAX))
+    }
+}
+
+pub(crate) fn wal_autocheckpoint_query_result(threshold: u32) -> ExecutionResult {
+    single_cell_query("wal_autocheckpoint", Value::Integer(i64::from(threshold)))
 }
 
 pub(crate) fn parse_synchronous_mode_arg(arg: &PragmaArg) -> Result<WalSyncMode, EngineError> {

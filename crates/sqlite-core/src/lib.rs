@@ -16,8 +16,8 @@ pub use planner::PlanError;
 pub use schema::{DatabaseStats, IndexStats, SchemaError, TableStats};
 pub use sqlite_journal::{
     DEFAULT_SECTOR_SIZE, FileJournalStore, JOURNAL_MAGIC, JournalError, JournalHeader,
-    JournalRecord, JournalStore, MemoryJournalStore, RecoveryReport, encode_journal_header,
-    encode_journal_record, encode_super_journal_trailer, journal_path_for,
+    JournalRecord, JournalStore, MemoryJournalStore, RecoveryReport, WalError, WalStore,
+    encode_journal_header, encode_journal_record, encode_super_journal_trailer, journal_path_for,
     read_super_journal_trailer, recover_hot_journal,
 };
 pub use sqlite_pager::{
@@ -35,6 +35,7 @@ pub use transaction::{
     ReadTransaction, TransactionError, TransactionIoStats, TransactionManager, TransactionState,
     WriteTransaction,
 };
+pub use wal_coord::{CheckpointMode, CheckpointOutcome};
 
 /// Engine identity and current migration milestone.
 pub const ENGINE_NAME: &str = "sqlite-rs";

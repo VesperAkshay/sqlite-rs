@@ -15,7 +15,7 @@ use sqlite_sim::fault_runner::{
 };
 use sqlite_sim::generator::generate_trace;
 use sqlite_sim::op::{
-    SimOp, SimProfile, StoreMode, export_sql_script, parse_trace, serialize_trace,
+    SimJournalMode, SimOp, SimProfile, StoreMode, export_sql_script, parse_trace, serialize_trace,
 };
 use sqlite_sim::oracle::resolve_sqlite3_bin;
 use sqlite_sim::rng::SimRng;
@@ -86,6 +86,7 @@ struct CliArgs {
     steps: usize,
     profile: SimProfile,
     mode: StoreMode,
+    journal_mode: SimJournalMode,
     differential: Option<bool>,
     shrink: bool,
     replay_path: Option<PathBuf>,
@@ -112,6 +113,7 @@ impl Default for CliArgs {
             steps: 200,
             profile: SimProfile::FullMix,
             mode: StoreMode::Disk,
+            journal_mode: SimJournalMode::Delete,
             differential: None,
             shrink: false,
             replay_path: None,
@@ -150,6 +152,9 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
             "--steps" => parsed.steps = parse_usize_arg(&mut args, "--steps")?,
             "--profile" => parsed.profile = next_arg(&mut args, "--profile")?.parse()?,
             "--mode" => parsed.mode = next_arg(&mut args, "--mode")?.parse()?,
+            "--journal-mode" => {
+                parsed.journal_mode = next_arg(&mut args, "--journal-mode")?.parse()?;
+            }
             "--differential" => parsed.differential = Some(true),
             "--no-differential" => parsed.differential = Some(false),
             "--shrink" => parsed.shrink = true,
@@ -365,6 +370,7 @@ fn run_replay_mode(args: &CliArgs, differential: bool) -> ExitCode {
         steps: ops.len(),
         profile: args.profile,
         mode: args.mode,
+        journal_mode: args.journal_mode,
         differential,
         shrink_on_fail: args.shrink,
         page_size: ps,
@@ -543,6 +549,7 @@ fn main() -> ExitCode {
         steps: args.steps,
         profile: args.profile,
         mode: args.mode,
+        journal_mode: args.journal_mode,
         differential,
         shrink_on_fail: args.shrink,
         page_size: ps,

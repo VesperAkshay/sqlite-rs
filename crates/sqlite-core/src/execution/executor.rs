@@ -26,7 +26,9 @@ use crate::execution::expression::{
 };
 use crate::execution::pragma::{
     execute_read_pragma, execute_write_pragma, is_mutating_pragma, journal_mode_query_result,
-    parse_journal_mode_name, parse_synchronous_mode_arg, validate_pragma_schema,
+    parse_journal_mode_name, parse_synchronous_mode_arg, parse_wal_autocheckpoint_arg,
+    parse_wal_checkpoint_mode_arg, validate_pragma_schema, wal_autocheckpoint_query_result,
+    wal_checkpoint_query_result,
 };
 use crate::execution::prepared::{
     CompiledPreparedPlan, PlanSchemaStamp, PreparedStatement, validate_preparable_statement,
@@ -195,7 +197,26 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
     /// # Errors
     /// Returns [`EngineError`] if opening the transaction manager or loading `sqlite_schema` fails.
     pub fn from_parts(store: S, journal: J, cache_capacity: usize) -> Result<Self, EngineError> {
-        let mut tx_manager = TransactionManager::open(store, journal, cache_capacity)?;
+        let tx_manager = TransactionManager::open(store, journal, cache_capacity)?;
+        Self::from_tx_manager(tx_manager)
+    }
+
+    /// Constructs a [`Database`] using an explicit [`WalStore`] implementation
+    /// (e.g. a fault-injecting WAL wrapper in `sqlite-sim`).
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] if opening the transaction manager or loading `sqlite_schema` fails.
+    pub fn open_with_wal(
+        store: S,
+        journal: J,
+        wal: Box<dyn sqlite_journal::WalStore + Send>,
+        cache_capacity: usize,
+    ) -> Result<Self, EngineError> {
+        let tx_manager = TransactionManager::open_with_wal(store, journal, wal, cache_capacity)?;
+        Self::from_tx_manager(tx_manager)
+    }
+
+    fn from_tx_manager(mut tx_manager: TransactionManager<S, J>) -> Result<Self, EngineError> {
         let catalog = Catalog::load(&mut tx_manager)?;
         let stats = catalog.load_stats(&mut tx_manager)?;
         let loaded_schema_cookie = tx_manager.pager().current_schema_cookie();
@@ -332,17 +353,20 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
             let db_schema = schema.clone();
             return self.execute_vacuum(db_schema.as_deref());
         }
-        if let Statement::Pragma {
-            schema,
-            name,
-            arg: Some(arg),
-        } = &stmt.statement
-        {
-            if name.eq_ignore_ascii_case("journal_mode") {
-                return self.execute_journal_mode_pragma(schema.as_deref(), arg);
+        if let Statement::Pragma { schema, name, arg } = &stmt.statement {
+            if name.eq_ignore_ascii_case("wal_checkpoint") {
+                return self.execute_wal_checkpoint_pragma(schema.as_deref(), arg.as_ref());
             }
-            if name.eq_ignore_ascii_case("synchronous") {
-                return self.execute_synchronous_pragma(schema.as_deref(), arg);
+            if name.eq_ignore_ascii_case("wal_autocheckpoint") {
+                return self.execute_wal_autocheckpoint_pragma(schema.as_deref(), arg.as_ref());
+            }
+            if let Some(arg) = arg {
+                if name.eq_ignore_ascii_case("journal_mode") {
+                    return self.execute_journal_mode_pragma(schema.as_deref(), arg);
+                }
+                if name.eq_ignore_ascii_case("synchronous") {
+                    return self.execute_synchronous_pragma(schema.as_deref(), arg);
+                }
             }
         }
 
@@ -543,6 +567,23 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
                     results.push(self.execute_shared_read_statement(stmt)?);
                 }
                 Statement::Pragma {
+                    ref schema,
+                    ref name,
+                    ref arg,
+                } if name.eq_ignore_ascii_case("wal_checkpoint") => {
+                    results
+                        .push(self.execute_wal_checkpoint_pragma(schema.as_deref(), arg.as_ref())?);
+                }
+                Statement::Pragma {
+                    ref schema,
+                    ref name,
+                    ref arg,
+                } if name.eq_ignore_ascii_case("wal_autocheckpoint") => {
+                    results.push(
+                        self.execute_wal_autocheckpoint_pragma(schema.as_deref(), arg.as_ref())?,
+                    );
+                }
+                Statement::Pragma {
                     ref name, ref arg, ..
                 } if !is_mutating_pragma(name, arg.as_ref()) => {
                     results.push(self.execute_shared_read_statement(stmt)?);
@@ -614,6 +655,32 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
         let mode = parse_synchronous_mode_arg(arg)?;
         self.tx_manager.set_sync_mode(mode);
         Ok(ExecutionResult::Ok)
+    }
+
+    fn execute_wal_checkpoint_pragma(
+        &mut self,
+        schema_name: Option<&str>,
+        arg: Option<&crate::sql::PragmaArg>,
+    ) -> Result<ExecutionResult, EngineError> {
+        validate_pragma_schema(schema_name)?;
+        let mode = parse_wal_checkpoint_mode_arg(arg)?;
+        let outcome = self.tx_manager.checkpoint(mode)?;
+        Ok(wal_checkpoint_query_result(outcome))
+    }
+
+    fn execute_wal_autocheckpoint_pragma(
+        &mut self,
+        schema_name: Option<&str>,
+        arg: Option<&crate::sql::PragmaArg>,
+    ) -> Result<ExecutionResult, EngineError> {
+        validate_pragma_schema(schema_name)?;
+        if let Some(arg) = arg {
+            let threshold = parse_wal_autocheckpoint_arg(arg)?;
+            self.tx_manager.set_wal_autocheckpoint(threshold);
+        }
+        Ok(wal_autocheckpoint_query_result(
+            self.tx_manager.wal_autocheckpoint(),
+        ))
     }
 
     fn execute_shared_read_statement(

@@ -29,8 +29,8 @@ pub use fault_runner::{
 };
 pub use generator::generate_trace;
 pub use op::{
-    ColumnSpec, ParityPolicy, PreparedBinding, SimOp, SimProfile, StoreMode, export_sql_script,
-    format_sql_literal, parse_trace, serialize_trace,
+    ColumnSpec, ParityPolicy, PreparedBinding, SimJournalMode, SimOp, SimProfile, StoreMode,
+    export_sql_script, format_sql_literal, parse_trace, serialize_trace,
 };
 pub use oracle::resolve_sqlite3_bin;
 pub use rng::{SimRng, SplitMix64};

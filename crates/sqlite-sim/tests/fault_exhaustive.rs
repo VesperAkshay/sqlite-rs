@@ -259,3 +259,177 @@ fn exhaustive_contiguous_write_torn_and_partial_io_sweep() {
         rec_rep.failures
     );
 }
+
+#[test]
+#[ignore = "Tier 2 exhaustive N4.4 sweep (run with --ignored)"]
+fn exhaustive_wal_multiframe_commit_torn_and_partial_io_sweep() {
+    let oracle = resolve_sqlite3_bin().is_file();
+    let ps = default_ps();
+    let pad = "M".repeat(950);
+    let mut ops = vec![
+        sql_op("PRAGMA journal_mode = WAL;"),
+        sql_op("PRAGMA wal_autocheckpoint = 0;"),
+        sql_op("CREATE TABLE wm (id INTEGER PRIMARY KEY, k TEXT, body TEXT);"),
+        sql_op("CREATE INDEX idx_wm_k ON wm(k);"),
+        sql_op(&format!("INSERT INTO wm VALUES (1, 'seed', '{pad}');")),
+        SimOp::Begin,
+    ];
+    for id in 2..=15 {
+        ops.push(sql_op(&format!(
+            "INSERT INTO wm VALUES ({id}, 'k_{id:02}', '{pad}');"
+        )));
+    }
+    ops.push(SimOp::Commit);
+    let commit_step = ops.len() - 1;
+
+    let report = run_fault_sweep(
+        &ops,
+        Some(commit_step),
+        true,
+        TornWritePolicy::DropUnsynced,
+        ps,
+        oracle,
+    );
+    println!(
+        "wal_multiframe_commit: cases={}, rolled_back={}, committed={}, live_unusable={}",
+        report.cases_run,
+        report.rolled_back_to_pre,
+        report.committed_to_post,
+        report.live_handle_findings.len()
+    );
+    assert!(
+        report.failures.is_empty(),
+        "failures: {:?}",
+        report.failures
+    );
+
+    let boundaries =
+        sqlite_sim::fault_runner::discover_boundaries(&ops, Some(commit_step), ps).unwrap();
+    if let Some(frm_b) = boundaries.iter().find(|b| b.op == FaultOp::WalWriteFrames) {
+        let frame_stride = 24 + ps.as_usize();
+        for keep in [
+            1_usize,
+            12,
+            24,
+            24 + 128,
+            frame_stride + 10,
+            frame_stride + 500,
+        ] {
+            for mode in [FaultMode::TornCrash, FaultMode::PartialWriteIo] {
+                let pos = if mode == FaultMode::TornCrash {
+                    FaultPosition::After
+                } else {
+                    FaultPosition::Before
+                };
+                let cfg = sqlite_sim::fault_runner::FaultRunConfig {
+                    spec: FaultSpec {
+                        mode,
+                        op: FaultOp::WalWriteFrames,
+                        target_occurrence: frm_b.step_occurrence,
+                        position: pos,
+                        phase: FaultPhase::Normal,
+                        torn_policy: TornWritePolicy::DurablePlusTornPrefix { keep_bytes: keep },
+                        recovery_spec: None,
+                    },
+                    step_filter: Some(commit_step),
+                    page_size: ps,
+                    external_sqlite_check: oracle,
+                };
+                let ok = sqlite_sim::fault_runner::run_fault_scenario(&ops, &cfg)
+                    .unwrap_or_else(|e| panic!("WAL {mode:?} keep={keep}: {e}"));
+                assert!(!ok.committed_post_tx);
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "Tier 2 exhaustive N4.4 sweep (run with --ignored)"]
+fn exhaustive_wal_checkpoint_and_recovery_crash_sweep() {
+    let oracle = resolve_sqlite3_bin().is_file();
+    let ps = default_ps();
+    let pad = "C".repeat(1000);
+
+    for ckpt_sql in [
+        "PRAGMA wal_checkpoint(PASSIVE);",
+        "PRAGMA wal_checkpoint(FULL);",
+        "PRAGMA wal_checkpoint(RESTART);",
+        "PRAGMA wal_checkpoint(TRUNCATE);",
+    ] {
+        let mut ops = vec![
+            sql_op("PRAGMA journal_mode = WAL;"),
+            sql_op("PRAGMA wal_autocheckpoint = 0;"),
+            sql_op("CREATE TABLE wck (id INTEGER PRIMARY KEY, body TEXT);"),
+        ];
+        for id in 1..=12 {
+            ops.push(sql_op(&format!("INSERT INTO wck VALUES ({id}, '{pad}');")));
+        }
+        let ckpt_step = ops.len();
+        ops.push(sql_op(ckpt_sql));
+        ops.push(sql_op(&format!(
+            "INSERT INTO wck VALUES (99, 'after-ckpt-{pad}');"
+        )));
+
+        let report = run_fault_sweep(
+            &ops,
+            Some(ckpt_step),
+            true,
+            TornWritePolicy::DropUnsynced,
+            ps,
+            oracle,
+        );
+        println!(
+            "wal_ckpt({ckpt_sql}): cases={}, rolled_back={}, committed={}",
+            report.cases_run, report.rolled_back_to_pre, report.committed_to_post
+        );
+        assert!(
+            report.failures.is_empty(),
+            "checkpoint sweep ({ckpt_sql}) failed: {:?}",
+            report.failures
+        );
+
+        let boundaries =
+            sqlite_sim::fault_runner::discover_boundaries(&ops, Some(ckpt_step), ps).unwrap();
+        if let Some(contig_b) = boundaries
+            .iter()
+            .find(|b| b.op == FaultOp::StoreWriteContiguous)
+        {
+            let cfg = sqlite_sim::fault_runner::FaultRunConfig {
+                spec: FaultSpec {
+                    mode: FaultMode::TornCrash,
+                    op: FaultOp::StoreWriteContiguous,
+                    target_occurrence: contig_b.step_occurrence,
+                    position: FaultPosition::After,
+                    phase: FaultPhase::Normal,
+                    torn_policy: TornWritePolicy::DurablePlusTornPrefix {
+                        keep_bytes: ps.as_usize() + 256,
+                    },
+                    recovery_spec: None,
+                },
+                step_filter: Some(ckpt_step),
+                page_size: ps,
+                external_sqlite_check: oracle,
+            };
+            sqlite_sim::fault_runner::run_fault_scenario(&ops, &cfg)
+                .unwrap_or_else(|e| panic!("torn DB backfill during {ckpt_sql}: {e}"));
+        }
+
+        if let Some(sync_b) = boundaries.iter().find(|b| b.op == FaultOp::StoreSync) {
+            let primary_spec = FaultSpec {
+                mode: FaultMode::PowerLossCrash,
+                op: FaultOp::StoreSync,
+                target_occurrence: sync_b.step_occurrence,
+                position: FaultPosition::Before,
+                phase: FaultPhase::Normal,
+                torn_policy: TornWritePolicy::DropUnsynced,
+                recovery_spec: None,
+            };
+            let rec_rep = run_recovery_sweep(&ops, &primary_spec, Some(ckpt_step), ps, oracle);
+            assert!(
+                rec_rep.failures.is_empty(),
+                "Mode C recovery sweep ({ckpt_sql}) failed: {:?}",
+                rec_rep.failures
+            );
+        }
+    }
+}

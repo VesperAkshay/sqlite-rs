@@ -256,6 +256,40 @@ fn map_try_lock(res: Result<(), std::fs::TryLockError>) -> Result<(), StorageErr
     }
 }
 
+/// Suspends or restores the whole-file OS shared lock while an in-process WAL
+/// checkpoint backfills frames concurrently with in-process `Shared` readers.
+///
+/// # Errors
+///
+/// Returns [`StorageError`] if unlocking or re-acquiring the OS lock fails.
+pub fn set_wal_checkpoint_os_lock_suspended(
+    key: &LockKey,
+    caller_file: Option<&File>,
+    suspend: bool,
+) -> Result<(), StorageError> {
+    let mut map = registry()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(state) = map.get_mut(key) else {
+        return Ok(());
+    };
+    if suspend {
+        if state.os_lock == Some(LockLevel::Shared)
+            && let Some(holder) = state.os_holder.take()
+        {
+            holder.unlock()?;
+        }
+    } else if state.os_lock == Some(LockLevel::Shared)
+        && state.os_holder.is_none()
+        && let Some(file) = caller_file
+    {
+        let holder = file.try_clone()?;
+        map_try_lock(holder.try_lock_shared())?;
+        state.os_holder = Some(holder);
+    }
+    Ok(())
+}
+
 /// Retries `op` on [`StorageError::Busy`] until `timeout` elapses.
 ///
 /// # Errors

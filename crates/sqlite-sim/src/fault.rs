@@ -25,7 +25,10 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
-use sqlite_journal::{JournalError, JournalStore, decode_journal_header};
+use sqlite_journal::{
+    JournalError, JournalStore, WAL_FRAME_HEADER_SIZE, WAL_HEADER_SIZE, WalError, WalStore,
+    decode_journal_header,
+};
 use sqlite_storage::{
     LockLevel, LockableStore, PageId, PageSize, PageStore, StorageError, WritablePageStore,
 };
@@ -62,12 +65,28 @@ pub enum FaultOp {
     JournalRemove,
     /// `JournalStore::read_all`
     JournalReadAll,
+    /// `WalStore::write_header`
+    WalWriteHeader,
+    /// `WalStore::write_frames_at`
+    WalWriteFrames,
+    /// `WalStore::sync`
+    WalSync,
+    /// `WalStore::truncate`
+    WalTruncate,
+    /// `WalStore::remove`
+    WalRemove,
+    /// `WalStore::read_header`
+    WalReadHeader,
+    /// `WalStore::read_frame_payload_into`
+    WalReadFrame,
+    /// `WalStore::read_range`
+    WalReadRange,
 }
 
 impl FaultOp {
     /// Returns all injectable boundary variants in canonical order.
     #[must_use]
-    pub const fn all() -> [Self; 12] {
+    pub const fn all() -> [Self; 20] {
         [
             Self::StoreReadPage,
             Self::StoreWritePage,
@@ -81,6 +100,14 @@ impl FaultOp {
             Self::JournalSync,
             Self::JournalRemove,
             Self::JournalReadAll,
+            Self::WalWriteHeader,
+            Self::WalWriteFrames,
+            Self::WalSync,
+            Self::WalTruncate,
+            Self::WalRemove,
+            Self::WalReadHeader,
+            Self::WalReadFrame,
+            Self::WalReadRange,
         ]
     }
 
@@ -100,6 +127,14 @@ impl FaultOp {
             Self::JournalSync => "journal-sync",
             Self::JournalRemove => "journal-remove",
             Self::JournalReadAll => "journal-read",
+            Self::WalWriteHeader => "wal-write-header",
+            Self::WalWriteFrames => "wal-write-frames",
+            Self::WalSync => "wal-sync",
+            Self::WalTruncate => "wal-truncate",
+            Self::WalRemove => "wal-remove",
+            Self::WalReadHeader => "wal-read-header",
+            Self::WalReadFrame => "wal-read-frame",
+            Self::WalReadRange => "wal-read-range",
         }
     }
 }
@@ -131,6 +166,14 @@ impl FromStr for FaultOp {
             "journal-sync" | "journal_sync" => Ok(Self::JournalSync),
             "journal-remove" | "journal_remove" | "remove" => Ok(Self::JournalRemove),
             "journal-read" | "journal_read" | "read-all" => Ok(Self::JournalReadAll),
+            "wal-write-header" | "wal_write_header" => Ok(Self::WalWriteHeader),
+            "wal-write-frames" | "wal_write_frames" => Ok(Self::WalWriteFrames),
+            "wal-sync" | "wal_sync" => Ok(Self::WalSync),
+            "wal-truncate" | "wal_truncate" => Ok(Self::WalTruncate),
+            "wal-remove" | "wal_remove" => Ok(Self::WalRemove),
+            "wal-read-header" | "wal_read_header" => Ok(Self::WalReadHeader),
+            "wal-read-frame" | "wal_read_frame" => Ok(Self::WalReadFrame),
+            "wal-read-range" | "wal_read_range" => Ok(Self::WalReadRange),
             other => Err(format!("unknown fault op '{other}'")),
         }
     }
@@ -207,6 +250,8 @@ pub enum FaultMode {
     None,
     /// Mode A: inject a single transient I/O error (`StorageError::Io` / `JournalError::Io`).
     TransientIo,
+    /// Outcome 4: write a torn prefix physically, then return `Err(Io)` on live handle.
+    PartialWriteIo,
     /// Mode B (clean crash): abruptly drop handle and reopen strictly from durable image.
     PowerLossCrash,
     /// Mode B (torn/reordered crash): reopen from durable + torn prefix / unsynced subset image.
@@ -222,6 +267,7 @@ impl FaultMode {
         match self {
             Self::None => "none",
             Self::TransientIo => "io",
+            Self::PartialWriteIo => "partial-write-io",
             Self::PowerLossCrash => "crash",
             Self::TornCrash => "torn",
             Self::RecoveryCrash => "recovery-crash",
@@ -236,6 +282,7 @@ impl FromStr for FaultMode {
         match s.trim().to_ascii_lowercase().as_str() {
             "none" => Ok(Self::None),
             "io" | "transient-io" => Ok(Self::TransientIo),
+            "partial-write-io" | "partial_write_io" => Ok(Self::PartialWriteIo),
             "crash" | "power-loss" => Ok(Self::PowerLossCrash),
             "torn" | "torn-crash" => Ok(Self::TornCrash),
             "recovery-crash" | "recovery_crash" => Ok(Self::RecoveryCrash),
@@ -370,6 +417,13 @@ enum PendingWrite {
     JournalWriteStart {
         bytes: Vec<u8>,
     },
+    WalWriteAt {
+        offset: usize,
+        data: Vec<u8>,
+    },
+    WalTruncate {
+        new_len: usize,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -389,8 +443,11 @@ pub struct FileBufferModel {
     volatile_db: Vec<u8>,
     durable_journal: Option<Vec<u8>>,
     volatile_journal: Option<Vec<u8>>,
+    durable_wal: Option<Vec<u8>>,
+    volatile_wal: Option<Vec<u8>>,
     unsynced_db: Vec<PendingWrite>,
     unsynced_journal: Vec<PendingWrite>,
+    unsynced_wal: Vec<PendingWrite>,
     stage: CommitProtocolStage,
 }
 
@@ -398,13 +455,26 @@ impl FileBufferModel {
     /// Initializes both durable and volatile buffers identically from persisted initial bytes.
     #[must_use]
     pub fn new(initial_db: Vec<u8>, initial_journal: Option<Vec<u8>>) -> Self {
+        Self::new_with_wal(initial_db, initial_journal, None)
+    }
+
+    /// Initializes durable and volatile buffers including an optional initial `-wal` image.
+    #[must_use]
+    pub fn new_with_wal(
+        initial_db: Vec<u8>,
+        initial_journal: Option<Vec<u8>>,
+        initial_wal: Option<Vec<u8>>,
+    ) -> Self {
         Self {
             durable_db: initial_db.clone(),
             volatile_db: initial_db,
             durable_journal: initial_journal.clone(),
             volatile_journal: initial_journal,
+            durable_wal: initial_wal.clone(),
+            volatile_wal: initial_wal,
             unsynced_db: Vec::new(),
             unsynced_journal: Vec::new(),
+            unsynced_wal: Vec::new(),
             stage: CommitProtocolStage::Idle,
         }
     }
@@ -412,6 +482,7 @@ impl FileBufferModel {
     fn apply_write_op(
         db: &mut Vec<u8>,
         journal: &mut Option<Vec<u8>>,
+        wal: &mut Option<Vec<u8>>,
         op: &PendingWrite,
         keep_bytes: Option<usize>,
     ) {
@@ -475,17 +546,68 @@ impl FileBufferModel {
                     j[..take].copy_from_slice(&bytes[..take]);
                 }
             }
+            PendingWrite::WalWriteAt { offset, data } => {
+                let take = keep_bytes.map_or(data.len(), |k| k.min(data.len()));
+                let w = wal.get_or_insert_with(Vec::new);
+                let needed = offset.saturating_add(take);
+                if w.len() < needed {
+                    w.resize(needed, 0);
+                }
+                w[*offset..*offset + take].copy_from_slice(&data[..take]);
+            }
+            PendingWrite::WalTruncate { new_len } => {
+                if keep_bytes.is_none()
+                    && let Some(w) = wal
+                    && *new_len < w.len()
+                {
+                    w.truncate(*new_len);
+                }
+            }
         }
     }
 
     fn record_db_write(&mut self, op: PendingWrite) {
-        Self::apply_write_op(&mut self.volatile_db, &mut self.volatile_journal, &op, None);
+        Self::apply_write_op(
+            &mut self.volatile_db,
+            &mut self.volatile_journal,
+            &mut self.volatile_wal,
+            &op,
+            None,
+        );
         self.unsynced_db.push(op);
     }
 
     fn record_journal_write(&mut self, op: PendingWrite) {
-        Self::apply_write_op(&mut self.volatile_db, &mut self.volatile_journal, &op, None);
+        Self::apply_write_op(
+            &mut self.volatile_db,
+            &mut self.volatile_journal,
+            &mut self.volatile_wal,
+            &op,
+            None,
+        );
         self.unsynced_journal.push(op);
+    }
+
+    fn record_wal_write(&mut self, op: PendingWrite) {
+        Self::apply_write_op(
+            &mut self.volatile_db,
+            &mut self.volatile_journal,
+            &mut self.volatile_wal,
+            &op,
+            None,
+        );
+        self.unsynced_wal.push(op);
+    }
+
+    fn sync_wal(&mut self) {
+        self.durable_wal.clone_from(&self.volatile_wal);
+        self.unsynced_wal.clear();
+    }
+
+    fn remove_wal(&mut self) {
+        self.durable_wal = None;
+        self.volatile_wal = None;
+        self.unsynced_wal.clear();
     }
 
     fn sync_db(&mut self) {
@@ -524,6 +646,27 @@ impl FileBufferModel {
         }
     }
 
+    fn apply_write_stream(
+        db: &mut Vec<u8>,
+        journal: &mut Option<Vec<u8>>,
+        wal: &mut Option<Vec<u8>>,
+        ops: &[PendingWrite],
+        tear_last: Option<usize>,
+    ) {
+        if let Some(keep_bytes) = tear_last {
+            if let Some((last, prior)) = ops.split_last() {
+                for op in prior {
+                    Self::apply_write_op(db, journal, wal, op, None);
+                }
+                Self::apply_write_op(db, journal, wal, last, Some(keep_bytes));
+            }
+        } else {
+            for op in ops {
+                Self::apply_write_op(db, journal, wal, op, None);
+            }
+        }
+    }
+
     /// Constructs the durable crash image according to `policy` (never touching live RAM caches).
     #[must_use]
     pub fn build_crash_image(
@@ -533,19 +676,22 @@ impl FileBufferModel {
     ) -> CrashImage {
         let mut db = self.durable_db.clone();
         let mut journal = self.durable_journal.clone();
+        let mut wal = self.durable_wal.clone();
 
         match policy {
             TornWritePolicy::DropUnsynced => {}
             TornWritePolicy::DurablePlusSubset { mask } => {
-                // Interleave unsynced journal and DB writes with deterministic bitmask selection.
-                let mut combined: Vec<&PendingWrite> =
-                    Vec::with_capacity(self.unsynced_journal.len() + self.unsynced_db.len());
+                // Interleave unsynced journal, WAL, and DB writes with deterministic bitmask selection.
+                let mut combined: Vec<&PendingWrite> = Vec::with_capacity(
+                    self.unsynced_journal.len() + self.unsynced_wal.len() + self.unsynced_db.len(),
+                );
                 combined.extend(self.unsynced_journal.iter());
+                combined.extend(self.unsynced_wal.iter());
                 combined.extend(self.unsynced_db.iter());
                 for (idx, op) in combined.into_iter().enumerate() {
                     let bit = 1_u64.wrapping_shl(u32::try_from(idx % 64).unwrap_or(0));
                     if (mask & bit) != 0 {
-                        Self::apply_write_op(&mut db, &mut journal, op, None);
+                        Self::apply_write_op(&mut db, &mut journal, &mut wal, op, None);
                     }
                 }
             }
@@ -558,6 +704,10 @@ impl FileBufferModel {
                             | FaultOp::JournalWriteAtStart
                     )
                 );
+                let wal_target = matches!(
+                    last_target,
+                    Some(FaultOp::WalWriteHeader | FaultOp::WalWriteFrames | FaultOp::WalTruncate)
+                );
                 let db_target = matches!(
                     last_target,
                     Some(
@@ -567,43 +717,30 @@ impl FileBufferModel {
                             | FaultOp::StoreTruncatePages
                     )
                 );
-
-                // Apply earlier unsynced ops on the non-torn stream or prior to the torn final write.
-                if journal_target {
-                    for op in &self.unsynced_db {
-                        Self::apply_write_op(&mut db, &mut journal, op, None);
-                    }
-                    if let Some((last, prior)) = self.unsynced_journal.split_last() {
-                        for op in prior {
-                            Self::apply_write_op(&mut db, &mut journal, op, None);
-                        }
-                        Self::apply_write_op(&mut db, &mut journal, last, Some(keep_bytes));
-                    }
-                } else if db_target {
-                    for op in &self.unsynced_journal {
-                        Self::apply_write_op(&mut db, &mut journal, op, None);
-                    }
-                    if let Some((last, prior)) = self.unsynced_db.split_last() {
-                        for op in prior {
-                            Self::apply_write_op(&mut db, &mut journal, op, None);
-                        }
-                        Self::apply_write_op(&mut db, &mut journal, last, Some(keep_bytes));
-                    }
-                } else {
-                    // Tear whichever stream has trailing unsynced writes cleanly.
-                    if let Some((last, prior)) = self.unsynced_journal.split_last() {
-                        for op in prior {
-                            Self::apply_write_op(&mut db, &mut journal, op, None);
-                        }
-                        Self::apply_write_op(&mut db, &mut journal, last, Some(keep_bytes));
-                    }
-                    if let Some((last, prior)) = self.unsynced_db.split_last() {
-                        for op in prior {
-                            Self::apply_write_op(&mut db, &mut journal, op, None);
-                        }
-                        Self::apply_write_op(&mut db, &mut journal, last, Some(keep_bytes));
-                    }
-                }
+                let tear_j = (journal_target || (!wal_target && !db_target)).then_some(keep_bytes);
+                let tear_w = (wal_target || (!journal_target && !db_target)).then_some(keep_bytes);
+                let tear_d = (db_target || (!journal_target && !wal_target)).then_some(keep_bytes);
+                Self::apply_write_stream(
+                    &mut db,
+                    &mut journal,
+                    &mut wal,
+                    &self.unsynced_journal,
+                    tear_j,
+                );
+                Self::apply_write_stream(
+                    &mut db,
+                    &mut journal,
+                    &mut wal,
+                    &self.unsynced_wal,
+                    tear_w,
+                );
+                Self::apply_write_stream(
+                    &mut db,
+                    &mut journal,
+                    &mut wal,
+                    &self.unsynced_db,
+                    tear_d,
+                );
             }
         }
 
@@ -614,6 +751,7 @@ impl FileBufferModel {
         CrashImage {
             db_bytes: db,
             journal_bytes: journal,
+            wal_bytes: wal,
             journal_durably_present,
             hot_journal_present_with_records,
             journal_remove_completed: self.stage == CommitProtocolStage::CommitPointCompleted,
@@ -635,6 +773,8 @@ pub struct CrashImage {
     pub db_bytes: Vec<u8>,
     /// Journal bytes present in the crash image (`None` if unlinked/never synced).
     pub journal_bytes: Option<Vec<u8>>,
+    /// WAL bytes present in the crash image (`None` if unlinked/never created).
+    pub wal_bytes: Option<Vec<u8>>,
     /// True when the journal file exists in `CrashImage`.
     pub journal_durably_present: bool,
     /// True when `journal_bytes` decodes a header with `record_count > 0`.
@@ -644,7 +784,7 @@ pub struct CrashImage {
 }
 
 impl CrashImage {
-    /// Materializes this crash image into `dir/crash.db` (and `crash.db-journal` if present).
+    /// Materializes this crash image into `dir/crash.db` (plus `-journal` / `-wal` if present).
     ///
     /// # Errors
     /// Returns an I/O error if writing the scratch files fails.
@@ -652,10 +792,15 @@ impl CrashImage {
         std::fs::create_dir_all(dir)?;
         let db_path = dir.join("crash.db");
         let journal_path = dir.join("crash.db-journal");
+        let wal_path = dir.join("crash.db-wal");
         let _ = std::fs::remove_file(&journal_path);
+        let _ = std::fs::remove_file(&wal_path);
         std::fs::write(&db_path, &self.db_bytes)?;
         if let Some(ref jbytes) = self.journal_bytes {
             std::fs::write(&journal_path, jbytes)?;
+        }
+        if let Some(ref wbytes) = self.wal_bytes {
+            std::fs::write(&wal_path, wbytes)?;
         }
         Ok(db_path)
     }
@@ -731,6 +876,19 @@ impl FaultController {
         spec: Option<FaultSpec>,
         record_boundaries: bool,
     ) -> Self {
+        Self::new_with_wal(initial_db, initial_journal, None, spec, record_boundaries)
+    }
+
+    /// Creates an unfaulted controller initialized from `initial_db`, `initial_journal`,
+    /// and `initial_wal`.
+    #[must_use]
+    pub fn new_with_wal(
+        initial_db: Vec<u8>,
+        initial_journal: Option<Vec<u8>>,
+        initial_wal: Option<Vec<u8>>,
+        spec: Option<FaultSpec>,
+        record_boundaries: bool,
+    ) -> Self {
         Self {
             spec,
             active_phase: FaultPhase::Normal,
@@ -739,7 +897,7 @@ impl FaultController {
             record_boundaries,
             global_counts: BTreeMap::new(),
             step_counts: BTreeMap::new(),
-            model: FileBufferModel::new(initial_db, initial_journal),
+            model: FileBufferModel::new_with_wal(initial_db, initial_journal, initial_wal),
             trigger: TriggerState::Armed,
             triggered_op: None,
             triggered_occurrence: None,
@@ -790,7 +948,17 @@ impl FaultController {
 
     /// Replaces the tracked durable/volatile image cleanly (used after resetting between crash passes).
     pub fn reset_model_from_bytes(&mut self, db_bytes: Vec<u8>, journal_bytes: Option<Vec<u8>>) {
-        self.model = FileBufferModel::new(db_bytes, journal_bytes);
+        self.reset_model_from_bytes_with_wal(db_bytes, journal_bytes, None);
+    }
+
+    /// Replaces the tracked durable/volatile image including `-wal` bytes.
+    pub fn reset_model_from_bytes_with_wal(
+        &mut self,
+        db_bytes: Vec<u8>,
+        journal_bytes: Option<Vec<u8>>,
+        wal_bytes: Option<Vec<u8>>,
+    ) {
+        self.model = FileBufferModel::new_with_wal(db_bytes, journal_bytes, wal_bytes);
         if let TriggerState::Triggered { crashed, .. } = &mut self.trigger {
             *crashed = false;
         }
@@ -851,11 +1019,29 @@ impl FaultController {
         if spec.op == op && spec.target_occurrence == occurrence && spec.position == pos {
             return Some(match spec.mode {
                 FaultMode::None => return None,
-                FaultMode::TransientIo => InternalFaultKind::TransientIo,
+                FaultMode::TransientIo | FaultMode::PartialWriteIo => {
+                    InternalFaultKind::TransientIo
+                }
                 FaultMode::PowerLossCrash | FaultMode::TornCrash | FaultMode::RecoveryCrash => {
                     InternalFaultKind::CrashInjected
                 }
             });
+        }
+        None
+    }
+
+    fn partial_write_keep_bytes(&self, op: FaultOp, occurrence: usize) -> Option<usize> {
+        let spec = self.spec.as_ref()?;
+        if spec.mode == FaultMode::PartialWriteIo
+            && matches!(self.trigger, TriggerState::Armed)
+            && spec.phase == self.active_phase
+            && self.step_filter_matches()
+            && spec.op == op
+            && spec.target_occurrence == occurrence
+            && spec.position == FaultPosition::Before
+            && let TornWritePolicy::DurablePlusTornPrefix { keep_bytes } = spec.torn_policy
+        {
+            return Some(keep_bytes);
         }
         None
     }
@@ -1081,6 +1267,10 @@ impl<S: LockableStore> LockableStore for FaultInjectingStore<S> {
 
     fn acquire_lock(&mut self, target: LockLevel) -> Result<(), StorageError> {
         self.inner.acquire_lock(target)
+    }
+
+    fn set_wal_checkpoint_os_lock_suspended(&mut self, suspend: bool) -> Result<(), StorageError> {
+        self.inner.set_wal_checkpoint_os_lock_suspended(suspend)
     }
 }
 
@@ -1395,4 +1585,258 @@ fn write_partial_prefix<S: WritablePageStore>(
         inner.write_page(pid, &page_buf)?;
     }
     Ok(())
+}
+
+/// [`WalStore`] wrapper injecting deterministic faults and recording `volatile` vs.
+/// `durable` WAL writes under a shared [`FaultController`].
+#[derive(Debug)]
+pub struct FaultInjectingWal<W> {
+    inner: W,
+    controller: Arc<Mutex<FaultController>>,
+}
+
+impl<W> FaultInjectingWal<W> {
+    /// Wraps `inner` under `controller`.
+    #[must_use]
+    pub const fn new(inner: W, controller: Arc<Mutex<FaultController>>) -> Self {
+        Self { inner, controller }
+    }
+
+    fn lock_ctrl(&self) -> std::sync::MutexGuard<'_, FaultController> {
+        self.controller
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl<W: WalStore> WalStore for FaultInjectingWal<W> {
+    fn exists(&self) -> Result<bool, WalError> {
+        if self.lock_ctrl().is_crashed() {
+            return Err(WalError::Io(io::Error::other("frozen post-crash handle")));
+        }
+        self.inner.exists()
+    }
+
+    fn file_len(&self) -> Result<u64, WalError> {
+        if self.lock_ctrl().is_crashed() {
+            return Err(WalError::Io(io::Error::other("frozen post-crash handle")));
+        }
+        self.inner.file_len()
+    }
+
+    fn read_header(&self) -> Result<Option<[u8; WAL_HEADER_SIZE]>, WalError> {
+        let occ = self
+            .lock_ctrl()
+            .before_op(FaultOp::WalReadHeader)
+            .map_err(WalError::Io)?;
+        let res = self.inner.read_header();
+        if res.is_ok() {
+            self.lock_ctrl()
+                .finish_after_op(FaultOp::WalReadHeader, occ, |_| {})
+                .map_err(WalError::Io)?;
+        }
+        res
+    }
+
+    fn read_frame_payload_into(
+        &self,
+        frame_index: u32,
+        page_size: PageSize,
+        out: &mut [u8],
+    ) -> Result<(), WalError> {
+        let occ = self
+            .lock_ctrl()
+            .before_op(FaultOp::WalReadFrame)
+            .map_err(WalError::Io)?;
+        let res = self
+            .inner
+            .read_frame_payload_into(frame_index, page_size, out);
+        if res.is_ok() {
+            self.lock_ctrl()
+                .finish_after_op(FaultOp::WalReadFrame, occ, |_| {})
+                .map_err(WalError::Io)?;
+        }
+        res
+    }
+
+    fn read_range(&self, offset: u64, buf: &mut [u8]) -> Result<usize, WalError> {
+        let occ = self
+            .lock_ctrl()
+            .before_op(FaultOp::WalReadRange)
+            .map_err(WalError::Io)?;
+        let res = self.inner.read_range(offset, buf);
+        if res.is_ok() {
+            self.lock_ctrl()
+                .finish_after_op(FaultOp::WalReadRange, occ, |_| {})
+                .map_err(WalError::Io)?;
+        }
+        res
+    }
+
+    fn write_header(&mut self, header: &[u8; WAL_HEADER_SIZE]) -> Result<(), WalError> {
+        let (occ, partial_keep) = {
+            let mut ctrl = self.lock_ctrl();
+            let occ = ctrl
+                .advance_boundary(FaultOp::WalWriteHeader)
+                .map_err(WalError::Io)?;
+            if let Some(keep) = ctrl.partial_write_keep_bytes(FaultOp::WalWriteHeader, occ) {
+                (occ, Some(keep))
+            } else {
+                if let Some(kind) =
+                    ctrl.matches_spec(FaultOp::WalWriteHeader, occ, FaultPosition::Before)
+                {
+                    return Err(WalError::Io(ctrl.trigger_fault(
+                        kind,
+                        FaultOp::WalWriteHeader,
+                        occ,
+                        FaultPosition::Before,
+                        false,
+                    )));
+                }
+                (occ, None)
+            }
+        };
+        if let Some(keep) = partial_keep {
+            let take = keep.min(header.len());
+            self.inner.write_raw_at(0, &header[..take])?;
+            let mut ctrl = self.lock_ctrl();
+            ctrl.model.record_wal_write(PendingWrite::WalWriteAt {
+                offset: 0,
+                data: header[..take].to_vec(),
+            });
+            return Err(WalError::Io(ctrl.trigger_fault(
+                InternalFaultKind::TransientIo,
+                FaultOp::WalWriteHeader,
+                occ,
+                FaultPosition::Before,
+                true,
+            )));
+        }
+        let res = self.inner.write_header(header);
+        if res.is_ok() {
+            let data = header.to_vec();
+            self.lock_ctrl()
+                .finish_after_op(FaultOp::WalWriteHeader, occ, |m| {
+                    m.record_wal_write(PendingWrite::WalWriteAt { offset: 0, data });
+                })
+                .map_err(WalError::Io)?;
+        }
+        res
+    }
+
+    fn write_frames_at(
+        &mut self,
+        start_frame: u32,
+        page_size: PageSize,
+        coalesced_frames: &[u8],
+    ) -> Result<(), WalError> {
+        let frame_stride = WAL_FRAME_HEADER_SIZE + page_size.as_usize();
+        let byte_offset = WAL_HEADER_SIZE
+            + usize::try_from(start_frame.saturating_sub(1)).unwrap_or(0) * frame_stride;
+        let (occ, partial_keep) = {
+            let mut ctrl = self.lock_ctrl();
+            let occ = ctrl
+                .advance_boundary(FaultOp::WalWriteFrames)
+                .map_err(WalError::Io)?;
+            if let Some(keep) = ctrl.partial_write_keep_bytes(FaultOp::WalWriteFrames, occ) {
+                (occ, Some(keep))
+            } else {
+                if let Some(kind) =
+                    ctrl.matches_spec(FaultOp::WalWriteFrames, occ, FaultPosition::Before)
+                {
+                    return Err(WalError::Io(ctrl.trigger_fault(
+                        kind,
+                        FaultOp::WalWriteFrames,
+                        occ,
+                        FaultPosition::Before,
+                        false,
+                    )));
+                }
+                (occ, None)
+            }
+        };
+        if let Some(keep) = partial_keep {
+            let take = keep.min(coalesced_frames.len());
+            self.inner.write_raw_at(
+                u64::try_from(byte_offset).unwrap_or(u64::MAX),
+                &coalesced_frames[..take],
+            )?;
+            let mut ctrl = self.lock_ctrl();
+            ctrl.model.record_wal_write(PendingWrite::WalWriteAt {
+                offset: byte_offset,
+                data: coalesced_frames[..take].to_vec(),
+            });
+            return Err(WalError::Io(ctrl.trigger_fault(
+                InternalFaultKind::TransientIo,
+                FaultOp::WalWriteFrames,
+                occ,
+                FaultPosition::Before,
+                true,
+            )));
+        }
+        let res = self
+            .inner
+            .write_frames_at(start_frame, page_size, coalesced_frames);
+        if res.is_ok() {
+            let data = coalesced_frames.to_vec();
+            self.lock_ctrl()
+                .finish_after_op(FaultOp::WalWriteFrames, occ, |m| {
+                    m.record_wal_write(PendingWrite::WalWriteAt {
+                        offset: byte_offset,
+                        data,
+                    });
+                })
+                .map_err(WalError::Io)?;
+        }
+        res
+    }
+
+    fn sync(&mut self) -> Result<(), WalError> {
+        let occ = self
+            .lock_ctrl()
+            .before_op(FaultOp::WalSync)
+            .map_err(WalError::Io)?;
+        let res = self.inner.sync();
+        if res.is_ok() {
+            self.lock_ctrl()
+                .finish_after_op(FaultOp::WalSync, occ, FileBufferModel::sync_wal)
+                .map_err(WalError::Io)?;
+        }
+        res
+    }
+
+    fn truncate(&mut self, new_len: u64) -> Result<(), WalError> {
+        let occ = self
+            .lock_ctrl()
+            .before_op(FaultOp::WalTruncate)
+            .map_err(WalError::Io)?;
+        let res = self.inner.truncate(new_len);
+        if res.is_ok() {
+            let len_usize = usize::try_from(new_len).unwrap_or(usize::MAX);
+            self.lock_ctrl()
+                .finish_after_op(FaultOp::WalTruncate, occ, |m| {
+                    m.record_wal_write(PendingWrite::WalTruncate { new_len: len_usize });
+                })
+                .map_err(WalError::Io)?;
+        }
+        res
+    }
+
+    fn remove(&mut self) -> Result<(), WalError> {
+        let occ = self
+            .lock_ctrl()
+            .before_op(FaultOp::WalRemove)
+            .map_err(WalError::Io)?;
+        let res = self.inner.remove();
+        if res.is_ok() {
+            self.lock_ctrl()
+                .finish_after_op(FaultOp::WalRemove, occ, FileBufferModel::remove_wal)
+                .map_err(WalError::Io)?;
+        }
+        res
+    }
+
+    fn write_raw_at(&mut self, offset: u64, bytes: &[u8]) -> Result<(), WalError> {
+        self.inner.write_raw_at(offset, bytes)
+    }
 }

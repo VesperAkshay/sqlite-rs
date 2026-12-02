@@ -7,14 +7,16 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use sqlite_core::Database;
-use sqlite_journal::{FileJournalStore, JournalError, JournalStore};
+use sqlite_journal::{FileJournalStore, FileWalStore, JournalError, JournalStore};
 use sqlite_storage::{
     DatabaseFile, LockLevel, LockableStore, PageId, PageSize, PageStore, StorageError,
     WritablePageStore, init_empty_database_page_one,
 };
 use sqlite_types::{DatabaseError, DatabaseHeader, decode_database_header_with_file_len};
 
-use crate::fault::{FaultController, FaultInjectingJournal, FaultInjectingStore};
+use crate::fault::{
+    FaultController, FaultInjectingJournal, FaultInjectingStore, FaultInjectingWal,
+};
 use crate::op::SimOp;
 
 const DEFAULT_CACHE_CAPACITY: usize = 128;
@@ -718,9 +720,11 @@ impl SimBackend for FaultDiskBackend {
             ctrl.set_setup_mode(true);
         }
 
-        let db = Database::from_parts(
+        let wal = FileWalStore::for_database(&self.db_path);
+        let db = Database::open_with_wal(
             FaultInjectingStore::new(store, Arc::clone(&self.controller)),
             FaultInjectingJournal::new(journal, Arc::clone(&self.controller)),
+            Box::new(FaultInjectingWal::new(wal, Arc::clone(&self.controller))),
             DEFAULT_CACHE_CAPACITY,
         )?;
         self.controller
@@ -736,9 +740,11 @@ impl SimBackend for FaultDiskBackend {
             .ok_or("FaultDiskBackend reopened before open_initial")?;
         let store = DatabaseFile::open_read_write(&self.db_path)?;
         let journal = FileJournalStore::for_database(&self.db_path);
-        Ok(Database::from_parts(
+        let wal = FileWalStore::for_database(&self.db_path);
+        Ok(Database::open_with_wal(
             FaultInjectingStore::new(store, Arc::clone(&self.controller)),
             FaultInjectingJournal::new(journal, Arc::clone(&self.controller)),
+            Box::new(FaultInjectingWal::new(wal, Arc::clone(&self.controller))),
             DEFAULT_CACHE_CAPACITY,
         )?)
     }

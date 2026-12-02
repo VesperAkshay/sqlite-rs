@@ -17,8 +17,8 @@ use sqlite_storage::{LockLevel, LockableStore, PageId, PageSize, StorageError, W
 use sqlite_types::{IndexColumnSpec, IndexRangeBound, ScanControl, TableLeafCell, Value};
 
 use crate::wal_coord::{
-    PinnedWalSnapshot, WalCoordinationEntry, next_reader_id, open_wal_store_and_coord,
-    sync_wal_from_store,
+    CheckpointMode, CheckpointOutcome, PinnedWalSnapshot, WalCoordinationEntry, next_reader_id,
+    open_wal_coord, open_wal_store_and_coord, sync_wal_from_store,
 };
 
 /// Lifecycle state of a write transaction.
@@ -127,6 +127,7 @@ pub struct TransactionManager<S, J> {
     wal: Arc<Mutex<Box<dyn WalStore + Send>>>,
     wal_coord: Arc<Mutex<WalCoordinationEntry>>,
     sync_mode: WalSyncMode,
+    wal_autocheckpoint: u32,
     pinned_snapshot: Option<PinnedWalSnapshot>,
     last_recovery: RecoveryReport,
     nonce_counter: u32,
@@ -147,9 +148,30 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
     ///
     /// Returns [`TransactionError`] if locking, hot-journal recovery, WAL recovery,
     /// or pager initialization fails.
-    pub fn open(
+    pub fn open(store: S, journal: J, cache_capacity: usize) -> Result<Self, TransactionError> {
+        Self::open_internal(store, journal, None, cache_capacity)
+    }
+
+    /// Opens a transaction manager using an explicit [`WalStore`] implementation
+    /// (e.g. a fault-injecting WAL wrapper in `sqlite-sim`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransactionError`] if locking, hot-journal recovery, WAL recovery,
+    /// or pager initialization fails.
+    pub fn open_with_wal(
+        store: S,
+        journal: J,
+        wal: Box<dyn WalStore + Send>,
+        cache_capacity: usize,
+    ) -> Result<Self, TransactionError> {
+        Self::open_internal(store, journal, Some(wal), cache_capacity)
+    }
+
+    fn open_internal(
         mut store: S,
         mut journal: J,
+        custom_wal: Option<Box<dyn WalStore + Send>>,
         cache_capacity: usize,
     ) -> Result<Self, TransactionError> {
         let mut last_recovery = RecoveryReport {
@@ -170,7 +192,10 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
             last_recovery = res?;
         }
 
-        let (wal, wal_coord) = open_wal_store_and_coord(&store);
+        let (wal, wal_coord) = match custom_wal {
+            Some(w) => (Arc::new(Mutex::new(w)), open_wal_coord(&store)),
+            None => open_wal_store_and_coord(&store),
+        };
         let mut pager = Pager::open(store, cache_capacity)?;
         if pager.store().header().is_wal_mode() {
             let (wal_gen, mx_frame) = sync_wal_from_store(&mut pager, &wal, &wal_coord)?;
@@ -190,6 +215,7 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
             wal,
             wal_coord,
             sync_mode: WalSyncMode::Full,
+            wal_autocheckpoint: 1000,
             pinned_snapshot: None,
             last_recovery,
             nonce_counter: 0x517C_C1B7,
@@ -289,6 +315,17 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
     #[must_use]
     pub fn is_wal_mode(&self) -> bool {
         self.pager.store().header().is_wal_mode()
+    }
+
+    /// Returns the configured WAL auto-checkpoint frame threshold (`0` = disabled).
+    #[must_use]
+    pub const fn wal_autocheckpoint(&self) -> u32 {
+        self.wal_autocheckpoint
+    }
+
+    /// Sets the WAL auto-checkpoint frame threshold (`0` = disabled).
+    pub const fn set_wal_autocheckpoint(&mut self, threshold: u32) {
+        self.wal_autocheckpoint = threshold;
     }
 
     /// Returns the active [`WalSyncMode`] (`PRAGMA synchronous`).
@@ -836,6 +873,7 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
             .set_wal_overlay(wal_gen, end_frame, idx_arc, Arc::clone(&self.wal));
         self.pager.validate_wal_snapshot_cache()?;
         let _ = self.pager.store_mut().release_lock();
+        self.checkpoint_passive_if_needed(self.wal_autocheckpoint);
         Ok(())
     }
 
@@ -1186,6 +1224,441 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
 
         let _ = self.pager.store_mut().release_lock();
         op_res
+    }
+
+    /// Runs a WAL checkpoint in `mode`, returning `(busy, log_frames, checkpointed_frames)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransactionError`] if the store is read-only or an I/O / WAL error occurs.
+    #[allow(clippy::too_many_lines)]
+    pub fn checkpoint(
+        &mut self,
+        mode: CheckpointMode,
+    ) -> Result<CheckpointOutcome, TransactionError> {
+        if !self.pager.store().is_writable() {
+            return Err(TransactionError::Storage(StorageError::ReadOnly));
+        }
+        if !self.is_wal_mode() {
+            return Ok(CheckpointOutcome {
+                busy: false,
+                log_frames: -1,
+                checkpointed_frames: -1,
+            });
+        }
+
+        let lock_timeout = if mode == CheckpointMode::Passive {
+            Duration::ZERO
+        } else {
+            self.busy_timeout
+        };
+        let lock_deadline = Instant::now() + lock_timeout;
+
+        if let Err(err) = self
+            .pager
+            .store_mut()
+            .acquire_lock_with_timeout(LockLevel::Shared, lock_timeout)
+        {
+            if matches!(err, StorageError::Busy) {
+                let (mx, nb) = self.current_wal_checkpoint_counts();
+                return Ok(CheckpointOutcome {
+                    busy: true,
+                    log_frames: i64::from(mx),
+                    checkpointed_frames: i64::from(nb),
+                });
+            }
+            return Err(err.into());
+        }
+
+        if let Err(err) = self.pager.store_mut().acquire_lock_with_timeout(
+            LockLevel::Reserved,
+            lock_deadline.saturating_duration_since(Instant::now()),
+        ) {
+            let _ = self.pager.store_mut().release_lock();
+            if matches!(err, StorageError::Busy) {
+                let (mx, nb) = self.current_wal_checkpoint_counts();
+                return Ok(CheckpointOutcome {
+                    busy: true,
+                    log_frames: i64::from(mx),
+                    checkpointed_frames: i64::from(nb),
+                });
+            }
+            return Err(err.into());
+        }
+
+        let res = self.checkpoint_locked(mode, lock_deadline);
+        let _ = self.pager.store_mut().release_lock();
+        res
+    }
+
+    /// Runs a best-effort `PASSIVE` auto-checkpoint if `autocheckpoint > 0` and
+    /// `mx_frame >= autocheckpoint`. Never fails or rolls back a committed transaction.
+    pub fn checkpoint_passive_if_needed(&mut self, autocheckpoint: u32) {
+        if autocheckpoint == 0 || !self.is_wal_mode() || !self.pager.store().is_writable() {
+            return;
+        }
+        let mx_frame = {
+            let coord = self
+                .wal_coord
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let idx = coord
+                .index
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            idx.max_committed_frame()
+        };
+        if mx_frame >= autocheckpoint {
+            let _ = self.checkpoint(CheckpointMode::Passive);
+        }
+    }
+
+    fn current_wal_checkpoint_counts(&self) -> (u32, u32) {
+        let coord = self
+            .wal_coord
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mx = coord
+            .index
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .max_committed_frame();
+        (mx, coord.n_backfill.min(mx))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn checkpoint_locked(
+        &mut self,
+        mode: CheckpointMode,
+        lock_deadline: Instant,
+    ) -> Result<CheckpointOutcome, TransactionError> {
+        let _ = self.sync_and_refresh_wal()?;
+
+        let wal_file_len = {
+            let wal = self
+                .wal
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if wal.exists()? { wal.file_len()? } else { 0 }
+        };
+
+        let (mx_frame, mut n_backfill, min_reader_mark, has_active_readers, min_safe_pages) = {
+            let coord = self
+                .wal_coord
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let idx = coord
+                .index
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mx = idx.max_committed_frame();
+            let nb = coord.n_backfill.min(mx);
+            let min_mark = coord.active_readers.values().min().copied();
+            let has_readers = !coord.active_readers.is_empty();
+            let mut safe_pages = 0_u32;
+            for &mark in coord.active_readers.values() {
+                let p = if mark == 0 {
+                    self.pager.store().page_count()
+                } else {
+                    idx.snapshot_db_pages(mark)
+                        .unwrap_or_else(|| self.pager.store().page_count())
+                };
+                safe_pages = safe_pages.max(p);
+            }
+            (mx, nb, min_mark, has_readers, safe_pages)
+        };
+
+        if mx_frame == 0 {
+            if mode == CheckpointMode::Truncate {
+                if has_active_readers {
+                    return Ok(CheckpointOutcome {
+                        busy: true,
+                        log_frames: 0,
+                        checkpointed_frames: 0,
+                    });
+                }
+                if self
+                    .acquire_exclusive_for_wal_reset(lock_deadline)?
+                    .is_err()
+                {
+                    return Ok(CheckpointOutcome {
+                        busy: true,
+                        log_frames: 0,
+                        checkpointed_frames: 0,
+                    });
+                }
+                if wal_file_len > 0 {
+                    let mut wal = self
+                        .wal
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    wal.truncate(0)?;
+                    wal.sync()?;
+                }
+                self.reset_wal_after_truncate();
+            }
+            return Ok(CheckpointOutcome {
+                busy: false,
+                log_frames: 0,
+                checkpointed_frames: 0,
+            });
+        }
+
+        let mut backfill_limit = min_reader_mark.unwrap_or(mx_frame).min(mx_frame);
+        if n_backfill < backfill_limit {
+            let target_db_pages = {
+                let coord = self
+                    .wal_coord
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let idx = coord
+                    .index
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                idx.snapshot_db_pages(backfill_limit).unwrap_or(0)
+            };
+            // Catch 2: never truncate base DB below any active reader's safe page count,
+            // and never write a Page 1 with header.page_count < physical_file_pages without truncating.
+            if target_db_pages == 0 || target_db_pages < min_safe_pages {
+                backfill_limit = n_backfill;
+            }
+        }
+
+        if n_backfill < backfill_limit {
+            if !has_active_readers
+                && self
+                    .acquire_exclusive_for_wal_reset(lock_deadline)?
+                    .is_err()
+            {
+                return Ok(CheckpointOutcome {
+                    busy: true,
+                    log_frames: i64::from(mx_frame),
+                    checkpointed_frames: i64::from(n_backfill),
+                });
+            }
+            if has_active_readers {
+                self.pager
+                    .store_mut()
+                    .set_wal_checkpoint_os_lock_suspended(true)?;
+            }
+            let backfill_res = self.backfill_wal_frames(n_backfill, backfill_limit);
+            if has_active_readers {
+                let _ = self
+                    .pager
+                    .store_mut()
+                    .set_wal_checkpoint_os_lock_suspended(false);
+            }
+            backfill_res?;
+            n_backfill = backfill_limit;
+            let base_window = self.pager.store().read_version_window()?;
+            let mut coord = self
+                .wal_coord
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            coord.n_backfill = n_backfill;
+            coord.last_base_window = base_window;
+        }
+
+        match mode {
+            CheckpointMode::Passive | CheckpointMode::Full => Ok(CheckpointOutcome {
+                busy: n_backfill < mx_frame,
+                log_frames: i64::from(mx_frame),
+                checkpointed_frames: i64::from(n_backfill),
+            }),
+            CheckpointMode::Restart => {
+                if n_backfill < mx_frame || has_active_readers {
+                    return Ok(CheckpointOutcome {
+                        busy: true,
+                        log_frames: i64::from(mx_frame),
+                        checkpointed_frames: i64::from(n_backfill),
+                    });
+                }
+                if self
+                    .acquire_exclusive_for_wal_reset(lock_deadline)?
+                    .is_err()
+                {
+                    return Ok(CheckpointOutcome {
+                        busy: true,
+                        log_frames: i64::from(mx_frame),
+                        checkpointed_frames: i64::from(n_backfill),
+                    });
+                }
+                self.wal_coord
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .restart_pending = true;
+                Ok(CheckpointOutcome {
+                    busy: false,
+                    log_frames: i64::from(mx_frame),
+                    checkpointed_frames: i64::from(mx_frame),
+                })
+            }
+            CheckpointMode::Truncate => {
+                if n_backfill < mx_frame || has_active_readers {
+                    return Ok(CheckpointOutcome {
+                        busy: true,
+                        log_frames: i64::from(mx_frame),
+                        checkpointed_frames: i64::from(n_backfill),
+                    });
+                }
+                if self
+                    .acquire_exclusive_for_wal_reset(lock_deadline)?
+                    .is_err()
+                {
+                    return Ok(CheckpointOutcome {
+                        busy: true,
+                        log_frames: i64::from(mx_frame),
+                        checkpointed_frames: i64::from(n_backfill),
+                    });
+                }
+                {
+                    let mut wal = self
+                        .wal
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if wal.exists()? && wal.file_len()? > 0 {
+                        wal.truncate(0)?;
+                        wal.sync()?;
+                    }
+                }
+                self.reset_wal_after_truncate();
+                Ok(CheckpointOutcome {
+                    busy: false,
+                    log_frames: 0,
+                    checkpointed_frames: 0,
+                })
+            }
+        }
+    }
+
+    fn acquire_exclusive_for_wal_reset(
+        &mut self,
+        deadline: Instant,
+    ) -> Result<Result<(), ()>, TransactionError> {
+        for level in [LockLevel::Pending, LockLevel::Exclusive] {
+            match self.pager.store_mut().acquire_lock_with_timeout(
+                level,
+                deadline.saturating_duration_since(Instant::now()),
+            ) {
+                Ok(()) => {}
+                Err(StorageError::Busy) => return Ok(Err(())),
+                Err(err) => return Err(err.into()),
+            }
+        }
+        Ok(Ok(()))
+    }
+
+    fn reset_wal_after_truncate(&mut self) {
+        let (new_gen, idx_arc) = {
+            let mut coord = self
+                .wal_coord
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            coord
+                .index
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
+            coord.generation_seq = coord.generation_seq.wrapping_add(1).max(1);
+            coord.n_backfill = 0;
+            coord.restart_pending = false;
+            coord.last_observed_len = 0;
+            coord.last_observed_hdr = None;
+            (coord.generation_seq, Arc::clone(&coord.index))
+        };
+        self.pager
+            .set_wal_overlay(new_gen, 0, idx_arc, Arc::clone(&self.wal));
+    }
+
+    fn backfill_wal_frames(
+        &mut self,
+        after_frame: u32,
+        backfill_limit: u32,
+    ) -> Result<(), TransactionError> {
+        let page_size = self.pager.page_size();
+        let page_size_usize = page_size.as_usize();
+        let p1 = PageId::new(1)?;
+
+        // Ensure WAL frames are durable before copying into the base database file.
+        {
+            let mut wal = self
+                .wal
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if wal.exists()? {
+                wal.sync()?;
+            }
+        }
+
+        let (frames_to_backfill, target_db_pages, p1_fallback_frame) = {
+            let coord = self
+                .wal_coord
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let idx = coord
+                .index
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let frames = idx.latest_frames_in_range(after_frame, backfill_limit);
+            let target_pages = idx
+                .snapshot_db_pages(backfill_limit)
+                .unwrap_or_else(|| self.pager.store().page_count());
+            let p1_frame = idx.lookup_page(p1, backfill_limit);
+            (frames, target_pages, p1_frame)
+        };
+
+        if frames_to_backfill.is_empty() && target_db_pages == self.pager.store().page_count() {
+            return Ok(());
+        }
+
+        let mut pages_to_write = Vec::with_capacity(frames_to_backfill.len());
+        {
+            let wal = self
+                .wal
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (pid, frame_idx) in frames_to_backfill {
+                let mut buf = vec![0_u8; page_size_usize];
+                wal.read_frame_payload_into(frame_idx, page_size, &mut buf)?;
+                pages_to_write.push((pid, buf));
+            }
+        }
+
+        let store_pages = self.pager.store().page_count();
+        if target_db_pages > store_pages {
+            self.pager
+                .store_mut()
+                .allocate_pages(target_db_pages - store_pages)?;
+        }
+
+        let written_pages = u64::try_from(pages_to_write.len()).unwrap_or(0);
+        if target_db_pages < store_pages {
+            let p1_pos = pages_to_write.iter().position(|(pid, _)| *pid == p1);
+            let p1_buf = if let Some(pos) = p1_pos {
+                Some(pages_to_write.remove(pos).1)
+            } else if let Some(f1) = p1_fallback_frame {
+                let mut buf = vec![0_u8; page_size_usize];
+                self.wal
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .read_frame_payload_into(f1, page_size, &mut buf)?;
+                Some(buf)
+            } else {
+                None
+            };
+            self.pager.write_raw_coalesced_pages(&pages_to_write)?;
+            self.pager
+                .store_mut()
+                .truncate_pages(target_db_pages, p1_buf.as_deref())?;
+        } else {
+            self.pager.write_raw_coalesced_pages(&pages_to_write)?;
+        }
+
+        self.pager.store_mut().sync()?;
+        self.pager.invalidate_base_clean_pages();
+        self.io_stats.db_pages_written += written_pages;
+        self.io_stats.db_syncs += 1;
+        Ok(())
     }
 
     fn commit_vacuum_copy_back(
@@ -2327,6 +2800,8 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> WriteTransaction<'_,
         if dirty.is_empty() && !grew {
             let _ = self.manager.pager.store_mut().release_lock();
             self.state = TransactionState::Committed;
+            let threshold = self.manager.wal_autocheckpoint;
+            self.manager.checkpoint_passive_if_needed(threshold);
             return Ok(TransactionState::Committed);
         }
 
@@ -2337,19 +2812,34 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> WriteTransaction<'_,
                     .wal_coord
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let prev_generation = coord.last_generation;
-                let need_new_header = coord
-                    .index
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .generation()
-                    .is_none();
-                let target_gen = if need_new_header {
-                    coord.generation_seq.wrapping_add(1).max(1)
-                } else {
-                    coord.generation_seq
+                let (prev_generation, need_wrap_frame_one, target_gen) = {
+                    let idx_guard = coord
+                        .index
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mx = idx_guard.max_committed_frame();
+                    let wrap = coord.restart_pending
+                        || (mx > 0 && coord.n_backfill == mx && coord.active_readers.is_empty());
+                    let need_new_header = idx_guard.generation().is_none() || wrap;
+                    let target_gen = if need_new_header {
+                        coord.generation_seq.wrapping_add(1).max(1)
+                    } else {
+                        coord.generation_seq
+                    };
+                    (coord.last_generation, wrap, target_gen)
                 };
-                let outcome = {
+                if need_wrap_frame_one {
+                    coord
+                        .index
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clear();
+                    coord.n_backfill = 0;
+                    coord.restart_pending = false;
+                    coord.last_observed_hdr = None;
+                    coord.last_observed_len = 0;
+                }
+                let commit_res = {
                     let mut wal_store = self
                         .manager
                         .wal
@@ -2367,7 +2857,24 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> WriteTransaction<'_,
                         &mut **wal_store,
                         &mut idx,
                         prev_generation,
-                    )?
+                    )
+                };
+                let outcome = match commit_res {
+                    Ok(out) => out,
+                    Err(err) => {
+                        let maybe_gen = coord
+                            .index
+                            .read()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .generation();
+                        if let Some(g) = maybe_gen {
+                            coord.last_generation = Some(g);
+                            coord.generation_seq = target_gen;
+                        }
+                        coord.last_observed_hdr = None;
+                        coord.last_observed_len = 0;
+                        return Err(err.into());
+                    }
                 };
                 let wal_len = self
                     .manager
@@ -2403,6 +2910,8 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> WriteTransaction<'_,
             );
             let _ = self.manager.pager.store_mut().release_lock();
             self.state = TransactionState::Committed;
+            let threshold = self.manager.wal_autocheckpoint;
+            self.manager.checkpoint_passive_if_needed(threshold);
             return Ok(TransactionState::Committed);
         }
 

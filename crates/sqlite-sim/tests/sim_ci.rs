@@ -8,9 +8,11 @@ use sqlite_sim::fault::{
 };
 use sqlite_sim::fault_runner::{
     FailureClass, FaultFailure, FaultRunConfig, FaultSignature, discover_boundaries,
-    run_fault_scenario,
+    run_fault_scenario, run_fault_sweep,
 };
-use sqlite_sim::op::{ParityPolicy, SimOp, SimProfile, StoreMode, parse_trace, serialize_trace};
+use sqlite_sim::op::{
+    ParityPolicy, SimJournalMode, SimOp, SimProfile, StoreMode, parse_trace, serialize_trace,
+};
 use sqlite_sim::oracle::resolve_sqlite3_bin;
 use sqlite_sim::runner::{FailureKind, SimConfig, run_simulation};
 use sqlite_sim::{generate_trace, shrink_failing_trace, shrink_fault_failure};
@@ -60,6 +62,7 @@ fn shrinker_reduces_synthetic_failing_trace() {
         steps: ops.len(),
         profile: SimProfile::DmlHeavy,
         mode: StoreMode::Memory,
+        journal_mode: SimJournalMode::Delete,
         differential: false,
         shrink_on_fail: false,
         page_size: default_ps(),
@@ -88,6 +91,7 @@ fn ci_memory_simulation_all_profiles() {
             steps: 50,
             profile,
             mode: StoreMode::Memory,
+            journal_mode: SimJournalMode::Delete,
             differential: false,
             shrink_on_fail: true,
             page_size: default_ps(),
@@ -112,6 +116,7 @@ fn ci_disk_simulation_with_optional_differential() {
             steps: 60,
             profile,
             mode: StoreMode::Disk,
+            journal_mode: SimJournalMode::Delete,
             differential: oracle_available,
             shrink_on_fail: true,
             page_size: default_ps(),
@@ -617,4 +622,198 @@ fn ci_transient_io_in_multi_statement_begin_rolls_back_atomically() {
         external_sqlite_check: oracle,
     };
     run_fault_scenario(&ops, &clean_cfg).expect("unfaulted negative probe inside BEGIN succeeds");
+}
+
+#[test]
+fn ci_disk_wal_simulation_with_optional_differential() {
+    let oracle_available = resolve_sqlite3_bin().is_file();
+    for profile in [SimProfile::FullMix, SimProfile::PreparedAndSchema] {
+        let config = SimConfig {
+            seeds: vec![0xA, 0xB],
+            steps: 60,
+            profile,
+            mode: StoreMode::Disk,
+            journal_mode: SimJournalMode::Wal,
+            differential: oracle_available,
+            shrink_on_fail: true,
+            page_size: default_ps(),
+            output_dir: PathBuf::from("target/sim-failures"),
+        };
+        let report = run_simulation(&config);
+        assert!(
+            report.is_clean(),
+            "disk WAL sim (differential={oracle_available}) failed for {}: {:?}",
+            profile.as_str(),
+            report.failures
+        );
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn ci_fault_wal_commit_and_checkpoint_boundaries() {
+    let ps = default_ps();
+    let oracle = resolve_sqlite3_bin().is_file();
+    let pad = "W".repeat(900);
+
+    // 1. WAL commit crash sweep (FULL & NORMAL) across header, frames, and sync.
+    for sync_pragma in ["PRAGMA synchronous = FULL;", "PRAGMA synchronous = NORMAL;"] {
+        let mut ops = vec![
+            sql_op("PRAGMA journal_mode = WAL;"),
+            sql_op("PRAGMA wal_autocheckpoint = 0;"),
+            sql_op("CREATE TABLE w_items (id INTEGER PRIMARY KEY, k TEXT, pad TEXT);"),
+            sql_op(&format!("INSERT INTO w_items VALUES (1, 'seed', '{pad}');")),
+            sql_op(sync_pragma),
+            SimOp::Begin,
+        ];
+        for id in 2..=8 {
+            ops.push(sql_op(&format!(
+                "INSERT INTO w_items VALUES ({id}, 'k_{id}', '{pad}');"
+            )));
+        }
+        ops.push(SimOp::Commit);
+        let commit_step = ops.len() - 1;
+
+        let report = run_fault_sweep(
+            &ops,
+            Some(commit_step),
+            true,
+            TornWritePolicy::DropUnsynced,
+            ps,
+            oracle,
+        );
+        assert!(
+            report.failures.is_empty(),
+            "WAL commit sweep ({sync_pragma}) failed: {:?}",
+            report.failures
+        );
+
+        // Torn WAL header (< 32B) and torn mid-frame during commit.
+        let boundaries = discover_boundaries(&ops, Some(commit_step), ps).unwrap();
+        if let Some(hdr_b) = boundaries.iter().find(|b| b.op == FaultOp::WalWriteHeader) {
+            let cfg = FaultRunConfig {
+                spec: FaultSpec {
+                    mode: FaultMode::TornCrash,
+                    op: FaultOp::WalWriteHeader,
+                    target_occurrence: hdr_b.step_occurrence,
+                    position: FaultPosition::After,
+                    phase: FaultPhase::Normal,
+                    torn_policy: TornWritePolicy::DurablePlusTornPrefix { keep_bytes: 16 },
+                    recovery_spec: None,
+                },
+                step_filter: Some(commit_step),
+                page_size: ps,
+                external_sqlite_check: oracle,
+            };
+            let ok = run_fault_scenario(&ops, &cfg).expect("torn WAL header recovers");
+            assert!(!ok.committed_post_tx);
+        }
+        if let Some(frm_b) = boundaries.iter().find(|b| b.op == FaultOp::WalWriteFrames) {
+            for keep in [12_usize, 24 + 64] {
+                let cfg = FaultRunConfig {
+                    spec: FaultSpec {
+                        mode: FaultMode::TornCrash,
+                        op: FaultOp::WalWriteFrames,
+                        target_occurrence: frm_b.step_occurrence,
+                        position: FaultPosition::After,
+                        phase: FaultPhase::Normal,
+                        torn_policy: TornWritePolicy::DurablePlusTornPrefix { keep_bytes: keep },
+                        recovery_spec: None,
+                    },
+                    step_filter: Some(commit_step),
+                    page_size: ps,
+                    external_sqlite_check: oracle,
+                };
+                let ok = run_fault_scenario(&ops, &cfg).expect("torn WAL frame recovers");
+                assert!(!ok.committed_post_tx);
+            }
+
+            // Outcome 4: partial physical write + mid-write Err(Io) on WalWriteFrames.
+            let p_cfg = FaultRunConfig {
+                spec: FaultSpec {
+                    mode: FaultMode::PartialWriteIo,
+                    op: FaultOp::WalWriteFrames,
+                    target_occurrence: frm_b.step_occurrence,
+                    position: FaultPosition::Before,
+                    phase: FaultPhase::Normal,
+                    torn_policy: TornWritePolicy::DurablePlusTornPrefix {
+                        keep_bytes: 24 + 64,
+                    },
+                    recovery_spec: None,
+                },
+                step_filter: Some(commit_step),
+                page_size: ps,
+                external_sqlite_check: oracle,
+            };
+            let p_ok = run_fault_scenario(&ops, &p_cfg).expect("Outcome 4 PartialWriteIo recovers");
+            assert!(!p_ok.committed_post_tx);
+        }
+    }
+
+    // 2. synchronous = FULL durability check: crash AFTER commit returns Ok MUST recover post_commit.
+    {
+        let ops = vec![
+            sql_op("PRAGMA journal_mode = WAL;"),
+            sql_op("PRAGMA wal_autocheckpoint = 0;"),
+            sql_op("PRAGMA synchronous = FULL;"),
+            sql_op("CREATE TABLE dur (id INTEGER PRIMARY KEY, v TEXT);"),
+            sql_op("INSERT INTO dur VALUES (1, 'durable');"),
+            sql_op("SELECT COUNT(*) FROM dur;"),
+        ];
+        let boundaries = discover_boundaries(&ops, Some(4), ps).unwrap();
+        let sync_b = boundaries
+            .iter()
+            .rfind(|b| b.op == FaultOp::WalSync)
+            .expect("WAL commit syncs");
+        let cfg = FaultRunConfig {
+            spec: FaultSpec {
+                mode: FaultMode::PowerLossCrash,
+                op: FaultOp::WalSync,
+                target_occurrence: sync_b.step_occurrence,
+                position: FaultPosition::After,
+                phase: FaultPhase::Normal,
+                torn_policy: TornWritePolicy::DropUnsynced,
+                recovery_spec: None,
+            },
+            step_filter: Some(4),
+            page_size: ps,
+            external_sqlite_check: oracle,
+        };
+        let ok = run_fault_scenario(&ops, &cfg).expect("post-WalSync crash recovers");
+        assert!(
+            ok.committed_post_tx,
+            "synchronous=FULL crash after WalSync must preserve post_commit"
+        );
+    }
+
+    // 3. PASSIVE / RESTART / TRUNCATE mid-checkpoint crash sweeps.
+    for ckpt_sql in [
+        "PRAGMA wal_checkpoint(PASSIVE);",
+        "PRAGMA wal_checkpoint(RESTART);",
+        "PRAGMA wal_checkpoint(TRUNCATE);",
+    ] {
+        let ops = vec![
+            sql_op("PRAGMA journal_mode = WAL;"),
+            sql_op("PRAGMA wal_autocheckpoint = 0;"),
+            sql_op("CREATE TABLE ck (id INTEGER PRIMARY KEY, v TEXT);"),
+            sql_op(&format!(
+                "INSERT INTO ck VALUES (1, '{pad}'), (2, '{pad}');"
+            )),
+            sql_op(ckpt_sql),
+            sql_op(&format!("INSERT INTO ck VALUES (3, '{pad}');")),
+        ];
+        let rep = run_fault_sweep(
+            &ops,
+            Some(4),
+            true,
+            TornWritePolicy::DropUnsynced,
+            ps,
+            oracle,
+        );
+        assert!(
+            rep.failures.is_empty(),
+            "checkpoint sweep ({ckpt_sql}) failed: {:?}",
+            rep.failures
+        );
+    }
 }

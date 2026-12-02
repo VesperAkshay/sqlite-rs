@@ -618,3 +618,381 @@ fn wal_end_to_end_bidirectional_sqlite3_interop() {
     cleanup(&sqlite_to_rust);
     cleanup(&uncheckpointed_copy);
 }
+
+#[test]
+fn wal_checkpoint_semantics_guards_and_truncate_torn_wal() {
+    let db_path = temp_db_path("ckpt_guards");
+    cleanup(&db_path);
+
+    // 1. :memory: and DELETE mode return (0, -1, -1).
+    {
+        let mut mem = Database::open_memory(PageSize::new(4096).unwrap()).unwrap();
+        assert_eq!(
+            mem.query("PRAGMA wal_checkpoint;").unwrap().rows,
+            vec![vec![
+                Value::Integer(0),
+                Value::Integer(-1),
+                Value::Integer(-1)
+            ]]
+        );
+    }
+
+    let mut db = Database::create(&db_path, PageSize::new(4096).unwrap()).unwrap();
+    assert_eq!(
+        db.query("PRAGMA wal_checkpoint(TRUNCATE);").unwrap().rows,
+        vec![vec![
+            Value::Integer(0),
+            Value::Integer(-1),
+            Value::Integer(-1)
+        ]]
+    );
+
+    // 2. Empty WAL returns (0, 0, 0).
+    db.execute("PRAGMA journal_mode = WAL;").unwrap();
+    assert_eq!(
+        db.query("PRAGMA wal_checkpoint;").unwrap().rows,
+        vec![vec![
+            Value::Integer(0),
+            Value::Integer(0),
+            Value::Integer(0)
+        ]]
+    );
+
+    // 3. Rejects checkpoint inside an active explicit transaction.
+    let mut sess = db.begin_deferred().unwrap();
+    sess.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT);")
+        .unwrap();
+    let err = sess.execute("PRAGMA wal_checkpoint(PASSIVE);").unwrap_err();
+    assert!(err.to_string().contains("within a transaction"));
+    sess.commit().unwrap();
+
+    // 4. Repeated PASSIVE calls are idempotent: (0, mx, mx) both times.
+    let first = db.query("PRAGMA wal_checkpoint(PASSIVE);").unwrap();
+    let second = db.query("PRAGMA wal_checkpoint(PASSIVE);").unwrap();
+    assert_eq!(first.rows[0][0], Value::Integer(0));
+    let mx = first.rows[0][1].clone();
+    assert_eq!(first.rows[0][2], mx);
+    assert_eq!(second.rows, first.rows);
+
+    // 5. Read-only handle rejects checkpoint.
+    {
+        let mut ro = Database::open_read_only(&db_path).unwrap();
+        assert!(ro.query("PRAGMA wal_checkpoint(PASSIVE);").is_err());
+    }
+
+    // 6. TRUNCATE on mx_frame == 0 with non-empty torn -wal bytes truncates to 0 bytes.
+    assert_eq!(
+        db.query("PRAGMA wal_checkpoint(TRUNCATE);").unwrap().rows,
+        vec![vec![
+            Value::Integer(0),
+            Value::Integer(0),
+            Value::Integer(0)
+        ]]
+    );
+    drop(db);
+    let wal_path = wal_path_for(&db_path);
+    std::fs::write(&wal_path, [0xAA_u8; 48]).unwrap();
+    assert_eq!(std::fs::metadata(&wal_path).unwrap().len(), 48);
+
+    let mut db2 = Database::open(&db_path).unwrap();
+    assert_eq!(
+        db2.query("PRAGMA wal_checkpoint(TRUNCATE);").unwrap().rows,
+        vec![vec![
+            Value::Integer(0),
+            Value::Integer(0),
+            Value::Integer(0)
+        ]]
+    );
+    assert_eq!(std::fs::metadata(&wal_path).unwrap().len(), 0);
+    drop(db2);
+    cleanup(&db_path);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn wal_checkpoint_reader_pinned_partial_backfill_and_shrink_then_grow() {
+    let db_path = temp_db_path("ckpt_partial_shrink_grow");
+    cleanup(&db_path);
+
+    let mut db_a = Database::create(&db_path, PageSize::new(4096).unwrap()).unwrap();
+    db_a.execute("PRAGMA journal_mode = WAL;").unwrap();
+    db_a.execute("PRAGMA wal_autocheckpoint = 0;").unwrap();
+    db_a.execute("CREATE TABLE kv (id INTEGER PRIMARY KEY, val TEXT);")
+        .unwrap();
+    db_a.execute("INSERT INTO kv VALUES (1, 'base');").unwrap();
+    assert_eq!(
+        db_a.query("PRAGMA wal_checkpoint(TRUNCATE);").unwrap().rows,
+        vec![vec![
+            Value::Integer(0),
+            Value::Integer(0),
+            Value::Integer(0)
+        ]]
+    );
+
+    // A. read_mark == 0 reader blocks PASSIVE from writing base DB.
+    let mut db_b = Database::open(&db_path).unwrap();
+    let mut r_zero = db_b.begin_deferred().unwrap();
+    assert_eq!(
+        r_zero
+            .query("SELECT val FROM kv WHERE id = 1;")
+            .unwrap()
+            .rows[0][0],
+        Value::Text("base".to_owned())
+    );
+    db_a.execute("UPDATE kv SET val = 'tx1' WHERE id = 1;")
+        .unwrap();
+    let res_zero = db_a.query("PRAGMA wal_checkpoint(PASSIVE);").unwrap();
+    assert_eq!(res_zero.rows[0][0], Value::Integer(1));
+    assert_eq!(res_zero.rows[0][2], Value::Integer(0));
+    r_zero.commit().unwrap();
+
+    // B. Multi-version update + growth under pinned reader at TX1.
+    // Re-open or start reader at TX1:
+    let mut r_tx1 = db_b.begin_deferred().unwrap();
+    assert_eq!(
+        r_tx1
+            .query("SELECT val FROM kv WHERE id = 1;")
+            .unwrap()
+            .rows[0][0],
+        Value::Text("tx1".to_owned())
+    );
+    let pad = "P".repeat(900);
+    for i in 2..=12 {
+        db_a.execute(&format!("INSERT INTO kv VALUES ({i}, '{pad}');"))
+            .unwrap();
+    }
+    db_a.execute("UPDATE kv SET val = 'tx2' WHERE id = 1;")
+        .unwrap();
+
+    let partial = db_a.query("PRAGMA wal_checkpoint(PASSIVE);").unwrap();
+    assert_eq!(partial.rows[0][0], Value::Integer(1));
+    let Value::Integer(ckpt_frames) = partial.rows[0][2] else {
+        panic!("expected integer");
+    };
+    assert!(ckpt_frames > 0);
+    let Value::Integer(total_frames) = partial.rows[0][1] else {
+        panic!("expected integer");
+    };
+    assert!(ckpt_frames < total_frames);
+
+    // Reader at TX1 still sees 'tx1' and 1 row!
+    assert_eq!(
+        r_tx1
+            .query("SELECT val FROM kv WHERE id = 1;")
+            .unwrap()
+            .rows[0][0],
+        Value::Text("tx1".to_owned())
+    );
+    assert_eq!(
+        r_tx1.query("SELECT COUNT(*) FROM kv;").unwrap().rows[0][0],
+        Value::Integer(1)
+    );
+    r_tx1.commit().unwrap();
+
+    // Now TRUNCATE completes full backfill & truncates -wal to 0 bytes.
+    assert_eq!(
+        db_a.query("PRAGMA wal_checkpoint(TRUNCATE);").unwrap().rows,
+        vec![vec![
+            Value::Integer(0),
+            Value::Integer(0),
+            Value::Integer(0)
+        ]]
+    );
+    assert_eq!(std::fs::metadata(wal_path_for(&db_path)).unwrap().len(), 0);
+    assert_eq!(
+        db_a.query("SELECT val FROM kv WHERE id = 1;").unwrap().rows[0][0],
+        Value::Text("tx2".to_owned())
+    );
+
+    // C. Shrink-then-grow partial backfill under pinned reader (Catch 2).
+    // Base DB currently has > 4 pages; shrink via DELETE + VACUUM in TX1, then grow in TX2.
+    db_a.execute("DELETE FROM kv WHERE id > 1;").unwrap();
+    db_a.execute("VACUUM;").unwrap();
+    let mut r_shrunk = db_b.begin_deferred().unwrap();
+    assert_eq!(
+        r_shrunk.query("SELECT COUNT(*) FROM kv;").unwrap().rows[0][0],
+        Value::Integer(1)
+    );
+    for i in 20..=30 {
+        db_a.execute(&format!("INSERT INTO kv VALUES ({i}, '{pad}');"))
+            .unwrap();
+    }
+    let partial_shrink = db_a.query("PRAGMA wal_checkpoint(PASSIVE);").unwrap();
+    assert_eq!(partial_shrink.rows[0][0], Value::Integer(1));
+    assert_eq!(
+        r_shrunk.query("SELECT COUNT(*) FROM kv;").unwrap().rows[0][0],
+        Value::Integer(1)
+    );
+    r_shrunk.commit().unwrap();
+    assert_eq!(
+        db_a.query("PRAGMA wal_checkpoint(TRUNCATE);").unwrap().rows,
+        vec![vec![
+            Value::Integer(0),
+            Value::Integer(0),
+            Value::Integer(0)
+        ]]
+    );
+    drop(db_b);
+    drop(db_a);
+
+    assert_eq!(
+        run_sqlite3(&db_path, "PRAGMA integrity_check;"),
+        "integrity_check\nok"
+    );
+    cleanup(&db_path);
+}
+
+#[test]
+fn wal_checkpoint_restart_wrap_and_sqlite3_interop() {
+    let db_path = temp_db_path("ckpt_restart_interop");
+    cleanup(&db_path);
+
+    {
+        let mut db = Database::create(&db_path, PageSize::new(4096).unwrap()).unwrap();
+        db.execute("PRAGMA journal_mode = WAL;").unwrap();
+        db.execute("PRAGMA wal_autocheckpoint = 0;").unwrap();
+        db.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT);")
+            .unwrap();
+        db.execute("INSERT INTO items VALUES (1, 'tx1'), (2, 'tx2');")
+            .unwrap();
+
+        let restart_res = db.query("PRAGMA wal_checkpoint(RESTART);").unwrap();
+        assert_eq!(restart_res.rows[0][0], Value::Integer(0));
+        assert!(matches!(restart_res.rows[0][1], Value::Integer(n) if n > 0));
+        assert_eq!(restart_res.rows[0][1], restart_res.rows[0][2]);
+    }
+
+    let wal_len_after_restart = std::fs::metadata(wal_path_for(&db_path)).unwrap().len();
+    assert!(wal_len_after_restart > 32);
+
+    // Reopen before TX3 (idempotency after RESTART without new writes) then commit TX3 (frame-1 wrap).
+    {
+        let mut db = Database::open(&db_path).unwrap();
+        assert_eq!(
+            db.query("SELECT COUNT(*) FROM items;").unwrap().rows[0][0],
+            Value::Integer(2)
+        );
+        db.execute("INSERT INTO items VALUES (3, 'tx3-after-restart');")
+            .unwrap();
+    }
+
+    // External SQLite 3.55.0 reads all 3 rows and passes integrity_check (stopping at salt mismatch).
+    assert_eq!(
+        run_sqlite3(&db_path, "PRAGMA integrity_check;"),
+        "integrity_check\nok"
+    );
+    let rows_out = run_sqlite3(&db_path, "SELECT id, label FROM items ORDER BY id;");
+    assert!(rows_out.contains("1|tx1"));
+    assert!(rows_out.contains("2|tx2"));
+    assert!(rows_out.contains("3|tx3-after-restart"));
+
+    // Reverse direction: sqlite3 writes uncheckpointed WAL -> sqlite-rs runs TRUNCATE -> sqlite3 verifies.
+    let rev_copy = temp_db_path("ckpt_restart_rev_copy");
+    cleanup(&rev_copy);
+    {
+        let mut child = std::process::Command::new(common::resolve_sqlite3_bin())
+            .arg(&db_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let mut reader = BufReader::new(stdout);
+        writeln!(
+            stdin,
+            "PRAGMA wal_autocheckpoint = 0;\n\
+             INSERT INTO items VALUES (4, 'from-sqlite3');\n\
+             SELECT 'CAPTURE_READY';"
+        )
+        .unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).unwrap();
+            assert!(n > 0, "sqlite3 exited before CAPTURE_READY");
+            if line.trim() == "CAPTURE_READY" {
+                break;
+            }
+        }
+        std::fs::copy(&db_path, &rev_copy).unwrap();
+        std::fs::copy(wal_path_for(&db_path), wal_path_for(&rev_copy)).unwrap();
+        writeln!(stdin, ".quit").unwrap();
+        stdin.flush().unwrap();
+        drop(stdin);
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+    }
+    assert!(std::fs::metadata(wal_path_for(&rev_copy)).unwrap().len() > 32);
+    {
+        let mut db = Database::open(&rev_copy).unwrap();
+        assert_eq!(
+            db.query("PRAGMA wal_checkpoint(TRUNCATE);").unwrap().rows,
+            vec![vec![
+                Value::Integer(0),
+                Value::Integer(0),
+                Value::Integer(0)
+            ]]
+        );
+    }
+    assert_eq!(std::fs::metadata(wal_path_for(&rev_copy)).unwrap().len(), 0);
+    assert_eq!(
+        run_sqlite3(&rev_copy, "PRAGMA integrity_check;"),
+        "integrity_check\nok"
+    );
+    let final_rows = run_sqlite3(&rev_copy, "SELECT id, label FROM items ORDER BY id;");
+    assert!(final_rows.contains("4|from-sqlite3"));
+
+    cleanup(&rev_copy);
+    cleanup(&db_path);
+}
+
+#[test]
+fn wal_autocheckpoint_threshold_and_best_effort_under_reader() {
+    let db_path = temp_db_path("autocheckpoint");
+    cleanup(&db_path);
+
+    let mut db = Database::create(&db_path, PageSize::new(4096).unwrap()).unwrap();
+    db.execute("PRAGMA journal_mode = WAL;").unwrap();
+    assert_eq!(
+        db.query("PRAGMA wal_autocheckpoint;").unwrap().rows[0][0],
+        Value::Integer(1000)
+    );
+    assert_eq!(
+        db.query("PRAGMA wal_autocheckpoint = -5;").unwrap().rows[0][0],
+        Value::Integer(0)
+    );
+    assert_eq!(
+        db.query("PRAGMA wal_autocheckpoint = 2;").unwrap().rows[0][0],
+        Value::Integer(2)
+    );
+
+    db.execute("CREATE TABLE ac (id INTEGER PRIMARY KEY, v INT);")
+        .unwrap();
+
+    // Hold a reader at read_mark == 0 (or early mark); commits must still succeed even if auto-ckpt is busy.
+    let mut reader_db = Database::open(&db_path).unwrap();
+    let mut pinned = reader_db.begin_deferred().unwrap();
+    assert_eq!(
+        pinned.query("SELECT COUNT(*) FROM ac;").unwrap().rows[0][0],
+        Value::Integer(0)
+    );
+
+    for i in 1..=4 {
+        db.execute(&format!("INSERT INTO ac VALUES ({i}, {i});"))
+            .unwrap();
+    }
+    pinned.commit().unwrap();
+
+    // Next commit with no active reader triggers best-effort PASSIVE auto-checkpoint cleanly.
+    db.execute("INSERT INTO ac VALUES (5, 5);").unwrap();
+    let ckpt = db.query("PRAGMA wal_checkpoint(PASSIVE);").unwrap();
+    assert_eq!(ckpt.rows[0][0], Value::Integer(0));
+    assert_eq!(ckpt.rows[0][1], ckpt.rows[0][2]);
+
+    drop(reader_db);
+    drop(db);
+    cleanup(&db_path);
+}
