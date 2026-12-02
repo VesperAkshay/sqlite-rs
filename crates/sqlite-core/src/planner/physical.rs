@@ -1005,11 +1005,14 @@ fn evaluate_index_candidate(
 }
 
 pub(crate) fn col_is_index_compatible(
-    _schema: &TableSchema,
-    _col_idx: usize,
+    schema: &TableSchema,
+    col_idx: usize,
     collation: Collation,
 ) -> bool {
-    collation == Collation::Binary
+    schema
+        .columns
+        .get(col_idx)
+        .is_some_and(|col| col.collation == collation)
 }
 
 fn find_eq_conjunct(conjuncts: &[Expr], used: &[bool], col_name: &str) -> Option<(usize, Expr)> {
@@ -1251,7 +1254,9 @@ fn collect_expr_col_indices(expr: &Expr, schema: &TableSchema, out: &mut Vec<usi
                 collect_expr_col_indices(arg, schema, out);
             }
         }
-        Expr::Unary { expr, .. } => collect_expr_col_indices(expr, schema, out),
+        Expr::Unary { expr, .. } | Expr::Collate { expr, .. } => {
+            collect_expr_col_indices(expr, schema, out);
+        }
         Expr::Binary { left, right, .. } => {
             collect_expr_col_indices(left, schema, out);
             collect_expr_col_indices(right, schema, out);
@@ -1299,7 +1304,7 @@ pub(crate) fn combine_conjuncts(conjuncts: &[Expr]) -> Option<Expr> {
 fn is_bind_constant_expr(expr: &Expr) -> bool {
     match expr {
         Expr::Literal(_) | Expr::Parameter { .. } => true,
-        Expr::Column { .. } | Expr::Function { .. } => false,
+        Expr::Column { .. } | Expr::Function { .. } | Expr::Collate { .. } => false,
         Expr::Unary { expr, .. } => is_bind_constant_expr(expr),
         Expr::Binary { left, right, .. } => {
             is_bind_constant_expr(left) && is_bind_constant_expr(right)

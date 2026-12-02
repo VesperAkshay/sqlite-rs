@@ -15,7 +15,8 @@ use sqlite_sim::fault_runner::{
 };
 use sqlite_sim::generator::generate_trace;
 use sqlite_sim::op::{
-    SimJournalMode, SimOp, SimProfile, StoreMode, export_sql_script, parse_trace, serialize_trace,
+    ParityPolicy, SimJournalMode, SimOp, SimProfile, StoreMode, export_sql_script, parse_trace,
+    serialize_trace,
 };
 use sqlite_sim::oracle::resolve_sqlite3_bin;
 use sqlite_sim::rng::SimRng;
@@ -340,17 +341,19 @@ fn run_replay_mode(args: &CliArgs, differential: bool) -> ExitCode {
     let ps = PageSize::new(4096).expect("4096 valid");
 
     if args.fault_sweep {
-        return execute_fault_sweep_cmd(args, &ops, ps, differential);
+        let fault_ops = with_journal_mode_prefix(args.journal_mode, ops);
+        return execute_fault_sweep_cmd(args, &fault_ops, ps, differential);
     }
     if args.fault_mode != FaultMode::None {
-        let spec = build_explicit_fault_spec(args, &ops, args.start_seed);
+        let fault_ops = with_journal_mode_prefix(args.journal_mode, ops);
+        let spec = build_explicit_fault_spec(args, &fault_ops, args.start_seed);
         let cfg = FaultRunConfig {
             spec,
             step_filter: None,
             page_size: ps,
             external_sqlite_check: differential,
         };
-        return match run_fault_scenario(&ops, &cfg) {
+        return match run_fault_scenario(&fault_ops, &cfg) {
             Ok(ok) => {
                 println!(
                     "Replay fault OK (committed_post_tx={}, step={})",
@@ -452,9 +455,33 @@ fn execute_fault_sweep_cmd(
     }
 }
 
+fn with_journal_mode_prefix(journal_mode: SimJournalMode, mut ops: Vec<SimOp>) -> Vec<SimOp> {
+    if journal_mode == SimJournalMode::Wal {
+        let already_wal = ops.first().is_some_and(|op| {
+            matches!(
+                op,
+                SimOp::ExecSql { sql, .. } if sql.to_ascii_uppercase().contains("JOURNAL_MODE")
+            )
+        });
+        if !already_wal {
+            ops.insert(
+                0,
+                SimOp::ExecSql {
+                    sql: "PRAGMA journal_mode = WAL;".to_owned(),
+                    policy: ParityPolicy::Strict,
+                },
+            );
+        }
+    }
+    ops
+}
+
 fn run_fault_campaign(args: &CliArgs, ps: PageSize, external_sqlite: bool) -> ExitCode {
     if args.fault_sweep {
-        let ops = generate_trace(args.start_seed, args.profile, StoreMode::Disk, args.steps);
+        let ops = with_journal_mode_prefix(
+            args.journal_mode,
+            generate_trace(args.start_seed, args.profile, StoreMode::Disk, args.steps),
+        );
         return execute_fault_sweep_cmd(args, &ops, ps, external_sqlite);
     }
 
@@ -465,7 +492,10 @@ fn run_fault_campaign(args: &CliArgs, ps: PageSize, external_sqlite: bool) -> Ex
 
     for offset in 0..args.num_seeds {
         let seed = args.start_seed.wrapping_add(offset);
-        let ops = generate_trace(seed, args.profile, StoreMode::Disk, args.steps);
+        let ops = with_journal_mode_prefix(
+            args.journal_mode,
+            generate_trace(seed, args.profile, StoreMode::Disk, args.steps),
+        );
         let spec = build_explicit_fault_spec(args, &ops, seed);
         let cfg = FaultRunConfig {
             spec,

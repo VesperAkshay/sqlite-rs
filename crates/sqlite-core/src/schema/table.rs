@@ -35,6 +35,25 @@ pub struct ColumnSchema {
     pub default_value: Value,
     /// Uncoerced SQL representation of the `DEFAULT` value for `PRAGMA table_info`.
     pub default_sql: Option<String>,
+    /// Declared column collation (`BINARY` default, `NOCASE`, or `RTRIM`).
+    pub collation: Collation,
+}
+
+/// Parses an optional SQLite collation name (`BINARY`, `NOCASE`, `RTRIM`), returning
+/// `default` when `name` is `None`.
+pub(crate) fn parse_collation_name(
+    name: Option<&str>,
+    default: Collation,
+) -> Result<Collation, SchemaError> {
+    match name {
+        None => Ok(default),
+        Some(c) if c.eq_ignore_ascii_case("BINARY") => Ok(Collation::Binary),
+        Some(c) if c.eq_ignore_ascii_case("NOCASE") => Ok(Collation::NoCase),
+        Some(c) if c.eq_ignore_ascii_case("RTRIM") => Ok(Collation::Rtrim),
+        Some(other) => Err(SchemaError::InvalidIndexDefinition(format!(
+            "no such collation sequence: {other}"
+        ))),
+    }
 }
 
 impl ColumnSchema {
@@ -56,6 +75,8 @@ impl ColumnSchema {
             Some(Literal::Blob(b)) => Value::Blob(b),
         };
         let default_value = apply_value_affinity(affinity, raw_default);
+        let collation = parse_collation_name(def.collation.as_deref(), Collation::Binary)
+            .unwrap_or(Collation::Binary);
         Self {
             name: def.name,
             data_type: def.data_type,
@@ -67,6 +88,7 @@ impl ColumnSchema {
             is_rowid_alias,
             default_value,
             default_sql: def.default_sql,
+            collation,
         }
     }
 
@@ -195,6 +217,7 @@ impl TableSchema {
             if def.primary_key {
                 pk_count += 1;
             }
+            let _ = parse_collation_name(def.collation.as_deref(), Collation::Binary)?;
             resolved.push(ColumnSchema::from_def(def));
         }
 
@@ -310,17 +333,10 @@ impl IndexSchema {
                     table.name, col_def.column
                 ))
             })?;
-            let collation = match col_def.collation.as_deref() {
-                None => Collation::Binary,
-                Some(c) if c.eq_ignore_ascii_case("BINARY") => Collation::Binary,
-                Some(c) if c.eq_ignore_ascii_case("NOCASE") => Collation::NoCase,
-                Some(c) if c.eq_ignore_ascii_case("RTRIM") => Collation::Rtrim,
-                Some(other) => {
-                    return Err(SchemaError::InvalidIndexDefinition(format!(
-                        "no such collation sequence: {other}"
-                    )));
-                }
-            };
+            let collation = parse_collation_name(
+                col_def.collation.as_deref(),
+                table.columns[col_idx].collation,
+            )?;
             resolved.push(IndexColumnSchema {
                 column_name: table.columns[col_idx].name.clone(),
                 column_index: col_idx,

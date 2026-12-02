@@ -2,6 +2,30 @@
 
 All notable changes to `sqlite-rs` are documented in this file.
 
+## [0.4.0] - 2026-12-03
+
+### Added
+- **SQLite Format 3 WAL File Format & Recovery (`crates/sqlite-journal`, Milestone N4.2)**:
+  - Implemented byte-compatible 32-byte `-wal` header, 24-byte frame header, both LE (`0x377F_0682`) and BE (`0x377F_0683`) cumulative checksums, `WalStore` (`FileWalStore` / `MemoryWalStore`), safe in-process snapshot `WalIndex`, and streaming `recover_wal` matching upstream `wal.c` (`PRAGMA integrity_check == "ok"` in bidirectional SQLite `3.55.0` interop).
+- **WAL Pager, MVCC Snapshots & `PRAGMA journal_mode = WAL` (Milestone N4.3)**:
+  - Implemented Page 1 format bytes `[18, 19]` validation (`(1, 1)` / `(2, 2)` / read-only `> 2`), snapshot-keyed `PageCache` (`(PageId, wal_frame, generation)` with isolated uncommitted dirty buffers), pinned `ReadTransaction` / `BusySnapshot` upgrade detection, `PRAGMA journal_mode = WAL | DELETE`, `PRAGMA synchronous = OFF | NORMAL | FULL`, shrink-safe `WAL -> DELETE` backfill, and WAL-mode `VACUUM`.
+- **WAL Checkpointing & Dual-Mode Fault Simulation (Milestone N4.4)**:
+  - Added `PRAGMA wal_checkpoint(PASSIVE | FULL | RESTART | TRUNCATE)`, `PRAGMA wal_autocheckpoint` (default `1000`), reader-pinned partial backfill, `RESTART` frame-1 salt rotation without truncation, `FaultInjectingWal<W>` with 4-outcome partial-write modeling, and dual-mode `--journal-mode delete|wal` differential & crash sweeps (`120,000` differential steps, `6,808` CLI fault-sweep boundary cases, `15` `sim_ci` tests, and `6` exhaustive fault-sweep tests with `0` failures).
+- **Dual-Mode C-API Scorecard (`benchmarks/baseline-v0.4.0.md`, Milestone N4.5)**:
+  - Extended [`sqlite_c_bench.c`](benchmarks/sqlite_c_bench.c) and added [`scorecard_v040.rs`](crates/sqlite-core/examples/scorecard_v040.rs) to measure Suite A (`DELETE + FULL`, 15 workloads), Suite B (`WAL + NORMAL`, 16 workloads), and Suite C (`WAL + FULL`, 16 workloads) on `4096`-byte pages (`warmup = 3`, `measured = 11`).
+
+### Changed
+- **In-Place Borrowed Binary-Search Index Cursor (`crates/sqlite-types`, Milestone N4.1)**:
+  - Replaced eager per-page payload copying and `Vec<Vec<Value>>` decoding in [`cursor.rs`](crates/sqlite-types/src/btree/cursor.rs) with `BtreePageView` binary search and a shared `IndexSeekComparator` over `BorrowedRecord` / `RecordScratch` (`256,434 -> 0` non-matching decodes, `258,434 -> 0` payload heap allocations per `1,000` lookups; `prepared_point_x1000_in_tx` dropped `21.0x` from `35.387 ms / 86.52x` in `v0.3.0` to `1.684 ms / 5.00x` in `DELETE + FULL`).
+- **Verified `v0.4.0` Scorecard & Known Limitations (Milestone N4.5)**:
+  - **Suite A (`DELETE + FULL`, [`benchmarks/baseline-v0.4.0.md`](benchmarks/baseline-v0.4.0.md)):** `prepared_insert_2000_0idx` `2.108 ms` (`1.30x` vs. C), `prepared_insert_2000_2idx` `8.170 ms` (`2.76x`), `prepared_indexed_point_x200` `5.029 ms` (`0.83x`), `prepared_point_x1000_in_tx` `1.684 ms` (`5.00x`), `aggregate_group_by` `0.216 ms` (`0.67x`).
+  - **Suites B & C (`WAL + NORMAL` / `WAL + FULL`):** In-tx point lookups (`1.856 ms / 6.01x` NORMAL, `1.630 ms / 5.29x` FULL) and `aggregate_group_by` (`0.99x` NORMAL, `0.98x` FULL) perform cleanly.
+  - **Known WAL v1 boundary & latency:** `v0.4.0`'s initial `#![forbid(unsafe_code)]` WAL implementation prioritizes Format 3 byte-compatibility, in-process MVCC snapshot isolation (`WalIndex` without `unsafe` `mmap`-backed `-shm`), and crash safety over peak WAL latency. Without `mmap` `-shm` or persistent `-wal` handle reuse, WAL autocommit reads (`prepared_indexed_point_x200`: `18.239 ms` vs. C `0.360 ms`) and WAL writes/checkpoints (`wal_checkpoint_truncate`: `8.338 ms` vs. C `0.740 ms`) carry higher per-transaction file validation/handle overhead than `DELETE` mode and are targeted for `v0.5.0` optimization.
+
+### Fixed
+- **Schema Collation Inheritance & `Expr::Collate` Parity (Milestone N4.5)**:
+  - Preserved table column `COLLATE` clauses (`BINARY`, `NOCASE`, `RTRIM`) in `ColumnDef` / `ColumnSchema`, updated `IndexSchema::from_create_index` in [`table.rs`](crates/sqlite-core/src/schema/table.rs) to inherit the underlying column's collation when unannotated while honoring explicit `COLLATE` overrides, and added `Expr::Collate` + planner `col_is_index_compatible` parity verified bidirectionally with SQLite `3.55.0` in both `DELETE` and `WAL` modes.
+
 ## [0.3.0] - 2026-11-30
 
 ### Added

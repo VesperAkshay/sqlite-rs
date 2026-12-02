@@ -167,6 +167,8 @@ pub struct ColumnDef {
     pub default_value: Option<Literal>,
     /// Uncoerced SQL representation of the `DEFAULT` value for `PRAGMA table_info.dflt_value`.
     pub default_sql: Option<String>,
+    /// Optional column collation (`BINARY`, `NOCASE`, `RTRIM`).
+    pub collation: Option<String>,
 }
 
 /// Parsed body of a `SELECT` statement.
@@ -294,6 +296,13 @@ pub enum Expr {
         op: UnaryOp,
         /// Operand expression.
         expr: Box<Expr>,
+    },
+    /// Postfix collation override (`<expr> COLLATE <collation>`).
+    Collate {
+        /// Operand expression.
+        expr: Box<Expr>,
+        /// Collation name (`BINARY`, `NOCASE`, `RTRIM`).
+        collation: String,
     },
     /// Binary expression.
     Binary {

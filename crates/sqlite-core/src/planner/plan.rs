@@ -818,6 +818,7 @@ fn sqlite_schema_virtual_table() -> TableSchema {
         is_rowid_alias: false,
         default_value: crate::Value::Null,
         default_sql: None,
+        collation: sqlite_types::Collation::Binary,
     };
     TableSchema {
         name: "sqlite_schema".to_owned(),
@@ -911,7 +912,7 @@ fn ensure_no_column_refs(expr: &Expr) -> Result<(), PlanError> {
             }
             Ok(())
         }
-        Expr::Unary { expr, .. } => ensure_no_column_refs(expr),
+        Expr::Unary { expr, .. } | Expr::Collate { expr, .. } => ensure_no_column_refs(expr),
         Expr::Binary { left, right, .. } => {
             ensure_no_column_refs(left)?;
             ensure_no_column_refs(right)
@@ -969,7 +970,7 @@ fn validate_select_expr(
             allow_aggregates,
             aggregates,
         ),
-        Expr::Unary { expr, .. } => validate_select_expr(
+        Expr::Unary { expr, .. } | Expr::Collate { expr, .. } => validate_select_expr(
             expr,
             columns,
             projection_aliases,
@@ -1147,6 +1148,7 @@ fn infer_projection_name(expr: &Expr) -> String {
         }
         Expr::Literal(_)
         | Expr::Unary { .. }
+        | Expr::Collate { .. }
         | Expr::Binary { .. }
         | Expr::Between { .. }
         | Expr::InList { .. } => "expr".to_owned(),

@@ -384,7 +384,9 @@ fn expr_contains_param(expr: &crate::sql::Expr) -> bool {
         crate::sql::Expr::Parameter { .. } => true,
         crate::sql::Expr::Literal(_) | crate::sql::Expr::Column { .. } => false,
         crate::sql::Expr::Function { args, .. } => args.iter().any(expr_contains_param),
-        crate::sql::Expr::Unary { expr, .. } => expr_contains_param(expr),
+        crate::sql::Expr::Unary { expr, .. } | crate::sql::Expr::Collate { expr, .. } => {
+            expr_contains_param(expr)
+        }
         crate::sql::Expr::Binary { left, right, .. } => {
             expr_contains_param(left) || expr_contains_param(right)
         }

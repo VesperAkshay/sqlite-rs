@@ -463,6 +463,7 @@ impl Parser<'_> {
         let mut unique = false;
         let mut default_value = None;
         let mut default_sql = None;
+        let mut collation = None;
 
         while let Some(tok) = self.peek() {
             match &tok.kind {
@@ -476,7 +477,7 @@ impl Parser<'_> {
                 }
                 TokenKind::Keyword(Keyword::Collate) => {
                     self.advance();
-                    let _ = self.expect_identifier()?;
+                    collation = Some(self.expect_identifier()?);
                 }
                 TokenKind::Keyword(Keyword::Not) => {
                     self.advance();
@@ -543,6 +544,7 @@ impl Parser<'_> {
                 unique,
                 default_value,
                 default_sql,
+                collation,
             },
             raw_col_def,
         ))
@@ -1123,15 +1125,23 @@ impl Parser<'_> {
     }
 
     fn parse_unary(&mut self) -> Result<Expr, SqlError> {
-        if self.consume_kind(&TokenKind::Minus) {
+        let mut expr = if self.consume_kind(&TokenKind::Minus) {
             let inner = self.parse_unary()?;
-            Ok(Expr::Unary {
+            Expr::Unary {
                 op: UnaryOp::Negate,
                 expr: Box::new(inner),
-            })
+            }
         } else {
-            self.parse_primary()
+            self.parse_primary()?
+        };
+        while self.consume_keyword(Keyword::Collate) {
+            let collation = self.expect_identifier()?;
+            expr = Expr::Collate {
+                expr: Box::new(expr),
+                collation,
+            };
         }
+        Ok(expr)
     }
 
     fn parse_primary(&mut self) -> Result<Expr, SqlError> {

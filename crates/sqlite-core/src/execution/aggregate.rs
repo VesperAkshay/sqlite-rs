@@ -513,7 +513,9 @@ fn collect_non_agg_cols(
             }
             Ok(())
         }
-        Expr::Unary { expr, .. } => collect_non_agg_cols(expr, row_columns, aliases, needed),
+        Expr::Unary { expr, .. } | Expr::Collate { expr, .. } => {
+            collect_non_agg_cols(expr, row_columns, aliases, needed)
+        }
         Expr::Binary { left, right, .. } => {
             collect_non_agg_cols(left, row_columns, aliases, needed)?;
             collect_non_agg_cols(right, row_columns, aliases, needed)

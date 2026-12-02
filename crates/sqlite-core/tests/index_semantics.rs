@@ -1004,3 +1004,107 @@ fn n35b_contiguous_and_non_contiguous_growth_and_buffered_journal_integrity() {
     );
     assert_integrity_ok_both(&mut db, &tmp.db_path);
 }
+
+#[test]
+fn n45_index_collation_inheritance_overrides_and_bidirectional_interop() {
+    let big1 = "A".repeat(5_006);
+    let big2 = "B".repeat(5_006);
+
+    // 1. Minimal reproducer in both DELETE and WAL modes + reopen + planner/executor checks.
+    for mode in ["DELETE", "WAL"] {
+        let tmp = TempDirGuard::new(&format!("n45_collate_{mode}"));
+        let mut db = Database::create(&tmp.db_path, PageSize::new(4096).unwrap()).unwrap();
+        db.execute(&format!("PRAGMA journal_mode = {mode};"))
+            .unwrap();
+        db.execute(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT COLLATE NOCASE, b INT, payload TEXT);
+             CREATE INDEX idx_t_ab ON t (a ASC, b DESC);
+             CREATE INDEX idx_t_bin ON t (a COLLATE BINARY);",
+        )
+        .unwrap();
+        db.execute(&format!(
+            "INSERT INTO t (id, a, b, payload) VALUES (9223372036854775807, 'Alpha', 10, '{big1}');
+             INSERT INTO t (id, a, b, payload) VALUES (NULL, 'alpha', 20, 'short');
+             INSERT INTO t (id, a, b, payload) VALUES (1, 'Beta', 5, '{big2}');"
+        ))
+        .unwrap();
+
+        // Inherited NOCASE index is used for `WHERE a = 'alpha'`.
+        let eqp = query_rows(
+            &mut db,
+            "EXPLAIN QUERY PLAN SELECT b FROM t WHERE a = 'alpha';",
+        );
+        let eqp_str = format!("{eqp:?}");
+        assert!(
+            eqp_str.contains("idx_t_ab"),
+            "{mode}: expected idx_t_ab in EQP, got {eqp_str}"
+        );
+        let nocase_rows = query_rows(
+            &mut db,
+            "SELECT b FROM t WHERE a = 'alpha' ORDER BY b DESC;",
+        );
+        assert_eq!(
+            nocase_rows,
+            vec![vec![Value::Integer(20)], vec![Value::Integer(10)]]
+        );
+
+        // Explicit `COLLATE BINARY` in WHERE overrides column collation.
+        let bin_rows = query_rows(&mut db, "SELECT b FROM t WHERE a = 'alpha' COLLATE BINARY;");
+        assert_eq!(bin_rows, vec![vec![Value::Integer(20)]]);
+
+        // Reopen from sqlite_schema must preserve inherited and overridden collations.
+        drop(db);
+        let mut reopened = Database::open(&tmp.db_path).unwrap();
+        let reopened_rows = query_rows(
+            &mut reopened,
+            "SELECT b FROM t WHERE a = 'ALPHA' ORDER BY b DESC;",
+        );
+        assert_eq!(
+            reopened_rows,
+            vec![vec![Value::Integer(20)], vec![Value::Integer(10)]]
+        );
+        assert_integrity_ok_both(&mut reopened, &tmp.db_path);
+    }
+
+    // 2. sqlite3.exe -> sqlite-rs direction (DELETE mode).
+    let tmp_c = TempDirGuard::new("n45_collate_c_to_rust");
+    drop(Database::create(&tmp_c.db_path, PageSize::new(4096).unwrap()).unwrap());
+    run_sqlite_cli(
+        &tmp_c.db_path,
+        &format!(
+            "PRAGMA journal_mode = DELETE;
+             CREATE TABLE t2 (id INTEGER PRIMARY KEY, a TEXT COLLATE NOCASE, b INT, payload TEXT);
+             CREATE INDEX idx_t2_ab ON t2 (a ASC, b DESC);
+             INSERT INTO t2 (id, a, b, payload) VALUES (9223372036854775807, 'Gamma', 100, '{big1}');
+             INSERT INTO t2 (id, a, b, payload) VALUES (NULL, 'gamma', 200, 'mid');"
+        ),
+    );
+    let mut db_c = Database::open(&tmp_c.db_path).unwrap();
+    assert_eq!(
+        query_rows(
+            &mut db_c,
+            "SELECT b FROM t2 WHERE a = 'GAMMA' ORDER BY b DESC;"
+        ),
+        vec![vec![Value::Integer(200)], vec![Value::Integer(100)]]
+    );
+    assert_integrity_ok_both(&mut db_c, &tmp_c.db_path);
+
+    // 3. RTRIM inheritance + UNIQUE INDEX collation inheritance.
+    let tmp_r = TempDirGuard::new("n45_collate_rtrim_unique");
+    let mut db_r = Database::create(&tmp_r.db_path, PageSize::new(4096).unwrap()).unwrap();
+    db_r.execute(
+        "CREATE TABLE r (id INTEGER PRIMARY KEY, k TEXT COLLATE RTRIM);
+         CREATE UNIQUE INDEX idx_r_k ON r (k);
+         INSERT INTO r VALUES (1, 'abc  ');",
+    )
+    .unwrap();
+    assert!(
+        db_r.execute("INSERT INTO r VALUES (2, 'abc');").is_err(),
+        "UNIQUE index inheriting RTRIM must reject 'abc' when 'abc  ' exists"
+    );
+    assert_eq!(
+        query_rows(&mut db_r, "SELECT id FROM r WHERE k = 'abc';"),
+        vec![vec![Value::Integer(1)]]
+    );
+    assert_integrity_ok_both(&mut db_r, &tmp_r.db_path);
+}

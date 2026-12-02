@@ -559,7 +559,9 @@ fn expr_uses_only_columns(expr: &Expr, allowed: &[BoundColumn]) -> bool {
             }
         },
         Expr::Function { args, .. } => args.iter().all(|a| expr_uses_only_columns(a, allowed)),
-        Expr::Unary { expr, .. } => expr_uses_only_columns(expr, allowed),
+        Expr::Unary { expr, .. } | Expr::Collate { expr, .. } => {
+            expr_uses_only_columns(expr, allowed)
+        }
         Expr::Binary { left, right, .. } => {
             expr_uses_only_columns(left, allowed) && expr_uses_only_columns(right, allowed)
         }
@@ -676,7 +678,9 @@ fn collect_table_col_indices(
                 collect_table_col_indices(arg, table, all_columns, out);
             }
         }
-        Expr::Unary { expr, .. } => collect_table_col_indices(expr, table, all_columns, out),
+        Expr::Unary { expr, .. } | Expr::Collate { expr, .. } => {
+            collect_table_col_indices(expr, table, all_columns, out);
+        }
         Expr::Binary { left, right, .. } => {
             collect_table_col_indices(left, table, all_columns, out);
             collect_table_col_indices(right, table, all_columns, out);
@@ -753,7 +757,7 @@ pub(crate) fn referenced_qualifiers(expr: &Expr, all_columns: &[BoundColumn]) ->
                     visit(arg, all_columns, out);
                 }
             }
-            Expr::Unary { expr, .. } => visit(expr, all_columns, out),
+            Expr::Unary { expr, .. } | Expr::Collate { expr, .. } => visit(expr, all_columns, out),
             Expr::Binary { left, right, .. } => {
                 visit(left, all_columns, out);
                 visit(right, all_columns, out);

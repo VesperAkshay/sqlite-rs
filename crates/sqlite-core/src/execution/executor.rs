@@ -3217,7 +3217,7 @@ fn expr_has_column_ref(expr: &Expr) -> bool {
     match expr {
         Expr::Literal(_) | Expr::Parameter { .. } | Expr::Function { .. } => false,
         Expr::Column { .. } => true,
-        Expr::Unary { expr, .. } => expr_has_column_ref(expr),
+        Expr::Unary { expr, .. } | Expr::Collate { expr, .. } => expr_has_column_ref(expr),
         Expr::Binary { left, right, .. } => expr_has_column_ref(left) || expr_has_column_ref(right),
         Expr::Between {
             expr, low, high, ..
@@ -3338,7 +3338,9 @@ fn collect_cols_with_aliases(
             }
             Ok(())
         }
-        Expr::Unary { expr, .. } => collect_cols_with_aliases(expr, row_columns, aliases, needed),
+        Expr::Unary { expr, .. } | Expr::Collate { expr, .. } => {
+            collect_cols_with_aliases(expr, row_columns, aliases, needed)
+        }
         Expr::Binary { left, right, .. } => {
             collect_cols_with_aliases(left, row_columns, aliases, needed)?;
             collect_cols_with_aliases(right, row_columns, aliases, needed)

@@ -246,7 +246,9 @@ pub(crate) fn collect_expr_required_cols(
             }
             Ok(())
         }
-        Expr::Unary { expr, .. } => collect_expr_required_cols(expr, columns, needed),
+        Expr::Unary { expr, .. } | Expr::Collate { expr, .. } => {
+            collect_expr_required_cols(expr, columns, needed)
+        }
         Expr::Binary { left, right, .. } => {
             collect_expr_required_cols(left, columns, needed)?;
             collect_expr_required_cols(right, columns, needed)
@@ -314,6 +316,13 @@ fn eval_expr_in_scope<'a, R: BorrowedRowAccess<'a>>(
         }
         Expr::Unary { op, expr } => {
             eval_unary(*op, expr, columns, row, aliases, aggregates, params)
+        }
+        Expr::Collate { expr, collation } => {
+            let _ = crate::schema::table::parse_collation_name(
+                Some(collation.as_str()),
+                sqlite_types::Collation::Binary,
+            )?;
+            eval_expr_in_scope(expr, columns, row, aliases, aggregates, params)
         }
         Expr::Binary { left, op, right } => {
             eval_binary(left, *op, right, columns, row, aliases, aggregates, params)
@@ -493,26 +502,25 @@ fn eval_binary<'a, R: BorrowedRowAccess<'a>>(
     ) {
         let aff_l = expr_affinity(left, columns);
         let aff_r = expr_affinity(right, columns);
+        let collation = binary_compare_collation(left, right, columns)?;
         let (lhs, rhs) = apply_comparison_affinity_ref(lhs, aff_l, rhs, aff_r);
         let lhs_r = lhs.as_ref();
         let rhs_r = rhs.as_ref();
 
         if op == BinaryOp::Is {
             return Ok(EvalVal::Borrowed(ValueRef::Integer(i64::from(
-                lhs_r.sqlite_cmp_collation(rhs_r, sqlite_types::Collation::Binary)
-                    == Ordering::Equal,
+                lhs_r.sqlite_cmp_collation(rhs_r, collation) == Ordering::Equal,
             ))));
         }
         if op == BinaryOp::IsNot {
             return Ok(EvalVal::Borrowed(ValueRef::Integer(i64::from(
-                lhs_r.sqlite_cmp_collation(rhs_r, sqlite_types::Collation::Binary)
-                    != Ordering::Equal,
+                lhs_r.sqlite_cmp_collation(rhs_r, collation) != Ordering::Equal,
             ))));
         }
         if matches!(lhs_r, ValueRef::Null) || matches!(rhs_r, ValueRef::Null) {
             return Ok(EvalVal::Borrowed(ValueRef::Null));
         }
-        let cmp = lhs_r.sqlite_cmp_collation(rhs_r, sqlite_types::Collation::Binary);
+        let cmp = lhs_r.sqlite_cmp_collation(rhs_r, collation);
         return Ok(EvalVal::Borrowed(match op {
             BinaryOp::Eq => ValueRef::Integer(i64::from(cmp == Ordering::Equal)),
             BinaryOp::Neq => ValueRef::Integer(i64::from(cmp != Ordering::Equal)),
@@ -554,27 +562,21 @@ fn eval_between<'a, R: BorrowedRowAccess<'a>>(
     let aff_sub = expr_affinity(subject, columns);
     let aff_low = expr_affinity(low, columns);
     let aff_high = expr_affinity(high, columns);
+    let coll_low = binary_compare_collation(subject, low, columns)?;
+    let coll_high = binary_compare_collation(subject, high, columns)?;
 
     let (lhs1, rhs1) = apply_comparison_affinity_ref(val.clone(), aff_sub, low_val, aff_low);
     let ge = if matches!(lhs1.as_ref(), ValueRef::Null) || matches!(rhs1.as_ref(), ValueRef::Null) {
         None
     } else {
-        Some(
-            lhs1.as_ref()
-                .sqlite_cmp_collation(rhs1.as_ref(), sqlite_types::Collation::Binary)
-                != Ordering::Less,
-        )
+        Some(lhs1.as_ref().sqlite_cmp_collation(rhs1.as_ref(), coll_low) != Ordering::Less)
     };
 
     let (lhs2, rhs2) = apply_comparison_affinity_ref(val, aff_sub, high_val, aff_high);
     let le = if matches!(lhs2.as_ref(), ValueRef::Null) || matches!(rhs2.as_ref(), ValueRef::Null) {
         None
     } else {
-        Some(
-            lhs2.as_ref()
-                .sqlite_cmp_collation(rhs2.as_ref(), sqlite_types::Collation::Binary)
-                != Ordering::Greater,
-        )
+        Some(lhs2.as_ref().sqlite_cmp_collation(rhs2.as_ref(), coll_high) != Ordering::Greater)
     };
 
     let in_range = match (ge, le) {
@@ -617,17 +619,14 @@ fn eval_in_list<'a, R: BorrowedRowAccess<'a>>(
             continue;
         }
         let aff_item = expr_affinity(item_expr, columns);
+        let coll = binary_compare_collation(subject, item_expr, columns)?;
         let (lhs, rhs) = apply_comparison_affinity_ref(
             EvalVal::Borrowed(sub_val.as_ref()),
             aff_sub,
             item_val,
             aff_item,
         );
-        if lhs
-            .as_ref()
-            .sqlite_cmp_collation(rhs.as_ref(), sqlite_types::Collation::Binary)
-            == Ordering::Equal
-        {
+        if lhs.as_ref().sqlite_cmp_collation(rhs.as_ref(), coll) == Ordering::Equal {
             return Ok(EvalVal::Borrowed(ValueRef::Integer(i64::from(!negated))));
         }
     }
@@ -639,8 +638,76 @@ fn eval_in_list<'a, R: BorrowedRowAccess<'a>>(
     }
 }
 
+fn unwrap_collate(mut expr: &Expr) -> &Expr {
+    while let Expr::Collate { expr: inner, .. } = expr {
+        expr = inner;
+    }
+    expr
+}
+
+fn explicit_expr_collation(expr: &Expr) -> Result<Option<sqlite_types::Collation>, EngineError> {
+    if let Expr::Collate { collation, .. } = expr {
+        let parsed = crate::schema::table::parse_collation_name(
+            Some(collation.as_str()),
+            sqlite_types::Collation::Binary,
+        )?;
+        Ok(Some(parsed))
+    } else {
+        Ok(None)
+    }
+}
+
+fn column_expr_collation(expr: &Expr, columns: ColumnScope<'_>) -> Option<sqlite_types::Collation> {
+    let Expr::Column { table, name } = unwrap_collate(expr) else {
+        return None;
+    };
+    match columns {
+        ColumnScope::Plain(cols) => cols
+            .iter()
+            .find(|c| c.name.eq_ignore_ascii_case(name))
+            .map(|c| c.collation),
+        ColumnScope::Bound(cols) => {
+            if let Some(qual) = table {
+                cols.iter()
+                    .find(|c| {
+                        c.qualifier.eq_ignore_ascii_case(qual)
+                            && c.column.name.eq_ignore_ascii_case(name)
+                    })
+                    .map(|c| c.column.collation)
+            } else {
+                let mut found = None;
+                for c in cols {
+                    if c.column.name.eq_ignore_ascii_case(name) {
+                        if found.is_some() {
+                            return None;
+                        }
+                        found = Some(c.column.collation);
+                    }
+                }
+                found
+            }
+        }
+    }
+}
+
+fn binary_compare_collation(
+    left: &Expr,
+    right: &Expr,
+    columns: ColumnScope<'_>,
+) -> Result<sqlite_types::Collation, EngineError> {
+    if let Some(c) = explicit_expr_collation(left)? {
+        return Ok(c);
+    }
+    if let Some(c) = explicit_expr_collation(right)? {
+        return Ok(c);
+    }
+    Ok(column_expr_collation(left, columns)
+        .or_else(|| column_expr_collation(right, columns))
+        .unwrap_or(sqlite_types::Collation::Binary))
+}
+
 fn expr_affinity(expr: &Expr, columns: ColumnScope<'_>) -> Option<Affinity> {
-    let Expr::Column { table, name } = expr else {
+    let Expr::Column { table, name } = unwrap_collate(expr) else {
         return None;
     };
     match columns {
@@ -913,6 +980,7 @@ mod tests {
                 is_rowid_alias: false,
                 default_value: Value::Null,
                 default_sql: None,
+                collation: sqlite_types::Collation::Binary,
             },
             ColumnSchema {
                 name: "note".to_owned(),
@@ -925,6 +993,7 @@ mod tests {
                 is_rowid_alias: false,
                 default_value: Value::Null,
                 default_sql: None,
+                collation: sqlite_types::Collation::Binary,
             },
         ]
     }

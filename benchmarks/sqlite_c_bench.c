@@ -76,8 +76,12 @@ typedef enum {
     WK_AGGREGATE_GROUP_BY,
     WK_CREATE_INDEX_2000,
     WK_VACUUM_AFTER_50PCT_DELETE,
+    WK_WAL_CHECKPOINT_TRUNCATE,
     WK_COUNT
 } WorkloadKind;
+
+static int g_is_wal = 0;
+static int g_sync_normal = 0;
 
 static const char *workload_name(WorkloadKind kind) {
     switch (kind) {
@@ -96,6 +100,7 @@ static const char *workload_name(WorkloadKind kind) {
         case WK_AGGREGATE_GROUP_BY: return "aggregate_group_by";
         case WK_CREATE_INDEX_2000: return "create_index_2000";
         case WK_VACUUM_AFTER_50PCT_DELETE: return "vacuum_after_50pct_delete";
+        case WK_WAL_CHECKPOINT_TRUNCATE: return "wal_checkpoint_truncate";
         default: return "unknown";
     }
 }
@@ -144,6 +149,8 @@ static int64_t query_single_i64(sqlite3 *db, const char *sql) {
     return v;
 }
 
+static void verify_journal_mode(sqlite3 *db, const char *ctx);
+
 static void verify_integrity_ok(sqlite3 *db, const char *ctx) {
     sqlite3_stmt *stmt = NULL;
     int rc = sqlite3_prepare_v2(db, "PRAGMA integrity_check;", -1, &stmt, NULL);
@@ -158,6 +165,7 @@ static void verify_integrity_ok(sqlite3 *db, const char *ctx) {
         die_assert(ctx, "multiple rows returned by PRAGMA integrity_check");
     }
     sqlite3_finalize(stmt);
+    verify_journal_mode(db, ctx);
 }
 
 static char *build_adhoc_sql(void) {
@@ -182,11 +190,31 @@ static char *build_adhoc_sql(void) {
     return buf;
 }
 
+static void apply_pragmas(sqlite3 *db) {
+    exec_sql(db, "PRAGMA page_size = 4096;");
+    exec_sql(db, g_is_wal ? "PRAGMA journal_mode = WAL;" : "PRAGMA journal_mode = DELETE;");
+    exec_sql(db, g_sync_normal ? "PRAGMA synchronous = NORMAL;" : "PRAGMA synchronous = FULL;");
+    if (g_is_wal) {
+        exec_sql(db, "PRAGMA wal_autocheckpoint = 1000;");
+    }
+}
+
+static void verify_journal_mode(sqlite3 *db, const char *ctx) {
+    sqlite3_stmt *stmt = NULL;
+    int rc = sqlite3_prepare_v2(db, "PRAGMA journal_mode;", -1, &stmt, NULL);
+    if (rc != SQLITE_OK) die_sql(db, "prepare journal_mode", rc);
+    rc = sqlite3_step(stmt);
+    if (rc != SQLITE_ROW) die_sql(db, "step journal_mode", rc);
+    const unsigned char *txt = sqlite3_column_text(stmt, 0);
+    const char *expected = g_is_wal ? "wal" : "delete";
+    if (!txt || strcmp((const char *)txt, expected) != 0) {
+        die_assert(ctx, txt ? (const char *)txt : "null");
+    }
+    sqlite3_finalize(stmt);
+}
+
 static void setup_schema_a(sqlite3 *db, int index_count) {
-    exec_sql(db,
-             "PRAGMA page_size = 4096;"
-             "PRAGMA journal_mode = DELETE;"
-             "PRAGMA synchronous = FULL;");
+    apply_pragmas(db);
     exec_sql(db,
              "CREATE TABLE items ("
              "  id INTEGER PRIMARY KEY,"
@@ -239,10 +267,7 @@ static void seed_schema_a(sqlite3 *db, int run_analyze) {
 }
 
 static void setup_and_seed_schema_b(sqlite3 *db) {
-    exec_sql(db,
-             "PRAGMA page_size = 4096;"
-             "PRAGMA journal_mode = DELETE;"
-             "PRAGMA synchronous = FULL;");
+    apply_pragmas(db);
     exec_sql(db,
              "CREATE TABLE categories (id INTEGER PRIMARY KEY, code TEXT, weight INTEGER);"
              "CREATE TABLE items (id INTEGER PRIMARY KEY, cat_id INTEGER, k INTEGER, val REAL, label TEXT);"
@@ -308,9 +333,13 @@ static void make_temp_db_path(char *out, size_t cap, int id) {
 }
 
 static void remove_db_files(const char *path) {
-    char journal[560];
-    snprintf(journal, sizeof(journal), "%s-journal", path);
-    remove(journal);
+    char sidecar[560];
+    snprintf(sidecar, sizeof(sidecar), "%s-journal", path);
+    remove(sidecar);
+    snprintf(sidecar, sizeof(sidecar), "%s-wal", path);
+    remove(sidecar);
+    snprintf(sidecar, sizeof(sidecar), "%s-shm", path);
+    remove(sidecar);
     remove(path);
 }
 
@@ -451,16 +480,26 @@ static void verify_create_index_state(sqlite3 *db, const char *ctx) {
     verify_integrity_ok(db, ctx);
 }
 
-static void verify_vacuum_state(sqlite3 *db, const char *db_path, uint64_t pre_size, const char *ctx) {
+static void verify_vacuum_state(sqlite3 *db, const char *db_path, uint64_t pre_size, int64_t pre_pages, const char *ctx) {
     int64_t post_freelist = query_single_i64(db, "PRAGMA freelist_count;");
     if (post_freelist != 0) die_assert(ctx, "PRAGMA freelist_count != 0 after VACUUM");
 
-    uint64_t post_size = get_file_size_bytes(db_path);
-    if (post_size == 0 || post_size >= pre_size) {
+    int64_t post_pages = query_single_i64(db, "PRAGMA page_count;");
+    if (post_pages <= 0 || post_pages >= pre_pages) {
         char buf[160];
-        snprintf(buf, sizeof(buf), "file did not shrink: pre=%llu post=%llu",
-                 (unsigned long long)pre_size, (unsigned long long)post_size);
+        snprintf(buf, sizeof(buf), "page_count did not shrink: pre=%lld post=%lld",
+                 (long long)pre_pages, (long long)post_pages);
         die_assert(ctx, buf);
+    }
+
+    if (!g_is_wal) {
+        uint64_t post_size = get_file_size_bytes(db_path);
+        if (post_size == 0 || post_size >= pre_size) {
+            char buf[160];
+            snprintf(buf, sizeof(buf), "file did not shrink: pre=%llu post=%llu",
+                     (unsigned long long)pre_size, (unsigned long long)post_size);
+            die_assert(ctx, buf);
+        }
     }
 
     sqlite3_stmt *stmt = NULL;
@@ -497,7 +536,7 @@ static double run_fresh_db_workload(WorkloadKind kind, int seq, const char *adho
     setup_schema_a(db, workload_indexes(kind));
     if (kind == WK_UPDATE_500_2IDX || kind == WK_DELETE_500_2IDX) {
         seed_schema_a(db, 1);
-    } else if (kind == WK_CREATE_INDEX_2000) {
+    } else if (kind == WK_CREATE_INDEX_2000 || kind == WK_WAL_CHECKPOINT_TRUNCATE) {
         seed_schema_a(db, 0);
     } else if (kind == WK_VACUUM_AFTER_50PCT_DELETE) {
         seed_schema_a(db, 1);
@@ -513,9 +552,11 @@ static double run_fresh_db_workload(WorkloadKind kind, int seq, const char *adho
     }
 
     uint64_t pre_vacuum_bytes = 0;
+    int64_t pre_vacuum_pages = 0;
     int64_t pre_vacuum_freelist = 0;
     if (kind == WK_VACUUM_AFTER_50PCT_DELETE) {
         pre_vacuum_bytes = get_file_size_bytes(db_path);
+        pre_vacuum_pages = query_single_i64(db, "PRAGMA page_count;");
         pre_vacuum_freelist = query_single_i64(db, "PRAGMA freelist_count;");
         if (pre_vacuum_freelist <= 0) {
             die_assert("vacuum_pre", "expected freelist_count > 0 after 50% delete");
@@ -579,12 +620,40 @@ static double run_fresh_db_workload(WorkloadKind kind, int seq, const char *adho
         t0 = now_ns();
         exec_sql(db, "VACUUM;");
         t1 = now_ns();
-        verify_vacuum_state(db, db_path, pre_vacuum_bytes, workload_name(kind));
-        uint64_t post_bytes = get_file_size_bytes(db_path);
-        snprintf(check_summary, check_cap, "freelist=%lld->0 bytes=%llu->%llu rows=1000 integrity=ok",
+        verify_vacuum_state(db, db_path, pre_vacuum_bytes, pre_vacuum_pages, workload_name(kind));
+        verify_journal_mode(db, workload_name(kind));
+        int64_t post_pages = query_single_i64(db, "PRAGMA page_count;");
+        snprintf(check_summary, check_cap, "freelist=%lld->0 pages=%lld->%lld rows=1000 integrity=ok",
                  (long long)pre_vacuum_freelist,
-                 (unsigned long long)pre_vacuum_bytes,
-                 (unsigned long long)post_bytes);
+                 (long long)pre_vacuum_pages,
+                 (long long)post_pages);
+    } else if (kind == WK_WAL_CHECKPOINT_TRUNCATE) {
+        sqlite3_stmt *ckpt = NULL;
+        rc = sqlite3_prepare_v2(db, "PRAGMA wal_checkpoint(TRUNCATE);", -1, &ckpt, NULL);
+        if (rc != SQLITE_OK) die_sql(db, "prepare wal_checkpoint", rc);
+        t0 = now_ns();
+        rc = sqlite3_step(ckpt);
+        t1 = now_ns();
+        if (rc != SQLITE_ROW) die_sql(db, "step wal_checkpoint", rc);
+        int64_t busy = sqlite3_column_int64(ckpt, 0);
+        int64_t log_f = sqlite3_column_int64(ckpt, 1);
+        int64_t ckpt_f = sqlite3_column_int64(ckpt, 2);
+        sqlite3_finalize(ckpt);
+        if (busy != 0 || log_f != 0 || ckpt_f != 0) {
+            char buf[160];
+            snprintf(buf, sizeof(buf), "expected (0,0,0), got (%lld,%lld,%lld)",
+                     (long long)busy, (long long)log_f, (long long)ckpt_f);
+            die_assert(workload_name(kind), buf);
+        }
+        char wal_path[560];
+        snprintf(wal_path, sizeof(wal_path), "%s-wal", db_path);
+        uint64_t wal_len = get_file_size_bytes(wal_path);
+        if (wal_len != 0) {
+            die_assert(workload_name(kind), "expected wal_len == 0 after TRUNCATE");
+        }
+        verify_insert_2000_state(db, workload_name(kind));
+        verify_journal_mode(db, workload_name(kind));
+        snprintf(check_summary, check_cap, "ckpt=(0,0,0) wal_len=0 rows=2000 integrity=ok");
     }
 
     sqlite3_close(db);
@@ -738,10 +807,40 @@ static StatsSummary run_read_workload(
     return summarize_sorted_11(times);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--journal-mode") == 0 && i + 1 < argc) {
+            i++;
+            if (strcmp(argv[i], "wal") == 0 || strcmp(argv[i], "WAL") == 0) {
+                g_is_wal = 1;
+            } else if (strcmp(argv[i], "delete") == 0 || strcmp(argv[i], "DELETE") == 0) {
+                g_is_wal = 0;
+            } else {
+                fprintf(stderr, "Unknown --journal-mode: %s\n", argv[i]);
+                return 1;
+            }
+        } else if (strcmp(argv[i], "--synchronous") == 0 && i + 1 < argc) {
+            i++;
+            if (strcmp(argv[i], "normal") == 0 || strcmp(argv[i], "NORMAL") == 0) {
+                g_sync_normal = 1;
+            } else if (strcmp(argv[i], "full") == 0 || strcmp(argv[i], "FULL") == 0) {
+                g_sync_normal = 0;
+            } else {
+                fprintf(stderr, "Unknown --synchronous: %s\n", argv[i]);
+                return 1;
+            }
+        } else {
+            fprintf(stderr, "Unknown argument: %s\n", argv[i]);
+            return 1;
+        }
+    }
+
     char *adhoc_sql = build_adhoc_sql();
-    printf("SQLite %s C API v0.3.0 Scorecard (page_size=4096, journal_mode=DELETE, synchronous=FULL)\n",
-           sqlite3_libversion());
+    printf("SQLite %s C API v0.4.0 Scorecard (page_size=4096, journal_mode=%s, synchronous=%s%s)\n",
+           sqlite3_libversion(),
+           g_is_wal ? "WAL" : "DELETE",
+           g_sync_normal ? "NORMAL" : "FULL",
+           g_is_wal ? ", wal_autocheckpoint=1000" : "");
     printf("warmup=%d, measured=%d (sorted[0]=min, sorted[2]=Q1, sorted[5]=median, sorted[8]=Q3, sorted[10]=max, IQR=Q3-Q1)\n\n",
            WARMUP_RUNS, MEASURED_RUNS);
     printf("%-28s %9s %9s %9s %9s %9s %9s  %s\n",
@@ -757,7 +856,8 @@ int main(void) {
     verify_integrity_ok(read_db, "schema_b_seed");
 
     int seq = 0;
-    for (int k = 0; k < WK_COUNT; k++) {
+    int wk_limit = g_is_wal ? WK_COUNT : WK_WAL_CHECKPOINT_TRUNCATE;
+    for (int k = 0; k < wk_limit; k++) {
         WorkloadKind kind = (WorkloadKind)k;
         char verify_buf[160] = {0};
         StatsSummary s;
