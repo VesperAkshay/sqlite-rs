@@ -1,4 +1,4 @@
-//! SQLite-compatible rollback journal encoding, persistence, and crash recovery.
+//! SQLite-compatible rollback journal and WAL binary format, storage, and crash recovery.
 #![forbid(unsafe_code)]
 
 mod error;
@@ -6,6 +6,7 @@ mod header;
 mod journal;
 mod record;
 mod recovery;
+pub mod wal;
 
 pub use error::JournalError;
 pub use header::{
@@ -19,3 +20,10 @@ pub use record::{
     pager_checksum,
 };
 pub use recovery::{RecoveryReport, recover_hot_journal};
+pub use wal::{
+    ChecksumEndian, FileWalStore, MemoryWalStore, WAL_FORMAT_VERSION, WAL_FRAME_HEADER_SIZE,
+    WAL_HEADER_SIZE, WAL_MAGIC_BE, WAL_MAGIC_LE, WalChecksum, WalError, WalFrameHeader,
+    WalGeneration, WalHeader, WalIndex, WalRecoveryOutcome, WalRecoveryReport,
+    WalRecoveryStopReason, WalStore, decode_wal_header, encode_wal_frame_into, recover_wal,
+    wal_checksum_bytes, wal_frame_byte_offset, wal_path_for,
+};
