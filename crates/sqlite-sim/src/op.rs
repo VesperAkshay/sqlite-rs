@@ -118,7 +118,7 @@ pub enum ParityPolicy {
     PostVacuumFreelistZero,
     /// `PRAGMA integrity_check;` / `PRAGMA quick_check;`: assert `"ok"` on both engines.
     IntegrityOk,
-    /// `sqlite-rs`-strict behavior (e.g. `PRAGMA journal_mode = WAL`, `synchronous = OFF`,
+    /// `sqlite-rs`-strict behavior (e.g. `PRAGMA journal_mode = MEMORY` on disk, `synchronous = EXTRA`,
     /// or out-of-range `user_version`): assert `sqlite-rs` returns `Err` and skip SQLite
     /// oracle execution for this step.
     RsOnlyErr,

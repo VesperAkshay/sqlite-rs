@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, Weak};
 
 use sqlite_storage::PageId;
 
-use crate::cache::PageCache;
+use crate::cache::{FrameSlot, PageCache};
 
 /// A pinned read-only view of a cached database page.
 ///
@@ -13,20 +13,20 @@ use crate::cache::PageCache;
 /// to [`crate::Pager::release`]).
 #[derive(Debug)]
 pub struct Page {
-    id: PageId,
+    slot: FrameSlot,
     data: Arc<Vec<u8>>,
     cache: Weak<Mutex<PageCache>>,
 }
 
 impl Page {
-    pub(crate) fn new(id: PageId, data: Arc<Vec<u8>>, cache: Weak<Mutex<PageCache>>) -> Self {
-        Self { id, data, cache }
+    pub(crate) fn new(slot: FrameSlot, data: Arc<Vec<u8>>, cache: Weak<Mutex<PageCache>>) -> Self {
+        Self { slot, data, cache }
     }
 
     /// Returns the one-based [`PageId`] of this page.
     #[must_use]
     pub const fn page_id(&self) -> PageId {
-        self.id
+        self.slot.page_id()
     }
 
     /// Returns the raw byte slice for this page.
@@ -56,7 +56,7 @@ impl Drop for Page {
             let mut guard = cache
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.unpin(self.id);
+            guard.unpin_slot(self.slot);
         }
     }
 }

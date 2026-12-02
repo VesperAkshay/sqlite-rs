@@ -6,10 +6,11 @@ pub mod planner;
 pub mod schema;
 pub mod sql;
 pub mod transaction;
+mod wal_coord;
 
 pub use execution::{
-    Database, EngineError, ExecutionResult, ExecutionStats, PreparedStatement, QueryResult, ToSql,
-    TransactionSession,
+    Database, DeferredSession, EngineError, ExecutionResult, ExecutionStats, PreparedStatement,
+    QueryResult, ToSql, TransactionSession,
 };
 pub use planner::PlanError;
 pub use schema::{DatabaseStats, IndexStats, SchemaError, TableStats};
@@ -21,7 +22,7 @@ pub use sqlite_journal::{
 };
 pub use sqlite_pager::{
     BtreeMutation, CacheStats, CacheValidationOutcome, DatabaseVersionSnapshot, Page, PageMut,
-    Pager, PagerError,
+    Pager, PagerError, WalSyncMode,
 };
 pub use sqlite_storage::{
     DatabaseFile, LockLevel, LockableStore, MemoryPageStore, PageId, PageSize, PageStore,
@@ -31,7 +32,8 @@ pub use sqlite_storage::{
 pub use sqlite_types::write_profile;
 pub use sqlite_types::{ErrorCode, TableLeafCell, Value};
 pub use transaction::{
-    TransactionError, TransactionIoStats, TransactionManager, TransactionState, WriteTransaction,
+    ReadTransaction, TransactionError, TransactionIoStats, TransactionManager, TransactionState,
+    WriteTransaction,
 };
 
 /// Engine identity and current migration milestone.

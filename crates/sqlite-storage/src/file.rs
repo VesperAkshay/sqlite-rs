@@ -32,6 +32,12 @@ pub trait PageStore {
         false
     }
 
+    /// Returns the canonical filesystem path for file-backed stores, or `None`
+    /// for in-memory/custom stores.
+    fn database_path(&self) -> Option<&Path> {
+        None
+    }
+
     /// Reads the exact bytes of `page_id` into `buf`.
     ///
     /// # Errors
@@ -276,6 +282,8 @@ impl DatabaseFile {
             self.header = DatabaseHeader {
                 page_size: page_size.get(),
                 page_count: 0,
+                write_version: 1,
+                read_version: 1,
             };
             self.usable_size = page_size.as_usize();
             self.page_size = page_size;
@@ -285,6 +293,9 @@ impl DatabaseFile {
         file.seek(SeekFrom::Start(0))?;
         file.read_exact(&mut header_bytes)?;
         let (header, usable_size) = decode_database_header_with_file_len(&header_bytes, file_len)?;
+        if header.forces_read_only() {
+            self.writable = false;
+        }
         self.header = header;
         self.usable_size = usable_size;
         self.page_size = PageSize::new(self.header.page_size)?;
@@ -303,6 +314,8 @@ impl DatabaseFile {
             let header = DatabaseHeader {
                 page_size: page_size.get(),
                 page_count: 0,
+                write_version: 1,
+                read_version: 1,
             };
             let lock_file = file.try_clone()?;
             return Ok(Self {
@@ -333,6 +346,7 @@ impl DatabaseFile {
                 }
                 Err(err) => return Err(StorageError::InvalidDatabase(err)),
             };
+        let writable = writable && !header.forces_read_only();
         let page_size = PageSize::new(header.page_size)?;
         let lock_file = file.try_clone()?;
 
@@ -468,6 +482,13 @@ impl PageStore for DatabaseFile {
 
     fn is_in_memory(&self) -> bool {
         false
+    }
+
+    fn database_path(&self) -> Option<&Path> {
+        match &self.lock_key {
+            LockKey::File(path) => Some(path.as_path()),
+            LockKey::Memory(_) => None,
+        }
     }
 
     fn read_page(&self, page_id: PageId, buf: &mut [u8]) -> Result<(), StorageError> {
@@ -817,6 +838,8 @@ impl MemoryPageStore {
                 header: DatabaseHeader {
                     page_size: page_size.get(),
                     page_count: 0,
+                    write_version: 1,
+                    read_version: 1,
                 },
                 page_size,
                 usable_size: page_size.as_usize(),
@@ -1386,6 +1409,50 @@ mod tests {
             .unwrap();
         assert_eq!(verify[10], 0x88);
         drop(reopened);
+        let _ = std::fs::remove_file(&temp_path);
+    }
+
+    #[test]
+    fn write_version_above_two_opens_read_only_and_invalid_versions_fail() {
+        let temp_path = std::env::temp_dir().join(format!(
+            "sqlite_rs_storage_fmt_ver_{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&temp_path);
+
+        let page_size = PageSize::new(512).unwrap();
+        let mut p1 = vec![0_u8; 512];
+        init_empty_database_page_one(&mut p1, page_size);
+        p1[18] = 3; // write_version > 2
+        p1[19] = 2; // read_version <= 2 (WAL)
+        std::fs::write(&temp_path, &p1).unwrap();
+
+        {
+            let mut db = DatabaseFile::open_read_write(&temp_path).unwrap();
+            assert!(!db.is_writable());
+            assert_eq!(db.header().write_version, 3);
+            assert_eq!(db.header().read_version, 2);
+            assert!(matches!(
+                db.write_page(PageId::new(1).unwrap(), &p1),
+                Err(StorageError::ReadOnly)
+            ));
+            assert!(matches!(db.allocate_pages(1), Err(StorageError::ReadOnly)));
+            assert!(matches!(db.sync(), Err(StorageError::ReadOnly)));
+        }
+
+        // Invalid read_version = 3 must fail on open.
+        p1[19] = 3;
+        std::fs::write(&temp_path, &p1).unwrap();
+        assert!(matches!(
+            DatabaseFile::open(&temp_path),
+            Err(StorageError::InvalidDatabase(
+                sqlite_types::DatabaseError::UnsupportedFormatVersion {
+                    write_version: 3,
+                    read_version: 3,
+                }
+            ))
+        ));
+
         let _ = std::fs::remove_file(&temp_path);
     }
 }

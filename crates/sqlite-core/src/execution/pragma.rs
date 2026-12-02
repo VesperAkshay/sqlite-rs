@@ -4,7 +4,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashSet};
 
 use sqlite_journal::JournalStore;
-use sqlite_pager::Pager;
+use sqlite_pager::{Pager, WalSyncMode};
 use sqlite_storage::{LockableStore, PageId, PageSize, PageStore, WritablePageStore};
 use sqlite_types::{
     BtreeError, BtreePageType, IndexColumnSpec, TableLeafCell, Value, compare_index_keys,
@@ -15,7 +15,7 @@ use sqlite_types::{
 use crate::execution::{EngineError, ExecutionResult, QueryResult};
 use crate::schema::{Catalog, IndexSchema, TableSchema};
 use crate::sql::PragmaArg;
-use crate::transaction::WriteTransaction;
+use crate::transaction::{ReadTransaction, WriteTransaction};
 
 const DEFAULT_INTEGRITY_MAX_ERRORS: usize = 100;
 const SQLITE_HEADER_MAGIC: &[u8; 16] = b"SQLite format 3\0";
@@ -95,11 +95,45 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> PragmaStoreReader
     }
 }
 
+impl<S: LockableStore + WritablePageStore, J: JournalStore> PragmaStoreReader
+    for ReadTransaction<'_, S, J>
+{
+    fn page_size(&self) -> PageSize {
+        Self::page_size(self)
+    }
+
+    fn usable_size(&self) -> usize {
+        Self::usable_size(self)
+    }
+
+    fn page_count(&self) -> u32 {
+        Self::page_count(self)
+    }
+
+    fn is_in_memory(&self) -> bool {
+        Self::is_in_memory(self)
+    }
+
+    fn read_page_one_bytes(&self) -> Result<Vec<u8>, EngineError> {
+        Self::read_page_one_bytes(self).map_err(EngineError::Transaction)
+    }
+
+    fn with_page<R>(
+        &self,
+        page_id: PageId,
+        f: impl FnOnce(&[u8]) -> Result<R, EngineError>,
+    ) -> Result<R, EngineError> {
+        Self::with_page(self, page_id, f).map_err(EngineError::Transaction)?
+    }
+}
+
 #[must_use]
 pub(crate) fn is_mutating_pragma(name: &str, arg: Option<&PragmaArg>) -> bool {
     arg.is_some()
         && (name.eq_ignore_ascii_case("user_version")
-            || name.eq_ignore_ascii_case("application_id"))
+            || name.eq_ignore_ascii_case("application_id")
+            || name.eq_ignore_ascii_case("journal_mode")
+            || name.eq_ignore_ascii_case("synchronous"))
 }
 
 pub(crate) fn execute_read_pragma<R: PragmaStoreReader>(
@@ -108,6 +142,7 @@ pub(crate) fn execute_read_pragma<R: PragmaStoreReader>(
     schema: Option<&str>,
     name: &str,
     arg: Option<&PragmaArg>,
+    sync_mode: WalSyncMode,
 ) -> Result<ExecutionResult, EngineError> {
     validate_pragma_schema(schema)?;
     let lower = name.to_ascii_lowercase();
@@ -119,7 +154,7 @@ pub(crate) fn execute_read_pragma<R: PragmaStoreReader>(
         "user_version" => read_i32_header_pragma(reader, "user_version", 60, arg),
         "application_id" => read_i32_header_pragma(reader, "application_id", 68, arg),
         "journal_mode" => handle_journal_mode_pragma(reader, arg),
-        "synchronous" => handle_synchronous_pragma(arg),
+        "synchronous" => handle_synchronous_pragma(arg, sync_mode),
         "table_info" => handle_table_info_pragma(catalog, arg),
         "index_list" => handle_index_list_pragma(reader, catalog, arg),
         "index_info" => handle_index_info_pragma(reader, catalog, arg),
@@ -148,11 +183,22 @@ pub(crate) fn execute_write_pragma<S: LockableStore + WritablePageStore, J: Jour
             tx.set_application_id(value)?;
             return Ok(ExecutionResult::Ok);
         }
+        if name.eq_ignore_ascii_case("journal_mode") {
+            return Err(EngineError::Execution(
+                "cannot change journal mode from within a transaction".to_owned(),
+            ));
+        }
+        if name.eq_ignore_ascii_case("synchronous") {
+            let mode = parse_synchronous_mode_arg(arg)?;
+            tx.set_sync_mode(mode);
+            return Ok(ExecutionResult::Ok);
+        }
     }
-    execute_read_pragma(tx, catalog, schema, name, arg)
+    let sync_mode = tx.sync_mode();
+    execute_read_pragma(tx, catalog, schema, name, arg, sync_mode)
 }
 
-fn validate_pragma_schema(schema: Option<&str>) -> Result<(), EngineError> {
+pub(crate) fn validate_pragma_schema(schema: Option<&str>) -> Result<(), EngineError> {
     if let Some(schema_name) = schema
         && !schema_name.eq_ignore_ascii_case("main")
     {
@@ -261,6 +307,38 @@ fn extract_name_arg(pragma_name: &str, arg: Option<&PragmaArg>) -> Result<String
     }
 }
 
+pub(crate) fn parse_journal_mode_name(arg: &PragmaArg) -> Result<String, EngineError> {
+    extract_name_arg("journal_mode", Some(arg))
+}
+
+pub(crate) fn journal_mode_query_result(mode: &str) -> ExecutionResult {
+    single_cell_query("journal_mode", Value::Text(mode.to_owned()))
+}
+
+pub(crate) fn parse_synchronous_mode_arg(arg: &PragmaArg) -> Result<WalSyncMode, EngineError> {
+    match arg {
+        PragmaArg::Integer(0) => Ok(WalSyncMode::Off),
+        PragmaArg::Integer(1) => Ok(WalSyncMode::Normal),
+        PragmaArg::Integer(2) => Ok(WalSyncMode::Full),
+        PragmaArg::Ident(s) | PragmaArg::String(s) => {
+            if s.eq_ignore_ascii_case("off") {
+                Ok(WalSyncMode::Off)
+            } else if s.eq_ignore_ascii_case("normal") {
+                Ok(WalSyncMode::Normal)
+            } else if s.eq_ignore_ascii_case("full") {
+                Ok(WalSyncMode::Full)
+            } else {
+                Err(EngineError::Execution(format!(
+                    "unsupported synchronous mode '{s}'; expected OFF, NORMAL, or FULL"
+                )))
+            }
+        }
+        PragmaArg::Integer(other) => Err(EngineError::Execution(format!(
+            "unsupported synchronous mode {other}; expected 0 (OFF), 1 (NORMAL), or 2 (FULL)"
+        ))),
+    }
+}
+
 fn handle_journal_mode_pragma<R: PragmaStoreReader>(
     reader: &R,
     arg: Option<&PragmaArg>,
@@ -268,38 +346,34 @@ fn handle_journal_mode_pragma<R: PragmaStoreReader>(
     let active_mode = if reader.is_in_memory() {
         "memory"
     } else {
-        "delete"
+        let p1 = reader.read_page_one_bytes()?;
+        if p1.get(19).copied() == Some(2) {
+            "wal"
+        } else {
+            "delete"
+        }
     };
     if let Some(arg) = arg {
-        let requested = extract_name_arg("journal_mode", Some(arg))?;
-        if !requested.eq_ignore_ascii_case(active_mode) {
-            return Err(EngineError::Execution(format!(
-                "journal_mode '{requested}' is not supported; sqlite-rs uses {active_mode} mode"
-            )));
-        }
+        let _ = parse_journal_mode_name(arg)?;
+        return Err(EngineError::Execution(
+            "cannot change journal mode from within a transaction".to_owned(),
+        ));
     }
-    Ok(single_cell_query(
-        "journal_mode",
-        Value::Text(active_mode.to_owned()),
-    ))
+    Ok(journal_mode_query_result(active_mode))
 }
 
-fn handle_synchronous_pragma(arg: Option<&PragmaArg>) -> Result<ExecutionResult, EngineError> {
+fn handle_synchronous_pragma(
+    arg: Option<&PragmaArg>,
+    sync_mode: WalSyncMode,
+) -> Result<ExecutionResult, EngineError> {
     let Some(arg) = arg else {
-        return Ok(single_cell_query("synchronous", Value::Integer(2)));
+        return Ok(single_cell_query(
+            "synchronous",
+            Value::Integer(sync_mode.as_i64()),
+        ));
     };
-    let valid = match arg {
-        PragmaArg::Integer(2) => true,
-        PragmaArg::Ident(s) | PragmaArg::String(s) => s.eq_ignore_ascii_case("full"),
-        PragmaArg::Integer(_) => false,
-    };
-    if valid {
-        Ok(ExecutionResult::Ok)
-    } else {
-        Err(EngineError::Execution(
-            "only synchronous = FULL (2) is supported".to_owned(),
-        ))
-    }
+    let _ = parse_synchronous_mode_arg(arg)?;
+    Ok(ExecutionResult::Ok)
 }
 
 fn handle_table_info_pragma(

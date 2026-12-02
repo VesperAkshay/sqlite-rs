@@ -25,5 +25,5 @@ pub use wal::{
     WAL_HEADER_SIZE, WAL_MAGIC_BE, WAL_MAGIC_LE, WalChecksum, WalError, WalFrameHeader,
     WalGeneration, WalHeader, WalIndex, WalRecoveryOutcome, WalRecoveryReport,
     WalRecoveryStopReason, WalStore, decode_wal_header, encode_wal_frame_into, recover_wal,
-    wal_checksum_bytes, wal_frame_byte_offset, wal_path_for,
+    recover_wal_incremental, wal_checksum_bytes, wal_frame_byte_offset, wal_path_for,
 };

@@ -23,6 +23,14 @@ pub enum DatabaseError {
     /// The encoded page size is invalid.
     InvalidPageSize(u32),
 
+    /// The file format write/read version bytes (`[18, 19]`) are unsupported.
+    UnsupportedFormatVersion {
+        /// File format write version (`header[18]`).
+        write_version: u8,
+        /// File format read version (`header[19]`).
+        read_version: u8,
+    },
+
     /// The database file length is inconsistent with its page size.
     InvalidFileSize,
 
@@ -42,6 +50,13 @@ impl std::fmt::Display for DatabaseError {
             Self::TruncatedHeader => f.write_str("database header is truncated"),
             Self::InvalidMagic => f.write_str("invalid SQLite database signature"),
             Self::InvalidPageSize(size) => write!(f, "invalid SQLite page size: {size}"),
+            Self::UnsupportedFormatVersion {
+                write_version,
+                read_version,
+            } => write!(
+                f,
+                "unsupported SQLite format version (write={write_version}, read={read_version})"
+            ),
             Self::InvalidFileSize => f.write_str("database file size is inconsistent with header"),
             Self::PageOutOfRange(page) => write!(f, "database page {page} is out of range"),
             Self::NotTableLeafPage => f.write_str("expected a table-leaf B-tree page"),
@@ -73,6 +88,45 @@ pub struct DatabaseHeader {
 
     /// Number of pages recorded in the database header.
     pub page_count: u32,
+
+    /// File format write version (`header[18]`: `1` = rollback journal, `2` = WAL, `>2` = read-only).
+    pub write_version: u8,
+
+    /// File format read version (`header[19]`: `1` = rollback journal, `2` = WAL).
+    pub read_version: u8,
+}
+
+impl DatabaseHeader {
+    /// Returns `true` when the header's read version selects WAL mode (`read_version == 2`).
+    #[must_use]
+    pub const fn is_wal_mode(&self) -> bool {
+        self.read_version == 2
+    }
+
+    /// Returns `true` when opening this header forces read-only access (`write_version > 2`).
+    #[must_use]
+    pub const fn forces_read_only(&self) -> bool {
+        self.write_version > 2
+    }
+}
+
+/// Validates SQLite Format 3 file format write/read versions (`header[18..20]`)
+/// following `upstream/sqlite/src/btree.c`:
+/// - `read_version == 0`, `read_version > 2`, `write_version == 0`, and
+///   `(write_version == 1 && read_version == 2)` are rejected.
+/// - `write_version > 2 && read_version <= 2` decodes cleanly so callers can open read-only.
+fn validate_format_versions(write_version: u8, read_version: u8) -> Result<(), DatabaseError> {
+    if write_version == 0
+        || read_version == 0
+        || read_version > 2
+        || (write_version == 1 && read_version == 2)
+    {
+        return Err(DatabaseError::UnsupportedFormatVersion {
+            write_version,
+            read_version,
+        });
+    }
+    Ok(())
 }
 
 /// Decodes the first 100 bytes of an SQLite database file.
@@ -108,6 +162,10 @@ pub fn decode_database_header(database: &[u8]) -> Result<DatabaseHeader, Databas
         return Err(DatabaseError::InvalidPageSize(page_size));
     }
 
+    let write_version = database[18];
+    let read_version = database[19];
+    validate_format_versions(write_version, read_version)?;
+
     let change_counter =
         u32::from_be_bytes([database[24], database[25], database[26], database[27]]);
     let header_page_count =
@@ -130,6 +188,8 @@ pub fn decode_database_header(database: &[u8]) -> Result<DatabaseHeader, Databas
     Ok(DatabaseHeader {
         page_size,
         page_count,
+        write_version,
+        read_version,
     })
 }
 
@@ -163,6 +223,10 @@ pub fn decode_database_header_with_file_len(
     if !(512..=65_536).contains(&page_size) || !page_size.is_power_of_two() {
         return Err(DatabaseError::InvalidPageSize(page_size));
     }
+
+    let write_version = header_bytes[18];
+    let read_version = header_bytes[19];
+    validate_format_versions(write_version, read_version)?;
 
     let change_counter = u32::from_be_bytes([
         header_bytes[24],
@@ -211,6 +275,8 @@ pub fn decode_database_header_with_file_len(
         DatabaseHeader {
             page_size,
             page_count,
+            write_version,
+            read_version,
         },
         usable_size,
     ))
@@ -354,6 +420,8 @@ mod tests {
 
         // Page size: 512 bytes.
         database[16..18].copy_from_slice(&512_u16.to_be_bytes());
+        database[18] = 1;
+        database[19] = 1;
 
         // Database page count: 2.
         database[28..32].copy_from_slice(&2_u32.to_be_bytes());
@@ -412,6 +480,47 @@ mod tests {
             decode_database_header(&[0; 50]),
             Err(DatabaseError::TruncatedHeader)
         );
+    }
+
+    #[test]
+    fn validates_format_write_and_read_versions() {
+        let mut database = reference_database_header();
+
+        // (1, 1) rollback RW and (2, 2) WAL RW succeed.
+        database[18] = 1;
+        database[19] = 1;
+        let hdr = decode_database_header(&database).unwrap();
+        assert_eq!((hdr.write_version, hdr.read_version), (1, 1));
+        assert!(!hdr.is_wal_mode());
+        assert!(!hdr.forces_read_only());
+
+        database[18] = 2;
+        database[19] = 2;
+        let hdr = decode_database_header(&database).unwrap();
+        assert_eq!((hdr.write_version, hdr.read_version), (2, 2));
+        assert!(hdr.is_wal_mode());
+        assert!(!hdr.forces_read_only());
+
+        // write_version > 2 with read_version <= 2 opens read-only.
+        for (w, r) in [(3, 1), (3, 2)] {
+            database[18] = w;
+            database[19] = r;
+            let hdr = decode_database_header(&database).unwrap();
+            assert!(hdr.forces_read_only());
+        }
+
+        // Invalid combinations reject with UnsupportedFormatVersion.
+        for (w, r) in [(0, 1), (1, 0), (0, 0), (1, 2), (2, 3), (3, 3)] {
+            database[18] = w;
+            database[19] = r;
+            assert_eq!(
+                decode_database_header(&database),
+                Err(DatabaseError::UnsupportedFormatVersion {
+                    write_version: w,
+                    read_version: r,
+                })
+            );
+        }
     }
 
     #[test]
@@ -484,6 +593,8 @@ mod tests {
         let mut database = vec![0_u8; 4 * 512];
         database[..16].copy_from_slice(DATABASE_MAGIC);
         database[16..18].copy_from_slice(&512_u16.to_be_bytes());
+        database[18] = 1;
+        database[19] = 1;
         database[28..32].copy_from_slice(&4_u32.to_be_bytes());
 
         let long_text = "x".repeat(1100);
@@ -545,6 +656,8 @@ mod tests {
         let mut database = vec![0_u8; 4 * 512];
         database[..16].copy_from_slice(DATABASE_MAGIC);
         database[16..18].copy_from_slice(&512_u16.to_be_bytes());
+        database[18] = 1;
+        database[19] = 1;
         database[24..28].copy_from_slice(&9_u32.to_be_bytes());
         // Stale header page count says 2, but version-valid-for (8) != change_counter (9).
         database[28..32].copy_from_slice(&2_u32.to_be_bytes());
@@ -566,6 +679,8 @@ mod tests {
         let mut database = vec![0_u8; 700];
         database[..16].copy_from_slice(DATABASE_MAGIC);
         database[16..18].copy_from_slice(&512_u16.to_be_bytes());
+        database[18] = 1;
+        database[19] = 1;
         database[24..28].copy_from_slice(&5_u32.to_be_bytes());
         database[28..32].copy_from_slice(&1_u32.to_be_bytes());
         database[92..96].copy_from_slice(&4_u32.to_be_bytes());
@@ -609,6 +724,8 @@ mod tests {
         let mut database = vec![0_u8; 4 * 512];
         database[..16].copy_from_slice(DATABASE_MAGIC);
         database[16..18].copy_from_slice(&512_u16.to_be_bytes());
+        database[18] = 1;
+        database[19] = 1;
         database[28..32].copy_from_slice(&4_u32.to_be_bytes());
 
         let long_text = "x".repeat(1100);
@@ -654,6 +771,8 @@ mod tests {
         let mut database = vec![0_u8; 4 * 512];
         database[..16].copy_from_slice(DATABASE_MAGIC);
         database[16..18].copy_from_slice(&512_u16.to_be_bytes());
+        database[18] = 1;
+        database[19] = 1;
         database[28..32].copy_from_slice(&4_u32.to_be_bytes());
 
         let long_text = "x".repeat(1200);
@@ -693,6 +812,8 @@ mod tests {
         let mut database = vec![0_u8; 3 * 512];
         database[..16].copy_from_slice(DATABASE_MAGIC);
         database[16..18].copy_from_slice(&512_u16.to_be_bytes());
+        database[18] = 1;
+        database[19] = 1;
         database[28..32].copy_from_slice(&3_u32.to_be_bytes());
 
         let long_text = "x".repeat(1200);

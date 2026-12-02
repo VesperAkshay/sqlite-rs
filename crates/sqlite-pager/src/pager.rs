@@ -1,7 +1,12 @@
 //! Pager lifecycle, page acquisition/release, dirty tracking, and B-tree operations.
 
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
+use sqlite_journal::{
+    ChecksumEndian, WAL_FRAME_HEADER_SIZE, WalChecksum, WalError, WalGeneration, WalHeader,
+    WalIndex, WalStore, encode_wal_frame_into,
+};
 use sqlite_storage::{PageId, PageSize, PageStore, StorageError, WritablePageStore};
 use sqlite_types::{
     BtreeError, BtreeScanMetrics, BtreeWorkspace, DatabaseHeader, IndexColumnSpec, IndexRangeBound,
@@ -79,8 +84,73 @@ pub enum BtreeMutation {
     },
 }
 
-use crate::cache::{BatchUndoOp, PageCache, UndoByteRange};
+use crate::cache::{BatchUndoOp, CacheKey, FrameSlot, PageCache, UndoByteRange};
 use crate::{CacheStats, Page, PageMut, PagerError};
+
+/// Durability barrier policy corresponding to SQLite `PRAGMA synchronous`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum WalSyncMode {
+    /// `PRAGMA synchronous = OFF (0)`: skip per-commit WAL sync barriers.
+    Off = 0,
+    /// `PRAGMA synchronous = NORMAL (1)`: skip per-commit WAL sync barriers; sync on checkpoints/mode switches.
+    Normal = 1,
+    /// `PRAGMA synchronous = FULL (2)`: `fsync` the WAL after every commit.
+    #[default]
+    Full = 2,
+}
+
+impl WalSyncMode {
+    /// Returns `true` if WAL transaction commits must call [`WalStore::sync`].
+    #[must_use]
+    pub const fn sync_wal_on_commit(self) -> bool {
+        matches!(self, Self::Full)
+    }
+
+    /// Returns the integer code reported by `PRAGMA synchronous`.
+    #[must_use]
+    pub const fn as_i64(self) -> i64 {
+        self as i64
+    }
+}
+
+/// Metadata returned after committing dirty pages to `-wal`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WalCommitOutcome {
+    /// Number of frames appended to `-wal`.
+    pub frames_written: usize,
+    /// First 1-based WAL frame index written (`0` if `frames_written == 0`).
+    pub start_frame: u32,
+    /// Last 1-based WAL frame index written (`0` if `frames_written == 0`).
+    pub end_frame: u32,
+    /// Committed logical database size in pages after this commit.
+    pub committed_db_pages: u32,
+    /// Active WAL header used for this generation (`None` if `frames_written == 0`).
+    pub wal_header: Option<WalHeader>,
+    /// Cumulative WAL checksum at `end_frame`.
+    pub last_cksum: Option<WalChecksum>,
+    /// `true` if this commit wrote a fresh 32-byte WAL header before appending frame 1.
+    pub wrote_header: bool,
+}
+
+#[derive(Clone)]
+struct WalOverlay {
+    wal_gen: u64,
+    read_mark: u32,
+    committed_db_pages: u32,
+    index: Arc<RwLock<WalIndex>>,
+    store: Arc<Mutex<Box<dyn WalStore + Send>>>,
+}
+
+impl std::fmt::Debug for WalOverlay {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WalOverlay")
+            .field("wal_gen", &self.wal_gen)
+            .field("read_mark", &self.read_mark)
+            .field("committed_db_pages", &self.committed_db_pages)
+            .finish_non_exhaustive()
+    }
+}
 
 /// Snapshot of the database header version window (`[24..40)`), schema cookie
 /// (`[40..44)`), and physical backing byte length.
@@ -117,12 +187,15 @@ pub struct Pager<S> {
     store: S,
     cache: Arc<Mutex<PageCache>>,
     validation: CacheValidationState,
+    wal_schema_cookie: Option<[u8; 4]>,
     change_counter_updated: bool,
+    wal_overlay: Option<WalOverlay>,
     batch_undo_ops: Vec<BatchUndoOp>,
     batch_undo_ranges: Vec<UndoByteRange>,
     batch_undo_arena: Vec<u8>,
     batch_scratch: Vec<u8>,
     flush_run_buf: Vec<u8>,
+    wal_frame_buf: Vec<u8>,
     rightmost_table_hints: Vec<(u32, RightmostLeafHint)>,
 }
 
@@ -139,14 +212,129 @@ impl<S: PageStore> Pager<S> {
             store,
             cache: Arc::new(Mutex::new(cache)),
             validation: CacheValidationState::Unvalidated,
+            wal_schema_cookie: None,
             change_counter_updated: false,
+            wal_overlay: None,
             batch_undo_ops: Vec::new(),
             batch_undo_ranges: Vec::new(),
             batch_undo_arena: Vec::new(),
             batch_scratch: Vec::new(),
             flush_run_buf: Vec::new(),
+            wal_frame_buf: Vec::new(),
             rightmost_table_hints: Vec::new(),
         })
+    }
+
+    /// Configures or updates the active WAL snapshot overlay for reads and commits.
+    ///
+    /// Logical committed page count derives from `index.snapshot_db_pages(read_mark)`
+    /// (falling back to `store.page_count()` when no WAL commit exists at `<= read_mark`),
+    /// never extending the base database file.
+    pub fn set_wal_overlay(
+        &mut self,
+        wal_gen: u64,
+        read_mark: u32,
+        index: Arc<RwLock<WalIndex>>,
+        wal_store: Arc<Mutex<Box<dyn WalStore + Send>>>,
+    ) {
+        let committed_db_pages = {
+            let idx = index
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            idx.snapshot_db_pages(read_mark)
+                .unwrap_or_else(|| self.store.page_count())
+        };
+        let prev = self.wal_overlay.as_ref().map(|w| (w.wal_gen, w.read_mark));
+        let mut guard = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if prev.is_none_or(|(prev_gen, _)| prev_gen != wal_gen) {
+            guard.invalidate_wal_clean(Some(wal_gen), committed_db_pages);
+        } else if guard.dirty_page_ids().is_empty() {
+            guard.set_logical_page_count(committed_db_pages);
+        }
+        drop(guard);
+
+        if prev != Some((wal_gen, read_mark)) {
+            self.rightmost_table_hints.clear();
+        }
+        self.wal_overlay = Some(WalOverlay {
+            wal_gen,
+            read_mark,
+            committed_db_pages,
+            index,
+            store: wal_store,
+        });
+    }
+
+    /// Clears the WAL snapshot overlay (used when switching back to `DELETE` mode).
+    pub fn clear_wal_overlay(&mut self) {
+        self.wal_overlay = None;
+        self.wal_schema_cookie = None;
+        self.validation = CacheValidationState::Unvalidated;
+        let stored = self.store.page_count();
+        let mut guard = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.invalidate_wal_clean(None, stored);
+        drop(guard);
+        self.rightmost_table_hints.clear();
+    }
+
+    /// Reads the active snapshot's Page 1 `[40..44)` schema cookie through the WAL
+    /// overlay and reports whether the schema changed since the prior observation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PagerError`] if acquiring Page 1 fails.
+    pub fn validate_wal_snapshot_cache(&mut self) -> Result<CacheValidationOutcome, PagerError> {
+        let prev_cookie = self.current_schema_cookie();
+        let p1 = self.read_page_one_bytes()?;
+        let schema_cookie = (p1.len() >= 44).then(|| [p1[40], p1[41], p1[42], p1[43]]);
+        self.wal_schema_cookie = schema_cookie;
+        let schema_changed = match (prev_cookie, schema_cookie) {
+            (Some(prev), Some(curr)) => prev != curr,
+            _ => true,
+        };
+        Ok(CacheValidationOutcome {
+            invalidated: false,
+            schema_cookie,
+            schema_changed,
+        })
+    }
+
+    /// Invalidates all unpinned `(PageId, wal_frame = 0)` base database cache entries
+    /// (for example after an external checkpoint altered the base database file).
+    pub fn invalidate_base_clean_pages(&mut self) {
+        let logical = self
+            .wal_overlay
+            .as_ref()
+            .map_or_else(|| self.store.page_count(), |w| w.committed_db_pages);
+        let mut guard = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.invalidate_base_clean(logical);
+        drop(guard);
+        self.rightmost_table_hints.clear();
+    }
+
+    /// Returns `(wal_gen, read_mark, committed_db_pages)` when a WAL overlay is active.
+    #[must_use]
+    pub fn wal_read_mark(&self) -> Option<(u64, u32, u32)> {
+        self.wal_overlay
+            .as_ref()
+            .map(|w| (w.wal_gen, w.read_mark, w.committed_db_pages))
+    }
+
+    fn resolve_clean_key(&self, page_id: PageId, base_gen: u64) -> CacheKey {
+        resolve_clean_key_with_overlay(self.wal_overlay.as_ref(), page_id, base_gen)
+    }
+
+    fn read_clean_source(&self, key: CacheKey, buf: &mut [u8]) -> Result<(), PagerError> {
+        read_clean_source_with_overlay(&self.store, self.wal_overlay.as_ref(), key, buf)
     }
 
     /// Returns the most recently validated [`DatabaseVersionSnapshot`], if any.
@@ -161,6 +349,9 @@ impl<S: PageStore> Pager<S> {
     /// Returns the currently validated `[40..44)` schema cookie bytes, if known.
     #[must_use]
     pub const fn current_schema_cookie(&self) -> Option<[u8; 4]> {
+        if self.wal_overlay.is_some() {
+            return self.wal_schema_cookie;
+        }
         match self.validation {
             CacheValidationState::Unvalidated => None,
             CacheValidationState::Validated(snapshot) => Some(snapshot.schema_cookie),
@@ -332,7 +523,7 @@ impl<S: PageStore> Pager<S> {
     /// [`PagerError::NoEvictableFrame`] if the cache is full and every frame is pinned or dirty,
     /// or [`PagerError::Storage`] on an underlying read failure.
     pub fn acquire(&self, page_id: PageId) -> Result<Page, PagerError> {
-        {
+        let clean_key = {
             let mut guard = self
                 .cache
                 .lock()
@@ -340,11 +531,24 @@ impl<S: PageStore> Pager<S> {
             if page_id.get() > guard.logical_page_count() {
                 return Err(PagerError::PageOutOfRange(page_id));
             }
-            if let Some(data) = guard.get_and_pin(page_id)? {
-                return Ok(Page::new(page_id, data, Arc::downgrade(&self.cache)));
+            if let Some(data) = guard.get_dirty_and_pin(page_id)? {
+                return Ok(Page::new(
+                    FrameSlot::Dirty(page_id),
+                    data,
+                    Arc::downgrade(&self.cache),
+                ));
+            }
+            let key = self.resolve_clean_key(page_id, guard.base_gen());
+            if let Some(data) = guard.get_clean_and_pin(key)? {
+                return Ok(Page::new(
+                    FrameSlot::Clean(key),
+                    data,
+                    Arc::downgrade(&self.cache),
+                ));
             }
             guard.ensure_evictable_capacity()?;
-        }
+            key
+        };
 
         let page_len = self.store.page_size().as_usize();
         let mut buffer = {
@@ -354,15 +558,26 @@ impl<S: PageStore> Pager<S> {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard.alloc_buffer(page_len)
         };
-        self.store.read_page(page_id, &mut buffer)?;
+        if let Err(err) = self.read_clean_source(clean_key, &mut buffer) {
+            let mut guard = self
+                .cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.recycle_buffer(buffer);
+            return Err(err);
+        }
         let shared = Arc::new(buffer);
 
         let mut guard = self
             .cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let pinned = guard.insert_and_pin(page_id, shared)?;
-        Ok(Page::new(page_id, pinned, Arc::downgrade(&self.cache)))
+        let pinned = guard.insert_clean_and_pin(clean_key, shared)?;
+        Ok(Page::new(
+            FrameSlot::Clean(clean_key),
+            pinned,
+            Arc::downgrade(&self.cache),
+        ))
     }
 
     /// Explicitly releases a pinned [`Page`] handle back to the cache.
@@ -712,7 +927,7 @@ impl<S: WritablePageStore> Pager<S> {
     /// [`PagerError::NoEvictableFrame`] if the cache is full with pinned or dirty pages,
     /// or [`PagerError::Storage`] on an underlying read failure.
     pub fn acquire_mut(&mut self, page_id: PageId) -> Result<PageMut, PagerError> {
-        {
+        let clean_key = {
             let mut guard = self
                 .cache
                 .lock()
@@ -720,11 +935,13 @@ impl<S: WritablePageStore> Pager<S> {
             if page_id.get() > guard.logical_page_count() {
                 return Err(PagerError::PageOutOfRange(page_id));
             }
-            if let Some(buffer) = guard.try_lock_cached_for_write(page_id)? {
+            let key = self.resolve_clean_key(page_id, guard.base_gen());
+            if let Some(buffer) = guard.try_lock_for_write(page_id, key)? {
                 return Ok(PageMut::new(page_id, buffer, Arc::downgrade(&self.cache)));
             }
             guard.ensure_evictable_capacity()?;
-        }
+            key
+        };
 
         let page_len = self.store.page_size().as_usize();
         let mut buffer = {
@@ -734,13 +951,20 @@ impl<S: WritablePageStore> Pager<S> {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard.alloc_buffer(page_len)
         };
-        self.store.read_page(page_id, &mut buffer)?;
+        if let Err(err) = self.read_clean_source(clean_key, &mut buffer) {
+            let mut guard = self
+                .cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.recycle_buffer(buffer);
+            return Err(err);
+        }
 
         let mut guard = self
             .cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let locked_buf = guard.insert_and_lock_for_write(page_id, buffer)?;
+        let locked_buf = guard.insert_dirty_lock_for_write(page_id, buffer, clean_key)?;
         Ok(PageMut::new(
             page_id,
             locked_buf,
@@ -890,6 +1114,7 @@ impl<S: WritablePageStore> Pager<S> {
         let page_len = self.store.page_size().as_usize();
         let usable_size = self.store.usable_size();
         let bump_change_counter = !self.change_counter_updated;
+        let page_one = PageId::new(1).map_err(PagerError::Storage)?;
         let cache_arc = Arc::clone(&self.cache);
         let mut guard = cache_arc
             .lock()
@@ -898,8 +1123,10 @@ impl<S: WritablePageStore> Pager<S> {
         let next_free = initial_logical_count
             .checked_add(1)
             .ok_or(PagerError::InvalidPageId(u32::MAX))?;
-        let page_one = PageId::new(1).map_err(PagerError::Storage)?;
-        let (first_trunk, total_free) = if let Ok(p1) = guard.frame_slice(page_one)
+        let p1_clean_key =
+            resolve_clean_key_with_overlay(self.wal_overlay.as_ref(), page_one, guard.base_gen());
+        let (first_trunk, total_free) = if let Ok(p1) =
+            guard.batch_frame_slice(page_one, p1_clean_key)
             && p1.len() >= 40
         {
             (
@@ -908,7 +1135,12 @@ impl<S: WritablePageStore> Pager<S> {
             )
         } else {
             let mut p1 = guard.alloc_buffer(page_len);
-            let res = self.store.read_page(page_one, &mut p1);
+            let res = read_clean_source_with_overlay(
+                &self.store,
+                self.wal_overlay.as_ref(),
+                p1_clean_key,
+                &mut p1,
+            );
             let pair = if res.is_ok() && p1.len() >= 40 {
                 (
                     u32::from_be_bytes([p1[32], p1[33], p1[34], p1[35]]),
@@ -918,7 +1150,7 @@ impl<S: WritablePageStore> Pager<S> {
                 (0, 0)
             };
             guard.recycle_buffer(p1);
-            res.map_err(PagerError::Storage)?;
+            res?;
             pair
         };
 
@@ -935,6 +1167,7 @@ impl<S: WritablePageStore> Pager<S> {
 
         let mut ws = PagerBatchWorkspace {
             store: &mut self.store,
+            wal_overlay: self.wal_overlay.as_ref(),
             cache: &mut guard,
             page_len,
             usable_size,
@@ -1160,6 +1393,7 @@ fn restore_pager_batch_scratch<S>(
 
 struct PagerBatchWorkspace<'a, S: WritablePageStore> {
     store: &'a mut S,
+    wal_overlay: Option<&'a WalOverlay>,
     cache: &'a mut PageCache,
     page_len: usize,
     usable_size: usize,
@@ -1228,19 +1462,29 @@ impl LeafPatchRecorder for PagerPatchRecorder<'_> {
 }
 
 impl<S: WritablePageStore> PagerBatchWorkspace<'_, S> {
+    fn clean_key(&self, page_id: PageId) -> CacheKey {
+        resolve_clean_key_with_overlay(self.wal_overlay, page_id, self.cache.base_gen())
+    }
+
     fn ensure_loaded(&mut self, page_num: u32) -> Result<PageId, PagerError> {
         let page_id = PageId::new(page_num).map_err(PagerError::Storage)?;
         if page_num >= self.next_free {
             return Err(PagerError::PageOutOfRange(page_id));
         }
-        if !self.cache.contains_frame(page_id) {
+        if self.cache.contains_dirty(page_id) {
+            return Ok(page_id);
+        }
+        let clean_key = self.clean_key(page_id);
+        if !self.cache.contains_clean(clean_key) {
             self.cache.ensure_evictable_capacity()?;
             let mut buf = self.cache.alloc_buffer(self.page_len);
-            if let Err(err) = self.store.read_page(page_id, &mut buf) {
+            if let Err(err) =
+                read_clean_source_with_overlay(self.store, self.wal_overlay, clean_key, &mut buf)
+            {
                 self.cache.recycle_buffer(buf);
-                return Err(PagerError::Storage(err));
+                return Err(err);
             }
-            self.cache.insert_clean_for_batch(page_id, buf)?;
+            self.cache.insert_clean_for_batch(clean_key, buf)?;
         }
         Ok(page_id)
     }
@@ -1252,14 +1496,15 @@ impl<S: WritablePageStore> PagerBatchWorkspace<'_, S> {
     }
 
     fn record_undo_if_needed(&mut self, page_id: PageId) -> Result<(), PagerError> {
-        let was_dirty = self.cache.check_mutable_in_batch(page_id)?;
+        let clean_key = self.clean_key(page_id);
+        let was_dirty = self.cache.check_mutable_in_batch(page_id, clean_key)?;
         if self.allocated.contains(&page_id) || self.has_full_undo(page_id) {
             return Ok(());
         }
         #[cfg(feature = "write-profile")]
         let undo_t0 = std::time::Instant::now();
         let mut prev_bytes = self.cache.alloc_buffer(self.page_len);
-        prev_bytes.copy_from_slice(self.cache.frame_slice(page_id)?);
+        prev_bytes.copy_from_slice(self.cache.batch_frame_slice(page_id, clean_key)?);
         self.undo.push(BatchUndoOp::FullPage {
             page_id,
             was_dirty,
@@ -1276,7 +1521,8 @@ impl<S: WritablePageStore> PagerBatchWorkspace<'_, S> {
     fn take_page_or_pager_err(&mut self, page_num: u32) -> Result<Vec<u8>, PagerError> {
         let page_id = self.ensure_loaded(page_num)?;
         self.record_undo_if_needed(page_id)?;
-        self.cache.take_frame_vec(page_id)
+        let clean_key = self.clean_key(page_id);
+        self.cache.take_dirty_vec_for_batch(page_id, clean_key)
     }
 }
 
@@ -1290,7 +1536,8 @@ impl<S: WritablePageStore> BtreeWorkspace for PagerBatchWorkspace<'_, S> {
             Ok(id) => id,
             Err(err) => return Err(map_ws_err(&mut self.deferred_error, page_num, err)),
         };
-        match self.cache.touch_and_borrow_existing(page_id) {
+        let clean_key = self.clean_key(page_id);
+        match self.cache.touch_and_borrow_in_batch(page_id, clean_key) {
             Ok(slice) => Ok(slice),
             Err(err) => Err(map_ws_err(&mut self.deferred_error, page_num, err)),
         }
@@ -1305,7 +1552,7 @@ impl<S: WritablePageStore> BtreeWorkspace for PagerBatchWorkspace<'_, S> {
 
     fn put_modified(&mut self, page_num: u32, buf: Vec<u8>) {
         if let Ok(page_id) = PageId::new(page_num) {
-            self.cache.put_frame_vec(page_id, buf);
+            self.cache.put_dirty_frame_vec(page_id, buf);
         }
     }
 
@@ -1320,10 +1567,10 @@ impl<S: WritablePageStore> BtreeWorkspace for PagerBatchWorkspace<'_, S> {
         };
 
         if self.allocated.contains(&page_id) || self.has_full_undo(page_id) {
-            let Some(slice) = (match self.cache.try_unshared_mut_slice_in_batch(page_id, false) {
-                Ok(opt) => opt,
-                Err(err) => return Err(map_ws_err(&mut self.deferred_error, page_num, err)),
-            }) else {
+            let Some(slice) = self
+                .cache
+                .try_unshared_dirty_mut_slice_in_batch(page_id, false)
+            else {
                 return Ok(false);
             };
             let mut noop = NoopPatchRecorder;
@@ -1333,10 +1580,10 @@ impl<S: WritablePageStore> BtreeWorkspace for PagerBatchWorkspace<'_, S> {
         // Clean pages fall back to `take_page_buf` so Layer B receives a full
         // pre-batch snapshot via `on_first_dirty`, while already-dirty unshared
         // frames use compact `PatchRanges` records in `undo_arena`.
-        let Some(slice) = (match self.cache.try_unshared_mut_slice_in_batch(page_id, true) {
-            Ok(opt) => opt,
-            Err(err) => return Err(map_ws_err(&mut self.deferred_error, page_num, err)),
-        }) else {
+        let Some(slice) = self
+            .cache
+            .try_unshared_dirty_mut_slice_in_batch(page_id, true)
+        else {
             return Ok(false);
         };
 
@@ -1476,7 +1723,7 @@ impl<S: WritablePageStore> BtreeWorkspace for PagerBatchWorkspace<'_, S> {
         }
         let mut buf = self.cache.alloc_buffer(self.page_len);
         buf.fill(0);
-        if let Err(err) = self.cache.insert_allocated_frame(page_id, buf) {
+        if let Err(err) = self.cache.insert_allocated_dirty_frame(page_id, buf) {
             return Err(map_ws_err(&mut self.deferred_error, page_num, err));
         }
         self.next_free = next;
@@ -1488,7 +1735,7 @@ impl<S: WritablePageStore> BtreeWorkspace for PagerBatchWorkspace<'_, S> {
         let Ok(page_id) = PageId::new(page_num) else {
             return Err(BtreeError::InvalidPageReference(page_num));
         };
-        match self.cache.frame_mut_slice(page_id) {
+        match self.cache.dirty_frame_mut_slice(page_id) {
             Ok(slice) => Ok(slice),
             Err(err) => Err(map_ws_err(&mut self.deferred_error, page_num, err)),
         }
@@ -1939,15 +2186,289 @@ impl<S: WritablePageStore> Pager<S> {
             .cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.mark_clean(&flushed_ids);
-        if let Some(ref p1_buf) = p1_cached_refresh {
-            guard.refresh_cached_bytes(p1, p1_buf);
-        }
-        guard.set_logical_page_count(self.store.page_count());
+        let p1_refresh = p1_cached_refresh.as_deref().map(|b| (p1, b));
+        guard.promote_dirty_to_base_clean(&flushed_ids, p1_refresh, self.store.page_count());
         drop(guard);
 
         self.change_counter_updated = false;
         Ok(total_pages_written)
+    }
+
+    /// Commits all dirty cached pages as one atomic transaction appended to `-wal`.
+    ///
+    /// Newly allocated pages are written **only** to `-wal` (recorded via
+    /// `db_size_after_commit` on the final commit frame) without growing the base
+    /// database file. Active uncommitted dirty buffers are promoted to clean
+    /// `(PageId, wal_frame)` cache entries only after writing frames and completing
+    /// any required [`WalSyncMode`] barrier succeed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PagerError`] if reading Page 1, encoding WAL headers/frames,
+    /// writing to `wal_store`, syncing, or updating `wal_index` fails.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub fn flush_wal_commit(
+        &mut self,
+        wal_gen: u64,
+        sync_mode: WalSyncMode,
+        update_header_on_commit: bool,
+        bump_schema_cookie: bool,
+        wal_store: &mut dyn WalStore,
+        wal_index: &mut WalIndex,
+        prev_generation: Option<WalGeneration>,
+    ) -> Result<WalCommitOutcome, PagerError> {
+        if !self.store.is_writable() {
+            return Err(PagerError::Storage(StorageError::ReadOnly));
+        }
+        let (mut dirty, logical_count) = {
+            let guard = self
+                .cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (guard.dirty_snapshot()?, guard.logical_page_count())
+        };
+
+        let current_committed_pages = wal_index
+            .snapshot_db_pages(wal_index.max_committed_frame())
+            .unwrap_or_else(|| self.store.page_count());
+        if dirty.is_empty() && logical_count == current_committed_pages {
+            return Ok(WalCommitOutcome {
+                frames_written: 0,
+                start_frame: 0,
+                end_frame: 0,
+                committed_db_pages: current_committed_pages,
+                wal_header: None,
+                last_cksum: wal_index.last_commit_cksum(),
+                wrote_header: false,
+            });
+        }
+
+        let p1 = PageId::new(1).map_err(PagerError::Storage)?;
+        let mut extra_p1_buf: Option<Vec<u8>> = None;
+        if update_header_on_commit {
+            let bump_counter = !self.change_counter_updated;
+            if let Some((_, p1_arc)) = dirty.iter_mut().find(|(id, _)| *id == p1) {
+                let p1_data = Arc::make_mut(p1_arc);
+                patch_header_bytes(p1_data, logical_count, bump_counter, bump_schema_cookie);
+            } else {
+                let mut p1_buf = self.read_committed_page_for_wal(p1, wal_index, wal_store)?;
+                patch_header_bytes(&mut p1_buf, logical_count, bump_counter, bump_schema_cookie);
+                extra_p1_buf = Some(p1_buf.clone());
+                dirty.insert(0, (p1, Arc::new(p1_buf)));
+            }
+        }
+
+        let (change_counter, schema_cookie_bytes) =
+            dirty
+                .iter()
+                .find(|(id, _)| *id == p1)
+                .map_or((0, None), |(_, b)| {
+                    let cc = if b.len() >= 28 {
+                        u32::from_be_bytes([b[24], b[25], b[26], b[27]])
+                    } else {
+                        0
+                    };
+                    let sc = (b.len() >= 44).then(|| [b[40], b[41], b[42], b[43]]);
+                    (cc, sc)
+                });
+
+        let page_size = self.store.page_size();
+        let (header, start_frame, prev_cksum, need_reset_index, wrote_header) =
+            resolve_or_init_wal_stream(
+                page_size,
+                logical_count,
+                change_counter,
+                wal_store,
+                wal_index,
+                prev_generation,
+            )?;
+
+        let frame_stride = WAL_FRAME_HEADER_SIZE + page_size.as_usize();
+        self.wal_frame_buf.clear();
+        self.wal_frame_buf.reserve(dirty.len() * frame_stride);
+        let (running_cksum, committed_page_ids, promoted_pairs, extra_p1_frame) =
+            pack_wal_dirty_frames(
+                &header,
+                start_frame,
+                prev_cksum,
+                logical_count,
+                p1,
+                extra_p1_buf.is_some(),
+                &dirty,
+                &mut self.wal_frame_buf,
+            )?;
+
+        wal_store.write_frames_at(start_frame, page_size, &self.wal_frame_buf)?;
+        if sync_mode.sync_wal_on_commit() {
+            wal_store.sync()?;
+        }
+
+        if need_reset_index {
+            wal_index.reset_generation(WalGeneration::from(header), header.checksum);
+        }
+        let end_frame = wal_index.record_committed_transaction(
+            start_frame,
+            &committed_page_ids,
+            logical_count,
+            running_cksum,
+        )?;
+
+        let extra_p1_entry = extra_p1_buf.and_then(|bytes| extra_p1_frame.map(|f| (p1, f, bytes)));
+        let mut guard = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.promote_dirty_to_wal_clean(&promoted_pairs, wal_gen, extra_p1_entry, logical_count);
+        drop(guard);
+
+        if schema_cookie_bytes.is_some() {
+            self.wal_schema_cookie = schema_cookie_bytes;
+        }
+        self.change_counter_updated = false;
+        self.rightmost_table_hints.clear();
+
+        Ok(WalCommitOutcome {
+            frames_written: committed_page_ids.len(),
+            start_frame,
+            end_frame,
+            committed_db_pages: logical_count,
+            wal_header: Some(header),
+            last_cksum: Some(running_cksum),
+            wrote_header,
+        })
+    }
+
+    /// Writes compacted full-database pages `1..=pages.len()` directly as a single
+    /// atomic WAL commit (used by `VACUUM` in WAL mode without exceeding cache capacity
+    /// and without growing/shrinking the base database file).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PagerError`] if `pages` is empty, has wrong page byte sizes, any cache
+    /// frame is busy, or writing/syncing to `wal_store` fails.
+    pub fn flush_raw_pages_to_wal(
+        &mut self,
+        pages: &[Vec<u8>],
+        sync_mode: WalSyncMode,
+        wal_store: &mut dyn WalStore,
+        wal_index: &mut WalIndex,
+        prev_generation: Option<WalGeneration>,
+    ) -> Result<WalCommitOutcome, PagerError> {
+        if !self.store.is_writable() {
+            return Err(PagerError::Storage(StorageError::ReadOnly));
+        }
+        let new_page_count =
+            u32::try_from(pages.len()).map_err(|_| PagerError::InvalidPageId(u32::MAX))?;
+        if new_page_count == 0 {
+            return Err(PagerError::InvalidPageId(0));
+        }
+        let page_size = self.store.page_size();
+        for p in pages {
+            if p.len() != page_size.as_usize() {
+                return Err(PagerError::Storage(StorageError::BufferLengthMismatch {
+                    expected: page_size.as_usize(),
+                    actual: p.len(),
+                }));
+            }
+        }
+        {
+            let mut guard = self
+                .cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.clear_all_frames(new_page_count)?;
+        }
+
+        let p1 = &pages[0];
+        let change_counter = if p1.len() >= 28 {
+            u32::from_be_bytes([p1[24], p1[25], p1[26], p1[27]])
+        } else {
+            0
+        };
+
+        let (header, start_frame, prev_cksum, need_reset_index, wrote_header) =
+            resolve_or_init_wal_stream(
+                page_size,
+                new_page_count,
+                change_counter,
+                wal_store,
+                wal_index,
+                prev_generation,
+            )?;
+
+        let frame_stride = WAL_FRAME_HEADER_SIZE + page_size.as_usize();
+        self.wal_frame_buf.clear();
+        self.wal_frame_buf.reserve(pages.len() * frame_stride);
+        let mut running_cksum = prev_cksum;
+        let mut committed_page_ids = Vec::with_capacity(pages.len());
+
+        for (idx, data) in pages.iter().enumerate() {
+            let page_num =
+                u32::try_from(idx + 1).map_err(|_| PagerError::InvalidPageId(u32::MAX))?;
+            let page_id = PageId::new(page_num).map_err(PagerError::Storage)?;
+            let db_size_after = if idx + 1 == pages.len() {
+                new_page_count
+            } else {
+                0
+            };
+            running_cksum = encode_wal_frame_into(
+                &header,
+                running_cksum,
+                page_id,
+                db_size_after,
+                data,
+                &mut self.wal_frame_buf,
+            )?;
+            committed_page_ids.push(page_id);
+        }
+
+        wal_store.write_frames_at(start_frame, page_size, &self.wal_frame_buf)?;
+        if sync_mode.sync_wal_on_commit() {
+            wal_store.sync()?;
+        }
+
+        if need_reset_index {
+            wal_index.reset_generation(WalGeneration::from(header), header.checksum);
+        }
+        let end_frame = wal_index.record_committed_transaction(
+            start_frame,
+            &committed_page_ids,
+            new_page_count,
+            running_cksum,
+        )?;
+
+        let schema_cookie_bytes = (p1.len() >= 44).then(|| [p1[40], p1[41], p1[42], p1[43]]);
+        if schema_cookie_bytes.is_some() {
+            self.wal_schema_cookie = schema_cookie_bytes;
+        }
+        self.change_counter_updated = false;
+        self.rightmost_table_hints.clear();
+
+        Ok(WalCommitOutcome {
+            frames_written: committed_page_ids.len(),
+            start_frame,
+            end_frame,
+            committed_db_pages: new_page_count,
+            wal_header: Some(header),
+            last_cksum: Some(running_cksum),
+            wrote_header,
+        })
+    }
+
+    fn read_committed_page_for_wal(
+        &self,
+        page_id: PageId,
+        wal_index: &WalIndex,
+        wal_store: &dyn WalStore,
+    ) -> Result<Vec<u8>, PagerError> {
+        let mut buf = vec![0_u8; self.store.page_size().as_usize()];
+        let mx = wal_index.max_committed_frame();
+        if let Some(frame_idx) = wal_index.lookup_page(page_id, mx) {
+            wal_store.read_frame_payload_into(frame_idx, self.store.page_size(), &mut buf)?;
+        } else {
+            self.store.read_page(page_id, &mut buf)?;
+        }
+        Ok(buf)
     }
 
     fn flush_dirty_runs(
@@ -1996,12 +2517,15 @@ impl<S: WritablePageStore> Pager<S> {
 
     /// Discards all uncommitted dirty frames from the cache without writing them to storage.
     pub fn discard_dirty_pages(&mut self) {
-        let stored_count = self.store.page_count();
+        let committed_count = self
+            .wal_overlay
+            .as_ref()
+            .map_or_else(|| self.store.page_count(), |w| w.committed_db_pages);
         let mut guard = self
             .cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.drop_dirty_frames(stored_count);
+        guard.drop_dirty_frames(committed_count);
         drop(guard);
         self.validation = CacheValidationState::Unvalidated;
         self.change_counter_updated = false;
@@ -2039,6 +2563,180 @@ impl<S: WritablePageStore> Pager<S> {
             .iter()
             .find(|(root, _)| *root == root_page)
             .map(|(_, hint)| *hint)
+    }
+}
+
+fn resolve_clean_key_with_overlay(
+    wal_overlay: Option<&WalOverlay>,
+    page_id: PageId,
+    base_gen: u64,
+) -> CacheKey {
+    if let Some(wal) = wal_overlay {
+        let wal_frame = wal
+            .index
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lookup_page(page_id, wal.read_mark)
+            .unwrap_or(0);
+        let generation = if wal_frame > 0 { wal.wal_gen } else { base_gen };
+        CacheKey {
+            page_id,
+            wal_frame,
+            generation,
+        }
+    } else {
+        CacheKey {
+            page_id,
+            wal_frame: 0,
+            generation: base_gen,
+        }
+    }
+}
+
+fn read_clean_source_with_overlay<S: PageStore>(
+    store: &S,
+    wal_overlay: Option<&WalOverlay>,
+    key: CacheKey,
+    buf: &mut [u8],
+) -> Result<(), PagerError> {
+    if key.wal_frame > 0 {
+        let wal = wal_overlay.ok_or(PagerError::PageOutOfRange(key.page_id))?;
+        let wal_store = wal
+            .store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        wal_store.read_frame_payload_into(key.wal_frame, store.page_size(), buf)?;
+        Ok(())
+    } else {
+        store.read_page(key.page_id, buf)?;
+        Ok(())
+    }
+}
+
+fn resolve_or_init_wal_stream(
+    page_size: PageSize,
+    db_pages: u32,
+    change_counter: u32,
+    wal_store: &mut dyn WalStore,
+    wal_index: &WalIndex,
+    prev_generation: Option<WalGeneration>,
+) -> Result<(WalHeader, u32, WalChecksum, bool, bool), PagerError> {
+    if let Some(wal_generation) = wal_index.generation() {
+        let header = WalHeader::new(
+            wal_generation.checksum_endian,
+            page_size,
+            wal_generation.checkpoint_seq,
+            wal_generation.salt1,
+            wal_generation.salt2,
+        );
+        let mx = wal_index.max_committed_frame();
+        let start_frame = mx.checked_add(1).ok_or(WalError::InvalidFrame)?;
+        let mut wrote_header = false;
+        if mx == 0 && wal_store.read_header()?.is_none() {
+            wal_store.write_header(&header.encode())?;
+            wrote_header = true;
+        }
+        let prev_cksum = wal_index.last_commit_cksum().unwrap_or(header.checksum);
+        Ok((header, start_frame, prev_cksum, false, wrote_header))
+    } else {
+        let checkpoint_seq = prev_generation.map_or(0, |g| g.checkpoint_seq.wrapping_add(1));
+        let prev_salts = prev_generation.map(|g| (g.salt1, g.salt2));
+        let (salt1, salt2) = next_wal_salts(checkpoint_seq, db_pages, change_counter, prev_salts);
+        let header = WalHeader::new(
+            ChecksumEndian::Little,
+            page_size,
+            checkpoint_seq,
+            salt1,
+            salt2,
+        );
+        wal_store.write_header(&header.encode())?;
+        Ok((header, 1_u32, header.checksum, true, true))
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn pack_wal_dirty_frames(
+    header: &WalHeader,
+    start_frame: u32,
+    prev_cksum: WalChecksum,
+    logical_count: u32,
+    p1: PageId,
+    has_extra_p1: bool,
+    dirty: &[(PageId, Arc<Vec<u8>>)],
+    out_buf: &mut Vec<u8>,
+) -> Result<(WalChecksum, Vec<PageId>, Vec<(PageId, u32)>, Option<u32>), PagerError> {
+    let mut running_cksum = prev_cksum;
+    let mut committed_page_ids = Vec::with_capacity(dirty.len());
+    let mut promoted_pairs = Vec::with_capacity(dirty.len());
+    let mut extra_p1_frame: Option<u32> = None;
+
+    for (idx, (page_id, data)) in dirty.iter().enumerate() {
+        let offset_u32 = u32::try_from(idx).map_err(|_| WalError::InvalidFrame)?;
+        let frame_idx = start_frame
+            .checked_add(offset_u32)
+            .ok_or(WalError::InvalidFrame)?;
+        let db_size_after = if idx + 1 == dirty.len() {
+            logical_count
+        } else {
+            0
+        };
+        running_cksum = encode_wal_frame_into(
+            header,
+            running_cksum,
+            *page_id,
+            db_size_after,
+            data,
+            out_buf,
+        )?;
+        committed_page_ids.push(*page_id);
+        if has_extra_p1 && *page_id == p1 {
+            extra_p1_frame = Some(frame_idx);
+        } else {
+            promoted_pairs.push((*page_id, frame_idx));
+        }
+    }
+
+    Ok((
+        running_cksum,
+        committed_page_ids,
+        promoted_pairs,
+        extra_p1_frame,
+    ))
+}
+
+fn next_wal_salts(
+    seed_seq: u32,
+    db_pages: u32,
+    change_counter: u32,
+    prev_salts: Option<(u32, u32)>,
+) -> (u32, u32) {
+    static SALT_COUNTER: AtomicU64 = AtomicU64::new(1);
+    let seq = SALT_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut x = (u64::from(seed_seq) << 32)
+        ^ u64::from(db_pages)
+        ^ (u64::from(change_counter) << 17)
+        ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let mut next_nonzero = || -> u32 {
+        loop {
+            x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = x;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            let hi = u32::try_from(z >> 32).unwrap_or(0);
+            let lo = u32::try_from(z & u64::from(u32::MAX)).unwrap_or(0);
+            let val = hi ^ lo;
+            if val != 0 {
+                return val;
+            }
+        }
+    };
+    loop {
+        let s1 = next_nonzero();
+        let s2 = next_nonzero();
+        if s1 != s2 && Some((s1, s2)) != prev_salts {
+            return (s1, s2);
+        }
     }
 }
 
@@ -2295,6 +2993,8 @@ mod tests {
             header: DatabaseHeader {
                 page_size: 512,
                 page_count: 2,
+                write_version: 1,
+                read_version: 1,
             },
             page_size: PageSize::new(512).unwrap(),
         };
@@ -3539,5 +4239,110 @@ mod tests {
         assert_eq!(read_page_vec(&pager, p4)[121], 0x22);
         assert_eq!(read_page_vec(&pager, p5)[120], 0x55);
         assert_eq!(read_page_vec(&pager, p5)[121], 0x33);
+    }
+
+    #[test]
+    fn wal_commit_chains_from_zero_mxframe_header_and_isolates_dirty_buffers() {
+        let page_size = PageSize::new(512).unwrap();
+        let mut p1 = vec![0_u8; 512];
+        sqlite_storage::init_empty_database_page_one(&mut p1, page_size);
+        p1[18] = 2;
+        p1[19] = 2;
+        let base_store = MemoryPageStore::from_bytes(p1).unwrap();
+        let mut pager = Pager::open(base_store, 8).unwrap();
+
+        // Pre-seed WAL with a valid header and 0 committed frames (mxFrame == 0).
+        let init_hdr = WalHeader::new(
+            ChecksumEndian::Little,
+            page_size,
+            7,
+            0x1111_2222,
+            0x3333_4444,
+        );
+        let init_bytes = init_hdr.encode();
+        let wal_store: Box<dyn WalStore + Send> = Box::new(
+            sqlite_journal::MemoryWalStore::from_bytes(init_bytes.to_vec()),
+        );
+        let wal_arc = Arc::new(Mutex::new(wal_store));
+        let mut idx = WalIndex::new(page_size);
+        idx.reset_generation(WalGeneration::from(init_hdr), init_hdr.checksum);
+        let idx_arc = Arc::new(RwLock::new(idx));
+        pager.set_wal_overlay(1, 0, Arc::clone(&idx_arc), Arc::clone(&wal_arc));
+
+        // Mutate and discard: clean base cache must remain intact and WAL untouched.
+        let p1_id = PageId::new(1).unwrap();
+        {
+            let mut m = pager.acquire_mut(p1_id).unwrap();
+            m.as_mut_slice()[60..64].copy_from_slice(&999_i32.to_be_bytes());
+            pager.commit(m);
+        }
+        assert_eq!(pager.dirty_pages(), vec![p1_id]);
+        pager.discard_dirty_pages();
+        assert_eq!(pager.dirty_pages(), Vec::<PageId>::new());
+        assert_eq!(
+            i32::from_be_bytes(
+                pager.acquire(p1_id).unwrap().as_slice()[60..64]
+                    .try_into()
+                    .unwrap()
+            ),
+            0
+        );
+
+        // Allocate page 2 in WAL mode and commit: chains frame 1 from init_hdr.checksum
+        // without rewriting the header or growing the base store.
+        let new_p2 = pager.allocate_table_leaf_page().unwrap();
+        assert_eq!(new_p2.get(), 2);
+        pager.update_page_one_i32(60, 42).unwrap();
+
+        let outcome = {
+            let mut ws = wal_arc.lock().unwrap();
+            let mut index_guard = idx_arc.write().unwrap();
+            pager
+                .flush_wal_commit(
+                    1,
+                    WalSyncMode::Full,
+                    true,
+                    false,
+                    &mut **ws,
+                    &mut index_guard,
+                    None,
+                )
+                .unwrap()
+        };
+        assert!(!outcome.wrote_header);
+        assert_eq!(outcome.start_frame, 1);
+        assert_eq!(outcome.end_frame, 2);
+        assert_eq!(outcome.committed_db_pages, 2);
+        assert_eq!(pager.store().page_count(), 1); // Base store NEVER grew!
+
+        // Recovering raw WAL bytes must succeed and preserve both committed frames.
+        let recovered = sqlite_journal::recover_wal(&**wal_arc.lock().unwrap(), Some(page_size))
+            .unwrap()
+            .index
+            .unwrap();
+        assert_eq!(recovered.max_committed_frame(), 2);
+        assert_eq!(recovered.committed_db_pages(), 2);
+
+        // Next commit with fresh empty index generates distinct non-zero salts.
+        let mut fresh_idx = WalIndex::new(page_size);
+        let mut fresh_wal = sqlite_journal::MemoryWalStore::new();
+        pager.update_page_one_i32(60, 77).unwrap();
+        let outcome2 = pager
+            .flush_wal_commit(
+                2,
+                WalSyncMode::Normal,
+                true,
+                false,
+                &mut fresh_wal,
+                &mut fresh_idx,
+                Some(WalGeneration::from(init_hdr)),
+            )
+            .unwrap();
+        assert!(outcome2.wrote_header);
+        let h2 = outcome2.wal_header.unwrap();
+        assert_ne!(h2.salt1, 0);
+        assert_ne!(h2.salt2, 0);
+        assert_ne!(h2.salt1, h2.salt2);
+        assert_eq!(h2.checkpoint_seq, 8);
     }
 }

@@ -14,6 +14,7 @@ pub use error::PagerError;
 pub use frame::{Page, PageMut};
 pub use pager::{
     BtreeMutation, CacheValidationOutcome, DatabaseVersionSnapshot, Pager, PagerStreamError,
+    WalCommitOutcome, WalSyncMode,
 };
 pub use sqlite_types::BtreeScanMetrics;
 #[cfg(feature = "write-profile")]

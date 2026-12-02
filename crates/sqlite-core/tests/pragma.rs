@@ -412,6 +412,7 @@ fn user_version_warm_coherence_interop_and_recovery() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn journal_mode_synchronous_unknown_readonly_and_prepared() {
     let db_path = temp_db_path("modes_readonly");
     cleanup(&db_path);
@@ -445,12 +446,35 @@ fn journal_mode_synchronous_unknown_readonly_and_prepared() {
             db.query("PRAGMA journal_mode = delete;").unwrap().rows[0][0],
             Value::Text("delete".to_owned())
         );
-        assert!(db.execute("PRAGMA journal_mode = wal;").is_err());
+        assert_eq!(
+            db.query("PRAGMA journal_mode = wal;").unwrap().rows[0][0],
+            Value::Text("wal".to_owned())
+        );
+        assert_eq!(
+            db.query("PRAGMA journal_mode = DELETE;").unwrap().rows[0][0],
+            Value::Text("delete".to_owned())
+        );
         assert!(db.execute("PRAGMA journal_mode = memory;").is_err());
 
         assert_eq!(
             db.query("PRAGMA synchronous;").unwrap().rows[0][0],
             Value::Integer(2)
+        );
+        assert_eq!(
+            db.execute("PRAGMA synchronous = OFF;").unwrap(),
+            vec![ExecutionResult::Ok]
+        );
+        assert_eq!(
+            db.query("PRAGMA synchronous;").unwrap().rows[0][0],
+            Value::Integer(0)
+        );
+        assert_eq!(
+            db.execute("PRAGMA synchronous = 1;").unwrap(),
+            vec![ExecutionResult::Ok]
+        );
+        assert_eq!(
+            db.query("PRAGMA synchronous;").unwrap().rows[0][0],
+            Value::Integer(1)
         );
         assert_eq!(
             db.execute("PRAGMA synchronous = FULL;").unwrap(),
@@ -460,8 +484,8 @@ fn journal_mode_synchronous_unknown_readonly_and_prepared() {
             db.execute("PRAGMA synchronous = 2;").unwrap(),
             vec![ExecutionResult::Ok]
         );
-        assert!(db.execute("PRAGMA synchronous = OFF;").is_err());
-        assert!(db.execute("PRAGMA synchronous = 1;").is_err());
+        assert!(db.execute("PRAGMA synchronous = 3;").is_err());
+        assert!(db.execute("PRAGMA synchronous = EXTRA;").is_err());
 
         // Unknown PRAGMA returns empty QueryResult; invalid schema returns error.
         let unknown = db.query("PRAGMA nonexistent_pragma;").unwrap();

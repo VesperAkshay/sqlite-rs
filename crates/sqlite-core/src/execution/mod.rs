@@ -18,7 +18,7 @@ use crate::schema::SchemaError;
 use crate::sql::SqlError;
 use crate::transaction::TransactionError;
 
-pub use executor::{Database, TransactionSession};
+pub use executor::{Database, DeferredSession, TransactionSession};
 pub use prepared::{PreparedStatement, ToSql};
 
 /// Execution counters collected while running a query plan.

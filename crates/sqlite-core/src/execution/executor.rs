@@ -24,7 +24,10 @@ use crate::execution::expression::{
     eval_bound_expr_with_params, eval_expr_with_params, is_truthy, is_truthy_ref,
     max_record_cols_needed, resolve_bound_column_index,
 };
-use crate::execution::pragma::{execute_read_pragma, execute_write_pragma, is_mutating_pragma};
+use crate::execution::pragma::{
+    execute_read_pragma, execute_write_pragma, is_mutating_pragma, journal_mode_query_result,
+    parse_journal_mode_name, parse_synchronous_mode_arg, validate_pragma_schema,
+};
 use crate::execution::prepared::{
     CompiledPreparedPlan, PlanSchemaStamp, PreparedStatement, validate_preparable_statement,
 };
@@ -41,7 +44,7 @@ use crate::schema::{BoundColumn, Catalog, DatabaseStats, IndexSchema, SchemaErro
 use crate::sql::{
     Expr, JoinType, OrderByItem, Statement, parse_statement_for_prepare, parse_statements,
 };
-use crate::transaction::{TransactionManager, WriteTransaction};
+use crate::transaction::{ReadTransaction, TransactionManager, WriteTransaction};
 
 const DEFAULT_CACHE_CAPACITY: usize = 64;
 static NEXT_DATABASE_ID: AtomicU64 = AtomicU64::new(1);
@@ -329,6 +332,19 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
             let db_schema = schema.clone();
             return self.execute_vacuum(db_schema.as_deref());
         }
+        if let Statement::Pragma {
+            schema,
+            name,
+            arg: Some(arg),
+        } = &stmt.statement
+        {
+            if name.eq_ignore_ascii_case("journal_mode") {
+                return self.execute_journal_mode_pragma(schema.as_deref(), arg);
+            }
+            if name.eq_ignore_ascii_case("synchronous") {
+                return self.execute_synchronous_pragma(schema.as_deref(), arg);
+            }
+        }
 
         let mut ops = Vec::new();
         let outcome = {
@@ -385,6 +401,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
         &mut self,
         stmt: &mut PreparedStatement,
     ) -> Result<ExecutionResult, EngineError> {
+        let sync_mode = self.tx_manager.sync_mode();
         let schema = &mut self.schema;
         let tx_manager = &mut self.tx_manager;
         let (outcome, exec_stats) =
@@ -420,6 +437,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
                             db_schema.as_deref(),
                             name,
                             arg.as_ref(),
+                            sync_mode,
                         )?;
                         Ok((res, None))
                     }
@@ -529,6 +547,20 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
                 } if !is_mutating_pragma(name, arg.as_ref()) => {
                     results.push(self.execute_shared_read_statement(stmt)?);
                 }
+                Statement::Pragma {
+                    ref schema,
+                    ref name,
+                    arg: Some(ref arg),
+                } if name.eq_ignore_ascii_case("journal_mode") => {
+                    results.push(self.execute_journal_mode_pragma(schema.as_deref(), arg)?);
+                }
+                Statement::Pragma {
+                    ref schema,
+                    ref name,
+                    arg: Some(ref arg),
+                } if name.eq_ignore_ascii_case("synchronous") => {
+                    results.push(self.execute_synchronous_pragma(schema.as_deref(), arg)?);
+                }
                 Statement::Vacuum { schema } => {
                     results.push(self.execute_vacuum(schema.as_deref())?);
                 }
@@ -542,10 +574,53 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
         Ok(results)
     }
 
+    fn execute_journal_mode_pragma(
+        &mut self,
+        schema_name: Option<&str>,
+        arg: &crate::sql::PragmaArg,
+    ) -> Result<ExecutionResult, EngineError> {
+        validate_pragma_schema(schema_name)?;
+        let requested = parse_journal_mode_name(arg)?;
+        if self.tx_manager.is_in_memory() {
+            if requested.eq_ignore_ascii_case("memory") {
+                return Ok(journal_mode_query_result("memory"));
+            }
+            return Err(EngineError::Execution(format!(
+                "journal_mode '{requested}' is not supported; sqlite-rs uses memory mode"
+            )));
+        }
+
+        if requested.eq_ignore_ascii_case("wal") {
+            self.tx_manager.switch_to_wal_mode()?;
+            self.schema.reload(&mut self.tx_manager)?;
+            return Ok(journal_mode_query_result("wal"));
+        }
+        if requested.eq_ignore_ascii_case("delete") {
+            self.tx_manager.switch_to_delete_mode()?;
+            self.schema.reload(&mut self.tx_manager)?;
+            return Ok(journal_mode_query_result("delete"));
+        }
+        Err(EngineError::Execution(format!(
+            "journal_mode '{requested}' is not supported on file-backed databases"
+        )))
+    }
+
+    fn execute_synchronous_pragma(
+        &mut self,
+        schema_name: Option<&str>,
+        arg: &crate::sql::PragmaArg,
+    ) -> Result<ExecutionResult, EngineError> {
+        validate_pragma_schema(schema_name)?;
+        let mode = parse_synchronous_mode_arg(arg)?;
+        self.tx_manager.set_sync_mode(mode);
+        Ok(ExecutionResult::Ok)
+    }
+
     fn execute_shared_read_statement(
         &mut self,
         stmt: Statement,
     ) -> Result<ExecutionResult, EngineError> {
+        let sync_mode = self.tx_manager.sync_mode();
         let schema = &mut self.schema;
         let tx_manager = &mut self.tx_manager;
         let (outcome, exec_stats) =
@@ -578,6 +653,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
                             db_schema.as_deref(),
                             &name,
                             arg.as_ref(),
+                            sync_mode,
                         )?;
                         Ok((res, None))
                     }
@@ -660,11 +736,10 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
         }
 
         let outcome = {
-            let mut active = Some(self.tx_manager.begin()?);
-            {
-                let tx = active.as_ref().expect("transaction active before loop");
-                self.schema.refresh_in_tx(tx)?;
-            }
+            let rtx = self.tx_manager.begin_read()?;
+            let cookie = rtx.current_schema_cookie();
+            self.schema.refresh_from_pager(rtx.pager(), cookie)?;
+            let mut active = Some(ActiveDeferredTx::Read(rtx));
             let mut end = BlockEnd::Unterminated;
             let mut insert_cache = InsertPlanCache::new();
             let mut insert_ops = Vec::new();
@@ -676,16 +751,19 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
                     values,
                 } = inner_stmt
                 {
-                    let tx = active.as_mut().expect("transaction active in loop");
-                    match try_execute_cached_insert(
-                        tx,
-                        &self.schema.catalog,
-                        &mut insert_cache,
-                        &mut insert_ops,
-                        &table,
-                        columns.as_deref(),
-                        &values,
-                    ) {
+                    let res = (|| -> Result<usize, EngineError> {
+                        let tx = upgrade_deferred_to_write(&mut active, &mut self.schema)?;
+                        try_execute_cached_insert(
+                            tx,
+                            &self.schema.catalog,
+                            &mut insert_cache,
+                            &mut insert_ops,
+                            &table,
+                            columns.as_deref(),
+                            &values,
+                        )
+                    })();
+                    match res {
                         Ok(inserted) => {
                             results.push(ExecutionResult::RowsAffected(inserted));
                             continue;
@@ -725,29 +803,28 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
                     PhysicalPlan::TransactionControl(TxControlOp::Commit) => {
                         let tx = active.take().expect("transaction active in loop");
                         end = match tx.commit() {
-                            Ok(_) => {
+                            Ok(()) => {
                                 results.push(ExecutionResult::Ok);
                                 BlockEnd::Committed
                             }
-                            Err(err) => BlockEnd::Failed(err.into()),
+                            Err(err) => BlockEnd::Failed(err),
                         };
                         break;
                     }
                     PhysicalPlan::TransactionControl(TxControlOp::Rollback) => {
                         let tx = active.take().expect("transaction active in loop");
                         end = match tx.rollback() {
-                            Ok(_) => {
+                            Ok(()) => {
                                 results.push(ExecutionResult::Ok);
                                 BlockEnd::RolledBack
                             }
-                            Err(err) => BlockEnd::Failed(err.into()),
+                            Err(err) => BlockEnd::Failed(err),
                         };
                         break;
                     }
                     other => {
-                        let tx = active.as_mut().expect("transaction active in loop");
-                        match execute_in_tx_ref(
-                            tx,
+                        match execute_in_deferred_tx(
+                            &mut active,
                             &mut self.schema,
                             &mut self.last_execution_stats,
                             &other,
@@ -788,6 +865,28 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
                 Err(err)
             }
         }
+    }
+
+    /// Starts an interactive deferred transaction pinning the current snapshot on first
+    /// read (MVCC snapshot in WAL mode) and upgrading lazily on the first mutating SQL
+    /// statement (`BusySnapshot` if a concurrent writer committed meanwhile).
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] if acquiring a `Shared` lock or refreshing schema fails.
+    pub fn begin_deferred(&mut self) -> Result<DeferredSession<'_, S, J>, EngineError> {
+        let rtx = self.tx_manager.begin_read()?;
+        let cookie = rtx.current_schema_cookie();
+        if let Err(err) = self.schema.refresh_from_pager(rtx.pager(), cookie) {
+            let _ = rtx.rollback();
+            return Err(err);
+        }
+        Ok(DeferredSession {
+            tx: Some(ActiveDeferredTx::Read(rtx)),
+            schema: &mut self.schema,
+            last_execution_stats: &mut self.last_execution_stats,
+            insert_cache: InsertPlanCache::new(),
+            insert_ops: Vec::new(),
+        })
     }
 
     /// Executes a single `SELECT` query and returns its [`QueryResult`].
@@ -883,6 +982,306 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
             self.schema.loaded_schema_cookie = self.tx_manager.pager().current_schema_cookie();
         }
         result
+    }
+}
+
+enum ActiveDeferredTx<'tx, S: LockableStore + WritablePageStore, J: JournalStore> {
+    Read(ReadTransaction<'tx, S, J>),
+    Write(WriteTransaction<'tx, S, J>),
+}
+
+impl<S: LockableStore + WritablePageStore, J: JournalStore> ActiveDeferredTx<'_, S, J> {
+    fn commit(self) -> Result<(), EngineError> {
+        match self {
+            Self::Read(rtx) => {
+                rtx.commit()?;
+                Ok(())
+            }
+            Self::Write(wtx) => {
+                wtx.commit()?;
+                Ok(())
+            }
+        }
+    }
+
+    fn rollback(self) -> Result<(), EngineError> {
+        match self {
+            Self::Read(rtx) => {
+                rtx.rollback()?;
+                Ok(())
+            }
+            Self::Write(wtx) => {
+                wtx.rollback()?;
+                Ok(())
+            }
+        }
+    }
+}
+
+fn upgrade_deferred_to_write<'a, 'tx, S: LockableStore + WritablePageStore, J: JournalStore>(
+    active: &'a mut Option<ActiveDeferredTx<'tx, S, J>>,
+    schema: &mut SchemaState,
+) -> Result<&'a mut WriteTransaction<'tx, S, J>, EngineError> {
+    let current = active
+        .take()
+        .ok_or_else(|| EngineError::Execution("transaction already closed".to_owned()))?;
+    match current {
+        ActiveDeferredTx::Write(wtx) => {
+            *active = Some(ActiveDeferredTx::Write(wtx));
+        }
+        ActiveDeferredTx::Read(rtx) => {
+            let wtx = rtx.upgrade_to_write()?;
+            schema.refresh_in_tx(&wtx)?;
+            *active = Some(ActiveDeferredTx::Write(wtx));
+        }
+    }
+    match active.as_mut() {
+        Some(ActiveDeferredTx::Write(wtx)) => Ok(wtx),
+        _ => unreachable!("write transaction just stored"),
+    }
+}
+
+fn execute_in_deferred_tx<S: LockableStore + WritablePageStore, J: JournalStore>(
+    active: &mut Option<ActiveDeferredTx<'_, S, J>>,
+    schema: &mut SchemaState,
+    exec_stats: &mut ExecutionStats,
+    plan: &PhysicalPlan,
+    insert_ops: &mut Vec<BtreeMutation>,
+    params: &[Value],
+) -> Result<ExecutionResult, EngineError> {
+    let is_read_only = matches!(
+        plan,
+        PhysicalPlan::Query(_) | PhysicalPlan::ExplainQueryPlan(_)
+    ) || matches!(
+        plan,
+        PhysicalPlan::Pragma { name, arg, .. } if !is_mutating_pragma(name, arg.as_ref())
+    );
+    if matches!(
+        plan,
+        PhysicalPlan::Pragma {
+            name,
+            arg: Some(_),
+            ..
+        } if name.eq_ignore_ascii_case("journal_mode")
+    ) {
+        return Err(EngineError::Execution(
+            "cannot change journal mode from within a transaction".to_owned(),
+        ));
+    }
+    if matches!(plan, PhysicalPlan::Vacuum { .. }) {
+        return Err(EngineError::Execution(
+            "cannot VACUUM from within a transaction".to_owned(),
+        ));
+    }
+
+    if is_read_only && let Some(ActiveDeferredTx::Read(rtx)) = active.as_ref() {
+        return match plan {
+            PhysicalPlan::Query(op) => {
+                let mut reader = rtx;
+                let (query, run_stats) = run_query_with_metrics(op, &mut reader, params)?;
+                *exec_stats = run_stats;
+                Ok(ExecutionResult::Query(query))
+            }
+            PhysicalPlan::ExplainQueryPlan(inner) => Ok(ExecutionResult::Query(QueryResult {
+                columns: vec!["detail".to_owned()],
+                rows: explain_physical_plan(inner),
+            })),
+            PhysicalPlan::Pragma {
+                schema: db_schema,
+                name,
+                arg,
+            } => execute_read_pragma(
+                rtx,
+                &schema.catalog,
+                db_schema.as_deref(),
+                name,
+                arg.as_ref(),
+                rtx.sync_mode(),
+            ),
+            _ => unreachable!("guarded by is_read_only"),
+        };
+    }
+
+    let tx = upgrade_deferred_to_write(active, schema)?;
+    execute_in_tx_ref(tx, schema, exec_stats, plan, insert_ops, params)
+}
+
+/// Interactive deferred transaction session holding a pinned read snapshot that lazily
+/// upgrades on the first write statement (`BusySnapshot` if stale in WAL mode).
+pub struct DeferredSession<'tx, S: LockableStore + WritablePageStore, J: JournalStore> {
+    tx: Option<ActiveDeferredTx<'tx, S, J>>,
+    schema: &'tx mut SchemaState,
+    last_execution_stats: &'tx mut ExecutionStats,
+    insert_cache: InsertPlanCache,
+    insert_ops: Vec<BtreeMutation>,
+}
+
+impl<S: LockableStore + WritablePageStore, J: JournalStore> DeferredSession<'_, S, J> {
+    /// Returns `true` if this session is still open.
+    #[must_use]
+    pub const fn is_active(&self) -> bool {
+        self.tx.is_some()
+    }
+
+    /// Returns `(generation, read_mark, committed_db_pages)` while pinned as a WAL read snapshot.
+    #[must_use]
+    pub fn snapshot_info(&self) -> Option<(u64, u32, u32)> {
+        match self.tx.as_ref() {
+            Some(ActiveDeferredTx::Read(rtx)) => rtx.snapshot_info(),
+            _ => None,
+        }
+    }
+
+    /// Returns the session's active [`Catalog`].
+    #[must_use]
+    pub fn catalog(&self) -> &Catalog {
+        &self.schema.catalog
+    }
+
+    /// Executes SQL statements inside this deferred transaction session.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] if parsing, planning, or execution fails, or
+    /// [`EngineError::Transaction`] with [`TransactionError::BusySnapshot`] when
+    /// upgrading a stale WAL snapshot on write.
+    pub fn execute(&mut self, sql: &str) -> Result<Vec<ExecutionResult>, EngineError> {
+        if !self.is_active() {
+            return Err(EngineError::Execution(
+                "transaction already closed".to_owned(),
+            ));
+        }
+        let statements = parse_statements(sql)?;
+        let mut results = Vec::with_capacity(statements.len());
+        for stmt in statements {
+            if !self.is_active() {
+                return Err(EngineError::Execution(
+                    "transaction already closed".to_owned(),
+                ));
+            }
+            if let Statement::Insert {
+                table,
+                columns,
+                values,
+            } = stmt
+            {
+                let tx = upgrade_deferred_to_write(&mut self.tx, self.schema)?;
+                let inserted = try_execute_cached_insert(
+                    tx,
+                    &self.schema.catalog,
+                    &mut self.insert_cache,
+                    &mut self.insert_ops,
+                    &table,
+                    columns.as_deref(),
+                    &values,
+                )?;
+                results.push(ExecutionResult::RowsAffected(inserted));
+                continue;
+            }
+
+            let logical = PlanBuilder::build(stmt, &self.schema.catalog)?;
+            let physical = PhysicalPlanner::plan_with_stats(logical, &self.schema.stats);
+            let outcome = match physical {
+                PhysicalPlan::TransactionControl(TxControlOp::Begin) => {
+                    return Err(EngineError::Execution(
+                        "cannot start a transaction within an active transaction".to_owned(),
+                    ));
+                }
+                PhysicalPlan::TransactionControl(TxControlOp::Commit) => {
+                    let active = self.tx.take().ok_or_else(|| {
+                        EngineError::Execution("transaction already closed".to_owned())
+                    })?;
+                    self.insert_cache.clear();
+                    self.insert_ops.clear();
+                    active.commit()?;
+                    ExecutionResult::Ok
+                }
+                PhysicalPlan::TransactionControl(TxControlOp::Rollback) => {
+                    let active = self.tx.take().ok_or_else(|| {
+                        EngineError::Execution("transaction already closed".to_owned())
+                    })?;
+                    self.schema.loaded_schema_cookie = None;
+                    self.schema.bump_generation();
+                    self.insert_cache.clear();
+                    self.insert_ops.clear();
+                    active.rollback()?;
+                    ExecutionResult::Ok
+                }
+                other => execute_in_deferred_tx(
+                    &mut self.tx,
+                    self.schema,
+                    self.last_execution_stats,
+                    &other,
+                    &mut self.insert_ops,
+                    &[],
+                )?,
+            };
+            results.push(outcome);
+        }
+        Ok(results)
+    }
+
+    /// Executes a single `SELECT` or read `PRAGMA` query inside this deferred session.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] if execution fails or the SQL does not yield a query result.
+    pub fn query(&mut self, sql: &str) -> Result<QueryResult, EngineError> {
+        let mut outcomes = self.execute(sql)?;
+        if outcomes.len() != 1 {
+            return Err(EngineError::Execution(format!(
+                "expected 1 statement in query(), got {}",
+                outcomes.len()
+            )));
+        }
+        match outcomes.remove(0) {
+            ExecutionResult::Query(q) => Ok(q),
+            _ => Err(EngineError::Execution(
+                "query() requires a SELECT statement".to_owned(),
+            )),
+        }
+    }
+
+    /// Commits the deferred transaction session cleanly.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] if already closed or committing fails.
+    pub fn commit(mut self) -> Result<(), EngineError> {
+        let active = self
+            .tx
+            .take()
+            .ok_or_else(|| EngineError::Execution("transaction already closed".to_owned()))?;
+        let was_write = matches!(active, ActiveDeferredTx::Write(_));
+        active.commit()?;
+        if was_write {
+            self.schema.loaded_schema_cookie = None;
+            self.schema.bump_generation();
+        }
+        Ok(())
+    }
+
+    /// Rolls back the deferred transaction session cleanly.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] if already closed or rollback fails.
+    pub fn rollback(mut self) -> Result<(), EngineError> {
+        let active = self
+            .tx
+            .take()
+            .ok_or_else(|| EngineError::Execution("transaction already closed".to_owned()))?;
+        self.schema.loaded_schema_cookie = None;
+        self.schema.bump_generation();
+        active.rollback()
+    }
+}
+
+impl<S: LockableStore + WritablePageStore, J: JournalStore> Drop for DeferredSession<'_, S, J> {
+    fn drop(&mut self) {
+        if let Some(active) = self.tx.take() {
+            if matches!(active, ActiveDeferredTx::Write(_)) {
+                self.schema.loaded_schema_cookie = None;
+                self.schema.bump_generation();
+            }
+            let _ = active.rollback();
+        }
     }
 }
 
@@ -2438,6 +2837,83 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> QueryReader
         stats: &mut ExecutionStats,
     ) -> Result<Vec<Vec<Value>>, EngineError> {
         let (entries, m) = WriteTransaction::seek_index_range_with_metrics(
+            self,
+            req.root_page,
+            req.specs,
+            req.eq_prefix,
+            req.range_lower,
+            req.range_upper,
+            req.reverse,
+        )?;
+        accumulate_btree_metrics(stats, m);
+        Ok(entries)
+    }
+}
+
+impl<S: LockableStore + WritablePageStore, J: JournalStore> QueryReader
+    for &ReadTransaction<'_, S, J>
+{
+    fn cache_stats(&self) -> CacheStats {
+        ReadTransaction::cache_stats(self)
+    }
+
+    fn read_table_with_metrics(
+        &mut self,
+        root_page: PageId,
+        stats: &mut ExecutionStats,
+    ) -> Result<Vec<TableLeafCell>, EngineError> {
+        let (rows, m) = ReadTransaction::read_table_with_metrics(self, root_page)?;
+        accumulate_btree_metrics(stats, m);
+        Ok(rows)
+    }
+
+    fn count_table_rows_with_metrics(
+        &mut self,
+        root_page: PageId,
+        stats: &mut ExecutionStats,
+    ) -> Result<u64, EngineError> {
+        let (count, m) = ReadTransaction::count_table_rows_with_metrics(self, root_page)?;
+        accumulate_btree_metrics(stats, m);
+        Ok(count)
+    }
+
+    fn visit_table_stream_with_metrics(
+        &mut self,
+        root_page: PageId,
+        stats: &mut ExecutionStats,
+        on_row: StreamRowVisitor<'_>,
+    ) -> Result<(), EngineError> {
+        let m =
+            ReadTransaction::visit_table_stream_with_metrics(self, root_page, |rowid, payload| {
+                on_row(rowid, payload)
+            })
+            .map_err(|err| match err {
+                PagerStreamError::Pager(p) => {
+                    EngineError::from(crate::transaction::TransactionError::from(p))
+                }
+                PagerStreamError::Callback(e) => e,
+            })?;
+        accumulate_btree_metrics(stats, m);
+        Ok(())
+    }
+
+    fn lookup_table_row_with_metrics(
+        &mut self,
+        root_page: PageId,
+        rowid: i64,
+        stats: &mut ExecutionStats,
+    ) -> Result<Option<TableLeafCell>, EngineError> {
+        let (cell, m) = ReadTransaction::lookup_table_row_with_metrics(self, root_page, rowid)?;
+        accumulate_btree_metrics(stats, m);
+        Ok(cell)
+    }
+
+    fn seek_index_range_with_metrics(
+        &mut self,
+        req: IndexSeekRequest<'_>,
+        stats: &mut ExecutionStats,
+    ) -> Result<Vec<Vec<Value>>, EngineError> {
+        let (entries, m) = ReadTransaction::seek_index_range_with_metrics(
             self,
             req.root_page,
             req.specs,

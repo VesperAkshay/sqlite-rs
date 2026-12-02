@@ -1,4 +1,4 @@
-//! Bounded LRU page cache with pin, pooled buffer reuse, and dirty-page tracking.
+//! Bounded LRU page cache with pin, pooled buffer reuse, snapshot keys, and dirty-page isolation.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -25,6 +25,33 @@ pub struct CacheStats {
     pub dirty_pages: usize,
     /// Maximum number of pages the cache can hold.
     pub capacity: usize,
+}
+
+/// Snapshot-isolated cache key for clean resident pages.
+///
+/// `wal_frame == 0` identifies a base database page keyed by `base_gen`;
+/// `wal_frame > 0` identifies a committed WAL frame keyed by `wal_gen`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct CacheKey {
+    pub(crate) page_id: PageId,
+    pub(crate) wal_frame: u32,
+    pub(crate) generation: u64,
+}
+
+/// Identifies the cache map slot pinned by a [`crate::Page`] guard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum FrameSlot {
+    Dirty(PageId),
+    Clean(CacheKey),
+}
+
+impl FrameSlot {
+    pub(crate) const fn page_id(self) -> PageId {
+        match self {
+            Self::Dirty(id) => id,
+            Self::Clean(key) => key.page_id,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -69,7 +96,9 @@ pub(crate) struct PageCache {
     capacity: usize,
     tick: u64,
     logical_page_count: u32,
-    frames: HashMap<PageId, CacheFrame>,
+    base_gen: u64,
+    clean: HashMap<CacheKey, CacheFrame>,
+    dirty: HashMap<PageId, CacheFrame>,
     free_buffers: Vec<Vec<u8>>,
     hits: u64,
     misses: u64,
@@ -88,7 +117,9 @@ impl PageCache {
             capacity,
             tick: 0,
             logical_page_count: initial_page_count,
-            frames: HashMap::with_capacity(capacity),
+            base_gen: 0,
+            clean: HashMap::with_capacity(capacity),
+            dirty: HashMap::new(),
             free_buffers: Vec::with_capacity(capacity),
             hits: 0,
             misses: 0,
@@ -102,6 +133,10 @@ impl PageCache {
 
     pub(crate) fn set_logical_page_count(&mut self, count: u32) {
         self.logical_page_count = count;
+    }
+
+    pub(crate) const fn base_gen(&self) -> u64 {
+        self.base_gen
     }
 
     pub(crate) fn alloc_buffer(&mut self, page_len: usize) -> Vec<u8> {
@@ -132,42 +167,77 @@ impl PageCache {
         self.tick
     }
 
-    pub(crate) fn contains_frame(&self, page_id: PageId) -> bool {
-        self.frames.contains_key(&page_id)
+    pub(crate) fn contains_dirty(&self, page_id: PageId) -> bool {
+        self.dirty.contains_key(&page_id)
     }
 
-    pub(crate) fn get_and_pin(
+    pub(crate) fn contains_clean(&self, key: CacheKey) -> bool {
+        self.clean.contains_key(&key)
+    }
+
+    pub(crate) fn get_dirty_and_pin(
         &mut self,
         page_id: PageId,
     ) -> Result<Option<Arc<Vec<u8>>>, PagerError> {
-        if !self.frames.contains_key(&page_id) {
+        if !self.dirty.contains_key(&page_id) {
             return Ok(None);
         }
-
         let tick = self.next_tick();
         let frame = self
-            .frames
+            .dirty
             .get_mut(&page_id)
             .ok_or(PagerError::PageOutOfRange(page_id))?;
-
         if frame.write_locked {
             return Err(PagerError::PageBusy(page_id));
         }
-
         frame.pin_count += 1;
         frame.last_access = tick;
         self.hits += 1;
         Ok(Some(Arc::clone(&frame.data)))
     }
 
-    pub(crate) fn touch_and_borrow_existing(
+    pub(crate) fn get_clean_and_pin(
         &mut self,
-        page_id: PageId,
-    ) -> Result<&[u8], PagerError> {
+        key: CacheKey,
+    ) -> Result<Option<Arc<Vec<u8>>>, PagerError> {
+        if !self.clean.contains_key(&key) {
+            return Ok(None);
+        }
         let tick = self.next_tick();
         let frame = self
-            .frames
-            .get_mut(&page_id)
+            .clean
+            .get_mut(&key)
+            .ok_or(PagerError::PageOutOfRange(key.page_id))?;
+        if frame.write_locked {
+            return Err(PagerError::PageBusy(key.page_id));
+        }
+        frame.pin_count += 1;
+        frame.last_access = tick;
+        self.hits += 1;
+        Ok(Some(Arc::clone(&frame.data)))
+    }
+
+    pub(crate) fn touch_and_borrow_in_batch(
+        &mut self,
+        page_id: PageId,
+        clean_key: CacheKey,
+    ) -> Result<&[u8], PagerError> {
+        let tick = self.next_tick();
+        if self.dirty.contains_key(&page_id) {
+            let frame = self
+                .dirty
+                .get_mut(&page_id)
+                .ok_or(PagerError::PageOutOfRange(page_id))?;
+            if frame.write_locked {
+                return Err(PagerError::PageBusy(page_id));
+            }
+            frame.last_access = tick;
+            self.hits += 1;
+            return Ok(frame.data.as_slice());
+        }
+        let frame = self
+            .clean
+            .get_mut(&clean_key)
             .ok_or(PagerError::PageOutOfRange(page_id))?;
         if frame.write_locked {
             return Err(PagerError::PageBusy(page_id));
@@ -179,13 +249,15 @@ impl PageCache {
 
     pub(crate) fn insert_clean_for_batch(
         &mut self,
-        page_id: PageId,
+        key: CacheKey,
         data: Vec<u8>,
     ) -> Result<(), PagerError> {
-        self.evict_lru_if_full()?;
+        if !self.clean.contains_key(&key) {
+            self.evict_lru_if_full()?;
+        }
         let tick = self.next_tick();
-        self.frames.insert(
-            page_id,
+        if let Some(old) = self.clean.insert(
+            key,
             CacheFrame {
                 data: Arc::new(data),
                 pin_count: 0,
@@ -193,62 +265,130 @@ impl PageCache {
                 dirty: false,
                 last_access: tick,
             },
-        );
+        ) {
+            self.recycle_arc(old.data);
+        }
         self.misses += 1;
         Ok(())
     }
 
-    pub(crate) fn check_mutable_in_batch(&self, page_id: PageId) -> Result<bool, PagerError> {
+    pub(crate) fn check_mutable_in_batch(
+        &self,
+        page_id: PageId,
+        clean_key: CacheKey,
+    ) -> Result<bool, PagerError> {
+        if let Some(frame) = self.dirty.get(&page_id) {
+            if frame.write_locked || frame.pin_count > 0 {
+                return Err(PagerError::PageBusy(page_id));
+            }
+            return Ok(frame.dirty);
+        }
         let frame = self
-            .frames
-            .get(&page_id)
+            .clean
+            .get(&clean_key)
             .ok_or(PagerError::PageOutOfRange(page_id))?;
         if frame.write_locked || frame.pin_count > 0 {
             return Err(PagerError::PageBusy(page_id));
         }
-        Ok(frame.dirty)
+        Ok(false)
     }
 
-    pub(crate) fn frame_slice(&self, page_id: PageId) -> Result<&[u8], PagerError> {
+    pub(crate) fn batch_frame_slice(
+        &self,
+        page_id: PageId,
+        clean_key: CacheKey,
+    ) -> Result<&[u8], PagerError> {
+        if let Some(frame) = self.dirty.get(&page_id) {
+            return Ok(frame.data.as_slice());
+        }
         let frame = self
-            .frames
-            .get(&page_id)
+            .clean
+            .get(&clean_key)
             .ok_or(PagerError::PageOutOfRange(page_id))?;
         Ok(frame.data.as_slice())
     }
 
-    pub(crate) fn take_frame_vec(&mut self, page_id: PageId) -> Result<Vec<u8>, PagerError> {
-        let tick = self.next_tick();
-        let frame = self
-            .frames
-            .get_mut(&page_id)
-            .ok_or(PagerError::PageOutOfRange(page_id))?;
-        if frame.write_locked || frame.pin_count > 0 {
-            return Err(PagerError::PageBusy(page_id));
+    pub(crate) fn take_dirty_vec_for_batch(
+        &mut self,
+        page_id: PageId,
+        clean_key: CacheKey,
+    ) -> Result<Vec<u8>, PagerError> {
+        if self.dirty.contains_key(&page_id) {
+            let tick = self.next_tick();
+            let frame = self
+                .dirty
+                .get_mut(&page_id)
+                .ok_or(PagerError::PageOutOfRange(page_id))?;
+            if frame.write_locked || frame.pin_count > 0 {
+                return Err(PagerError::PageBusy(page_id));
+            }
+            frame.dirty = true;
+            frame.last_access = tick;
+            return Ok(std::mem::take(Arc::make_mut(&mut frame.data)));
         }
-        frame.dirty = true;
-        frame.last_access = tick;
-        Ok(std::mem::take(Arc::make_mut(&mut frame.data)))
+
+        // Copy clean bytes into a new dirty frame without mutating the clean snapshot entry.
+        let clean_len = {
+            let frame = self
+                .clean
+                .get(&clean_key)
+                .ok_or(PagerError::PageOutOfRange(page_id))?;
+            if frame.write_locked || frame.pin_count > 0 {
+                return Err(PagerError::PageBusy(page_id));
+            }
+            frame.data.len()
+        };
+        let mut copy = self.alloc_buffer(clean_len);
+        if let Some(frame) = self.clean.get(&clean_key) {
+            copy.copy_from_slice(&frame.data);
+        }
+        self.evict_lru_if_full()?;
+        let tick = self.next_tick();
+        self.dirty.insert(
+            page_id,
+            CacheFrame {
+                data: Arc::new(Vec::new()),
+                pin_count: 0,
+                write_locked: false,
+                dirty: true,
+                last_access: tick,
+            },
+        );
+        Ok(copy)
     }
 
-    pub(crate) fn put_frame_vec(&mut self, page_id: PageId, buf: Vec<u8>) {
+    pub(crate) fn put_dirty_frame_vec(&mut self, page_id: PageId, buf: Vec<u8>) {
         let tick = self.next_tick();
-        if let Some(frame) = self.frames.get_mut(&page_id) {
+        if let Some(frame) = self.dirty.get_mut(&page_id) {
             let old = std::mem::replace(Arc::make_mut(&mut frame.data), buf);
             frame.dirty = true;
             frame.last_access = tick;
             self.recycle_buffer(old);
+        } else {
+            let _ = self.evict_lru_if_full();
+            self.dirty.insert(
+                page_id,
+                CacheFrame {
+                    data: Arc::new(buf),
+                    pin_count: 0,
+                    write_locked: false,
+                    dirty: true,
+                    last_access: tick,
+                },
+            );
         }
     }
 
-    pub(crate) fn insert_allocated_frame(
+    pub(crate) fn insert_allocated_dirty_frame(
         &mut self,
         page_id: PageId,
         buf: Vec<u8>,
     ) -> Result<(), PagerError> {
-        self.evict_lru_if_full()?;
+        if !self.dirty.contains_key(&page_id) {
+            self.evict_lru_if_full()?;
+        }
         let tick = self.next_tick();
-        self.frames.insert(
+        if let Some(old) = self.dirty.insert(
             page_id,
             CacheFrame {
                 data: Arc::new(buf),
@@ -257,15 +397,20 @@ impl PageCache {
                 dirty: true,
                 last_access: tick,
             },
-        );
+        ) {
+            self.recycle_arc(old.data);
+        }
         self.logical_page_count = self.logical_page_count.max(page_id.get());
         Ok(())
     }
 
-    pub(crate) fn frame_mut_slice(&mut self, page_id: PageId) -> Result<&mut [u8], PagerError> {
+    pub(crate) fn dirty_frame_mut_slice(
+        &mut self,
+        page_id: PageId,
+    ) -> Result<&mut [u8], PagerError> {
         let tick = self.next_tick();
         let frame = self
-            .frames
+            .dirty
             .get_mut(&page_id)
             .ok_or(PagerError::PageOutOfRange(page_id))?;
         if frame.write_locked || frame.pin_count > 0 {
@@ -276,31 +421,25 @@ impl PageCache {
         Ok(Arc::make_mut(&mut frame.data).as_mut_slice())
     }
 
-    pub(crate) fn try_unshared_mut_slice_in_batch(
+    pub(crate) fn try_unshared_dirty_mut_slice_in_batch(
         &mut self,
         page_id: PageId,
         require_already_dirty: bool,
-    ) -> Result<Option<&mut [u8]>, PagerError> {
+    ) -> Option<&mut [u8]> {
         let tick = self.next_tick();
-        let frame = self
-            .frames
-            .get_mut(&page_id)
-            .ok_or(PagerError::PageOutOfRange(page_id))?;
+        let frame = self.dirty.get_mut(&page_id)?;
         if frame.write_locked || frame.pin_count > 0 {
-            return Ok(None);
+            return None;
         }
         if require_already_dirty && !frame.dirty {
-            return Ok(None);
+            return None;
         }
         if Arc::strong_count(&frame.data) != 1 {
-            return Ok(None);
+            return None;
         }
-        let Some(slice) = Arc::get_mut(&mut frame.data).map(Vec::as_mut_slice) else {
-            return Ok(None);
-        };
         frame.dirty = true;
         frame.last_access = tick;
-        Ok(Some(slice))
+        Arc::get_mut(&mut frame.data).map(Vec::as_mut_slice)
     }
 
     pub(crate) fn rollback_batch(
@@ -312,7 +451,7 @@ impl PageCache {
         initial_logical_count: u32,
     ) {
         for &page_id in allocated {
-            if let Some(frame) = self.frames.remove(&page_id) {
+            if let Some(frame) = self.dirty.remove(&page_id) {
                 self.recycle_arc(frame.data);
             }
         }
@@ -326,23 +465,31 @@ impl PageCache {
                     was_dirty,
                     prev_bytes,
                 } => {
-                    let tick = self.next_tick();
-                    if let Some(frame) = self.frames.get_mut(&page_id) {
-                        let swapped = std::mem::replace(Arc::make_mut(&mut frame.data), prev_bytes);
-                        frame.dirty = was_dirty;
-                        frame.last_access = tick;
-                        self.recycle_buffer(swapped);
+                    if was_dirty {
+                        let tick = self.next_tick();
+                        if let Some(frame) = self.dirty.get_mut(&page_id) {
+                            let swapped =
+                                std::mem::replace(Arc::make_mut(&mut frame.data), prev_bytes);
+                            frame.dirty = true;
+                            frame.last_access = tick;
+                            self.recycle_buffer(swapped);
+                        } else {
+                            self.dirty.insert(
+                                page_id,
+                                CacheFrame {
+                                    data: Arc::new(prev_bytes),
+                                    pin_count: 0,
+                                    write_locked: false,
+                                    dirty: true,
+                                    last_access: tick,
+                                },
+                            );
+                        }
                     } else {
-                        self.frames.insert(
-                            page_id,
-                            CacheFrame {
-                                data: Arc::new(prev_bytes),
-                                pin_count: 0,
-                                write_locked: false,
-                                dirty: was_dirty,
-                                last_access: tick,
-                            },
-                        );
+                        if let Some(frame) = self.dirty.remove(&page_id) {
+                            self.recycle_arc(frame.data);
+                        }
+                        self.recycle_buffer(prev_bytes);
                     }
                 }
                 BatchUndoOp::PatchRanges {
@@ -352,7 +499,7 @@ impl PageCache {
                     shift,
                 } => {
                     let tick = self.next_tick();
-                    if let Some(frame) = self.frames.get_mut(&page_id) {
+                    if let Some(frame) = self.dirty.get_mut(&page_id) {
                         let page = Arc::make_mut(&mut frame.data).as_mut_slice();
                         for r in ranges[start_range_idx..end_range_idx].iter().rev() {
                             let off = usize::from(r.offset);
@@ -374,37 +521,66 @@ impl PageCache {
         self.logical_page_count = initial_logical_count;
     }
 
-    pub(crate) fn try_lock_cached_for_write(
+    pub(crate) fn try_lock_for_write(
         &mut self,
         page_id: PageId,
+        clean_key: CacheKey,
     ) -> Result<Option<Vec<u8>>, PagerError> {
-        if !self.frames.contains_key(&page_id) {
+        if self.dirty.contains_key(&page_id) {
+            let tick = self.next_tick();
+            let frame = self
+                .dirty
+                .get_mut(&page_id)
+                .ok_or(PagerError::PageOutOfRange(page_id))?;
+            if frame.write_locked || frame.pin_count > 0 {
+                return Err(PagerError::PageBusy(page_id));
+            }
+            frame.pin_count = 1;
+            frame.write_locked = true;
+            frame.last_access = tick;
+            self.hits += 1;
+            return Ok(Some(frame.data.as_ref().clone()));
+        }
+
+        if !self.clean.contains_key(&clean_key) {
             return Ok(None);
         }
 
+        let copy = {
+            let tick = self.next_tick();
+            let frame = self
+                .clean
+                .get_mut(&clean_key)
+                .ok_or(PagerError::PageOutOfRange(page_id))?;
+            if frame.write_locked || frame.pin_count > 0 {
+                return Err(PagerError::PageBusy(page_id));
+            }
+            frame.last_access = tick;
+            self.hits += 1;
+            frame.data.as_ref().clone()
+        };
+
+        self.evict_lru_if_full()?;
         let tick = self.next_tick();
-        let frame = self
-            .frames
-            .get_mut(&page_id)
-            .ok_or(PagerError::PageOutOfRange(page_id))?;
-
-        if frame.write_locked || frame.pin_count > 0 {
-            return Err(PagerError::PageBusy(page_id));
-        }
-
-        frame.pin_count = 1;
-        frame.write_locked = true;
-        frame.last_access = tick;
-        self.hits += 1;
-        Ok(Some(frame.data.as_ref().clone()))
+        self.dirty.insert(
+            page_id,
+            CacheFrame {
+                data: Arc::new(copy.clone()),
+                pin_count: 1,
+                write_locked: true,
+                dirty: false,
+                last_access: tick,
+            },
+        );
+        Ok(Some(copy))
     }
 
     pub(crate) fn ensure_evictable_capacity(&self) -> Result<(), PagerError> {
-        if self.frames.len() < self.capacity {
+        if self.clean.len() + self.dirty.len() < self.capacity {
             return Ok(());
         }
 
-        if self.frames.values().any(CacheFrame::is_evictable) {
+        if self.clean.values().any(CacheFrame::is_evictable) {
             Ok(())
         } else {
             Err(PagerError::NoEvictableFrame)
@@ -412,39 +588,37 @@ impl PageCache {
     }
 
     fn evict_lru_if_full(&mut self) -> Result<(), PagerError> {
-        if self.frames.len() < self.capacity {
-            return Ok(());
-        }
+        while self.clean.len() + self.dirty.len() >= self.capacity {
+            let victim = self
+                .clean
+                .iter()
+                .filter(|(_, frame)| frame.is_evictable())
+                .min_by_key(|(_, frame)| frame.last_access)
+                .map(|(&key, _)| key)
+                .ok_or(PagerError::NoEvictableFrame)?;
 
-        let victim = self
-            .frames
-            .iter()
-            .filter(|(_, frame)| frame.is_evictable())
-            .min_by_key(|(_, frame)| frame.last_access)
-            .map(|(&id, _)| id)
-            .ok_or(PagerError::NoEvictableFrame)?;
-
-        if let Some(frame) = self.frames.remove(&victim) {
-            self.recycle_arc(frame.data);
+            if let Some(frame) = self.clean.remove(&victim) {
+                self.recycle_arc(frame.data);
+            }
+            self.evictions += 1;
         }
-        self.evictions += 1;
         Ok(())
     }
 
-    pub(crate) fn insert_and_pin(
+    pub(crate) fn insert_clean_and_pin(
         &mut self,
-        page_id: PageId,
+        key: CacheKey,
         data: Arc<Vec<u8>>,
     ) -> Result<Arc<Vec<u8>>, PagerError> {
-        if let Some(existing) = self.get_and_pin(page_id)? {
+        if let Some(existing) = self.get_clean_and_pin(key)? {
             return Ok(existing);
         }
 
         self.evict_lru_if_full()?;
 
         let tick = self.next_tick();
-        self.frames.insert(
-            page_id,
+        self.clean.insert(
+            key,
             CacheFrame {
                 data: Arc::clone(&data),
                 pin_count: 1,
@@ -457,12 +631,13 @@ impl PageCache {
         Ok(data)
     }
 
-    pub(crate) fn insert_and_lock_for_write(
+    pub(crate) fn insert_dirty_lock_for_write(
         &mut self,
         page_id: PageId,
         data: Vec<u8>,
+        clean_key: CacheKey,
     ) -> Result<Vec<u8>, PagerError> {
-        if let Some(existing) = self.try_lock_cached_for_write(page_id)? {
+        if let Some(existing) = self.try_lock_for_write(page_id, clean_key)? {
             return Ok(existing);
         }
 
@@ -470,7 +645,7 @@ impl PageCache {
 
         let tick = self.next_tick();
         let copy = data.clone();
-        self.frames.insert(
+        self.dirty.insert(
             page_id,
             CacheFrame {
                 data: Arc::new(copy),
@@ -486,7 +661,7 @@ impl PageCache {
 
     pub(crate) fn commit_write(&mut self, page_id: PageId, modified: Vec<u8>) {
         let tick = self.next_tick();
-        if let Some(frame) = self.frames.get_mut(&page_id) {
+        if let Some(frame) = self.dirty.get_mut(&page_id) {
             let old = std::mem::replace(Arc::make_mut(&mut frame.data), modified);
             frame.dirty = true;
             frame.write_locked = false;
@@ -497,25 +672,47 @@ impl PageCache {
     }
 
     pub(crate) fn discard_write(&mut self, page_id: PageId) {
-        if let Some(frame) = self.frames.get_mut(&page_id) {
+        let remove = if let Some(frame) = self.dirty.get_mut(&page_id) {
             frame.write_locked = false;
             frame.pin_count = frame.pin_count.saturating_sub(1);
+            !frame.dirty && frame.pin_count == 0
+        } else {
+            false
+        };
+        if remove && let Some(frame) = self.dirty.remove(&page_id) {
+            self.recycle_arc(frame.data);
         }
     }
 
-    pub(crate) fn unpin(&mut self, page_id: PageId) {
-        if let Some(frame) = self.frames.get_mut(&page_id) {
-            frame.pin_count = frame.pin_count.saturating_sub(1);
+    pub(crate) fn unpin_slot(&mut self, slot: FrameSlot) {
+        match slot {
+            FrameSlot::Dirty(page_id) => {
+                if let Some(frame) = self.dirty.get_mut(&page_id) {
+                    frame.pin_count = frame.pin_count.saturating_sub(1);
+                }
+            }
+            FrameSlot::Clean(key) => {
+                if let Some(frame) = self.clean.get_mut(&key) {
+                    frame.pin_count = frame.pin_count.saturating_sub(1);
+                }
+            }
         }
     }
 
     pub(crate) fn pin_count(&self, page_id: PageId) -> usize {
-        self.frames.get(&page_id).map_or(0, |frame| frame.pin_count)
+        let dirty_pins = self.dirty.get(&page_id).map_or(0, |f| f.pin_count);
+        let clean_pins: usize = self
+            .clean
+            .iter()
+            .filter(|(k, _)| k.page_id == page_id)
+            .map(|(_, f)| f.pin_count)
+            .sum();
+        dirty_pins + clean_pins
     }
 
     pub(crate) fn dirty_snapshot(&self) -> Result<Vec<DirtyPage>, PagerError> {
         let mut dirty = Vec::new();
-        for (&page_id, frame) in &self.frames {
+        for (&page_id, frame) in &self.dirty {
             if frame.write_locked {
                 return Err(PagerError::PageBusy(page_id));
             }
@@ -527,53 +724,156 @@ impl PageCache {
         Ok(dirty)
     }
 
-    pub(crate) fn mark_clean(&mut self, page_ids: &[PageId]) {
-        for page_id in page_ids {
-            if let Some(frame) = self.frames.get_mut(page_id) {
+    pub(crate) fn promote_dirty_to_base_clean(
+        &mut self,
+        flushed_ids: &[PageId],
+        p1_refresh: Option<(PageId, &[u8])>,
+        stored_page_count: u32,
+    ) {
+        let base_gen = self.base_gen;
+        let tick = self.next_tick();
+        for &page_id in flushed_ids {
+            if let Some(mut frame) = self.dirty.remove(&page_id) {
                 frame.dirty = false;
+                frame.write_locked = false;
+                frame.pin_count = 0;
+                frame.last_access = tick;
+                let key = CacheKey {
+                    page_id,
+                    wal_frame: 0,
+                    generation: base_gen,
+                };
+                if let Some(old) = self.clean.insert(key, frame) {
+                    self.recycle_arc(old.data);
+                }
             }
         }
-    }
-
-    pub(crate) fn drop_dirty_frames(&mut self, stored_page_count: u32) {
-        self.frames.retain(|_, frame| !frame.dirty);
+        if let Some((p1, p1_bytes)) = p1_refresh {
+            let key = CacheKey {
+                page_id: p1,
+                wal_frame: 0,
+                generation: base_gen,
+            };
+            if let Some(frame) = self.clean.get_mut(&key)
+                && frame.pin_count == 0
+                && !frame.write_locked
+            {
+                let dst = Arc::make_mut(&mut frame.data);
+                if dst.len() == p1_bytes.len() {
+                    dst.copy_from_slice(p1_bytes);
+                }
+            }
+        }
         self.logical_page_count = stored_page_count;
     }
 
-    pub(crate) fn clear_all_frames(&mut self, stored_page_count: u32) -> Result<(), PagerError> {
-        for (&page_id, frame) in &self.frames {
+    pub(crate) fn promote_dirty_to_wal_clean(
+        &mut self,
+        committed: &[(PageId, u32)],
+        wal_gen: u64,
+        extra_p1: Option<(PageId, u32, Vec<u8>)>,
+        committed_db_pages: u32,
+    ) {
+        let tick = self.next_tick();
+        for &(page_id, wal_frame) in committed {
+            if let Some(mut frame) = self.dirty.remove(&page_id) {
+                frame.dirty = false;
+                frame.write_locked = false;
+                frame.pin_count = 0;
+                frame.last_access = tick;
+                let key = CacheKey {
+                    page_id,
+                    wal_frame,
+                    generation: wal_gen,
+                };
+                if let Some(old) = self.clean.insert(key, frame) {
+                    self.recycle_arc(old.data);
+                }
+            }
+        }
+        if let Some((p1, wal_frame, p1_bytes)) = extra_p1 {
+            let key = CacheKey {
+                page_id: p1,
+                wal_frame,
+                generation: wal_gen,
+            };
+            if (self.clean.contains_key(&key) || self.evict_lru_if_full().is_ok())
+                && let Some(old) = self.clean.insert(
+                    key,
+                    CacheFrame {
+                        data: Arc::new(p1_bytes),
+                        pin_count: 0,
+                        write_locked: false,
+                        dirty: false,
+                        last_access: tick,
+                    },
+                )
+            {
+                self.recycle_arc(old.data);
+            }
+        }
+        self.logical_page_count = committed_db_pages;
+    }
+
+    pub(crate) fn drop_dirty_frames(&mut self, committed_page_count: u32) {
+        let drained: Vec<_> = self.dirty.drain().collect();
+        for (_, frame) in drained {
+            self.recycle_arc(frame.data);
+        }
+        self.logical_page_count = committed_page_count;
+    }
+
+    pub(crate) fn clear_all_frames(&mut self, committed_page_count: u32) -> Result<(), PagerError> {
+        for (&page_id, frame) in &self.dirty {
             if frame.write_locked || frame.pin_count > 0 {
                 return Err(PagerError::PageBusy(page_id));
             }
         }
-        self.frames.clear();
-        self.logical_page_count = stored_page_count;
+        for (key, frame) in &self.clean {
+            if frame.write_locked || frame.pin_count > 0 {
+                return Err(PagerError::PageBusy(key.page_id));
+            }
+        }
+        self.dirty.clear();
+        self.clean.clear();
+        self.base_gen = self.base_gen.wrapping_add(1);
+        self.logical_page_count = committed_page_count;
         Ok(())
     }
 
     pub(crate) fn invalidate_clean_frames(&mut self, stored_page_count: u32) {
-        self.frames
-            .retain(|_, frame| frame.dirty || frame.pin_count > 0);
-        if !self.frames.values().any(|frame| frame.dirty) {
+        self.base_gen = self.base_gen.wrapping_add(1);
+        self.clean.retain(|_, frame| frame.pin_count > 0);
+        if self.dirty.is_empty() {
             self.logical_page_count = stored_page_count;
         }
     }
 
-    pub(crate) fn refresh_cached_bytes(&mut self, page_id: PageId, data: &[u8]) {
-        if let Some(frame) = self.frames.get_mut(&page_id)
-            && frame.pin_count == 0
-            && !frame.write_locked
-        {
-            let dst = Arc::make_mut(&mut frame.data);
-            if dst.len() == data.len() {
-                dst.copy_from_slice(data);
-            }
+    pub(crate) fn invalidate_base_clean(&mut self, logical_count_if_clean: u32) {
+        self.base_gen = self.base_gen.wrapping_add(1);
+        self.clean
+            .retain(|key, frame| key.wal_frame > 0 || frame.pin_count > 0);
+        if self.dirty.is_empty() {
+            self.logical_page_count = logical_count_if_clean;
+        }
+    }
+
+    pub(crate) fn invalidate_wal_clean(
+        &mut self,
+        keep_wal_gen: Option<u64>,
+        logical_count_if_clean: u32,
+    ) {
+        self.clean.retain(|key, frame| {
+            key.wal_frame == 0 || Some(key.generation) == keep_wal_gen || frame.pin_count > 0
+        });
+        if self.dirty.is_empty() {
+            self.logical_page_count = logical_count_if_clean;
         }
     }
 
     pub(crate) fn dirty_page_ids(&self) -> Vec<PageId> {
         let mut ids: Vec<PageId> = self
-            .frames
+            .dirty
             .iter()
             .filter(|(_, frame)| frame.dirty)
             .map(|(&id, _)| id)
@@ -583,25 +883,33 @@ impl PageCache {
     }
 
     pub(crate) fn check_batch_capacity(&self, target_ids: &[PageId]) -> Result<(), PagerError> {
-        let mut new_frames_needed = 0_usize;
+        let mut new_dirty_needed = 0_usize;
         for id in target_ids {
-            if let Some(frame) = self.frames.get(id) {
+            if let Some(frame) = self.dirty.get(id) {
                 if frame.write_locked || frame.pin_count > 0 {
                     return Err(PagerError::PageBusy(*id));
                 }
             } else {
-                new_frames_needed += 1;
+                if self
+                    .clean
+                    .iter()
+                    .any(|(k, f)| k.page_id == *id && (f.write_locked || f.pin_count > 0))
+                {
+                    return Err(PagerError::PageBusy(*id));
+                }
+                new_dirty_needed += 1;
             }
         }
 
-        let free_slots = self.capacity.saturating_sub(self.frames.len());
+        let total = self.clean.len() + self.dirty.len();
+        let free_slots = self.capacity.saturating_sub(total);
         let evictable = self
-            .frames
-            .iter()
-            .filter(|(id, frame)| !target_ids.contains(id) && frame.is_evictable())
+            .clean
+            .values()
+            .filter(|frame| frame.is_evictable())
             .count();
 
-        if free_slots + evictable < new_frames_needed {
+        if free_slots + evictable < new_dirty_needed {
             return Err(PagerError::NoEvictableFrame);
         }
 
@@ -618,14 +926,14 @@ impl PageCache {
 
         for (page_id, data) in pages {
             let tick = self.next_tick();
-            if let Some(frame) = self.frames.get_mut(&page_id) {
+            if let Some(frame) = self.dirty.get_mut(&page_id) {
                 let old = std::mem::replace(Arc::make_mut(&mut frame.data), data);
                 frame.dirty = true;
                 frame.last_access = tick;
                 self.recycle_buffer(old);
             } else {
                 self.evict_lru_if_full()?;
-                self.frames.insert(
+                self.dirty.insert(
                     page_id,
                     CacheFrame {
                         data: Arc::new(data),
@@ -643,21 +951,31 @@ impl PageCache {
 
     #[cfg(test)]
     pub(crate) fn test_frame_bytes_and_dirty(&self, page_id: PageId) -> Option<(Vec<u8>, bool)> {
-        self.frames
-            .get(&page_id)
-            .map(|frame| (frame.data.as_ref().clone(), frame.dirty))
+        if let Some(frame) = self.dirty.get(&page_id) {
+            return Some((frame.data.as_ref().clone(), frame.dirty));
+        }
+        self.clean
+            .iter()
+            .filter(|(k, _)| k.page_id == page_id)
+            .max_by_key(|(k, _)| (k.generation, k.wal_frame))
+            .map(|(_, frame)| (frame.data.as_ref().clone(), frame.dirty))
     }
 
     #[cfg(test)]
     pub(crate) fn test_clone_frame_arc(&self, page_id: PageId) -> Option<Arc<Vec<u8>>> {
-        self.frames
-            .get(&page_id)
-            .map(|frame| Arc::clone(&frame.data))
+        if let Some(frame) = self.dirty.get(&page_id) {
+            return Some(Arc::clone(&frame.data));
+        }
+        self.clean
+            .iter()
+            .filter(|(k, _)| k.page_id == page_id)
+            .max_by_key(|(k, _)| (k.generation, k.wal_frame))
+            .map(|(_, frame)| Arc::clone(&frame.data))
     }
 
     #[cfg(test)]
     pub(crate) fn test_overwrite_dirty_frame(&mut self, page_id: PageId, bytes: Vec<u8>) {
-        if let Some(frame) = self.frames.get_mut(&page_id) {
+        if let Some(frame) = self.dirty.get_mut(&page_id) {
             frame.data = Arc::new(bytes);
             frame.dirty = true;
         }
@@ -665,17 +983,22 @@ impl PageCache {
 
     pub(crate) fn stats(&self) -> CacheStats {
         let pinned_pages = self
-            .frames
+            .clean
             .values()
             .filter(|frame| frame.pin_count > 0)
-            .count();
-        let dirty_pages = self.frames.values().filter(|frame| frame.dirty).count();
+            .count()
+            + self
+                .dirty
+                .values()
+                .filter(|frame| frame.pin_count > 0)
+                .count();
+        let dirty_pages = self.dirty.values().filter(|frame| frame.dirty).count();
 
         CacheStats {
             hits: self.hits,
             misses: self.misses,
             evictions: self.evictions,
-            cached_pages: self.frames.len(),
+            cached_pages: self.clean.len() + self.dirty.len(),
             pinned_pages,
             dirty_pages,
             capacity: self.capacity,

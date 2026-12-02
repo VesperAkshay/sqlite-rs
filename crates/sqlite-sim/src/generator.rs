@@ -104,7 +104,7 @@ fn pick_next_op(
             5 if !state.prepared.is_empty() => return gen_bind_and_exec(rng, state),
             6 => return gen_ddl_create_drop(rng, state),
             7 => return gen_alter_table(rng, state),
-            8 => return gen_pragma(rng, state),
+            8 => return gen_pragma(rng, state, mode),
             9 if !state.in_tx => return gen_vacuum(rng, mode),
             10 => return gen_tx_control(rng, state),
             11 if !state.in_tx => return gen_lifecycle(rng, state, mode),
@@ -672,7 +672,7 @@ fn gen_bind_and_exec(rng: &mut SimRng, state: &mut ShadowState) -> SimOp {
     }
 }
 
-fn gen_pragma(rng: &mut SimRng, state: &mut ShadowState) -> SimOp {
+fn gen_pragma(rng: &mut SimRng, state: &mut ShadowState, mode: StoreMode) -> SimOp {
     let tbl = pick_table(rng, state);
     match rng.gen_usize(12) {
         0 => SimOp::ExecSql {
@@ -729,11 +729,14 @@ fn gen_pragma(rng: &mut SimRng, state: &mut ShadowState) -> SimOp {
         }
         10 => match rng.gen_usize(4) {
             0 => SimOp::ExecSql {
-                sql: "PRAGMA journal_mode = WAL;".to_owned(),
+                sql: match mode {
+                    StoreMode::Disk => "PRAGMA journal_mode = MEMORY;".to_owned(),
+                    StoreMode::Memory => "PRAGMA journal_mode = WAL;".to_owned(),
+                },
                 policy: ParityPolicy::RsOnlyErr,
             },
             1 => SimOp::ExecSql {
-                sql: "PRAGMA synchronous = OFF;".to_owned(),
+                sql: "PRAGMA synchronous = EXTRA;".to_owned(),
                 policy: ParityPolicy::RsOnlyErr,
             },
             2 => SimOp::ExecSql {

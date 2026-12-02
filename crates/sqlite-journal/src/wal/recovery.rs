@@ -119,7 +119,7 @@ impl WalRecoveryOutcome {
 /// - [`WalError::PageSizeMismatch`] if `expected_page_size` is `Some` and differs from
 ///   the WAL header's `page_size`,
 /// - [`WalError::Io`] or [`WalError::Storage`] on underlying store read failures.
-pub fn recover_wal<W: WalStore>(
+pub fn recover_wal<W: WalStore + ?Sized>(
     store: &W,
     expected_page_size: Option<PageSize>,
 ) -> Result<WalRecoveryOutcome, WalError> {
@@ -132,7 +132,7 @@ pub fn recover_wal<W: WalStore>(
     let mut index = WalIndex::new(header.page_size);
     index.reset_generation(WalGeneration::from(header), header.checksum);
 
-    let scan = scan_wal_frames(store, header, &mut index)?;
+    let scan = scan_wal_frames_from(store, header, &mut index, 1, header.checksum)?;
     let report = WalRecoveryReport {
         wal_present: true,
         file_len,
@@ -152,7 +152,57 @@ pub fn recover_wal<W: WalStore>(
     })
 }
 
-fn read_and_validate_wal_header<W: WalStore>(
+/// Incrementally scans newly appended WAL frames after `index.max_committed_frame()` when the
+/// active WAL header generation matches disk and `-wal` did not shrink.
+///
+/// Returns `Ok(None)` when a full [`recover_wal`] rescan is required (header missing, invalid,
+/// reset to a new `(salt1, salt2)` / `checkpoint_seq`, or file truncated shorter than `mxFrame`).
+///
+/// # Errors
+///
+/// Returns [`WalError::UnsupportedFormatVersion`], [`WalError::PageSizeMismatch`], or I/O errors
+/// propagated from header validation or frame scanning.
+pub fn recover_wal_incremental<W: WalStore + ?Sized>(
+    store: &W,
+    index: &mut WalIndex,
+) -> Result<Option<WalRecoveryReport>, WalError> {
+    let Some(cur_gen) = index.generation() else {
+        return Ok(None);
+    };
+    let Ok((header, file_len)) = read_and_validate_wal_header(store, Some(index.page_size()))?
+    else {
+        return Ok(None);
+    };
+    if WalGeneration::from(header) != cur_gen {
+        return Ok(None);
+    }
+
+    let start_frame = index
+        .max_committed_frame()
+        .checked_add(1)
+        .ok_or(WalError::InvalidFrame)?;
+    let start_offset = crate::wal::wal_frame_byte_offset(start_frame, header.page_size)?;
+    if file_len < start_offset {
+        return Ok(None);
+    }
+
+    let start_cksum = index.last_commit_cksum().unwrap_or(header.checksum);
+    let scan = scan_wal_frames_from(store, header, index, start_frame, start_cksum)?;
+    Ok(Some(WalRecoveryReport {
+        wal_present: true,
+        file_len,
+        header: Some(header),
+        valid_frames_scanned: scan.valid_frames_scanned,
+        max_committed_frame: index.max_committed_frame(),
+        committed_db_pages: index.committed_db_pages(),
+        last_commit_cksum: index.last_commit_cksum(),
+        committed_transactions: scan.committed_transactions,
+        discarded_uncommitted_frames: scan.discarded_uncommitted_frames,
+        stop_reason: scan.stop_reason,
+    }))
+}
+
+fn read_and_validate_wal_header<W: WalStore + ?Sized>(
     store: &W,
     expected_page_size: Option<PageSize>,
 ) -> Result<Result<(WalHeader, u64), WalRecoveryOutcome>, WalError> {
@@ -242,22 +292,24 @@ struct FrameScanSummary {
     stop_reason: WalRecoveryStopReason,
 }
 
-fn scan_wal_frames<W: WalStore>(
+fn scan_wal_frames_from<W: WalStore + ?Sized>(
     store: &W,
     header: WalHeader,
     index: &mut WalIndex,
+    start_frame: u32,
+    start_cksum: WalChecksum,
 ) -> Result<FrameScanSummary, WalError> {
     let frame_stride = header.frame_stride();
     let frames_per_chunk = (RECOVERY_SCAN_CHUNK_BYTES / frame_stride).max(1);
     let mut chunk_buf = vec![0_u8; frames_per_chunk * frame_stride];
 
-    let mut offset = u64::try_from(WAL_HEADER_SIZE).map_err(|_| WalError::InvalidHeader)?;
-    let mut running_cksum = header.checksum;
-    let mut next_frame: u32 = 1;
-    let mut valid_frames_scanned: u32 = 0;
+    let mut offset = crate::wal::wal_frame_byte_offset(start_frame, header.page_size)?;
+    let mut running_cksum = start_cksum;
+    let mut next_frame: u32 = start_frame;
+    let mut valid_frames_scanned: u32 = start_frame.saturating_sub(1);
     let mut committed_transactions: u32 = 0;
     let mut pending_pages: Vec<PageId> = Vec::new();
-    let mut pending_first_frame: u32 = 1;
+    let mut pending_first_frame: u32 = start_frame;
     let mut stop_reason = WalRecoveryStopReason::CleanEof;
 
     'scan: loop {

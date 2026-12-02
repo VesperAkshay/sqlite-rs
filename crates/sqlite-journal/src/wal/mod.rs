@@ -16,5 +16,8 @@ pub use format::{
     decode_wal_header, encode_wal_frame_into, wal_frame_byte_offset,
 };
 pub use index::{WalGeneration, WalIndex};
-pub use recovery::{WalRecoveryOutcome, WalRecoveryReport, WalRecoveryStopReason, recover_wal};
+pub use recovery::{
+    WalRecoveryOutcome, WalRecoveryReport, WalRecoveryStopReason, recover_wal,
+    recover_wal_incremental,
+};
 pub use store::{FileWalStore, MemoryWalStore, WalStore, wal_path_for};

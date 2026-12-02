@@ -1,5 +1,6 @@
 //! Pager error types.
 
+use sqlite_journal::WalError;
 use sqlite_storage::{PageId, StorageError};
 use sqlite_types::{BtreeError, DatabaseError};
 
@@ -17,6 +18,9 @@ pub enum PagerError {
 
     /// Storage backend error.
     Storage(StorageError),
+
+    /// Write-ahead log error.
+    Wal(WalError),
 
     /// B-tree decoding error.
     Btree(BtreeError),
@@ -40,6 +44,7 @@ impl std::fmt::Display for PagerError {
             }
             Self::InvalidPageId(raw) => write!(f, "invalid SQLite page id: {raw}"),
             Self::Storage(err) => write!(f, "storage error: {err}"),
+            Self::Wal(err) => write!(f, "WAL error: {err}"),
             Self::Btree(err) => write!(f, "B-tree error: {err}"),
             Self::Database(err) => write!(f, "database error: {err}"),
             Self::PageOutOfRange(id) => write!(f, "page {id} is out of range"),
@@ -52,6 +57,7 @@ impl std::error::Error for PagerError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Storage(err) => Some(err),
+            Self::Wal(err) => Some(err),
             Self::Btree(err) => Some(err),
             Self::Database(err) => Some(err),
             _ => None,
@@ -62,6 +68,12 @@ impl std::error::Error for PagerError {
 impl From<StorageError> for PagerError {
     fn from(error: StorageError) -> Self {
         Self::Storage(error)
+    }
+}
+
+impl From<WalError> for PagerError {
+    fn from(error: WalError) -> Self {
+        Self::Wal(error)
     }
 }
 
