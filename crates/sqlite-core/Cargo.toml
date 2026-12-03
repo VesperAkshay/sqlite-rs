@@ -11,7 +11,12 @@ categories = ["database-implementations"]
 
 [features]
 default = []
-write-profile = ["sqlite-pager/write-profile", "sqlite-types/write-profile"]
+write-profile = [
+    "sqlite-journal/write-profile",
+    "sqlite-pager/write-profile",
+    "sqlite-storage/write-profile",
+    "sqlite-types/write-profile",
+]
 
 [dependencies]
 sqlite-journal = { path = "../sqlite-journal" }

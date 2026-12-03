@@ -2273,6 +2273,8 @@ impl<S: WritablePageStore> Pager<S> {
                 });
 
         let page_size = self.store.page_size();
+        #[cfg(feature = "write-profile")]
+        let resolve_t0 = std::time::Instant::now();
         let (header, start_frame, prev_cksum, need_reset_index, wrote_header) =
             resolve_or_init_wal_stream(
                 page_size,
@@ -2282,6 +2284,8 @@ impl<S: WritablePageStore> Pager<S> {
                 wal_index,
                 prev_generation,
             )?;
+        #[cfg(feature = "write-profile")]
+        let resolve_ns = resolve_t0.elapsed().as_nanos();
         if need_reset_index {
             wal_index.reset_generation(WalGeneration::from(header), header.checksum);
         }
@@ -2289,6 +2293,8 @@ impl<S: WritablePageStore> Pager<S> {
         let frame_stride = WAL_FRAME_HEADER_SIZE + page_size.as_usize();
         self.wal_frame_buf.clear();
         self.wal_frame_buf.reserve(dirty.len() * frame_stride);
+        #[cfg(feature = "write-profile")]
+        let pack_t0 = std::time::Instant::now();
         let (running_cksum, committed_page_ids, promoted_pairs, extra_p1_frame) =
             pack_wal_dirty_frames(
                 &header,
@@ -2300,11 +2306,30 @@ impl<S: WritablePageStore> Pager<S> {
                 &dirty,
                 &mut self.wal_frame_buf,
             )?;
+        #[cfg(feature = "write-profile")]
+        let pack_ns = pack_t0.elapsed().as_nanos();
 
+        #[cfg(feature = "write-profile")]
+        let write_t0 = std::time::Instant::now();
         wal_store.write_frames_at(start_frame, page_size, &self.wal_frame_buf)?;
+        #[cfg(feature = "write-profile")]
+        let write_ns = write_t0.elapsed().as_nanos();
+
+        #[cfg(feature = "write-profile")]
+        let sync_t0 = std::time::Instant::now();
         if sync_mode.sync_wal_on_commit() {
             wal_store.sync()?;
         }
+        #[cfg(feature = "write-profile")]
+        let sync_ns = sync_t0.elapsed().as_nanos();
+
+        #[cfg(feature = "write-profile")]
+        crate::write_profile::with_write_profile_mut(|p| {
+            p.wal_resolve_stream_ns += resolve_ns;
+            p.wal_pack_checksum_ns += pack_ns;
+            p.wal_write_frames_ns += write_ns;
+            p.wal_sync_ns += sync_ns;
+        });
 
         let end_frame = wal_index.record_committed_transaction(
             start_frame,
@@ -2481,7 +2506,13 @@ impl<S: WritablePageStore> Pager<S> {
         &mut self,
         pages: &[(PageId, Vec<u8>)],
     ) -> Result<(), PagerError> {
-        let _ = self.write_coalesced_page_runs(pages)?;
+        let (write_calls, _runs) = self.write_coalesced_page_runs(pages)?;
+        #[cfg(feature = "write-profile")]
+        crate::write_profile::with_write_profile_mut(|p| {
+            p.wal_checkpoint_write_calls += write_calls;
+        });
+        #[cfg(not(feature = "write-profile"))]
+        let _ = write_calls;
         Ok(())
     }
 

@@ -516,6 +516,10 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
             }
 
             let validation = if self.is_wal_mode() {
+                #[cfg(feature = "write-profile")]
+                sqlite_types::write_profile::with_write_profile_mut(|p| {
+                    p.wal_lock_acquisitions += 1;
+                });
                 self.sync_and_refresh_wal().map_err(E::from)?
             } else {
                 if self.pager.wal_read_mark().is_some() {
@@ -571,6 +575,10 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
             }
 
             if self.is_wal_mode() {
+                #[cfg(feature = "write-profile")]
+                sqlite_types::write_profile::with_write_profile_mut(|p| {
+                    p.wal_lock_acquisitions += 1;
+                });
                 let _ = self.sync_and_refresh_wal()?;
                 let (wal_gen, read_mark, db_pages) =
                     self.pager
@@ -623,6 +631,8 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
             return Err(TransactionError::Storage(StorageError::ReadOnly));
         }
 
+        #[cfg(feature = "write-profile")]
+        let begin_t0 = Instant::now();
         let timeout = self.busy_timeout;
         let deadline = Instant::now() + timeout;
         let mut backoff = Duration::from_millis(1);
@@ -682,6 +692,14 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
         if let Err(err) = sync_res {
             let _ = self.pager.store_mut().release_lock();
             return Err(err);
+        }
+        #[cfg(feature = "write-profile")]
+        if is_wal {
+            let begin_ns = begin_t0.elapsed().as_nanos();
+            sqlite_types::write_profile::with_write_profile_mut(|p| {
+                p.wal_lock_acquisitions += 2;
+                p.wal_begin_ns += begin_ns;
+            });
         }
         let initial_db_pages = self.pager.page_count();
         self.nonce_counter = self.nonce_counter.wrapping_add(0x9E37_79B9);
@@ -2806,6 +2824,8 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> WriteTransaction<'_,
         }
 
         if self.is_wal_mode {
+            #[cfg(feature = "write-profile")]
+            let commit_t0 = Instant::now();
             let (wal_gen, end_frame, idx_arc) = {
                 let mut coord = self
                     .manager
@@ -2909,6 +2929,17 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> WriteTransaction<'_,
                 Arc::clone(&self.manager.wal),
             );
             let _ = self.manager.pager.store_mut().release_lock();
+            #[cfg(feature = "write-profile")]
+            {
+                let total_commit_ns = commit_t0.elapsed().as_nanos();
+                sqlite_types::write_profile::with_write_profile_mut(|p| {
+                    let accounted = p.wal_resolve_stream_ns
+                        + p.wal_pack_checksum_ns
+                        + p.wal_write_frames_ns
+                        + p.wal_sync_ns;
+                    p.wal_index_cache_unlock_ns += total_commit_ns.saturating_sub(accounted);
+                });
+            }
             self.state = TransactionState::Committed;
             let threshold = self.manager.wal_autocheckpoint;
             self.manager.checkpoint_passive_if_needed(threshold);

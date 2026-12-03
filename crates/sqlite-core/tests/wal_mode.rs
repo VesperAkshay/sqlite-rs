@@ -996,3 +996,69 @@ fn wal_autocheckpoint_threshold_and_best_effort_under_reader() {
     drop(db);
     cleanup(&db_path);
 }
+
+#[test]
+fn persistent_wal_handle_survives_external_sqlite3_unlink_and_recreate() {
+    let db_path = temp_db_path("external_unlink_recreate");
+    cleanup(&db_path);
+
+    let mut db = Database::create(&db_path, PageSize::new(4096).unwrap()).unwrap();
+    db.execute("PRAGMA journal_mode = WAL;").unwrap();
+    db.execute("CREATE TABLE ext_t (id INTEGER PRIMARY KEY, label TEXT);")
+        .unwrap();
+    db.execute("INSERT INTO ext_t VALUES (1, 'rs-1');").unwrap();
+
+    // External sqlite3 opens, commits row 2, and closes (checkpointing & unlinking -wal).
+    run_sqlite3(&db_path, "INSERT INTO ext_t VALUES (2, 'ext-2');");
+    assert!(!wal_path_for(&db_path).exists());
+    let rows1 = db
+        .query("SELECT id, label FROM ext_t ORDER BY id;")
+        .unwrap()
+        .rows;
+    assert_eq!(
+        rows1,
+        vec![
+            vec![Value::Integer(1), Value::Text("rs-1".to_owned())],
+            vec![Value::Integer(2), Value::Text("ext-2".to_owned())],
+        ]
+    );
+
+    // External sqlite3 opens a second time and commits row 3 into a new -wal generation.
+    run_sqlite3(
+        &db_path,
+        "PRAGMA wal_autocheckpoint = 0; INSERT INTO ext_t VALUES (3, 'ext-3');",
+    );
+    let rows2 = db
+        .query("SELECT id, label FROM ext_t ORDER BY id;")
+        .unwrap()
+        .rows;
+    assert_eq!(
+        rows2,
+        vec![
+            vec![Value::Integer(1), Value::Text("rs-1".to_owned())],
+            vec![Value::Integer(2), Value::Text("ext-2".to_owned())],
+            vec![Value::Integer(3), Value::Text("ext-3".to_owned())],
+        ]
+    );
+
+    // Verify TRUNCATE and WAL -> DELETE mode switch succeed cleanly with persistent handle.
+    db.execute("INSERT INTO ext_t VALUES (4, 'rs-4');").unwrap();
+    let ckpt = db.query("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+    assert_eq!(ckpt.rows[0][0], Value::Integer(0));
+    assert_eq!(
+        db.query("PRAGMA journal_mode = DELETE;").unwrap().rows[0][0],
+        Value::Text("delete".to_owned())
+    );
+    assert!(!wal_path_for(&db_path).exists());
+    assert_eq!(
+        db.query("PRAGMA integrity_check;").unwrap().rows[0][0],
+        Value::Text("ok".to_owned())
+    );
+
+    drop(db);
+    assert_eq!(
+        run_sqlite3(&db_path, "PRAGMA integrity_check;"),
+        "integrity_check\nok"
+    );
+    cleanup(&db_path);
+}

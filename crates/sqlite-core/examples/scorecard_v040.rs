@@ -996,5 +996,70 @@ fn main() {
                 p.index_compare_calls
             );
         }
+        if cfg.is_wal {
+            println!("\n=== [--features write-profile WAL API Call Telemetry (Median Runs)] ===");
+            println!(
+                "{:<28} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>9} {:>6}",
+                "Workload",
+                "WOpen",
+                "WStat",
+                "WRead",
+                "WWrite",
+                "WSync",
+                "WHdrV",
+                "BHdrV",
+                "WLock",
+                "WBytes",
+                "CkptW"
+            );
+            for (kind, s) in &telemetry_rows {
+                let p = &s.median.profile;
+                println!(
+                    "{:<28} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>9} {:>6}",
+                    kind.name(),
+                    p.wal_open_calls,
+                    p.wal_stat_calls,
+                    p.wal_read_calls,
+                    p.wal_write_calls,
+                    p.wal_sync_calls,
+                    p.wal_header_validations,
+                    p.base_header_validations,
+                    p.wal_lock_acquisitions,
+                    p.wal_bytes_written,
+                    p.wal_checkpoint_write_calls
+                );
+            }
+            println!(
+                "\n=== [--features write-profile WAL Write-Stage Breakdown (us, Median Runs)] ==="
+            );
+            println!(
+                "{:<28} {:>10} {:>10} {:>10} {:>10} {:>10} {:>10} {:>10}",
+                "Workload",
+                "TotalUs",
+                "BeginUs",
+                "ReslvUs",
+                "PackUs",
+                "WriteUs",
+                "SyncUs",
+                "IdxUnlUs"
+            );
+            for (kind, s) in &telemetry_rows {
+                if kind.is_read_workload() {
+                    continue;
+                }
+                let p = &s.median.profile;
+                println!(
+                    "{:<28} {:>10.1} {:>10.1} {:>10.1} {:>10.1} {:>10.1} {:>10.1} {:>10.1}",
+                    kind.name(),
+                    s.median.wall_ns as f64 / 1000.0,
+                    p.wal_begin_ns as f64 / 1000.0,
+                    p.wal_resolve_stream_ns as f64 / 1000.0,
+                    p.wal_pack_checksum_ns as f64 / 1000.0,
+                    p.wal_write_frames_ns as f64 / 1000.0,
+                    p.wal_sync_ns as f64 / 1000.0,
+                    p.wal_index_cache_unlock_ns as f64 / 1000.0
+                );
+            }
+        }
     }
 }

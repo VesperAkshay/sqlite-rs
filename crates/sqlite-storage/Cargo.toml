@@ -9,6 +9,10 @@ readme = "../../README.md"
 keywords.workspace = true
 categories = ["database-implementations"]
 
+[features]
+default = []
+write-profile = ["sqlite-types/write-profile"]
+
 [dependencies]
 sqlite-types = { path = "../sqlite-types" }
 

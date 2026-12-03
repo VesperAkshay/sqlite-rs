@@ -163,18 +163,16 @@ pub(crate) fn sync_wal_from_store<S: PageStore>(
         pager.invalidate_base_clean_pages();
     }
 
+    #[cfg(feature = "write-profile")]
+    sqlite_types::write_profile::with_write_profile_mut(|p| {
+        p.wal_header_validations += 1;
+    });
     let (wal_exists, wal_len, wal_hdr) = {
         let wal = wal_store_arc
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let exists = wal.exists()?;
-        let len = if exists { wal.file_len()? } else { 0 };
-        let hdr = if len >= u64::try_from(WAL_HEADER_SIZE).unwrap_or(32) {
-            wal.read_header()?
-        } else {
-            None
-        };
-        (exists, len, hdr)
+        let probe = wal.inspect_header()?;
+        (probe.exists, probe.file_len, probe.header)
     };
 
     let mut coord = wal_coord
@@ -182,6 +180,13 @@ pub(crate) fn sync_wal_from_store<S: PageStore>(
         .unwrap_or_else(std::sync::PoisonError::into_inner);
 
     if !wal_exists || wal_hdr.is_none() {
+        if !wal_exists {
+            drop(coord);
+            pager.invalidate_base_clean_pages();
+            coord = wal_coord
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
         let had_state = coord.last_observed_len != 0
             || coord.last_observed_hdr.is_some()
             || coord

@@ -20,4 +20,4 @@ pub use recovery::{
     WalRecoveryOutcome, WalRecoveryReport, WalRecoveryStopReason, recover_wal,
     recover_wal_incremental,
 };
-pub use store::{FileWalStore, MemoryWalStore, WalStore, wal_path_for};
+pub use store::{FileWalStore, MemoryWalStore, WalHeaderProbe, WalStore, wal_path_for};

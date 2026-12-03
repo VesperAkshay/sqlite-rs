@@ -23,7 +23,7 @@ pub use recovery::{RecoveryReport, recover_hot_journal};
 pub use wal::{
     ChecksumEndian, FileWalStore, MemoryWalStore, WAL_FORMAT_VERSION, WAL_FRAME_HEADER_SIZE,
     WAL_HEADER_SIZE, WAL_MAGIC_BE, WAL_MAGIC_LE, WalChecksum, WalError, WalFrameHeader,
-    WalGeneration, WalHeader, WalIndex, WalRecoveryOutcome, WalRecoveryReport,
+    WalGeneration, WalHeader, WalHeaderProbe, WalIndex, WalRecoveryOutcome, WalRecoveryReport,
     WalRecoveryStopReason, WalStore, decode_wal_header, encode_wal_frame_into, recover_wal,
     recover_wal_incremental, wal_checksum_bytes, wal_frame_byte_offset, wal_path_for,
 };

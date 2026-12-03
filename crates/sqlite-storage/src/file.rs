@@ -284,6 +284,10 @@ impl DatabaseFile {
     ///
     /// Returns [`StorageError`] if reading or validating the header fails.
     pub fn refresh_header(&mut self) -> Result<(), StorageError> {
+        #[cfg(feature = "write-profile")]
+        sqlite_types::write_profile::with_write_profile_mut(|p| {
+            p.base_header_validations += 1;
+        });
         let mut file = self
             .file
             .lock()
@@ -517,6 +521,10 @@ impl PageStore for DatabaseFile {
     }
 
     fn read_version_window(&self) -> Result<Option<([u8; 20], u64)>, StorageError> {
+        #[cfg(feature = "write-profile")]
+        sqlite_types::write_profile::with_write_profile_mut(|p| {
+            p.base_header_validations += 1;
+        });
         let mut file = self
             .file
             .lock()

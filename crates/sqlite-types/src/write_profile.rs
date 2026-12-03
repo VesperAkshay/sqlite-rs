@@ -162,6 +162,46 @@ pub struct WriteProfileData {
     pub index_seek_payload_allocs: u64,
     /// Number of overflow payload chains assembled during index seeks.
     pub index_seek_overflow_assemblies: u64,
+
+    /// Number of `File::open` / `OpenOptions::open` API calls in `FileWalStore`.
+    /// Counts store/std API calls, not guaranteed OS syscalls.
+    pub wal_open_calls: u64,
+    /// Number of `metadata` (`stat`) API calls in `FileWalStore`.
+    /// Counts store/std API calls, not guaranteed OS syscalls.
+    pub wal_stat_calls: u64,
+    /// Number of `WalStore` read API calls (`read_header`, `read_range`, `read_frame_payload_into`, `inspect_header` read).
+    /// Counts store API calls, not guaranteed OS syscalls.
+    pub wal_read_calls: u64,
+    /// Number of `WalStore` write API calls (`write_header`, `write_frames_at`).
+    /// Counts store API calls, not guaranteed OS syscalls.
+    pub wal_write_calls: u64,
+    /// Number of `WalStore::sync` API calls.
+    /// Counts store API calls, not guaranteed OS syscalls.
+    pub wal_sync_calls: u64,
+    /// Number of WAL header validations (`sync_wal_from_store` / `inspect_header` checks).
+    pub wal_header_validations: u64,
+    /// Number of base-database header validations (`read_version_window` / `refresh_header`).
+    pub base_header_validations: u64,
+    /// Number of `acquire_lock` transitions in WAL mode.
+    pub wal_lock_acquisitions: u64,
+    /// Total bytes passed to `WalStore::write_header` + `WalStore::write_frames_at`.
+    pub wal_bytes_written: u64,
+    /// Number of `write_page` / `write_contiguous_pages` API calls during `backfill_wal_frames`.
+    /// Counts store API calls, not guaranteed OS syscalls.
+    pub wal_checkpoint_write_calls: u64,
+
+    /// Time spent in `tx_manager.begin()` (WAL mode).
+    pub wal_begin_ns: u128,
+    /// Time spent in `resolve_or_init_wal_stream` inside `flush_wal_commit`.
+    pub wal_resolve_stream_ns: u128,
+    /// Time spent in `pack_wal_dirty_frames` + `wal_checksum_bytes` inside `flush_wal_commit`.
+    pub wal_pack_checksum_ns: u128,
+    /// Time spent in `wal_store.write_frames_at` inside `flush_wal_commit`.
+    pub wal_write_frames_ns: u128,
+    /// Time spent in `wal_store.sync()` inside `flush_wal_commit`.
+    pub wal_sync_ns: u128,
+    /// Time spent in `WalIndex` + `PageCache::promote_dirty_to_wal_clean` + `release_lock()` in WAL commit.
+    pub wal_index_cache_unlock_ns: u128,
 }
 
 thread_local! {
