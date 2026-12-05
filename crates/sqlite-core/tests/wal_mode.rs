@@ -1062,3 +1062,79 @@ fn persistent_wal_handle_survives_external_sqlite3_unlink_and_recreate() {
     );
     cleanup(&db_path);
 }
+
+#[test]
+fn empty_wal_repeated_reads_stay_cache_warm_and_detect_external_unlink() {
+    let db_path = temp_db_path("empty_wal_cache_warm");
+    cleanup(&db_path);
+
+    let mut db = Database::create(&db_path, PageSize::new(4096).unwrap()).unwrap();
+    db.execute("PRAGMA journal_mode = WAL;").unwrap();
+    db.execute("CREATE TABLE warm_t (id INTEGER PRIMARY KEY, label TEXT);")
+        .unwrap();
+    db.execute("INSERT INTO warm_t VALUES (1, 'init');")
+        .unwrap();
+    let ckpt = db.query("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+    assert_eq!(ckpt.rows[0][0], Value::Integer(0));
+    drop(db);
+
+    // Reopen with no -wal file on disk (or 0-byte -wal).
+    let mut db = Database::open(&db_path).unwrap();
+    assert_eq!(
+        db.query("SELECT id, label FROM warm_t ORDER BY id;")
+            .unwrap()
+            .rows,
+        vec![vec![Value::Integer(1), Value::Text("init".to_owned())]]
+    );
+
+    let before = db.cache_stats();
+    for _ in 0..5 {
+        assert_eq!(
+            db.query("SELECT id, label FROM warm_t ORDER BY id;")
+                .unwrap()
+                .rows,
+            vec![vec![Value::Integer(1), Value::Text("init".to_owned())]]
+        );
+    }
+    let after = db.cache_stats();
+    assert!(
+        after.hits > before.hits,
+        "repeated empty-WAL reads must hit clean cache: before={before:?}, after={after:?}"
+    );
+    assert_eq!(
+        after.misses, before.misses,
+        "repeated empty-WAL reads must not thrash clean cache: before={before:?}, after={after:?}"
+    );
+
+    // External sqlite3 opens, writes row 2, and closes (checkpointing & unlinking -wal).
+    // Sleep past coarse filesystem mtime ticks if needed, then verify consecutive external updates are detected.
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    run_sqlite3(&db_path, "INSERT INTO warm_t VALUES (2, 'ext-2');");
+    assert!(!wal_path_for(&db_path).exists());
+    assert_eq!(
+        db.query("SELECT id, label FROM warm_t ORDER BY id;")
+            .unwrap()
+            .rows,
+        vec![
+            vec![Value::Integer(1), Value::Text("init".to_owned())],
+            vec![Value::Integer(2), Value::Text("ext-2".to_owned())],
+        ]
+    );
+
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    run_sqlite3(&db_path, "INSERT INTO warm_t VALUES (3, 'ext-3');");
+    assert!(!wal_path_for(&db_path).exists());
+    assert_eq!(
+        db.query("SELECT id, label FROM warm_t ORDER BY id;")
+            .unwrap()
+            .rows,
+        vec![
+            vec![Value::Integer(1), Value::Text("init".to_owned())],
+            vec![Value::Integer(2), Value::Text("ext-2".to_owned())],
+            vec![Value::Integer(3), Value::Text("ext-3".to_owned())],
+        ]
+    );
+
+    drop(db);
+    cleanup(&db_path);
+}

@@ -237,6 +237,13 @@ impl<S: PageStore> Pager<S> {
         index: Arc<RwLock<WalIndex>>,
         wal_store: Arc<Mutex<Box<dyn WalStore + Send>>>,
     ) {
+        if let Some(existing) = self.wal_overlay.as_ref()
+            && existing.wal_gen == wal_gen
+            && existing.read_mark == read_mark
+            && Arc::ptr_eq(&existing.index, &index)
+        {
+            return;
+        }
         let committed_db_pages = {
             let idx = index
                 .read()
@@ -257,6 +264,7 @@ impl<S: PageStore> Pager<S> {
         drop(guard);
 
         if prev != Some((wal_gen, read_mark)) {
+            self.wal_schema_cookie = None;
             self.rightmost_table_hints.clear();
         }
         self.wal_overlay = Some(WalOverlay {
@@ -290,9 +298,18 @@ impl<S: PageStore> Pager<S> {
     ///
     /// Returns [`PagerError`] if acquiring Page 1 fails.
     pub fn validate_wal_snapshot_cache(&mut self) -> Result<CacheValidationOutcome, PagerError> {
+        if let Some(cookie) = self.wal_schema_cookie {
+            return Ok(CacheValidationOutcome {
+                invalidated: false,
+                schema_cookie: Some(cookie),
+                schema_changed: false,
+            });
+        }
         let prev_cookie = self.current_schema_cookie();
-        let p1 = self.read_page_one_bytes()?;
-        let schema_cookie = (p1.len() >= 44).then(|| [p1[40], p1[41], p1[42], p1[43]]);
+        let p1 = PageId::new(1).map_err(PagerError::Storage)?;
+        let schema_cookie = self.with_page(p1, |p1_bytes| {
+            (p1_bytes.len() >= 44).then(|| [p1_bytes[40], p1_bytes[41], p1_bytes[42], p1_bytes[43]])
+        })?;
         self.wal_schema_cookie = schema_cookie;
         let schema_changed = match (prev_cookie, schema_cookie) {
             (Some(prev), Some(curr)) => prev != curr,
@@ -308,6 +325,7 @@ impl<S: PageStore> Pager<S> {
     /// Invalidates all unpinned `(PageId, wal_frame = 0)` base database cache entries
     /// (for example after an external checkpoint altered the base database file).
     pub fn invalidate_base_clean_pages(&mut self) {
+        self.wal_schema_cookie = None;
         let logical = self
             .wal_overlay
             .as_ref()
@@ -378,7 +396,7 @@ impl<S: PageStore> Pager<S> {
     ///
     /// Returns [`PagerError::Storage`] if reading the version window fails.
     pub fn validate_cache(&mut self) -> Result<CacheValidationOutcome, PagerError> {
-        let Some((window, physical_len)) = self.store.read_version_window()? else {
+        let Some((window, physical_len)) = self.store.cached_version_window()? else {
             self.invalidate_clean_pages();
             return Ok(CacheValidationOutcome {
                 invalidated: true,
@@ -2244,7 +2262,7 @@ impl<S: WritablePageStore> Pager<S> {
         }
 
         let p1 = PageId::new(1).map_err(PagerError::Storage)?;
-        let mut extra_p1_buf: Option<Vec<u8>> = None;
+        let mut extra_p1_buf: Option<Arc<Vec<u8>>> = None;
         if update_header_on_commit {
             let bump_counter = !self.change_counter_updated;
             if let Some((_, p1_arc)) = dirty.iter_mut().find(|(id, _)| *id == p1) {
@@ -2253,8 +2271,9 @@ impl<S: WritablePageStore> Pager<S> {
             } else {
                 let mut p1_buf = self.read_committed_page_for_wal(p1, wal_index, wal_store)?;
                 patch_header_bytes(&mut p1_buf, logical_count, bump_counter, bump_schema_cookie);
-                extra_p1_buf = Some(p1_buf.clone());
-                dirty.insert(0, (p1, Arc::new(p1_buf)));
+                let p1_arc = Arc::new(p1_buf);
+                extra_p1_buf = Some(Arc::clone(&p1_arc));
+                dirty.insert(0, (p1, p1_arc));
             }
         }
 

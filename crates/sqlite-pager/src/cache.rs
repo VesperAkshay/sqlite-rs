@@ -771,7 +771,7 @@ impl PageCache {
         &mut self,
         committed: &[(PageId, u32)],
         wal_gen: u64,
-        extra_p1: Option<(PageId, u32, Vec<u8>)>,
+        extra_p1: Option<(PageId, u32, Arc<Vec<u8>>)>,
         committed_db_pages: u32,
     ) {
         let tick = self.next_tick();
@@ -801,7 +801,7 @@ impl PageCache {
                 && let Some(old) = self.clean.insert(
                     key,
                     CacheFrame {
-                        data: Arc::new(p1_bytes),
+                        data: p1_bytes,
                         pin_count: 0,
                         write_locked: false,
                         dirty: false,

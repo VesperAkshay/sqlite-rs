@@ -373,11 +373,6 @@ impl FileWalStore {
         use std::os::unix::fs::MetadataExt;
         meta.dev() == cached.dev && meta.ino() == cached.ino
     }
-
-    #[cfg(not(unix))]
-    const fn path_matches_cached(_meta: &std::fs::Metadata, _cached: &CachedWalFile) -> bool {
-        true
-    }
 }
 
 impl WalStore for FileWalStore {
@@ -450,16 +445,20 @@ impl WalStore for FileWalStore {
         };
 
         let file_len = meta.len();
-        if file_len < u64::try_from(WAL_HEADER_SIZE).unwrap_or(32) {
-            let mut guard = self
-                .file
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(cached) = guard.as_ref()
-                && !Self::path_matches_cached(&meta, cached)
-            {
-                *guard = None;
-            }
+        let header_size_u64 = u64::try_from(WAL_HEADER_SIZE).unwrap_or(32);
+
+        let mut guard = self
+            .file
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        #[cfg(unix)]
+        if let Some(cached) = guard.as_ref()
+            && !Self::path_matches_cached(&meta, cached)
+        {
+            *guard = None;
+        }
+
+        if file_len < header_size_u64 {
             return Ok(WalHeaderProbe {
                 exists: true,
                 file_len,
@@ -467,15 +466,6 @@ impl WalStore for FileWalStore {
             });
         }
 
-        let mut guard = self
-            .file
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(cached) = guard.as_ref()
-            && !Self::path_matches_cached(&meta, cached)
-        {
-            *guard = None;
-        }
         let Some(f) = Self::ensure_readable_locked(&self.path, &mut guard)? else {
             return Ok(WalHeaderProbe {
                 exists: false,
@@ -514,6 +504,19 @@ impl WalStore for FileWalStore {
         page_size: PageSize,
         out: &mut [u8],
     ) -> Result<(), WalError> {
+        if frame_index == 0 {
+            return Err(WalError::FrameOutOfRange {
+                frame_index,
+                available_len: 0,
+            });
+        }
+        let expected_len = page_size.as_usize();
+        if out.len() != expected_len {
+            return Err(WalError::BufferLengthMismatch {
+                expected: expected_len,
+                actual: out.len(),
+            });
+        }
         let mut guard = self
             .file
             .lock()
@@ -524,13 +527,23 @@ impl WalStore for FileWalStore {
                 available_len: 0,
             });
         };
-        wp_wal_stat();
-        let available_len = f.metadata()?.len();
-        let payload_offset =
-            frame_payload_offset_and_len(frame_index, page_size, out, available_len)?;
+        let frame_stride =
+            u64::try_from(WAL_FRAME_HEADER_SIZE).unwrap_or(24) + u64::from(page_size.get());
+        let payload_offset = u64::try_from(WAL_HEADER_SIZE).unwrap_or(32)
+            + u64::from(frame_index - 1) * frame_stride
+            + u64::try_from(WAL_FRAME_HEADER_SIZE).unwrap_or(24);
         f.seek(SeekFrom::Start(payload_offset))?;
         wp_wal_read();
-        f.read_exact(out)?;
+        if let Err(err) = f.read_exact(out) {
+            if err.kind() == std::io::ErrorKind::UnexpectedEof {
+                let available_len = f.metadata().map_or(0, |m| m.len());
+                return Err(WalError::FrameOutOfRange {
+                    frame_index,
+                    available_len,
+                });
+            }
+            return Err(WalError::Io(err));
+        }
         Ok(())
     }
 

@@ -63,6 +63,23 @@ pub trait PageStore {
     fn read_version_window(&self) -> Result<Option<([u8; 20], u64)>, StorageError> {
         Ok(None)
     }
+
+    /// Returns the `(version_window, file_len)` captured during the most recent
+    /// header refresh under the active lock, falling back to
+    /// [`PageStore::read_version_window`] if no cached window is available.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if falling back to [`PageStore::read_version_window`] fails.
+    fn cached_version_window(&self) -> Result<Option<([u8; 20], u64)>, StorageError> {
+        self.read_version_window()
+    }
+
+    /// Returns the filesystem modification timestamp captured during the most
+    /// recent header read, if available.
+    fn last_modified(&self) -> Option<std::time::SystemTime> {
+        None
+    }
 }
 
 /// SQLite 5-state lock management for a storage handle.
@@ -222,6 +239,8 @@ pub struct DatabaseFile {
     header: DatabaseHeader,
     page_size: PageSize,
     usable_size: usize,
+    cached_version_window: Option<([u8; 20], u64)>,
+    cached_modified: Option<std::time::SystemTime>,
 }
 
 impl DatabaseFile {
@@ -292,7 +311,9 @@ impl DatabaseFile {
             .file
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let file_len = file.metadata()?.len();
+        let meta = file.metadata()?;
+        let file_len = meta.len();
+        self.cached_modified = meta.modified().ok();
         if file_len == 0 {
             let page_size = PageSize::new(4096)?;
             self.header = DatabaseHeader {
@@ -303,6 +324,7 @@ impl DatabaseFile {
             };
             self.usable_size = page_size.as_usize();
             self.page_size = page_size;
+            self.cached_version_window = None;
             return Ok(());
         }
         let mut header_bytes = [0_u8; 100];
@@ -315,6 +337,9 @@ impl DatabaseFile {
         self.header = header;
         self.usable_size = usable_size;
         self.page_size = PageSize::new(self.header.page_size)?;
+        let mut window = [0_u8; 20];
+        window.copy_from_slice(&header_bytes[24..44]);
+        self.cached_version_window = Some((window, file_len));
         Ok(())
     }
 
@@ -324,7 +349,9 @@ impl DatabaseFile {
         writable: bool,
         allow_hot_size_mismatch: bool,
     ) -> Result<Self, StorageError> {
-        let file_len = file.metadata()?.len();
+        let meta = file.metadata()?;
+        let file_len = meta.len();
+        let cached_modified = meta.modified().ok();
         if file_len == 0 {
             let page_size = PageSize::new(4096)?;
             let header = DatabaseHeader {
@@ -344,6 +371,8 @@ impl DatabaseFile {
                 header,
                 page_size,
                 usable_size: page_size.as_usize(),
+                cached_version_window: None,
+                cached_modified,
             });
         }
 
@@ -366,6 +395,8 @@ impl DatabaseFile {
         let page_size = PageSize::new(header.page_size)?;
         let lock_file = file.try_clone()?;
 
+        let mut window = [0_u8; 20];
+        window.copy_from_slice(&header_bytes[24..44]);
         Ok(Self {
             file: Mutex::new(file),
             lock_file,
@@ -376,6 +407,8 @@ impl DatabaseFile {
             header,
             page_size,
             usable_size,
+            cached_version_window: Some((window, file_len)),
+            cached_modified,
         })
     }
 
@@ -538,6 +571,17 @@ impl PageStore for DatabaseFile {
         file.read_exact(&mut window)?;
         Ok(Some((window, file_len)))
     }
+
+    fn cached_version_window(&self) -> Result<Option<([u8; 20], u64)>, StorageError> {
+        if let Some(window) = self.cached_version_window {
+            return Ok(Some(window));
+        }
+        self.read_version_window()
+    }
+
+    fn last_modified(&self) -> Option<std::time::SystemTime> {
+        self.cached_modified
+    }
 }
 
 impl LockableStore for DatabaseFile {
@@ -555,6 +599,8 @@ impl LockableStore for DatabaseFile {
         self.lock_level = new_level;
         if target >= LockLevel::Shared {
             let _ = self.refresh_header();
+        } else if target == LockLevel::Unlocked {
+            self.cached_version_window = None;
         }
         Ok(())
     }
@@ -595,6 +641,7 @@ impl WritablePageStore for DatabaseFile {
         if let Some((header, usable_size)) = pending_header {
             self.header = header;
             self.usable_size = usable_size;
+            self.cached_version_window = None;
         }
 
         Ok(())
@@ -631,6 +678,7 @@ impl WritablePageStore for DatabaseFile {
         if let Some((header, usable_size)) = pending_header {
             self.header = header;
             self.usable_size = usable_size;
+            self.cached_version_window = None;
         }
 
         Ok(())
@@ -694,6 +742,7 @@ impl WritablePageStore for DatabaseFile {
         }
 
         self.header.page_count = new_count;
+        self.cached_version_window = None;
         Ok(ids)
     }
 
@@ -733,6 +782,7 @@ impl WritablePageStore for DatabaseFile {
             decode_database_header_with_file_len(&header_bytes, target_len)?;
         self.header = header;
         self.usable_size = usable_size;
+        self.cached_version_window = None;
         Ok(())
     }
 

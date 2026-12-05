@@ -135,6 +135,7 @@ pub struct TransactionManager<S, J> {
     busy_timeout: Duration,
     io_stats: TransactionIoStats,
     journal_batch_buf: Vec<u8>,
+    verified_wal_base_window: Option<([u8; 20], u64)>,
 }
 
 impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S, J> {
@@ -223,6 +224,7 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
             busy_timeout: Duration::ZERO,
             io_stats: TransactionIoStats::default(),
             journal_batch_buf: Vec::new(),
+            verified_wal_base_window: None,
         })
     }
 
@@ -347,19 +349,26 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
 
     fn sync_and_refresh_wal(&mut self) -> Result<CacheValidationOutcome, TransactionError> {
         let (wal_gen, mx_frame) = sync_wal_from_store(&mut self.pager, &self.wal, &self.wal_coord)?;
-        let idx_arc = Arc::clone(
-            &self
-                .wal_coord
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .index,
-        );
-        self.pager
-            .set_wal_overlay(wal_gen, mx_frame, idx_arc, Arc::clone(&self.wal));
+        if self
+            .pager
+            .wal_read_mark()
+            .is_none_or(|(g, m, _)| g != wal_gen || m != mx_frame)
+        {
+            let idx_arc = Arc::clone(
+                &self
+                    .wal_coord
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .index,
+            );
+            self.pager
+                .set_wal_overlay(wal_gen, mx_frame, idx_arc, Arc::clone(&self.wal));
+        }
         Ok(self.pager.validate_wal_snapshot_cache()?)
     }
 
     fn clear_wal_mode_state(&mut self) {
+        self.verified_wal_base_window = None;
         self.pager.clear_wal_overlay();
         let page_size = self.pager.page_size();
         self.wal_coord
@@ -495,27 +504,47 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
             .map_err(TransactionError::from)?;
 
         let result = (|| -> Result<T, E> {
-            if self.journal.exists().map_err(TransactionError::from)? {
+            let wal_mode_active = self.is_wal_mode();
+            let fresh_base_window = if wal_mode_active {
                 self.pager
-                    .store_mut()
-                    .acquire_lock_with_timeout(LockLevel::Pending, timeout)
-                    .map_err(TransactionError::from)?;
-                self.pager
-                    .store_mut()
-                    .acquire_lock_with_timeout(LockLevel::Exclusive, timeout)
-                    .map_err(TransactionError::from)?;
+                    .store()
+                    .cached_version_window()
+                    .map_err(TransactionError::from)?
+            } else {
+                None
+            };
+            let skip_journal_check = wal_mode_active
+                && self.pager.store().header().is_wal_mode()
+                && self.verified_wal_base_window.is_some()
+                && self.verified_wal_base_window == fresh_base_window;
+            if !skip_journal_check {
                 if self.journal.exists().map_err(TransactionError::from)? {
-                    recover_hot_journal(self.pager.store_mut(), &mut self.journal)
+                    self.verified_wal_base_window = None;
+                    self.pager
+                        .store_mut()
+                        .acquire_lock_with_timeout(LockLevel::Pending, timeout)
                         .map_err(TransactionError::from)?;
-                    self.pager.mark_unvalidated();
+                    self.pager
+                        .store_mut()
+                        .acquire_lock_with_timeout(LockLevel::Exclusive, timeout)
+                        .map_err(TransactionError::from)?;
+                    if self.journal.exists().map_err(TransactionError::from)? {
+                        recover_hot_journal(self.pager.store_mut(), &mut self.journal)
+                            .map_err(TransactionError::from)?;
+                        self.pager.mark_unvalidated();
+                    }
+                    self.pager
+                        .store_mut()
+                        .acquire_lock(LockLevel::Shared)
+                        .map_err(TransactionError::from)?;
+                } else if wal_mode_active && self.pager.store().header().is_wal_mode() {
+                    self.verified_wal_base_window = fresh_base_window;
+                } else {
+                    self.verified_wal_base_window = None;
                 }
-                self.pager
-                    .store_mut()
-                    .acquire_lock(LockLevel::Shared)
-                    .map_err(TransactionError::from)?;
             }
 
-            let validation = if self.is_wal_mode() {
+            let validation = if wal_mode_active {
                 #[cfg(feature = "write-profile")]
                 sqlite_types::write_profile::with_write_profile_mut(|p| {
                     p.wal_lock_acquisitions += 1;
@@ -1588,6 +1617,7 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
             .set_wal_overlay(new_gen, 0, idx_arc, Arc::clone(&self.wal));
     }
 
+    #[allow(clippy::too_many_lines)]
     fn backfill_wal_frames(
         &mut self,
         after_frame: u32,
@@ -1629,19 +1659,7 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
             return Ok(());
         }
 
-        let mut pages_to_write = Vec::with_capacity(frames_to_backfill.len());
-        {
-            let wal = self
-                .wal
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for (pid, frame_idx) in frames_to_backfill {
-                let mut buf = vec![0_u8; page_size_usize];
-                wal.read_frame_payload_into(frame_idx, page_size, &mut buf)?;
-                pages_to_write.push((pid, buf));
-            }
-        }
-
+        let written_pages = u64::try_from(frames_to_backfill.len()).unwrap_or(0);
         let store_pages = self.pager.store().page_count();
         if target_db_pages > store_pages {
             self.pager
@@ -1649,27 +1667,80 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
                 .allocate_pages(target_db_pages - store_pages)?;
         }
 
-        let written_pages = u64::try_from(pages_to_write.len()).unwrap_or(0);
+        let mut p1_buf: Option<Vec<u8>> = None;
+        let mut run_start_idx = 0usize;
         if target_db_pages < store_pages {
-            let p1_pos = pages_to_write.iter().position(|(pid, _)| *pid == p1);
-            let p1_buf = if let Some(pos) = p1_pos {
-                Some(pages_to_write.remove(pos).1)
+            if let Some((pid, frame_idx)) = frames_to_backfill.first().copied()
+                && pid == p1
+            {
+                let mut buf = vec![0_u8; page_size_usize];
+                self.wal
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .read_frame_payload_into(frame_idx, page_size, &mut buf)?;
+                p1_buf = Some(buf);
+                run_start_idx = 1;
             } else if let Some(f1) = p1_fallback_frame {
                 let mut buf = vec![0_u8; page_size_usize];
                 self.wal
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .read_frame_payload_into(f1, page_size, &mut buf)?;
-                Some(buf)
+                p1_buf = Some(buf);
+            }
+        }
+
+        let mut run_buf = Vec::new();
+        let mut write_calls = 0_u64;
+        let mut idx = run_start_idx;
+        while idx < frames_to_backfill.len() {
+            let run_start_id = frames_to_backfill[idx].0;
+            let mut run_end = idx + 1;
+            while run_end < frames_to_backfill.len()
+                && frames_to_backfill[run_end - 1].0.get().saturating_add(1)
+                    == frames_to_backfill[run_end].0.get()
+            {
+                run_end += 1;
+            }
+            let run_len = run_end - idx;
+            run_buf.resize(run_len * page_size_usize, 0);
+            {
+                let wal = self
+                    .wal
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                for (offset_idx, &(_, frame_idx)) in
+                    frames_to_backfill[idx..run_end].iter().enumerate()
+                {
+                    let start = offset_idx * page_size_usize;
+                    wal.read_frame_payload_into(
+                        frame_idx,
+                        page_size,
+                        &mut run_buf[start..start + page_size_usize],
+                    )?;
+                }
+            }
+            if run_len == 1 {
+                self.pager.store_mut().write_page(run_start_id, &run_buf)?;
             } else {
-                None
-            };
-            self.pager.write_raw_coalesced_pages(&pages_to_write)?;
+                self.pager
+                    .store_mut()
+                    .write_contiguous_pages(run_start_id, &run_buf)?;
+            }
+            write_calls += 1;
+            idx = run_end;
+        }
+        #[cfg(feature = "write-profile")]
+        sqlite_types::write_profile::with_write_profile_mut(|p| {
+            p.wal_checkpoint_write_calls += write_calls;
+        });
+        #[cfg(not(feature = "write-profile"))]
+        let _ = write_calls;
+
+        if target_db_pages < store_pages {
             self.pager
                 .store_mut()
                 .truncate_pages(target_db_pages, p1_buf.as_deref())?;
-        } else {
-            self.pager.write_raw_coalesced_pages(&pages_to_write)?;
         }
 
         self.pager.store_mut().sync()?;
@@ -2896,12 +2967,20 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> WriteTransaction<'_,
                         return Err(err.into());
                     }
                 };
-                let wal_len = self
-                    .manager
-                    .wal
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .file_len()?;
+                let frame_stride = u64::try_from(sqlite_journal::WAL_FRAME_HEADER_SIZE)
+                    .unwrap_or(24)
+                    + u64::from(self.manager.pager.page_size().get());
+                let written_end = if outcome.end_frame == 0 {
+                    coord.last_observed_len
+                } else {
+                    u64::try_from(sqlite_journal::WAL_HEADER_SIZE).unwrap_or(32)
+                        + u64::from(outcome.end_frame) * frame_stride
+                };
+                let wal_len = if outcome.frames_written == 0 {
+                    coord.last_observed_len
+                } else {
+                    coord.last_observed_len.max(written_end)
+                };
                 if outcome.wrote_header {
                     coord.generation_seq = target_gen;
                 }
