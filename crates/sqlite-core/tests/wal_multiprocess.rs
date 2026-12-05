@@ -1,6 +1,8 @@
 //! Real OS multi-process WAL coordination, checkpoint safety, and crash-kill tests.
 #![forbid(unsafe_code)]
 
+mod common;
+
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -28,26 +30,19 @@ fn cleanup(db_path: &Path) {
 }
 
 fn run_sqlite3(db_path: &Path, sql: &str) -> String {
-    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap();
-    let bin = repo_root
-        .join("upstream")
-        .join("sqlite-build")
-        .join(if cfg!(windows) {
-            "sqlite3.exe"
-        } else {
-            "sqlite3"
-        });
-    let output = Command::new(&bin)
-        .arg("-batch")
-        .arg("-noheader")
-        .arg(db_path)
-        .arg(sql)
-        .output()
-        .expect("bundled sqlite3 binary should execute");
+    let bin = common::resolve_sqlite3_bin();
+    assert!(bin.exists(), "expected sqlite3 binary at {}", bin.display());
+    let mut cmd = Command::new(&bin);
+    cmd.arg("-batch").arg("-noheader").arg(db_path).arg(sql);
+    let ucrt64_bin = Path::new(r"C:\msys64\ucrt64\bin");
+    if ucrt64_bin.exists() {
+        let current_path = std::env::var_os("PATH").unwrap_or_default();
+        let mut new_path = std::ffi::OsString::from(ucrt64_bin.as_os_str());
+        new_path.push(";");
+        new_path.push(current_path);
+        cmd.env("PATH", new_path);
+    }
+    let output = cmd.output().expect("sqlite3 binary should execute");
     assert!(
         output.status.success(),
         "sqlite3 failed: {}",
