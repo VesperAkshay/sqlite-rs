@@ -158,6 +158,7 @@ where
         usable_size,
         None,
         None,
+        false,
         &mut read_page,
         &mut visited,
         &mut overflow_scratch,
@@ -179,6 +180,40 @@ pub fn visit_table_btree_range_stream<P, F, E, C>(
     usable_size: usize,
     lower_inclusive: Option<i64>,
     upper_inclusive: Option<i64>,
+    read_page: F,
+    metrics: &mut BtreeScanMetrics,
+    on_row: C,
+) -> Result<(), StreamScanError<E>>
+where
+    P: AsRef<[u8]>,
+    F: FnMut(u32) -> Result<P, BtreeError>,
+    C: FnMut(i64, &[u8]) -> Result<ScanControl, E>,
+{
+    visit_table_btree_range_stream_dir(
+        root_page,
+        usable_size,
+        lower_inclusive,
+        upper_inclusive,
+        false,
+        read_page,
+        metrics,
+        on_row,
+    )
+}
+
+/// Streams raw `(rowid, payload)` records within optional inclusive `[lower, upper]` rowid
+/// bounds in ascending (`reverse = false`) or descending (`reverse = true`) rowid order.
+///
+/// # Errors
+/// Returns [`StreamScanError::Btree`] on B-tree/overflow errors or
+/// [`StreamScanError::Callback`] if `on_row` returns an error.
+#[allow(clippy::too_many_arguments)]
+pub fn visit_table_btree_range_stream_dir<P, F, E, C>(
+    root_page: u32,
+    usable_size: usize,
+    lower_inclusive: Option<i64>,
+    upper_inclusive: Option<i64>,
+    reverse: bool,
     mut read_page: F,
     metrics: &mut BtreeScanMetrics,
     mut on_row: C,
@@ -200,6 +235,7 @@ where
         usable_size,
         lower_inclusive,
         upper_inclusive,
+        reverse,
         &mut read_page,
         &mut visited,
         &mut overflow_scratch,
@@ -226,12 +262,30 @@ fn find_leaf_start_idx(view: &BtreePageView<'_>, lower: i64) -> Result<usize, Bt
     Ok(low)
 }
 
+fn find_leaf_end_idx(view: &BtreePageView<'_>, upper: i64) -> Result<usize, BtreeError> {
+    let mut low = 0_usize;
+    let mut high = view.cell_count();
+    while low < high {
+        let mid = low + (high - low) / 2;
+        let cell_slice = view.cell_slice(mid)?;
+        let (_, p_len) = crate::decode_varint(cell_slice)?;
+        let (existing_u64, _) = crate::decode_varint(&cell_slice[p_len..])?;
+        if existing_u64.cast_signed() <= upper {
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+    Ok(low)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn visit_table_leaf_stream_bounded<P, F, E, C>(
     view: &BtreePageView<'_>,
     usable_size: usize,
     lower_inclusive: Option<i64>,
     upper_inclusive: Option<i64>,
+    reverse: bool,
     read_page: &mut F,
     overflow_scratch: &mut Vec<u8>,
     metrics: &mut BtreeScanMetrics,
@@ -242,6 +296,44 @@ where
     F: FnMut(u32) -> Result<P, BtreeError>,
     C: FnMut(i64, &[u8]) -> Result<ScanControl, E>,
 {
+    if reverse {
+        let end_idx = if let Some(upper) = upper_inclusive {
+            find_leaf_end_idx(view, upper).map_err(StreamScanError::Btree)?
+        } else {
+            view.cell_count()
+        };
+        for idx in (0..end_idx).rev() {
+            let cell_bytes = view.cell_slice(idx).map_err(StreamScanError::Btree)?;
+            let (raw, _) = decode_raw_table_leaf_cell(cell_bytes, Some(usable_size))
+                .map_err(StreamScanError::Btree)?;
+            if lower_inclusive.is_some_and(|lower| raw.rowid < lower) {
+                return Ok(ScanControl::Stop);
+            }
+            metrics.rows_examined += 1;
+            let ctrl = match raw.first_overflow_page {
+                None => on_row(raw.rowid, raw.local_payload).map_err(StreamScanError::Callback)?,
+                Some(first_overflow) => {
+                    assemble_overflow_payload_into(
+                        raw.local_payload,
+                        raw.total_payload_size,
+                        first_overflow,
+                        usable_size,
+                        read_page,
+                        metrics,
+                        overflow_scratch,
+                    )
+                    .map_err(StreamScanError::Btree)?;
+                    on_row(raw.rowid, overflow_scratch.as_slice())
+                        .map_err(StreamScanError::Callback)?
+                }
+            };
+            if ctrl == ScanControl::Stop {
+                return Ok(ScanControl::Stop);
+            }
+        }
+        return Ok(ScanControl::Continue);
+    }
+
     let start_idx = if let Some(lower) = lower_inclusive {
         find_leaf_start_idx(view, lower).map_err(StreamScanError::Btree)?
     } else {
@@ -278,12 +370,13 @@ where
     Ok(ScanControl::Continue)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn visit_table_page_stream_bounded<P, F, E, C>(
     page_number: u32,
     usable_size: usize,
     lower_inclusive: Option<i64>,
     upper_inclusive: Option<i64>,
+    reverse: bool,
     read_page: &mut F,
     visited: &mut HashSet<u32>,
     overflow_scratch: &mut Vec<u8>,
@@ -313,6 +406,7 @@ where
             usable_size,
             lower_inclusive,
             upper_inclusive,
+            reverse,
             read_page,
             overflow_scratch,
             metrics,
@@ -355,12 +449,50 @@ where
             };
             drop(page);
 
+            if reverse {
+                if let Some(rm) = rightmost
+                    && visit_table_page_stream_bounded(
+                        rm,
+                        usable_size,
+                        lower_inclusive,
+                        upper_inclusive,
+                        true,
+                        read_page,
+                        visited,
+                        overflow_scratch,
+                        metrics,
+                        on_row,
+                    )? == ScanControl::Stop
+                {
+                    return Ok(ScanControl::Stop);
+                }
+                for (child, _) in left_children.into_iter().rev() {
+                    if visit_table_page_stream_bounded(
+                        child,
+                        usable_size,
+                        lower_inclusive,
+                        upper_inclusive,
+                        true,
+                        read_page,
+                        visited,
+                        overflow_scratch,
+                        metrics,
+                        on_row,
+                    )? == ScanControl::Stop
+                    {
+                        return Ok(ScanControl::Stop);
+                    }
+                }
+                return Ok(ScanControl::Continue);
+            }
+
             for (child, _) in left_children {
                 if visit_table_page_stream_bounded(
                     child,
                     usable_size,
                     lower_inclusive,
                     upper_inclusive,
+                    false,
                     read_page,
                     visited,
                     overflow_scratch,
@@ -377,6 +509,7 @@ where
                     usable_size,
                     lower_inclusive,
                     upper_inclusive,
+                    false,
                     read_page,
                     visited,
                     overflow_scratch,
@@ -698,6 +831,54 @@ where
         metrics,
     )?;
     Ok(entries)
+}
+
+/// Streams raw index record payloads matching the prefix/range bounds in forward or reverse
+/// B-tree order without allocating `Vec<Vec<Value>>`.
+///
+/// # Errors
+/// Returns [`StreamScanError::Btree`] on B-tree/overflow errors or
+/// [`StreamScanError::Callback`] if `on_entry` returns an error.
+#[allow(clippy::too_many_arguments)]
+pub fn visit_index_range_stream_with_metrics<P, F, E, C>(
+    root_page: u32,
+    usable_size: usize,
+    specs: &[IndexColumnSpec],
+    eq_prefix: &[Value],
+    range_lower: Option<&IndexRangeBound>,
+    range_upper: Option<&IndexRangeBound>,
+    reverse: bool,
+    mut read_page: F,
+    metrics: &mut BtreeScanMetrics,
+    mut on_entry: C,
+) -> Result<(), StreamScanError<E>>
+where
+    P: AsRef<[u8]>,
+    F: FnMut(u32) -> Result<P, BtreeError>,
+    C: FnMut(&[u8]) -> Result<ScanControl, E>,
+{
+    let has_range = range_lower.is_some() || range_upper.is_some();
+    let required_cols = eq_prefix.len() + usize::from(has_range);
+    if required_cols > specs.len() {
+        return Ok(());
+    }
+    let mut visited = HashSet::new();
+    let comparator = IndexSeekComparator::new(specs, eq_prefix, range_lower, range_upper);
+    let mut scratch = SeekScratch::default();
+    #[cfg(feature = "write-profile")]
+    crate::write_profile::with_write_profile_mut(|p| p.index_seek_calls += 1);
+    let _ = visit_index_range_page_stream(
+        root_page,
+        usable_size,
+        &comparator,
+        reverse,
+        &mut read_page,
+        &mut visited,
+        &mut scratch,
+        metrics,
+        &mut on_entry,
+    )?;
+    Ok(())
 }
 
 #[derive(Default)]
@@ -1306,6 +1487,431 @@ where
     #[cfg(feature = "write-profile")]
     crate::write_profile::with_write_profile_mut(|p| p.index_seek_decoded_matching += 1);
     Ok((values, raw.left_child))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_index_cell_payload_at<'a, P, F>(
+    view: &'a BtreePageView<'a>,
+    page_number: u32,
+    idx: usize,
+    is_interior: bool,
+    usable_size: usize,
+    read_page: &mut F,
+    scratch: &'a mut SeekScratch,
+    metrics: &mut BtreeScanMetrics,
+) -> Result<(&'a [u8], Option<u32>), BtreeError>
+where
+    P: AsRef<[u8]>,
+    F: FnMut(u32) -> Result<P, BtreeError>,
+{
+    let cell_bytes = view.cell_slice(idx)?;
+    let (raw, _) = decode_raw_index_cell(cell_bytes, is_interior, Some(usable_size))?;
+    let payload = match raw.first_overflow_page {
+        None => raw.local_payload,
+        Some(first_overflow) => {
+            if scratch.cached_overflow != Some((page_number, idx)) {
+                scratch.cached_overflow = None;
+                assemble_overflow_payload_into(
+                    raw.local_payload,
+                    raw.total_payload_size,
+                    first_overflow,
+                    usable_size,
+                    read_page,
+                    metrics,
+                    &mut scratch.overflow_buf,
+                )?;
+                scratch.cached_overflow = Some((page_number, idx));
+            }
+            &scratch.overflow_buf
+        }
+    };
+    Ok((payload, raw.left_child))
+}
+
+struct InteriorStreamPlan {
+    separators: Vec<(u32, Vec<u8>)>,
+    last_child: u32,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn visit_index_range_page_stream<P, F, E, C>(
+    page_number: u32,
+    usable_size: usize,
+    comparator: &IndexSeekComparator<'_>,
+    reverse: bool,
+    read_page: &mut F,
+    visited: &mut HashSet<u32>,
+    scratch: &mut SeekScratch,
+    metrics: &mut BtreeScanMetrics,
+    on_entry: &mut C,
+) -> Result<ScanControl, StreamScanError<E>>
+where
+    P: AsRef<[u8]>,
+    F: FnMut(u32) -> Result<P, BtreeError>,
+    C: FnMut(&[u8]) -> Result<ScanControl, E>,
+{
+    if page_number == 0 || !visited.insert(page_number) {
+        return Err(StreamScanError::Btree(BtreeError::InvalidPageReference(
+            page_number,
+        )));
+    }
+
+    let page = read_page(page_number).map_err(StreamScanError::Btree)?;
+    metrics.index_pages_visited += 1;
+    #[cfg(feature = "write-profile")]
+    crate::write_profile::with_write_profile_mut(|p| p.index_seek_pages_visited += 1);
+    let view = BtreePageView::parse_with_usable(page.as_ref(), page_number, usable_size)
+        .map_err(StreamScanError::Btree)?;
+
+    match view.page_type() {
+        BtreePageType::LeafIndex => visit_leaf_range_stream(
+            &view,
+            page_number,
+            usable_size,
+            comparator,
+            reverse,
+            read_page,
+            scratch,
+            metrics,
+            on_entry,
+        ),
+        BtreePageType::InteriorIndex => {
+            let plan = plan_interior_stream_entries(
+                &view,
+                page_number,
+                usable_size,
+                comparator,
+                read_page,
+                scratch,
+                metrics,
+            )
+            .map_err(StreamScanError::Btree)?;
+            drop(page);
+            execute_interior_stream_plan(
+                plan,
+                usable_size,
+                comparator,
+                reverse,
+                read_page,
+                visited,
+                scratch,
+                metrics,
+                on_entry,
+            )
+        }
+        other @ (BtreePageType::InteriorTable | BtreePageType::LeafTable) => Err(
+            StreamScanError::Btree(BtreeError::UnexpectedPageType(other)),
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_interior_stream_entries<P, F>(
+    view: &BtreePageView<'_>,
+    page_number: u32,
+    usable_size: usize,
+    comparator: &IndexSeekComparator<'_>,
+    read_page: &mut F,
+    scratch: &mut SeekScratch,
+    metrics: &mut BtreeScanMetrics,
+) -> Result<InteriorStreamPlan, BtreeError>
+where
+    P: AsRef<[u8]>,
+    F: FnMut(u32) -> Result<P, BtreeError>,
+{
+    let n = view.cell_count();
+    let rightmost = view
+        .rightmost_child()
+        .ok_or(BtreeError::InvalidPageHeader)?;
+    if n == 0 {
+        return Ok(InteriorStreamPlan {
+            separators: Vec::new(),
+            last_child: rightmost,
+        });
+    }
+
+    let (lower, upper) = if comparator.is_unbounded() {
+        (0_usize, n)
+    } else {
+        let (lower, first_non_before) = find_index_lower_bound(
+            view,
+            page_number,
+            true,
+            usable_size,
+            comparator,
+            read_page,
+            scratch,
+            metrics,
+        )?;
+        let upper = if lower == n
+            || matches!(first_non_before, Some((idx, IndexSeekPos::After)) if idx == lower)
+        {
+            lower
+        } else {
+            find_index_upper_bound(
+                view,
+                page_number,
+                lower + 1,
+                n,
+                true,
+                usable_size,
+                comparator,
+                read_page,
+                scratch,
+                metrics,
+            )?
+            .0
+        };
+        (lower, upper)
+    };
+
+    let last_child = if upper < n {
+        read_interior_left_child(view, upper, usable_size)?
+    } else {
+        rightmost
+    };
+    if lower == upper {
+        return Ok(InteriorStreamPlan {
+            separators: Vec::new(),
+            last_child,
+        });
+    }
+
+    let mut separators = Vec::with_capacity(upper - lower);
+    for idx in lower..upper {
+        let (payload, left_child) = read_index_cell_payload_at(
+            view,
+            page_number,
+            idx,
+            true,
+            usable_size,
+            read_page,
+            scratch,
+            metrics,
+        )?;
+        let child = left_child.ok_or(BtreeError::InvalidPageHeader)?;
+        separators.push((child, payload.to_vec()));
+    }
+    Ok(InteriorStreamPlan {
+        separators,
+        last_child,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_interior_stream_plan<P, F, E, C>(
+    plan: InteriorStreamPlan,
+    usable_size: usize,
+    comparator: &IndexSeekComparator<'_>,
+    reverse: bool,
+    read_page: &mut F,
+    visited: &mut HashSet<u32>,
+    scratch: &mut SeekScratch,
+    metrics: &mut BtreeScanMetrics,
+    on_entry: &mut C,
+) -> Result<ScanControl, StreamScanError<E>>
+where
+    P: AsRef<[u8]>,
+    F: FnMut(u32) -> Result<P, BtreeError>,
+    C: FnMut(&[u8]) -> Result<ScanControl, E>,
+{
+    if reverse {
+        if visit_index_range_page_stream(
+            plan.last_child,
+            usable_size,
+            comparator,
+            true,
+            read_page,
+            visited,
+            scratch,
+            metrics,
+            on_entry,
+        )? == ScanControl::Stop
+        {
+            return Ok(ScanControl::Stop);
+        }
+        for (child, payload) in plan.separators.into_iter().rev() {
+            metrics.rows_examined += 1;
+            if on_entry(&payload).map_err(StreamScanError::Callback)? == ScanControl::Stop {
+                return Ok(ScanControl::Stop);
+            }
+            if visit_index_range_page_stream(
+                child,
+                usable_size,
+                comparator,
+                true,
+                read_page,
+                visited,
+                scratch,
+                metrics,
+                on_entry,
+            )? == ScanControl::Stop
+            {
+                return Ok(ScanControl::Stop);
+            }
+        }
+    } else {
+        for (child, payload) in plan.separators {
+            if visit_index_range_page_stream(
+                child,
+                usable_size,
+                comparator,
+                false,
+                read_page,
+                visited,
+                scratch,
+                metrics,
+                on_entry,
+            )? == ScanControl::Stop
+            {
+                return Ok(ScanControl::Stop);
+            }
+            metrics.rows_examined += 1;
+            if on_entry(&payload).map_err(StreamScanError::Callback)? == ScanControl::Stop {
+                return Ok(ScanControl::Stop);
+            }
+        }
+        if visit_index_range_page_stream(
+            plan.last_child,
+            usable_size,
+            comparator,
+            false,
+            read_page,
+            visited,
+            scratch,
+            metrics,
+            on_entry,
+        )? == ScanControl::Stop
+        {
+            return Ok(ScanControl::Stop);
+        }
+    }
+    Ok(ScanControl::Continue)
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn visit_leaf_range_stream<P, F, E, C>(
+    view: &BtreePageView<'_>,
+    page_number: u32,
+    usable_size: usize,
+    comparator: &IndexSeekComparator<'_>,
+    reverse: bool,
+    read_page: &mut F,
+    scratch: &mut SeekScratch,
+    metrics: &mut BtreeScanMetrics,
+    on_entry: &mut C,
+) -> Result<ScanControl, StreamScanError<E>>
+where
+    P: AsRef<[u8]>,
+    F: FnMut(u32) -> Result<P, BtreeError>,
+    C: FnMut(&[u8]) -> Result<ScanControl, E>,
+{
+    let n = view.cell_count();
+    if n == 0 {
+        return Ok(ScanControl::Continue);
+    }
+
+    if comparator.is_unbounded() {
+        for step in 0..n {
+            let idx = if reverse { n - 1 - step } else { step };
+            metrics.rows_examined += 1;
+            let (payload, _) = read_index_cell_payload_at(
+                view,
+                page_number,
+                idx,
+                false,
+                usable_size,
+                read_page,
+                scratch,
+                metrics,
+            )
+            .map_err(StreamScanError::Btree)?;
+            if on_entry(payload).map_err(StreamScanError::Callback)? == ScanControl::Stop {
+                return Ok(ScanControl::Stop);
+            }
+        }
+        return Ok(ScanControl::Continue);
+    }
+
+    let (start_bound, cached_pos) = if reverse {
+        find_index_upper_bound(
+            view,
+            page_number,
+            0,
+            n,
+            false,
+            usable_size,
+            comparator,
+            read_page,
+            scratch,
+            metrics,
+        )
+        .map_err(StreamScanError::Btree)?
+    } else {
+        find_index_lower_bound(
+            view,
+            page_number,
+            false,
+            usable_size,
+            comparator,
+            read_page,
+            scratch,
+            metrics,
+        )
+        .map_err(StreamScanError::Btree)?
+    };
+
+    let (stop_pos, count) = if reverse {
+        (IndexSeekPos::Before, start_bound)
+    } else {
+        (IndexSeekPos::After, n - start_bound)
+    };
+    for step in 0..count {
+        let idx = if reverse {
+            start_bound - 1 - step
+        } else {
+            start_bound + step
+        };
+        let pos = match cached_pos {
+            Some((cached_idx, pos)) if cached_idx == idx => pos,
+            _ => {
+                classify_index_cell_at(
+                    view,
+                    page_number,
+                    idx,
+                    false,
+                    usable_size,
+                    comparator,
+                    read_page,
+                    scratch,
+                    metrics,
+                )
+                .map_err(StreamScanError::Btree)?
+                .0
+            }
+        };
+        if pos == stop_pos {
+            break;
+        }
+        if pos == IndexSeekPos::InRange {
+            metrics.rows_examined += 1;
+            let (payload, _) = read_index_cell_payload_at(
+                view,
+                page_number,
+                idx,
+                false,
+                usable_size,
+                read_page,
+                scratch,
+                metrics,
+            )
+            .map_err(StreamScanError::Btree)?;
+            if on_entry(payload).map_err(StreamScanError::Callback)? == ScanControl::Stop {
+                return Ok(ScanControl::Stop);
+            }
+        }
+    }
+    Ok(ScanControl::Continue)
 }
 
 /// Traverses an index B-tree starting at `root_page` in full key order.

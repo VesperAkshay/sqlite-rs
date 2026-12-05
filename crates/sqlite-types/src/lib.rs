@@ -21,7 +21,8 @@ pub use btree::{
     plan_index_insert, plan_table_delete, plan_table_insert, plan_table_update, scan_index_btree,
     scan_index_btree_with_metrics, scan_table_btree, scan_table_btree_with_metrics, seek_index_eq,
     seek_index_range, seek_index_range_with_metrics, validate_btree_page_layout,
-    visit_table_btree_range_stream, visit_table_btree_stream,
+    visit_index_range_stream_with_metrics, visit_table_btree_range_stream,
+    visit_table_btree_range_stream_dir, visit_table_btree_stream,
 };
 pub use database::{
     DatabaseError, DatabaseHeader, decode_database_header, decode_database_header_with_file_len,

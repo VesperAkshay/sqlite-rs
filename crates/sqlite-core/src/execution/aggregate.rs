@@ -1,11 +1,13 @@
 //! Grouping, SQLite aggregate accumulators, `HAVING` evaluation, and `DISTINCT`.
 
+use std::cell::Cell;
 use std::cmp::Ordering;
-use std::collections::BTreeSet;
 use std::collections::hash_map::DefaultHasher;
+use std::collections::{BTreeSet, BinaryHeap};
 use std::hash::{Hash, Hasher};
+use std::rc::Rc;
 
-use sqlite_types::{Value, ValueRef};
+use sqlite_types::{Collation, Value, ValueRef};
 
 use crate::execution::expression::{
     AggregateBinding, BorrowedRowAccess, EvalVal, Numeric, eval_bound_expr_ref,
@@ -851,7 +853,8 @@ impl<'a> StreamingAggregator<'a> {
         }
 
         if !order_by.is_empty() {
-            sort_entries(&mut entries, order_by, stats);
+            let collations = resolve_order_by_collations(self.row_columns, projections, order_by);
+            sort_entries(&mut entries, order_by, &collations, stats);
         }
 
         Ok(QueryResult {
@@ -892,26 +895,171 @@ fn init_accumulators(aggregates: &[Expr]) -> Result<Vec<Accumulator>, EngineErro
     aggregates.iter().map(Accumulator::from_expr).collect()
 }
 
+pub(crate) fn resolve_order_by_collations(
+    row_columns: &[BoundColumn],
+    projections: &[ProjectedColumn],
+    order_by: &[OrderByItem],
+) -> Vec<Collation> {
+    fn resolve_expr_collation(
+        expr: &Expr,
+        row_columns: &[BoundColumn],
+        projections: &[ProjectedColumn],
+        allow_alias: bool,
+    ) -> Collation {
+        match expr {
+            Expr::Collate { collation, .. } => {
+                if collation.eq_ignore_ascii_case("NOCASE") {
+                    Collation::NoCase
+                } else if collation.eq_ignore_ascii_case("RTRIM") {
+                    Collation::Rtrim
+                } else {
+                    Collation::Binary
+                }
+            }
+            Expr::Column { table, name } => {
+                if allow_alias
+                    && table.is_none()
+                    && let Some(proj) = projections
+                        .iter()
+                        .find(|p| p.name.eq_ignore_ascii_case(name))
+                {
+                    return resolve_expr_collation(&proj.expr, row_columns, projections, false);
+                }
+                resolve_bound_column_index(table.as_deref(), name, row_columns)
+                    .ok()
+                    .map_or(Collation::Binary, |idx| row_columns[idx].column.collation)
+            }
+            _ => Collation::Binary,
+        }
+    }
+
+    order_by
+        .iter()
+        .map(|item| resolve_expr_collation(&item.expr, row_columns, projections, true))
+        .collect()
+}
+
+fn compare_sort_keys(
+    keys_a: &[Value],
+    keys_b: &[Value],
+    order_by: &[OrderByItem],
+    collations: &[Collation],
+) -> Ordering {
+    for (idx, item) in order_by.iter().enumerate() {
+        let collation = collations.get(idx).copied().unwrap_or(Collation::Binary);
+        let cmp = match item.direction {
+            SortDirection::Asc => keys_a[idx].sqlite_cmp_collation(&keys_b[idx], collation),
+            SortDirection::Desc => keys_b[idx].sqlite_cmp_collation(&keys_a[idx], collation),
+        };
+        if cmp != Ordering::Equal {
+            return cmp;
+        }
+    }
+    Ordering::Equal
+}
+
 pub(crate) fn sort_entries(
     entries: &mut [(Vec<Value>, Vec<Value>)],
     order_by: &[OrderByItem],
+    collations: &[Collation],
     stats: &mut ExecutionStats,
 ) {
     let mut comparisons = 0u64;
     entries.sort_by(|(_, keys_a), (_, keys_b)| {
         comparisons = comparisons.saturating_add(1);
-        for (idx, item) in order_by.iter().enumerate() {
-            let cmp = match item.direction {
-                SortDirection::Asc => keys_a[idx].sqlite_cmp(&keys_b[idx]),
-                SortDirection::Desc => keys_b[idx].sqlite_cmp(&keys_a[idx]),
-            };
-            if cmp != Ordering::Equal {
-                return cmp;
-            }
-        }
-        Ordering::Equal
+        compare_sort_keys(keys_a, keys_b, order_by, collations)
     });
     stats.sort_comparisons = stats.sort_comparisons.saturating_add(comparisons);
+}
+
+struct TopNMeta {
+    order_by: Vec<OrderByItem>,
+    collations: Vec<Collation>,
+    comparisons: Cell<u64>,
+}
+
+struct TopNEntry {
+    row: Vec<Value>,
+    keys: Vec<Value>,
+    meta: Rc<TopNMeta>,
+}
+
+impl PartialEq for TopNEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for TopNEntry {}
+
+impl PartialOrd for TopNEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for TopNEntry {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.meta
+            .comparisons
+            .set(self.meta.comparisons.get().saturating_add(1));
+        compare_sort_keys(
+            &self.keys,
+            &other.keys,
+            &self.meta.order_by,
+            &self.meta.collations,
+        )
+    }
+}
+
+pub(crate) struct TopNCollector {
+    limit_k: usize,
+    meta: Rc<TopNMeta>,
+    heap: BinaryHeap<TopNEntry>,
+}
+
+impl TopNCollector {
+    pub(crate) fn new(limit_k: usize, order_by: &[OrderByItem], collations: &[Collation]) -> Self {
+        Self {
+            limit_k,
+            meta: Rc::new(TopNMeta {
+                order_by: order_by.to_vec(),
+                collations: collations.to_vec(),
+                comparisons: Cell::new(0),
+            }),
+            heap: BinaryHeap::with_capacity(limit_k.min(4096)),
+        }
+    }
+
+    pub(crate) fn push(&mut self, row: Vec<Value>, keys: Vec<Value>) {
+        if self.limit_k == 0 {
+            return;
+        }
+        let entry = TopNEntry {
+            row,
+            keys,
+            meta: Rc::clone(&self.meta),
+        };
+        if self.heap.len() < self.limit_k {
+            self.heap.push(entry);
+        } else if let Some(top) = self.heap.peek()
+            && entry < *top
+        {
+            self.heap.pop();
+            self.heap.push(entry);
+        }
+    }
+
+    pub(crate) fn into_sorted_rows(self, stats: &mut ExecutionStats) -> Vec<Vec<Value>> {
+        stats.sort_comparisons = stats
+            .sort_comparisons
+            .saturating_add(self.meta.comparisons.get());
+        self.heap
+            .into_sorted_vec()
+            .into_iter()
+            .map(|e| e.row)
+            .collect()
+    }
 }
 
 pub(crate) fn deduplicate_rows(rows: Vec<Vec<Value>>) -> Vec<Vec<Value>> {

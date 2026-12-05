@@ -120,6 +120,58 @@ where
     }
 }
 
+/// Zero-copy lazy row view backed by a covering index's [`BorrowedRecord`].
+pub(crate) struct LazyIndexRow<'buf, 'scratch, 'schema, 'm> {
+    record: BorrowedRecord<'buf, 'scratch>,
+    col_to_index_pos: &'schema [Option<usize>],
+    rowid_alias_index: Option<usize>,
+    rowid_pos: usize,
+    values_decoded: &'m Cell<u64>,
+}
+
+impl<'buf, 'scratch, 'schema, 'm> LazyIndexRow<'buf, 'scratch, 'schema, 'm> {
+    #[inline]
+    pub(crate) const fn new(
+        record: BorrowedRecord<'buf, 'scratch>,
+        col_to_index_pos: &'schema [Option<usize>],
+        rowid_alias_index: Option<usize>,
+        rowid_pos: usize,
+        values_decoded: &'m Cell<u64>,
+    ) -> Self {
+        Self {
+            record,
+            col_to_index_pos,
+            rowid_alias_index,
+            rowid_pos,
+            values_decoded,
+        }
+    }
+}
+
+impl<'a, 'buf, 'schema> BorrowedRowAccess<'a> for LazyIndexRow<'buf, '_, 'schema, '_>
+where
+    'buf: 'a,
+    'schema: 'a,
+{
+    #[inline]
+    fn col_ref(&self, idx: usize) -> Result<ValueRef<'a>, EngineError> {
+        let pos = if self.rowid_alias_index == Some(idx) {
+            self.rowid_pos
+        } else if let Some(Some(pos)) = self.col_to_index_pos.get(idx).copied() {
+            pos
+        } else {
+            return Ok(ValueRef::Null);
+        };
+        let val = self
+            .record
+            .get_column(pos)
+            .map_err(|err| EngineError::Execution(format!("corrupt index record {pos}: {err}")))?;
+        self.values_decoded
+            .set(self.values_decoded.get().saturating_add(1));
+        Ok(val.unwrap_or(ValueRef::Null))
+    }
+}
+
 /// Pre-computed aggregate result bound to an aggregate [`Expr::Function`] AST node.
 #[derive(Debug, Clone, Copy)]
 pub struct AggregateBinding<'a> {

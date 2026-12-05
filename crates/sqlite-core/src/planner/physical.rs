@@ -161,7 +161,20 @@ pub enum PhysicalOperator {
         /// Table metadata.
         schema: TableSchema,
     },
-    /// Prefix-equality + optional range lookup over an index B-tree.
+    /// Point or range lookup over the table B-tree `INTEGER PRIMARY KEY` rowid.
+    RowidScan {
+        /// Table metadata.
+        schema: TableSchema,
+        /// Constant equality expression on the `INTEGER PRIMARY KEY` column.
+        eq_expr: Option<Expr>,
+        /// Optional lower bound (`>` or `>=`) on the `INTEGER PRIMARY KEY` column.
+        range_lower: Option<RangeBoundExpr>,
+        /// Optional upper bound (`<` or `<=`) on the `INTEGER PRIMARY KEY` column.
+        range_upper: Option<RangeBoundExpr>,
+        /// Whether matching rowids are traversed in descending order (`ORDER BY pk DESC`).
+        reverse: bool,
+    },
+    /// Prefix-equality + optional range or `IN (...)` lookup over an index B-tree.
     IndexRangeScan {
         /// Target table metadata.
         schema: TableSchema,
@@ -173,6 +186,8 @@ pub enum PhysicalOperator {
         range_lower: Option<RangeBoundExpr>,
         /// Optional upper bound (`<` or `<=`) on column `eq_prefix.len()`.
         range_upper: Option<RangeBoundExpr>,
+        /// Optional `IN (...)` probe list on column `eq_prefix.len()`.
+        in_list: Option<Vec<Expr>>,
         /// Whether index entries are traversed in reverse B-tree order to satisfy `ORDER BY`.
         reverse: bool,
         /// Whether all required columns are satisfied directly by the index without table lookups.
@@ -472,8 +487,40 @@ impl PhysicalPlanner {
             flatten_and(filter, &mut conjuncts);
         }
 
+        let rowid_cand = select_rowid_candidate(&select, &conjuncts);
         let chosen = select_best_index(&select, &conjuncts, stats);
-        let (mut op, skip_sort) = if let Some(candidate) = chosen {
+        let prefer_rowid = match (&rowid_cand, &chosen) {
+            (Some(rc), Some(idx)) => {
+                if rc.eq_expr.is_some() {
+                    !idx.covering || idx.eq_prefix.is_empty()
+                } else if rc.range_lower.is_some() || rc.range_upper.is_some() {
+                    !idx.covering && idx.eq_prefix.is_empty()
+                } else {
+                    false
+                }
+            }
+            (Some(_), None) => true,
+            _ => false,
+        };
+
+        let (mut op, skip_sort) = if prefer_rowid && let Some(rc) = rowid_cand {
+            let residual_expr = combine_conjuncts(&rc.residual);
+            let mut scan = PhysicalOperator::RowidScan {
+                schema: select.schema.clone(),
+                eq_expr: rc.eq_expr,
+                range_lower: rc.range_lower,
+                range_upper: rc.range_upper,
+                reverse: rc.reverse,
+            };
+            if let Some(predicate) = residual_expr {
+                scan = PhysicalOperator::Filter {
+                    input: Box::new(scan),
+                    row_columns: select.output_columns.clone(),
+                    predicate,
+                };
+            }
+            (scan, rc.order_by_eliminated)
+        } else if let Some(candidate) = chosen {
             let residual_expr = combine_conjuncts(&candidate.residual);
             let mut scan = PhysicalOperator::IndexRangeScan {
                 schema: select.schema.clone(),
@@ -481,6 +528,7 @@ impl PhysicalPlanner {
                 eq_prefix: candidate.eq_prefix,
                 range_lower: candidate.range_lower,
                 range_upper: candidate.range_upper,
+                in_list: candidate.in_list,
                 reverse: candidate.reverse,
                 covering: candidate.covering,
             };
@@ -572,11 +620,35 @@ pub fn explain_physical_plan(plan: &PhysicalPlan) -> Vec<Vec<Value>> {
         .collect()
 }
 
+#[allow(clippy::too_many_lines)]
 fn collect_op_lines(op: &PhysicalOperator, out: &mut Vec<String>) {
     match op {
         PhysicalOperator::ConstantRow => out.push("SCAN CONSTANT ROW".to_owned()),
         PhysicalOperator::TableScan { schema } => {
             out.push(format!("SCAN TABLE {}", schema.name));
+        }
+        PhysicalOperator::RowidScan {
+            schema,
+            eq_expr,
+            range_lower,
+            range_upper,
+            ..
+        } => {
+            if eq_expr.is_some() {
+                out.push(format!(
+                    "SEARCH TABLE {} USING INTEGER PRIMARY KEY (rowid=?)",
+                    schema.name
+                ));
+            } else if range_lower.is_some() || range_upper.is_some() {
+                out.push(format!(
+                    "SEARCH TABLE {} USING INTEGER PRIMARY KEY (rowid_lower={}, rowid_upper={})",
+                    schema.name,
+                    range_lower.is_some(),
+                    range_upper.is_some(),
+                ));
+            } else {
+                out.push(format!("SCAN TABLE {}", schema.name));
+            }
         }
         PhysicalOperator::IndexRangeScan {
             schema,
@@ -584,6 +656,7 @@ fn collect_op_lines(op: &PhysicalOperator, out: &mut Vec<String>) {
             eq_prefix,
             range_lower,
             range_upper,
+            in_list,
             reverse,
             covering,
         } => {
@@ -592,6 +665,7 @@ fn collect_op_lines(op: &PhysicalOperator, out: &mut Vec<String>) {
                 index,
                 eq_prefix.len(),
                 range_lower.is_some() || range_upper.is_some(),
+                in_list.as_ref().map_or(0, Vec::len),
                 *reverse,
                 *covering,
             ));
@@ -663,8 +737,22 @@ fn collect_op_lines(op: &PhysicalOperator, out: &mut Vec<String>) {
         PhysicalOperator::Projection { input, .. } => {
             collect_op_lines(input, out);
         }
-        PhysicalOperator::Limit { input, offset, .. } => {
-            collect_op_lines(input, out);
+        PhysicalOperator::Limit {
+            input,
+            limit,
+            offset,
+        } => {
+            if let PhysicalOperator::Sort {
+                input: sort_input, ..
+            } = input.as_ref()
+                && let Expr::Literal(Literal::Integer(n)) = limit
+                && *n >= 0
+            {
+                collect_op_lines(sort_input, out);
+                out.push(format!("USE TEMP B-TREE FOR ORDER BY (TOP-N LIMIT {n})"));
+            } else {
+                collect_op_lines(input, out);
+            }
             if offset.is_some() {
                 out.push("LIMIT WITH OFFSET".to_owned());
             } else {
@@ -679,16 +767,24 @@ fn format_index_scan_line(
     index: &IndexSchema,
     eq_len: usize,
     has_range: bool,
+    in_len: usize,
     reverse: bool,
     covering: bool,
 ) -> String {
     let range_cnt = usize::from(has_range);
     let dir = if reverse { "REVERSE" } else { "FORWARD" };
     let kind = if covering { "COVERING INDEX" } else { "INDEX" };
-    format!(
-        "SEARCH TABLE {} USING {kind} {} (eq={eq_len}, range={range_cnt}, dir={dir}, covering={covering})",
-        schema.name, index.name
-    )
+    if in_len > 0 {
+        format!(
+            "SEARCH TABLE {} USING {kind} {} (eq={eq_len}, range={range_cnt}, in={in_len}, dir={dir}, covering={covering})",
+            schema.name, index.name
+        )
+    } else {
+        format!(
+            "SEARCH TABLE {} USING {kind} {} (eq={eq_len}, range={range_cnt}, dir={dir}, covering={covering})",
+            schema.name, index.name
+        )
+    }
 }
 
 fn format_index_join_line(
@@ -741,6 +837,7 @@ fn format_dml_access_line(schema: &TableSchema, access: &DmlAccessPlan) -> Strin
             index,
             eq_prefix.len(),
             range_lower.is_some() || range_upper.is_some(),
+            0,
             false,
             false,
         ),
@@ -843,6 +940,7 @@ pub(crate) fn plan_table_source_costed(
             eq_prefix: cand.eq_prefix,
             range_lower: cand.range_lower,
             range_upper: cand.range_upper,
+            in_list: cand.in_list,
             reverse: cand.reverse,
             covering,
         };
@@ -874,12 +972,88 @@ struct IndexCandidate {
     eq_prefix: Vec<Expr>,
     range_lower: Option<RangeBoundExpr>,
     range_upper: Option<RangeBoundExpr>,
+    in_list: Option<Vec<Expr>>,
     reverse: bool,
     order_by_eliminated: bool,
     covering: bool,
     residual: Vec<Expr>,
     estimated_rows: f64,
     estimated_cost: f64,
+}
+
+struct RowidCandidate {
+    eq_expr: Option<Expr>,
+    range_lower: Option<RangeBoundExpr>,
+    range_upper: Option<RangeBoundExpr>,
+    reverse: bool,
+    order_by_eliminated: bool,
+    residual: Vec<Expr>,
+}
+
+fn select_rowid_candidate(select: &SelectPlan, conjuncts: &[Expr]) -> Option<RowidCandidate> {
+    let pk_idx = select.schema.rowid_alias_index()?;
+    let pk_name = &select.schema.columns[pk_idx].name;
+    let mut used = vec![false; conjuncts.len()];
+
+    let eq_expr = if let Some((c_idx, rhs)) = find_eq_conjunct(conjuncts, &used, pk_name) {
+        used[c_idx] = true;
+        Some(rhs)
+    } else {
+        None
+    };
+
+    let mut range_lower = None;
+    let mut range_upper = None;
+    if eq_expr.is_none() {
+        for (c_idx, conj) in conjuncts.iter().enumerate() {
+            if !used[c_idx]
+                && try_apply_range_conjunct(conj, pk_name, &mut range_lower, &mut range_upper)
+            {
+                used[c_idx] = true;
+            }
+        }
+    }
+
+    let (order_by_eliminated, reverse) = if eq_expr.is_some() {
+        let only_pk = select.order_by.iter().all(|item| {
+            resolve_order_by_col(&select.schema, &select.projections, &item.expr)
+                .is_some_and(|(col_idx, col)| col_idx == pk_idx && col.is_none())
+        });
+        (!select.order_by.is_empty() && only_pk, false)
+    } else if select.order_by.len() == 1 {
+        if let Some((col_idx, explicit_col)) = resolve_order_by_col(
+            &select.schema,
+            &select.projections,
+            &select.order_by[0].expr,
+        ) && col_idx == pk_idx
+            && explicit_col.is_none_or(|c| c == Collation::Binary)
+        {
+            (true, select.order_by[0].direction == SortDirection::Desc)
+        } else {
+            (false, false)
+        }
+    } else {
+        (false, false)
+    };
+
+    if eq_expr.is_none() && range_lower.is_none() && range_upper.is_none() && !order_by_eliminated {
+        return None;
+    }
+
+    let residual = conjuncts
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !used[*i])
+        .map(|(_, e)| e.clone())
+        .collect();
+    Some(RowidCandidate {
+        eq_expr,
+        range_lower,
+        range_upper,
+        reverse,
+        order_by_eliminated,
+        residual,
+    })
 }
 
 fn select_best_index(
@@ -903,6 +1077,7 @@ fn select_best_index(
     best
 }
 
+#[allow(clippy::too_many_lines)]
 fn evaluate_index_candidate(
     select: &SelectPlan,
     index: &IndexSchema,
@@ -928,6 +1103,7 @@ fn evaluate_index_candidate(
 
     let mut range_lower: Option<RangeBoundExpr> = None;
     let mut range_upper: Option<RangeBoundExpr> = None;
+    let mut in_list: Option<Vec<Expr>> = None;
     if eq_prefix.len() < index.columns.len() {
         let range_col = &index.columns[eq_prefix.len()];
         if col_is_index_compatible(&select.schema, range_col.column_index, range_col.collation) {
@@ -940,14 +1116,39 @@ fn evaluate_index_candidate(
                     used[c_idx] = true;
                 }
             }
+            if range_lower.is_none() && range_upper.is_none() {
+                for (c_idx, conj) in conjuncts.iter().enumerate() {
+                    if used[c_idx] {
+                        continue;
+                    }
+                    if let Expr::InList {
+                        expr,
+                        list,
+                        negated: false,
+                    } = conj
+                        && let Expr::Column { name, .. } = expr.as_ref()
+                        && name.eq_ignore_ascii_case(col_name)
+                        && !list.is_empty()
+                        && list.iter().all(is_bind_constant_expr)
+                    {
+                        used[c_idx] = true;
+                        in_list = Some(list.clone());
+                        break;
+                    }
+                }
+            }
         }
     }
 
-    let has_bounds = !eq_prefix.is_empty() || range_lower.is_some() || range_upper.is_some();
+    let has_bounds = !eq_prefix.is_empty()
+        || range_lower.is_some()
+        || range_upper.is_some()
+        || in_list.is_some();
     let (order_by_eliminated, reverse) = check_order_by_alignment(
         &select.schema,
         index,
         eq_prefix.len(),
+        in_list.as_deref(),
         &select.order_by,
         &select.projections,
     );
@@ -972,15 +1173,23 @@ fn evaluate_index_candidate(
     let upper_null = range_upper
         .as_ref()
         .is_some_and(|b| matches!(b.expr, Expr::Literal(Literal::Null)));
-    let est_rows = CostModel::estimate_index_rows(
-        table_rows,
-        idx_stats,
-        &eq_prefix,
-        range_lower.is_some(),
-        range_upper.is_some(),
-        lower_null,
-        upper_null,
-    );
+    let est_rows = {
+        let base = CostModel::estimate_index_rows(
+            table_rows,
+            idx_stats,
+            &eq_prefix,
+            range_lower.is_some(),
+            range_upper.is_some(),
+            lower_null,
+            upper_null,
+        );
+        if let Some(ref list) = in_list {
+            let list_len = f64::from(u32::try_from(list.len()).unwrap_or(u32::MAX));
+            (base * list_len * 0.05).clamp(1.0, table_rows)
+        } else {
+            base
+        }
+    };
     let est = CostModel::estimate_index_scan_cost(
         select,
         table_rows,
@@ -995,6 +1204,7 @@ fn evaluate_index_candidate(
         eq_prefix,
         range_lower,
         range_upper,
+        in_list,
         reverse,
         order_by_eliminated,
         covering,
@@ -1039,6 +1249,20 @@ fn find_eq_conjunct(conjuncts: &[Expr], used: &[bool], col_name: &str) -> Option
                 }
                 _ => {}
             }
+        } else if let Expr::Unary {
+            op: crate::sql::UnaryOp::IsNull,
+            expr: inner,
+        } = expr
+            && let Expr::Column { name, .. } = inner.as_ref()
+            && name.eq_ignore_ascii_case(col_name)
+        {
+            return Some((
+                idx,
+                Expr::Unary {
+                    op: crate::sql::UnaryOp::IsNull,
+                    expr: Box::new(Expr::Literal(Literal::Null)),
+                },
+            ));
         }
     }
     None
@@ -1139,10 +1363,58 @@ fn try_apply_range_conjunct(
     }
 }
 
+fn parse_collation_name(name: &str) -> Option<Collation> {
+    if name.eq_ignore_ascii_case("BINARY") {
+        Some(Collation::Binary)
+    } else if name.eq_ignore_ascii_case("NOCASE") {
+        Some(Collation::NoCase)
+    } else if name.eq_ignore_ascii_case("RTRIM") {
+        Some(Collation::Rtrim)
+    } else {
+        None
+    }
+}
+
+fn resolve_order_by_col(
+    schema: &TableSchema,
+    projections: &[ProjectedColumn],
+    expr: &Expr,
+) -> Option<(usize, Option<Collation>)> {
+    let (inner, explicit_collation) = match expr {
+        Expr::Collate { expr, collation } => {
+            (expr.as_ref(), Some(parse_collation_name(collation)?))
+        }
+        other => (other, None),
+    };
+    let Expr::Column { table, name } = inner else {
+        return None;
+    };
+    let resolved_col_name = if table.is_none()
+        && let Some(proj) = projections
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(name))
+    {
+        let Expr::Column {
+            name: underlying_col,
+            ..
+        } = &proj.expr
+        else {
+            return None;
+        };
+        underlying_col.as_str()
+    } else {
+        name.as_str()
+    };
+    schema
+        .column_index(resolved_col_name)
+        .map(|idx| (idx, explicit_collation))
+}
+
 fn check_order_by_alignment(
     schema: &TableSchema,
     index: &IndexSchema,
     eq_len: usize,
+    in_list: Option<&[Expr]>,
     order_by: &[OrderByItem],
     projections: &[ProjectedColumn],
 ) -> (bool, bool) {
@@ -1152,26 +1424,9 @@ fn check_order_by_alignment(
 
     let mut suffix_terms = Vec::with_capacity(order_by.len());
     for item in order_by {
-        let Expr::Column { table, name } = &item.expr else {
-            return (false, false);
-        };
-        let resolved_col_name = if table.is_none()
-            && let Some(proj) = projections
-                .iter()
-                .find(|p| p.name.eq_ignore_ascii_case(name))
-        {
-            let Expr::Column {
-                name: underlying_col,
-                ..
-            } = &proj.expr
-            else {
-                return (false, false);
-            };
-            underlying_col.as_str()
-        } else {
-            name.as_str()
-        };
-        let Some(col_idx) = schema.column_index(resolved_col_name) else {
+        let Some((col_idx, explicit_collation)) =
+            resolve_order_by_col(schema, projections, &item.expr)
+        else {
             return (false, false);
         };
         let fixed_by_eq = index.columns[..eq_len]
@@ -1180,11 +1435,19 @@ fn check_order_by_alignment(
         if fixed_by_eq {
             continue;
         }
-        suffix_terms.push((col_idx, item.direction == SortDirection::Desc));
+        suffix_terms.push((
+            col_idx,
+            explicit_collation,
+            item.direction == SortDirection::Desc,
+        ));
     }
 
     if suffix_terms.is_empty() {
         return (true, false);
+    }
+
+    if in_list.is_some_and(|list| list.len() > 1) && suffix_terms.len() > 1 {
+        return (false, false);
     }
 
     let remaining_index = &index.columns[eq_len..];
@@ -1194,9 +1457,10 @@ fn check_order_by_alignment(
 
     let mut all_forward = true;
     let mut all_reverse = true;
-    for (idx_col, &(ord_col, ord_desc)) in remaining_index.iter().zip(&suffix_terms) {
+    for (idx_col, &(ord_col, explicit_col, ord_desc)) in remaining_index.iter().zip(&suffix_terms) {
         if idx_col.column_index != ord_col
             || !col_is_index_compatible(schema, idx_col.column_index, idx_col.collation)
+            || explicit_col.is_some_and(|c| c != idx_col.collation)
         {
             return (false, false);
         }

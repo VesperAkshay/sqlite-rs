@@ -15,7 +15,8 @@ use sqlite_types::{
     apply_table_delete, apply_table_insert, apply_table_update, collect_btree_pages,
     count_table_btree_with_metrics, insert_table_leaf_cell, lookup_table_row_with_metrics,
     max_table_rowid, scan_index_btree, scan_table_btree_with_metrics, seek_index_eq,
-    seek_index_range_with_metrics, visit_table_btree_range_stream, visit_table_btree_stream,
+    seek_index_range_with_metrics, visit_index_range_stream_with_metrics,
+    visit_table_btree_range_stream_dir, visit_table_btree_stream,
 };
 
 /// Error returned by [`Pager::visit_table_stream_with_metrics`].
@@ -713,6 +714,32 @@ impl<S: PageStore> Pager<S> {
     where
         F: FnMut(i64, &[u8]) -> Result<ScanControl, E>,
     {
+        self.visit_table_range_stream_dir_with_metrics(
+            root_page,
+            lower_inclusive,
+            upper_inclusive,
+            false,
+            on_row,
+        )
+    }
+
+    /// Streams raw `(rowid, payload)` records within optional inclusive `[lower, upper]` rowid
+    /// bounds in ascending (`reverse = false`) or descending (`reverse = true`) rowid order.
+    ///
+    /// # Errors
+    /// Returns [`PagerStreamError::Pager`] on pager/B-tree errors or
+    /// [`PagerStreamError::Callback`] if `on_row` returns an error.
+    pub fn visit_table_range_stream_dir_with_metrics<E, F>(
+        &self,
+        root_page: PageId,
+        lower_inclusive: Option<i64>,
+        upper_inclusive: Option<i64>,
+        reverse: bool,
+        on_row: F,
+    ) -> Result<BtreeScanMetrics, PagerStreamError<E>>
+    where
+        F: FnMut(i64, &[u8]) -> Result<ScanControl, E>,
+    {
         if root_page.get() > self.page_count() {
             return Err(PagerStreamError::Pager(PagerError::PageOutOfRange(
                 root_page,
@@ -736,12 +763,13 @@ impl<S: PageStore> Pager<S> {
         };
 
         let mut metrics = BtreeScanMetrics::default();
-        let res = if lower_inclusive.is_some() || upper_inclusive.is_some() {
-            visit_table_btree_range_stream(
+        let res = if lower_inclusive.is_some() || upper_inclusive.is_some() || reverse {
+            visit_table_btree_range_stream_dir(
                 root_page.get(),
                 self.store.usable_size(),
                 lower_inclusive,
                 upper_inclusive,
+                reverse,
                 &mut reader,
                 &mut metrics,
                 on_row,
@@ -887,6 +915,73 @@ impl<S: PageStore> Pager<S> {
             )
         })?;
         Ok((entries, metrics))
+    }
+
+    /// Streams raw index record payloads matching the prefix/range bounds without allocating
+    /// `Vec<Vec<Value>>`.
+    ///
+    /// # Errors
+    /// Returns [`PagerStreamError::Pager`] on pager/B-tree errors or
+    /// [`PagerStreamError::Callback`] if `on_entry` returns an error.
+    #[allow(clippy::too_many_arguments)]
+    pub fn visit_index_range_stream_with_metrics<E, F>(
+        &self,
+        root_page: PageId,
+        specs: &[IndexColumnSpec],
+        eq_prefix: &[Value],
+        range_lower: Option<&IndexRangeBound>,
+        range_upper: Option<&IndexRangeBound>,
+        reverse: bool,
+        on_entry: F,
+    ) -> Result<BtreeScanMetrics, PagerStreamError<E>>
+    where
+        F: FnMut(&[u8]) -> Result<ScanControl, E>,
+    {
+        if root_page.get() > self.page_count() {
+            return Err(PagerStreamError::Pager(PagerError::PageOutOfRange(
+                root_page,
+            )));
+        }
+
+        let mut deferred_error: Option<PagerError> = None;
+        let mut reader = |page_num: u32| -> Result<Page, BtreeError> {
+            let Ok(page_id) = PageId::new(page_num) else {
+                return Err(BtreeError::InvalidPageReference(page_num));
+            };
+
+            match self.acquire(page_id) {
+                Ok(page) => Ok(page),
+                Err(PagerError::Btree(err)) => Err(err),
+                Err(other) => {
+                    deferred_error = Some(other);
+                    Err(BtreeError::InvalidPageReference(page_num))
+                }
+            }
+        };
+
+        let mut metrics = BtreeScanMetrics::default();
+        let res = visit_index_range_stream_with_metrics(
+            root_page.get(),
+            self.store.usable_size(),
+            specs,
+            eq_prefix,
+            range_lower,
+            range_upper,
+            reverse,
+            &mut reader,
+            &mut metrics,
+            on_entry,
+        );
+        if let Some(err) = deferred_error {
+            return Err(PagerStreamError::Pager(err));
+        }
+        match res {
+            Ok(()) => Ok(metrics),
+            Err(StreamScanError::Btree(err)) => {
+                Err(PagerStreamError::Pager(PagerError::Btree(err)))
+            }
+            Err(StreamScanError::Callback(err)) => Err(PagerStreamError::Callback(err)),
+        }
     }
 
     /// Returns the maximum `rowid` in the table B-tree rooted at `root_page` in `O(height)` reads.

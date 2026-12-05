@@ -16,11 +16,11 @@ use sqlite_types::{
 };
 
 use crate::execution::aggregate::{
-    StreamingAggregator, compute_aggregate_needed_cols, deduplicate_rows, eval_aggregate,
-    sort_entries,
+    StreamingAggregator, TopNCollector, compute_aggregate_needed_cols, deduplicate_rows,
+    eval_aggregate, resolve_order_by_collations, sort_entries,
 };
 use crate::execution::expression::{
-    AggregateBinding, LazyTableRow, collect_expr_required_cols, eval_bound_expr_ref,
+    AggregateBinding, LazyIndexRow, LazyTableRow, collect_expr_required_cols, eval_bound_expr_ref,
     eval_bound_expr_with_params, eval_expr_with_params, is_truthy, is_truthy_ref,
     max_record_cols_needed, resolve_bound_column_index,
 };
@@ -2413,6 +2413,16 @@ fn eval_index_seek_bounds(
 ) -> Result<Option<EvalIndexSeekBounds>, EngineError> {
     let mut eq_vals = Vec::with_capacity(eq_prefix.len());
     for (idx, expr) in eq_prefix.iter().enumerate() {
+        if matches!(
+            expr,
+            Expr::Unary {
+                op: crate::sql::UnaryOp::IsNull,
+                ..
+            }
+        ) {
+            eq_vals.push(Value::Null);
+            continue;
+        }
         let raw = eval_expr_with_params(expr, &[], &[], &[], params)?;
         if matches!(raw, Value::Null) {
             return Ok(None);
@@ -2755,6 +2765,16 @@ struct IndexSeekRequest<'a> {
 }
 
 type StreamRowVisitor<'a> = &'a mut dyn FnMut(i64, &[u8]) -> Result<ScanControl, EngineError>;
+type StreamIndexVisitor<'a> = &'a mut dyn FnMut(&[u8]) -> Result<ScanControl, EngineError>;
+
+fn map_stream_err(err: PagerStreamError<EngineError>) -> EngineError {
+    match err {
+        PagerStreamError::Pager(p) => {
+            EngineError::from(crate::transaction::TransactionError::from(p))
+        }
+        PagerStreamError::Callback(e) => e,
+    }
+}
 
 trait QueryReader {
     fn cache_stats(&self) -> CacheStats;
@@ -2774,6 +2794,15 @@ trait QueryReader {
         stats: &mut ExecutionStats,
         on_row: StreamRowVisitor<'_>,
     ) -> Result<(), EngineError>;
+    fn visit_table_range_stream_with_metrics(
+        &mut self,
+        root_page: PageId,
+        lower_inclusive: Option<i64>,
+        upper_inclusive: Option<i64>,
+        reverse: bool,
+        stats: &mut ExecutionStats,
+        on_row: StreamRowVisitor<'_>,
+    ) -> Result<(), EngineError>;
     fn lookup_table_row_with_metrics(
         &mut self,
         root_page: PageId,
@@ -2785,6 +2814,12 @@ trait QueryReader {
         req: IndexSeekRequest<'_>,
         stats: &mut ExecutionStats,
     ) -> Result<Vec<Vec<Value>>, EngineError>;
+    fn visit_index_range_stream_with_metrics(
+        &mut self,
+        req: IndexSeekRequest<'_>,
+        stats: &mut ExecutionStats,
+        on_entry: StreamIndexVisitor<'_>,
+    ) -> Result<(), EngineError>;
 }
 
 impl<S: PageStore> QueryReader for &Pager<S> {
@@ -2823,12 +2858,29 @@ impl<S: PageStore> QueryReader for &Pager<S> {
         let m = Pager::visit_table_stream_with_metrics(self, root_page, |rowid, payload| {
             on_row(rowid, payload)
         })
-        .map_err(|err| match err {
-            PagerStreamError::Pager(p) => {
-                EngineError::from(crate::transaction::TransactionError::from(p))
-            }
-            PagerStreamError::Callback(e) => e,
-        })?;
+        .map_err(map_stream_err)?;
+        accumulate_btree_metrics(stats, m);
+        Ok(())
+    }
+
+    fn visit_table_range_stream_with_metrics(
+        &mut self,
+        root_page: PageId,
+        lower_inclusive: Option<i64>,
+        upper_inclusive: Option<i64>,
+        reverse: bool,
+        stats: &mut ExecutionStats,
+        on_row: StreamRowVisitor<'_>,
+    ) -> Result<(), EngineError> {
+        let m = Pager::visit_table_range_stream_dir_with_metrics(
+            self,
+            root_page,
+            lower_inclusive,
+            upper_inclusive,
+            reverse,
+            |rowid, payload| on_row(rowid, payload),
+        )
+        .map_err(map_stream_err)?;
         accumulate_btree_metrics(stats, m);
         Ok(())
     }
@@ -2862,6 +2914,27 @@ impl<S: PageStore> QueryReader for &Pager<S> {
         .map_err(crate::transaction::TransactionError::from)?;
         accumulate_btree_metrics(stats, m);
         Ok(entries)
+    }
+
+    fn visit_index_range_stream_with_metrics(
+        &mut self,
+        req: IndexSeekRequest<'_>,
+        stats: &mut ExecutionStats,
+        on_entry: StreamIndexVisitor<'_>,
+    ) -> Result<(), EngineError> {
+        let m = Pager::visit_index_range_stream_with_metrics(
+            self,
+            req.root_page,
+            req.specs,
+            req.eq_prefix,
+            req.range_lower,
+            req.range_upper,
+            req.reverse,
+            |payload| on_entry(payload),
+        )
+        .map_err(map_stream_err)?;
+        accumulate_btree_metrics(stats, m);
+        Ok(())
     }
 }
 
@@ -2902,12 +2975,29 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> QueryReader
             WriteTransaction::visit_table_stream_with_metrics(self, root_page, |rowid, payload| {
                 on_row(rowid, payload)
             })
-            .map_err(|err| match err {
-                PagerStreamError::Pager(p) => {
-                    EngineError::from(crate::transaction::TransactionError::from(p))
-                }
-                PagerStreamError::Callback(e) => e,
-            })?;
+            .map_err(map_stream_err)?;
+        accumulate_btree_metrics(stats, m);
+        Ok(())
+    }
+
+    fn visit_table_range_stream_with_metrics(
+        &mut self,
+        root_page: PageId,
+        lower_inclusive: Option<i64>,
+        upper_inclusive: Option<i64>,
+        reverse: bool,
+        stats: &mut ExecutionStats,
+        on_row: StreamRowVisitor<'_>,
+    ) -> Result<(), EngineError> {
+        let m = WriteTransaction::visit_table_range_stream_dir_with_metrics(
+            self,
+            root_page,
+            lower_inclusive,
+            upper_inclusive,
+            reverse,
+            |rowid, payload| on_row(rowid, payload),
+        )
+        .map_err(map_stream_err)?;
         accumulate_btree_metrics(stats, m);
         Ok(())
     }
@@ -2939,6 +3029,27 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> QueryReader
         )?;
         accumulate_btree_metrics(stats, m);
         Ok(entries)
+    }
+
+    fn visit_index_range_stream_with_metrics(
+        &mut self,
+        req: IndexSeekRequest<'_>,
+        stats: &mut ExecutionStats,
+        on_entry: StreamIndexVisitor<'_>,
+    ) -> Result<(), EngineError> {
+        let m = WriteTransaction::visit_index_range_stream_with_metrics(
+            self,
+            req.root_page,
+            req.specs,
+            req.eq_prefix,
+            req.range_lower,
+            req.range_upper,
+            req.reverse,
+            |payload| on_entry(payload),
+        )
+        .map_err(map_stream_err)?;
+        accumulate_btree_metrics(stats, m);
+        Ok(())
     }
 }
 
@@ -2979,12 +3090,29 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> QueryReader
             ReadTransaction::visit_table_stream_with_metrics(self, root_page, |rowid, payload| {
                 on_row(rowid, payload)
             })
-            .map_err(|err| match err {
-                PagerStreamError::Pager(p) => {
-                    EngineError::from(crate::transaction::TransactionError::from(p))
-                }
-                PagerStreamError::Callback(e) => e,
-            })?;
+            .map_err(map_stream_err)?;
+        accumulate_btree_metrics(stats, m);
+        Ok(())
+    }
+
+    fn visit_table_range_stream_with_metrics(
+        &mut self,
+        root_page: PageId,
+        lower_inclusive: Option<i64>,
+        upper_inclusive: Option<i64>,
+        reverse: bool,
+        stats: &mut ExecutionStats,
+        on_row: StreamRowVisitor<'_>,
+    ) -> Result<(), EngineError> {
+        let m = ReadTransaction::visit_table_range_stream_dir_with_metrics(
+            self,
+            root_page,
+            lower_inclusive,
+            upper_inclusive,
+            reverse,
+            |rowid, payload| on_row(rowid, payload),
+        )
+        .map_err(map_stream_err)?;
         accumulate_btree_metrics(stats, m);
         Ok(())
     }
@@ -3016,6 +3144,27 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> QueryReader
         )?;
         accumulate_btree_metrics(stats, m);
         Ok(entries)
+    }
+
+    fn visit_index_range_stream_with_metrics(
+        &mut self,
+        req: IndexSeekRequest<'_>,
+        stats: &mut ExecutionStats,
+        on_entry: StreamIndexVisitor<'_>,
+    ) -> Result<(), EngineError> {
+        let m = ReadTransaction::visit_index_range_stream_with_metrics(
+            self,
+            req.root_page,
+            req.specs,
+            req.eq_prefix,
+            req.range_lower,
+            req.range_upper,
+            req.reverse,
+            |payload| on_entry(payload),
+        )
+        .map_err(map_stream_err)?;
+        accumulate_btree_metrics(stats, m);
+        Ok(())
     }
 }
 
@@ -3064,6 +3213,30 @@ fn eval_physical_query<R: QueryReader>(
                     stats,
                 );
             }
+            if let Some((scan, filter)) = unwrap_rowid_scan_with_filter(input) {
+                return eval_streaming_rowid_projection(
+                    &scan,
+                    filter,
+                    row_columns,
+                    columns,
+                    None,
+                    params,
+                    reader,
+                    stats,
+                );
+            }
+            if let Some((scan, filter)) = unwrap_index_scan_with_filter(input) {
+                return eval_streaming_index_projection(
+                    &scan,
+                    filter,
+                    row_columns,
+                    columns,
+                    None,
+                    params,
+                    reader,
+                    stats,
+                );
+            }
             eval_projection(
                 eval_row_stream(input, reader, params, stats)?,
                 row_columns,
@@ -3084,6 +3257,7 @@ fn eval_physical_query<R: QueryReader>(
                     row_columns,
                     order_by,
                     projections,
+                    None,
                     params,
                     reader,
                     stats,
@@ -3094,6 +3268,7 @@ fn eval_physical_query<R: QueryReader>(
                 row_columns,
                 order_by,
                 projections,
+                None,
                 params,
                 stats,
             )
@@ -3110,6 +3285,23 @@ fn eval_physical_query<R: QueryReader>(
             if let Some((schema, filter)) = unwrap_table_scan_with_filter(input) {
                 return eval_streaming_aggregate(
                     schema,
+                    filter,
+                    row_columns,
+                    group_by,
+                    aggregates,
+                    having.as_ref(),
+                    projections,
+                    order_by,
+                    params,
+                    reader,
+                    stats,
+                );
+            }
+            if let Some((scan, filter)) = unwrap_index_scan_with_filter(input)
+                && scan.covering
+            {
+                return eval_streaming_index_aggregate(
+                    &scan,
                     filter,
                     row_columns,
                     group_by,
@@ -3142,6 +3334,7 @@ fn eval_physical_query<R: QueryReader>(
         }
         PhysicalOperator::ConstantRow
         | PhysicalOperator::TableScan { .. }
+        | PhysicalOperator::RowidScan { .. }
         | PhysicalOperator::IndexRangeScan { .. }
         | PhysicalOperator::NestedLoopJoin { .. }
         | PhysicalOperator::IndexNestedLoopJoin { .. }
@@ -3153,6 +3346,7 @@ fn eval_physical_query<R: QueryReader>(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn eval_limit_operator<R: QueryReader>(
     input: &PhysicalOperator,
     limit: &Expr,
@@ -3166,26 +3360,119 @@ fn eval_limit_operator<R: QueryReader>(
         row_columns,
         columns,
     } = input
-        && let Some((schema, filter)) = unwrap_table_scan_with_filter(proj_input)
+    {
+        if let Some((schema, filter)) = unwrap_table_scan_with_filter(proj_input) {
+            let skip = match offset {
+                Some(expr) => eval_limit_int(expr, "OFFSET", params)?.max(0),
+                None => 0,
+            };
+            let take_limit = eval_limit_int(limit, "LIMIT", params)?;
+            return eval_streaming_projection(
+                schema,
+                filter,
+                row_columns,
+                columns,
+                Some((
+                    usize::try_from(skip).unwrap_or(usize::MAX),
+                    (take_limit >= 0).then(|| usize::try_from(take_limit).unwrap_or(usize::MAX)),
+                )),
+                params,
+                reader,
+                stats,
+            );
+        }
+        if let Some((scan, filter)) = unwrap_rowid_scan_with_filter(proj_input) {
+            let skip = match offset {
+                Some(expr) => eval_limit_int(expr, "OFFSET", params)?.max(0),
+                None => 0,
+            };
+            let take_limit = eval_limit_int(limit, "LIMIT", params)?;
+            return eval_streaming_rowid_projection(
+                &scan,
+                filter,
+                row_columns,
+                columns,
+                Some((
+                    usize::try_from(skip).unwrap_or(usize::MAX),
+                    (take_limit >= 0).then(|| usize::try_from(take_limit).unwrap_or(usize::MAX)),
+                )),
+                params,
+                reader,
+                stats,
+            );
+        }
+        if let Some((scan, filter)) = unwrap_index_scan_with_filter(proj_input) {
+            let skip = match offset {
+                Some(expr) => eval_limit_int(expr, "OFFSET", params)?.max(0),
+                None => 0,
+            };
+            let take_limit = eval_limit_int(limit, "LIMIT", params)?;
+            return eval_streaming_index_projection(
+                &scan,
+                filter,
+                row_columns,
+                columns,
+                Some((
+                    usize::try_from(skip).unwrap_or(usize::MAX),
+                    (take_limit >= 0).then(|| usize::try_from(take_limit).unwrap_or(usize::MAX)),
+                )),
+                params,
+                reader,
+                stats,
+            );
+        }
+    }
+    if let PhysicalOperator::Sort {
+        input: sort_input,
+        row_columns,
+        order_by,
+        projections,
+    } = input
     {
         let skip = match offset {
             Some(expr) => eval_limit_int(expr, "OFFSET", params)?.max(0),
             None => 0,
         };
         let take_limit = eval_limit_int(limit, "LIMIT", params)?;
-        return eval_streaming_projection(
-            schema,
-            filter,
-            row_columns,
-            columns,
-            Some((
-                usize::try_from(skip).unwrap_or(usize::MAX),
-                (take_limit >= 0).then(|| usize::try_from(take_limit).unwrap_or(usize::MAX)),
-            )),
-            params,
-            reader,
-            stats,
-        );
+        if take_limit == 0 {
+            return Ok(QueryResult {
+                columns: projections.iter().map(|c| c.name.clone()).collect(),
+                rows: Vec::new(),
+            });
+        }
+        let skip_u = usize::try_from(skip).unwrap_or(usize::MAX);
+        let take_u = (take_limit >= 0).then(|| usize::try_from(take_limit).unwrap_or(usize::MAX));
+        let top_n = take_u.map(|l| skip_u.saturating_add(l));
+        let mut result = if let Some((schema, filter)) = unwrap_table_scan_with_filter(sort_input) {
+            eval_streaming_sort(
+                schema,
+                filter,
+                row_columns,
+                order_by,
+                projections,
+                top_n,
+                params,
+                reader,
+                stats,
+            )?
+        } else {
+            eval_sort(
+                eval_row_stream(sort_input, reader, params, stats)?,
+                row_columns,
+                order_by,
+                projections,
+                top_n,
+                params,
+                stats,
+            )?
+        };
+        if skip_u > 0 {
+            result.rows = result.rows.into_iter().skip(skip_u).collect();
+        }
+        if let Some(l) = take_u {
+            result.rows.truncate(l);
+        }
+        return Ok(result);
     }
     let result = eval_physical_query(input, reader, params, stats)?;
     apply_limit(result, limit, offset, params)
@@ -3236,6 +3523,894 @@ fn unwrap_table_scan_with_filter(op: &PhysicalOperator) -> Option<(&TableSchema,
         },
         _ => None,
     }
+}
+
+struct RowidScanPlanRef<'a> {
+    schema: &'a TableSchema,
+    eq_expr: Option<&'a Expr>,
+    range_lower: Option<&'a RangeBoundExpr>,
+    range_upper: Option<&'a RangeBoundExpr>,
+    reverse: bool,
+}
+
+fn unwrap_rowid_scan_with_filter(
+    op: &PhysicalOperator,
+) -> Option<(RowidScanPlanRef<'_>, Option<&Expr>)> {
+    match op {
+        PhysicalOperator::RowidScan {
+            schema,
+            eq_expr,
+            range_lower,
+            range_upper,
+            reverse,
+        } => Some((
+            RowidScanPlanRef {
+                schema,
+                eq_expr: eq_expr.as_ref(),
+                range_lower: range_lower.as_ref(),
+                range_upper: range_upper.as_ref(),
+                reverse: *reverse,
+            },
+            None,
+        )),
+        PhysicalOperator::Filter {
+            input, predicate, ..
+        } => match input.as_ref() {
+            PhysicalOperator::RowidScan {
+                schema,
+                eq_expr,
+                range_lower,
+                range_upper,
+                reverse,
+            } => Some((
+                RowidScanPlanRef {
+                    schema,
+                    eq_expr: eq_expr.as_ref(),
+                    range_lower: range_lower.as_ref(),
+                    range_upper: range_upper.as_ref(),
+                    reverse: *reverse,
+                },
+                Some(predicate),
+            )),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+enum RowidScanBounds {
+    Empty,
+    Point(i64),
+    Range {
+        lower: Option<i64>,
+        upper: Option<i64>,
+        extra_lower: Option<(Value, bool)>,
+        extra_upper: Option<(Value, bool)>,
+    },
+}
+
+fn eval_rowid_scan_bounds(
+    schema: &TableSchema,
+    eq_expr: Option<&Expr>,
+    range_lower: Option<&RangeBoundExpr>,
+    range_upper: Option<&RangeBoundExpr>,
+    params: &[Value],
+) -> Result<RowidScanBounds, EngineError> {
+    let Some(pk_idx) = schema.rowid_alias_index() else {
+        return Ok(RowidScanBounds::Range {
+            lower: None,
+            upper: None,
+            extra_lower: None,
+            extra_upper: None,
+        });
+    };
+    let aff = schema.columns[pk_idx].affinity;
+    if let Some(expr) = eq_expr {
+        let raw = eval_expr_with_params(expr, &[], &[], &[], params)?;
+        let coerced = apply_value_affinity(aff, raw);
+        return Ok(match coerced {
+            Value::Integer(rowid) => RowidScanBounds::Point(rowid),
+            _ => RowidScanBounds::Empty,
+        });
+    }
+
+    let mut extra_lower = None;
+    let lower = if let Some(b) = range_lower {
+        match eval_rowid_bound(&b.expr, aff, true, b.inclusive, params)? {
+            RowidBoundEval::Empty => return Ok(RowidScanBounds::Empty),
+            RowidBoundEval::Unbounded => {
+                let raw = eval_expr_with_params(&b.expr, &[], &[], &[], params)?;
+                let coerced = apply_value_affinity(aff, raw);
+                if matches!(coerced, Value::Real(_)) {
+                    extra_lower = Some((coerced, b.inclusive));
+                }
+                None
+            }
+            RowidBoundEval::Inclusive(k) => Some(k),
+        }
+    } else {
+        None
+    };
+
+    let mut extra_upper = None;
+    let upper = if let Some(b) = range_upper {
+        match eval_rowid_bound(&b.expr, aff, false, b.inclusive, params)? {
+            RowidBoundEval::Empty => return Ok(RowidScanBounds::Empty),
+            RowidBoundEval::Unbounded => {
+                let raw = eval_expr_with_params(&b.expr, &[], &[], &[], params)?;
+                let coerced = apply_value_affinity(aff, raw);
+                if matches!(coerced, Value::Real(_)) {
+                    extra_upper = Some((coerced, b.inclusive));
+                }
+                None
+            }
+            RowidBoundEval::Inclusive(k) => Some(k),
+        }
+    } else {
+        None
+    };
+
+    if let (Some(lo), Some(hi)) = (lower, upper)
+        && lo > hi
+    {
+        return Ok(RowidScanBounds::Empty);
+    }
+
+    Ok(RowidScanBounds::Range {
+        lower,
+        upper,
+        extra_lower,
+        extra_upper,
+    })
+}
+
+fn rowid_matches_extra_bounds(
+    rowid: i64,
+    extra_lower: Option<&(Value, bool)>,
+    extra_upper: Option<&(Value, bool)>,
+) -> bool {
+    let rv = Value::Integer(rowid);
+    if let Some((bound, inclusive)) = extra_lower {
+        let ord = rv.sqlite_cmp(bound);
+        if if *inclusive {
+            ord == std::cmp::Ordering::Less
+        } else {
+            ord != std::cmp::Ordering::Greater
+        } {
+            return false;
+        }
+    }
+    if let Some((bound, inclusive)) = extra_upper {
+        let ord = rv.sqlite_cmp(bound);
+        if if *inclusive {
+            ord == std::cmp::Ordering::Greater
+        } else {
+            ord != std::cmp::Ordering::Less
+        } {
+            return false;
+        }
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn eval_streaming_rowid_projection<R: QueryReader>(
+    scan: &RowidScanPlanRef<'_>,
+    filter: Option<&Expr>,
+    row_columns: &[BoundColumn],
+    columns: &[ProjectedColumn],
+    limit_window: Option<(usize, Option<usize>)>,
+    params: &[Value],
+    reader: &mut R,
+    stats: &mut ExecutionStats,
+) -> Result<QueryResult, EngineError> {
+    let headers: Vec<String> = columns.iter().map(|c| c.name.clone()).collect();
+    let (skip_target, take_limit) = limit_window.unwrap_or((0, None));
+    if take_limit == Some(0) {
+        return Ok(QueryResult {
+            columns: headers,
+            rows: Vec::new(),
+        });
+    }
+
+    let bounds = eval_rowid_scan_bounds(
+        scan.schema,
+        scan.eq_expr,
+        scan.range_lower,
+        scan.range_upper,
+        params,
+    )?;
+
+    match bounds {
+        RowidScanBounds::Empty => Ok(QueryResult {
+            columns: headers,
+            rows: Vec::new(),
+        }),
+        RowidScanBounds::Point(rowid) => {
+            let Some(cell) =
+                reader.lookup_table_row_with_metrics(scan.schema.root_page, rowid, stats)?
+            else {
+                return Ok(QueryResult {
+                    columns: headers,
+                    rows: Vec::new(),
+                });
+            };
+            let row = materialize_row(scan.schema, &cell);
+            if let Some(pred) = filter {
+                let pred_val =
+                    eval_bound_expr_with_params(pred, row_columns, &row, &[], &[], params)?;
+                if !is_truthy(&pred_val) {
+                    return Ok(QueryResult {
+                        columns: headers,
+                        rows: Vec::new(),
+                    });
+                }
+            }
+            if skip_target > 0 {
+                return Ok(QueryResult {
+                    columns: headers,
+                    rows: Vec::new(),
+                });
+            }
+            let mut projected = Vec::with_capacity(columns.len());
+            for proj in columns {
+                projected.push(eval_bound_expr_with_params(
+                    &proj.expr,
+                    row_columns,
+                    &row,
+                    &[],
+                    &[],
+                    params,
+                )?);
+            }
+            Ok(QueryResult {
+                columns: headers,
+                rows: vec![projected],
+            })
+        }
+        RowidScanBounds::Range {
+            lower,
+            upper,
+            extra_lower,
+            extra_upper,
+        } => {
+            let rowid_alias = scan.schema.rowid_alias_index();
+            let mut filter_needed = vec![false; row_columns.len()];
+            if let Some(pred) = filter {
+                collect_expr_required_cols(pred, row_columns, &mut filter_needed)?;
+            }
+            let filter_max_cols = max_record_cols_needed(&filter_needed, rowid_alias);
+
+            let mut all_needed = filter_needed;
+            for proj in columns {
+                collect_expr_required_cols(&proj.expr, row_columns, &mut all_needed)?;
+            }
+            let all_max_cols = max_record_cols_needed(&all_needed, rowid_alias);
+
+            let mut rows = Vec::new();
+            let mut skipped = 0_usize;
+            let mut scratch = RecordScratch::new();
+            let decoded_cell = Cell::new(0_u64);
+            let mut owned_allocs = 0_u64;
+
+            let mut on_row = |rowid: i64, payload: &[u8]| -> Result<ScanControl, EngineError> {
+                if !rowid_matches_extra_bounds(rowid, extra_lower.as_ref(), extra_upper.as_ref()) {
+                    return Ok(ScanControl::Continue);
+                }
+                let Some(record) = parse_filtered_record(
+                    &mut scratch,
+                    payload,
+                    rowid,
+                    rowid_alias,
+                    row_columns,
+                    filter,
+                    filter_max_cols,
+                    all_max_cols,
+                    params,
+                    &decoded_cell,
+                )?
+                else {
+                    return Ok(ScanControl::Continue);
+                };
+
+                if skipped < skip_target {
+                    skipped += 1;
+                    return Ok(ScanControl::Continue);
+                }
+
+                let lazy =
+                    LazyTableRow::new(rowid, rowid_alias, record, row_columns, &decoded_cell);
+                let mut projected = Vec::with_capacity(columns.len());
+                for proj in columns {
+                    let val =
+                        eval_bound_expr_ref(&proj.expr, row_columns, &lazy, &[], &[], params)?;
+                    projected.push(val.into_owned_counted(&mut owned_allocs));
+                }
+                rows.push(projected);
+
+                if let Some(limit_n) = take_limit
+                    && rows.len() >= limit_n
+                {
+                    return Ok(ScanControl::Stop);
+                }
+                Ok(ScanControl::Continue)
+            };
+
+            reader.visit_table_range_stream_with_metrics(
+                scan.schema.root_page,
+                lower,
+                upper,
+                scan.reverse,
+                stats,
+                &mut on_row,
+            )?;
+            stats.values_decoded = stats.values_decoded.saturating_add(decoded_cell.get());
+            stats.owned_values_allocated =
+                stats.owned_values_allocated.saturating_add(owned_allocs);
+            Ok(QueryResult {
+                columns: headers,
+                rows,
+            })
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_rowid_scan<R: QueryReader>(
+    schema: &TableSchema,
+    eq_expr: Option<&Expr>,
+    range_lower: Option<&RangeBoundExpr>,
+    range_upper: Option<&RangeBoundExpr>,
+    reverse: bool,
+    params: &[Value],
+    reader: &mut R,
+    stats: &mut ExecutionStats,
+) -> Result<Vec<Vec<Value>>, EngineError> {
+    match eval_rowid_scan_bounds(schema, eq_expr, range_lower, range_upper, params)? {
+        RowidScanBounds::Empty => Ok(Vec::new()),
+        RowidScanBounds::Point(rowid) => Ok(reader
+            .lookup_table_row_with_metrics(schema.root_page, rowid, stats)?
+            .map_or_default(|cell| vec![materialize_row(schema, &cell)])),
+        RowidScanBounds::Range {
+            lower,
+            upper,
+            extra_lower,
+            extra_upper,
+        } => {
+            let mut rows = Vec::new();
+            let mut on_row = |rowid: i64, payload: &[u8]| -> Result<ScanControl, EngineError> {
+                if !rowid_matches_extra_bounds(rowid, extra_lower.as_ref(), extra_upper.as_ref()) {
+                    return Ok(ScanControl::Continue);
+                }
+                let decoded = decode_record(payload)
+                    .map_err(|err| EngineError::Execution(format!("corrupt record: {err}")))?;
+                let cell = TableLeafCell {
+                    rowid,
+                    values: decoded,
+                };
+                rows.push(materialize_row(schema, &cell));
+                Ok(ScanControl::Continue)
+            };
+            reader.visit_table_range_stream_with_metrics(
+                schema.root_page,
+                lower,
+                upper,
+                reverse,
+                stats,
+                &mut on_row,
+            )?;
+            Ok(rows)
+        }
+    }
+}
+
+fn eval_in_probe_keys(
+    schema: &TableSchema,
+    index: &crate::schema::IndexSchema,
+    eq_len: usize,
+    in_list: &[Expr],
+    reverse: bool,
+    params: &[Value],
+) -> Result<Vec<Value>, EngineError> {
+    let Some(idx_col) = index.columns.get(eq_len) else {
+        return Ok(Vec::new());
+    };
+    let affinity = schema.columns[idx_col.column_index].affinity;
+    let collation = idx_col.collation;
+    let scan_desc = idx_col.descending ^ reverse;
+
+    let mut keys = Vec::with_capacity(in_list.len());
+    for expr in in_list {
+        let raw = eval_expr_with_params(expr, &[], &[], &[], params)?;
+        if matches!(raw, Value::Null) {
+            continue;
+        }
+        keys.push(apply_value_affinity(affinity, raw));
+    }
+    keys.sort_by(|a, b| {
+        let ord = a.sqlite_cmp_collation(b, collation);
+        if scan_desc { ord.reverse() } else { ord }
+    });
+    keys.dedup_by(|a, b| a.sqlite_cmp_collation(b, collation) == std::cmp::Ordering::Equal);
+    Ok(keys)
+}
+
+struct IndexScanPlanRef<'a> {
+    schema: &'a TableSchema,
+    index: &'a crate::schema::IndexSchema,
+    eq_prefix: &'a [Expr],
+    range_lower: Option<&'a RangeBoundExpr>,
+    range_upper: Option<&'a RangeBoundExpr>,
+    in_list: Option<&'a [Expr]>,
+    reverse: bool,
+    covering: bool,
+}
+
+fn unwrap_index_scan_with_filter(
+    op: &PhysicalOperator,
+) -> Option<(IndexScanPlanRef<'_>, Option<&Expr>)> {
+    match op {
+        PhysicalOperator::IndexRangeScan {
+            schema,
+            index,
+            eq_prefix,
+            range_lower,
+            range_upper,
+            in_list,
+            reverse,
+            covering,
+        } => Some((
+            IndexScanPlanRef {
+                schema,
+                index,
+                eq_prefix,
+                range_lower: range_lower.as_ref(),
+                range_upper: range_upper.as_ref(),
+                in_list: in_list.as_deref(),
+                reverse: *reverse,
+                covering: *covering,
+            },
+            None,
+        )),
+        PhysicalOperator::Filter {
+            input, predicate, ..
+        } => match input.as_ref() {
+            PhysicalOperator::IndexRangeScan {
+                schema,
+                index,
+                eq_prefix,
+                range_lower,
+                range_upper,
+                in_list,
+                reverse,
+                covering,
+            } => Some((
+                IndexScanPlanRef {
+                    schema,
+                    index,
+                    eq_prefix,
+                    range_lower: range_lower.as_ref(),
+                    range_upper: range_upper.as_ref(),
+                    in_list: in_list.as_deref(),
+                    reverse: *reverse,
+                    covering: *covering,
+                },
+                Some(predicate),
+            )),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn max_index_cols_needed(
+    needed: &[bool],
+    col_to_index_pos: &[Option<usize>],
+    rowid_alias: Option<usize>,
+    rowid_pos: usize,
+) -> usize {
+    let mut max_pos = 0_usize;
+    for (col_idx, &flag) in needed.iter().enumerate() {
+        if !flag {
+            continue;
+        }
+        if rowid_alias == Some(col_idx) {
+            max_pos = max_pos.max(rowid_pos + 1);
+        } else if let Some(Some(pos)) = col_to_index_pos.get(col_idx).copied() {
+            max_pos = max_pos.max(pos + 1);
+        }
+    }
+    max_pos
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_index_scan_with_in_list<R: QueryReader>(
+    scan: &IndexScanPlanRef<'_>,
+    specs: &[IndexColumnSpec],
+    bounds: &EvalIndexSeekBounds,
+    params: &[Value],
+    reader: &mut R,
+    stats: &mut ExecutionStats,
+    on_entry: &mut dyn FnMut(&[u8]) -> Result<ScanControl, EngineError>,
+) -> Result<(), EngineError> {
+    if let Some(list) = scan.in_list {
+        let probe_keys = eval_in_probe_keys(
+            scan.schema,
+            scan.index,
+            bounds.eq_vals.len(),
+            list,
+            scan.reverse,
+            params,
+        )?;
+        if probe_keys.is_empty() {
+            return Ok(());
+        }
+        let mut eq_buf = bounds.eq_vals.clone();
+        for key in probe_keys {
+            eq_buf.push(key);
+            let mut stopped = false;
+            let mut wrapped = |payload: &[u8]| -> Result<ScanControl, EngineError> {
+                let ctrl = on_entry(payload)?;
+                if ctrl == ScanControl::Stop {
+                    stopped = true;
+                }
+                Ok(ctrl)
+            };
+            reader.visit_index_range_stream_with_metrics(
+                IndexSeekRequest {
+                    root_page: scan.index.root_page,
+                    specs,
+                    eq_prefix: &eq_buf,
+                    range_lower: None,
+                    range_upper: None,
+                    reverse: scan.reverse,
+                },
+                stats,
+                &mut wrapped,
+            )?;
+            eq_buf.pop();
+            if stopped {
+                break;
+            }
+        }
+        Ok(())
+    } else {
+        reader.visit_index_range_stream_with_metrics(
+            IndexSeekRequest {
+                root_page: scan.index.root_page,
+                specs,
+                eq_prefix: &bounds.eq_vals,
+                range_lower: bounds.lower_bound.as_ref(),
+                range_upper: bounds.upper_bound.as_ref(),
+                reverse: scan.reverse,
+            },
+            stats,
+            on_entry,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn eval_streaming_index_projection<R: QueryReader>(
+    scan: &IndexScanPlanRef<'_>,
+    filter: Option<&Expr>,
+    row_columns: &[BoundColumn],
+    columns: &[ProjectedColumn],
+    limit_window: Option<(usize, Option<usize>)>,
+    params: &[Value],
+    reader: &mut R,
+    stats: &mut ExecutionStats,
+) -> Result<QueryResult, EngineError> {
+    let headers: Vec<String> = columns.iter().map(|c| c.name.clone()).collect();
+    let Some(bounds) = eval_index_seek_bounds(
+        scan.schema,
+        scan.index,
+        scan.eq_prefix,
+        scan.range_lower,
+        scan.range_upper,
+        params,
+    )?
+    else {
+        return Ok(QueryResult {
+            columns: headers,
+            rows: Vec::new(),
+        });
+    };
+
+    let specs = scan.index.specs();
+    let rowid_pos = scan.index.columns.len();
+    let (skip_target, take_limit) = limit_window.unwrap_or((0, None));
+    if take_limit == Some(0) {
+        return Ok(QueryResult {
+            columns: headers,
+            rows: Vec::new(),
+        });
+    }
+
+    if scan.covering {
+        let rowid_alias = scan.schema.rowid_alias_index();
+        let mut col_to_index_pos = vec![None; row_columns.len()];
+        for (pos, idx_col) in scan.index.columns.iter().enumerate() {
+            if idx_col.column_index < col_to_index_pos.len() {
+                col_to_index_pos[idx_col.column_index] = Some(pos);
+            }
+        }
+
+        let mut filter_needed = vec![false; row_columns.len()];
+        if let Some(pred) = filter {
+            collect_expr_required_cols(pred, row_columns, &mut filter_needed)?;
+        }
+        let filter_idx_max =
+            max_index_cols_needed(&filter_needed, &col_to_index_pos, rowid_alias, rowid_pos);
+
+        let mut all_needed = filter_needed;
+        for proj in columns {
+            collect_expr_required_cols(&proj.expr, row_columns, &mut all_needed)?;
+        }
+        let all_idx_max =
+            max_index_cols_needed(&all_needed, &col_to_index_pos, rowid_alias, rowid_pos);
+
+        let mut rows = Vec::new();
+        let mut skipped = 0_usize;
+        let mut scratch = RecordScratch::new();
+        let decoded_cell = Cell::new(0_u64);
+        let mut owned_allocs = 0_u64;
+
+        let mut on_entry = |payload: &[u8]| -> Result<ScanControl, EngineError> {
+            let mut record = scratch
+                .parse(
+                    payload,
+                    Some(if filter.is_some() {
+                        filter_idx_max
+                    } else {
+                        all_idx_max
+                    }),
+                )
+                .map_err(|err| EngineError::Execution(format!("corrupt index record: {err}")))?;
+            if let Some(pred) = filter {
+                let lazy = LazyIndexRow::new(
+                    record,
+                    &col_to_index_pos,
+                    rowid_alias,
+                    rowid_pos,
+                    &decoded_cell,
+                );
+                let pred_val = eval_bound_expr_ref(pred, row_columns, &lazy, &[], &[], params)?;
+                if !is_truthy_ref(pred_val.as_ref()) {
+                    return Ok(ScanControl::Continue);
+                }
+                if all_idx_max > filter_idx_max {
+                    record = scratch
+                        .extend_to(payload, Some(all_idx_max))
+                        .map_err(|err| {
+                            EngineError::Execution(format!("corrupt index record: {err}"))
+                        })?;
+                }
+            }
+            if skipped < skip_target {
+                skipped += 1;
+                return Ok(ScanControl::Continue);
+            }
+            let lazy = LazyIndexRow::new(
+                record,
+                &col_to_index_pos,
+                rowid_alias,
+                rowid_pos,
+                &decoded_cell,
+            );
+            let mut projected = Vec::with_capacity(columns.len());
+            for proj in columns {
+                let val = eval_bound_expr_ref(&proj.expr, row_columns, &lazy, &[], &[], params)?;
+                projected.push(val.into_owned_counted(&mut owned_allocs));
+            }
+            rows.push(projected);
+            if let Some(limit_n) = take_limit
+                && rows.len() >= limit_n
+            {
+                return Ok(ScanControl::Stop);
+            }
+            Ok(ScanControl::Continue)
+        };
+
+        stream_index_scan_with_in_list(
+            scan,
+            &specs,
+            &bounds,
+            params,
+            reader,
+            stats,
+            &mut on_entry,
+        )?;
+        stats.values_decoded = stats.values_decoded.saturating_add(decoded_cell.get());
+        stats.owned_values_allocated = stats.owned_values_allocated.saturating_add(owned_allocs);
+        return Ok(QueryResult {
+            columns: headers,
+            rows,
+        });
+    }
+
+    let mut rowids = Vec::new();
+    let max_rowids = if filter.is_none() {
+        take_limit.map(|l| skip_target.saturating_add(l))
+    } else {
+        None
+    };
+    let mut scratch = RecordScratch::new();
+    let mut on_entry = |payload: &[u8]| -> Result<ScanControl, EngineError> {
+        let record = scratch
+            .parse(payload, Some(rowid_pos + 1))
+            .map_err(|err| EngineError::Execution(format!("corrupt index record: {err}")))?;
+        if let Ok(Some(sqlite_types::ValueRef::Integer(rowid))) = record.get_column(rowid_pos) {
+            rowids.push(rowid);
+            if let Some(cap) = max_rowids
+                && rowids.len() >= cap
+            {
+                return Ok(ScanControl::Stop);
+            }
+        }
+        Ok(ScanControl::Continue)
+    };
+    stream_index_scan_with_in_list(scan, &specs, &bounds, params, reader, stats, &mut on_entry)?;
+
+    let mut rows = Vec::new();
+    let mut skipped = 0_usize;
+    for rowid in rowids {
+        let Some(cell) =
+            reader.lookup_table_row_with_metrics(scan.schema.root_page, rowid, stats)?
+        else {
+            continue;
+        };
+        let row = materialize_row(scan.schema, &cell);
+        if let Some(pred) = filter {
+            let pred_val = eval_bound_expr_with_params(pred, row_columns, &row, &[], &[], params)?;
+            if !is_truthy(&pred_val) {
+                continue;
+            }
+        }
+        if skipped < skip_target {
+            skipped += 1;
+            continue;
+        }
+        let mut projected = Vec::with_capacity(columns.len());
+        for proj in columns {
+            projected.push(eval_bound_expr_with_params(
+                &proj.expr,
+                row_columns,
+                &row,
+                &[],
+                &[],
+                params,
+            )?);
+        }
+        rows.push(projected);
+        if let Some(limit_n) = take_limit
+            && rows.len() >= limit_n
+        {
+            break;
+        }
+    }
+    Ok(QueryResult {
+        columns: headers,
+        rows,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_streaming_index_aggregate<R: QueryReader>(
+    scan: &IndexScanPlanRef<'_>,
+    filter: Option<&Expr>,
+    row_columns: &[BoundColumn],
+    group_by: &[Expr],
+    aggregates: &[Expr],
+    having: Option<&Expr>,
+    projections: &[ProjectedColumn],
+    order_by: &[OrderByItem],
+    params: &[Value],
+    reader: &mut R,
+    stats: &mut ExecutionStats,
+) -> Result<QueryResult, EngineError> {
+    let mut aggregator = StreamingAggregator::new(
+        row_columns,
+        group_by,
+        aggregates,
+        having,
+        projections,
+        order_by,
+    )?;
+    let Some(bounds) = eval_index_seek_bounds(
+        scan.schema,
+        scan.index,
+        scan.eq_prefix,
+        scan.range_lower,
+        scan.range_upper,
+        params,
+    )?
+    else {
+        return aggregator.finalize(having, projections, order_by, params, stats);
+    };
+
+    let rowid_alias = scan.schema.rowid_alias_index();
+    let rowid_pos = scan.index.columns.len();
+    let mut col_to_index_pos = vec![None; row_columns.len()];
+    for (pos, idx_col) in scan.index.columns.iter().enumerate() {
+        if idx_col.column_index < col_to_index_pos.len() {
+            col_to_index_pos[idx_col.column_index] = Some(pos);
+        }
+    }
+
+    let mut filter_needed = vec![false; row_columns.len()];
+    if let Some(pred) = filter {
+        collect_expr_required_cols(pred, row_columns, &mut filter_needed)?;
+    }
+    let filter_idx_max =
+        max_index_cols_needed(&filter_needed, &col_to_index_pos, rowid_alias, rowid_pos);
+
+    let agg_needed = compute_aggregate_needed_cols(
+        row_columns,
+        group_by,
+        aggregates,
+        having,
+        projections,
+        order_by,
+    )?;
+    let mut all_needed = filter_needed;
+    for (slot, &flag) in all_needed.iter_mut().zip(&agg_needed) {
+        *slot |= flag;
+    }
+    let all_idx_max = max_index_cols_needed(&all_needed, &col_to_index_pos, rowid_alias, rowid_pos);
+
+    let specs = scan.index.specs();
+    let mut scratch = RecordScratch::new();
+    let decoded_cell = Cell::new(0_u64);
+    let mut owned_allocs = 0_u64;
+
+    let mut on_entry = |payload: &[u8]| -> Result<ScanControl, EngineError> {
+        let mut record = scratch
+            .parse(
+                payload,
+                Some(if filter.is_some() {
+                    filter_idx_max
+                } else {
+                    all_idx_max
+                }),
+            )
+            .map_err(|err| EngineError::Execution(format!("corrupt index record: {err}")))?;
+        if let Some(pred) = filter {
+            let lazy = LazyIndexRow::new(
+                record,
+                &col_to_index_pos,
+                rowid_alias,
+                rowid_pos,
+                &decoded_cell,
+            );
+            let pred_val = eval_bound_expr_ref(pred, row_columns, &lazy, &[], &[], params)?;
+            if !is_truthy_ref(pred_val.as_ref()) {
+                return Ok(ScanControl::Continue);
+            }
+            if all_idx_max > filter_idx_max {
+                record = scratch
+                    .extend_to(payload, Some(all_idx_max))
+                    .map_err(|err| {
+                        EngineError::Execution(format!("corrupt index record: {err}"))
+                    })?;
+            }
+        }
+        let lazy = LazyIndexRow::new(
+            record,
+            &col_to_index_pos,
+            rowid_alias,
+            rowid_pos,
+            &decoded_cell,
+        );
+        aggregator.step_row(&lazy, params, &mut owned_allocs)?;
+        Ok(ScanControl::Continue)
+    };
+
+    stream_index_scan_with_in_list(scan, &specs, &bounds, params, reader, stats, &mut on_entry)?;
+
+    stats.values_decoded = stats.values_decoded.saturating_add(decoded_cell.get());
+    stats.owned_values_allocated = stats.owned_values_allocated.saturating_add(owned_allocs);
+    aggregator.finalize(having, projections, order_by, params, stats)
 }
 
 fn expr_has_column_ref(expr: &Expr) -> bool {
@@ -3400,11 +4575,19 @@ fn eval_streaming_sort<R: QueryReader>(
     row_columns: &[BoundColumn],
     order_by: &[OrderByItem],
     projections: &[ProjectedColumn],
+    top_n: Option<usize>,
     params: &[Value],
     reader: &mut R,
     stats: &mut ExecutionStats,
 ) -> Result<QueryResult, EngineError> {
     let headers: Vec<String> = projections.iter().map(|c| c.name.clone()).collect();
+    if top_n == Some(0) {
+        return Ok(QueryResult {
+            columns: headers,
+            rows: Vec::new(),
+        });
+    }
+    let collations = resolve_order_by_collations(row_columns, projections, order_by);
     let alias_names: Vec<&str> = projections.iter().map(|p| p.name.as_str()).collect();
     let rowid_alias = schema.rowid_alias_index();
 
@@ -3424,6 +4607,7 @@ fn eval_streaming_sort<R: QueryReader>(
     let all_max_cols = max_record_cols_needed(&all_needed, rowid_alias);
 
     let mut entries = Vec::new();
+    let mut top_n_collector = top_n.map(|k| TopNCollector::new(k, order_by, &collations));
     let mut scratch = RecordScratch::new();
     let decoded_cell = Cell::new(0_u64);
     let mut owned_allocs = 0_u64;
@@ -3461,16 +4645,23 @@ fn eval_streaming_sort<R: QueryReader>(
             let val = eval_bound_expr_ref(&item.expr, row_columns, &lazy, &aliases, &[], params)?;
             sort_keys.push(val.into_owned_counted(&mut owned_allocs));
         }
-        entries.push((projected, sort_keys));
+        if let Some(ref mut collector) = top_n_collector {
+            collector.push(projected, sort_keys);
+        } else {
+            entries.push((projected, sort_keys));
+        }
         Ok(ScanControl::Continue)
     };
     reader.visit_table_stream_with_metrics(schema.root_page, stats, &mut on_row)?;
 
     stats.values_decoded = stats.values_decoded.saturating_add(decoded_cell.get());
     stats.owned_values_allocated = stats.owned_values_allocated.saturating_add(owned_allocs);
-    sort_entries(&mut entries, order_by, stats);
-
-    let rows = entries.into_iter().map(|(row, _)| row).collect();
+    let rows = if let Some(collector) = top_n_collector {
+        collector.into_sorted_rows(stats)
+    } else {
+        sort_entries(&mut entries, order_by, &collations, stats);
+        entries.into_iter().map(|(row, _)| row).collect()
+    };
     Ok(QueryResult {
         columns: headers,
         rows,
@@ -3642,11 +4833,24 @@ fn eval_sort(
     row_columns: &[BoundColumn],
     order_by: &[crate::sql::OrderByItem],
     projections: &[crate::planner::ProjectedColumn],
+    top_n: Option<usize>,
     params: &[Value],
     stats: &mut ExecutionStats,
 ) -> Result<QueryResult, EngineError> {
     let headers: Vec<String> = projections.iter().map(|c| c.name.clone()).collect();
-    let mut entries = Vec::with_capacity(source_rows.len());
+    if top_n == Some(0) {
+        return Ok(QueryResult {
+            columns: headers,
+            rows: Vec::new(),
+        });
+    }
+    let collations = resolve_order_by_collations(row_columns, projections, order_by);
+    let mut entries = if top_n.is_none() {
+        Vec::with_capacity(source_rows.len())
+    } else {
+        Vec::new()
+    };
+    let mut top_n_collector = top_n.map(|k| TopNCollector::new(k, order_by, &collations));
 
     for row in source_rows {
         let mut projected = Vec::with_capacity(projections.len());
@@ -3676,12 +4880,19 @@ fn eval_sort(
                 params,
             )?);
         }
-        entries.push((projected, sort_keys));
+        if let Some(ref mut collector) = top_n_collector {
+            collector.push(projected, sort_keys);
+        } else {
+            entries.push((projected, sort_keys));
+        }
     }
 
-    sort_entries(&mut entries, order_by, stats);
-
-    let rows = entries.into_iter().map(|(row, _)| row).collect();
+    let rows = if let Some(collector) = top_n_collector {
+        collector.into_sorted_rows(stats)
+    } else {
+        sort_entries(&mut entries, order_by, &collations, stats);
+        entries.into_iter().map(|(row, _)| row).collect()
+    };
     Ok(QueryResult {
         columns: headers,
         rows,
@@ -3718,12 +4929,29 @@ fn eval_row_stream<R: QueryReader>(
                 .map(|cell| materialize_row_owned(schema, cell))
                 .collect())
         }
+        PhysicalOperator::RowidScan {
+            schema,
+            eq_expr,
+            range_lower,
+            range_upper,
+            reverse,
+        } => eval_rowid_scan(
+            schema,
+            eq_expr.as_ref(),
+            range_lower.as_ref(),
+            range_upper.as_ref(),
+            *reverse,
+            params,
+            reader,
+            stats,
+        ),
         PhysicalOperator::IndexRangeScan {
             schema,
             index,
             eq_prefix,
             range_lower,
             range_upper,
+            in_list,
             reverse,
             covering,
         } => eval_index_range_scan(
@@ -3732,6 +4960,7 @@ fn eval_row_stream<R: QueryReader>(
             eq_prefix,
             range_lower.as_ref(),
             range_upper.as_ref(),
+            in_list.as_deref(),
             *reverse,
             *covering,
             params,
@@ -3981,6 +5210,7 @@ fn eval_index_range_scan<R: QueryReader>(
     eq_prefix: &[Expr],
     range_lower: Option<&RangeBoundExpr>,
     range_upper: Option<&RangeBoundExpr>,
+    in_list: Option<&[Expr]>,
     reverse: bool,
     covering: bool,
     params: &[Value],
@@ -3994,17 +5224,44 @@ fn eval_index_range_scan<R: QueryReader>(
     };
 
     let specs = index.specs();
-    let entries = reader.seek_index_range_with_metrics(
-        IndexSeekRequest {
-            root_page: index.root_page,
-            specs: &specs,
-            eq_prefix: &bounds.eq_vals,
-            range_lower: bounds.lower_bound.as_ref(),
-            range_upper: bounds.upper_bound.as_ref(),
-            reverse,
-        },
-        stats,
-    )?;
+    let entries = if let Some(list) = in_list {
+        let probe_keys =
+            eval_in_probe_keys(schema, index, bounds.eq_vals.len(), list, reverse, params)?;
+        if probe_keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut all_entries = Vec::new();
+        let mut eq_buf = bounds.eq_vals.clone();
+        for key in probe_keys {
+            eq_buf.push(key);
+            let part = reader.seek_index_range_with_metrics(
+                IndexSeekRequest {
+                    root_page: index.root_page,
+                    specs: &specs,
+                    eq_prefix: &eq_buf,
+                    range_lower: None,
+                    range_upper: None,
+                    reverse,
+                },
+                stats,
+            )?;
+            all_entries.extend(part);
+            eq_buf.pop();
+        }
+        all_entries
+    } else {
+        reader.seek_index_range_with_metrics(
+            IndexSeekRequest {
+                root_page: index.root_page,
+                specs: &specs,
+                eq_prefix: &bounds.eq_vals,
+                range_lower: bounds.lower_bound.as_ref(),
+                range_upper: bounds.upper_bound.as_ref(),
+                reverse,
+            },
+            stats,
+        )?
+    };
 
     let mut rows = Vec::with_capacity(entries.len());
     for entry in entries {
