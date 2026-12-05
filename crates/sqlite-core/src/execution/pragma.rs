@@ -381,6 +381,27 @@ pub(crate) fn wal_autocheckpoint_query_result(threshold: u32) -> ExecutionResult
     single_cell_query("wal_autocheckpoint", Value::Integer(i64::from(threshold)))
 }
 
+pub(crate) fn parse_busy_timeout_arg(arg: &PragmaArg) -> Result<u64, EngineError> {
+    let val = match arg {
+        PragmaArg::Integer(n) => *n,
+        PragmaArg::Ident(s) | PragmaArg::String(s) => s.trim().parse::<i64>().map_err(|_| {
+            EngineError::Execution(format!(
+                "invalid integer argument '{s}' for PRAGMA busy_timeout"
+            ))
+        })?,
+    };
+    if val <= 0 {
+        Ok(0)
+    } else {
+        Ok(u64::try_from(val).unwrap_or(u64::MAX))
+    }
+}
+
+pub(crate) fn busy_timeout_query_result(timeout: std::time::Duration) -> ExecutionResult {
+    let ms = i64::try_from(timeout.as_millis()).unwrap_or(i64::MAX);
+    single_cell_query("busy_timeout", Value::Integer(ms))
+}
+
 pub(crate) fn parse_synchronous_mode_arg(arg: &PragmaArg) -> Result<WalSyncMode, EngineError> {
     match arg {
         PragmaArg::Integer(0) => Ok(WalSyncMode::Off),

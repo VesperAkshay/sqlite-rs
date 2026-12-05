@@ -1,0 +1,234 @@
+//! In-process multi-threaded WAL concurrency and snapshot-isolation tests.
+#![forbid(unsafe_code)]
+
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use sqlite_core::{Database, EngineError, PageSize, TransactionError, Value};
+
+fn temp_db_path(name: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    std::env::temp_dir().join(format!(
+        "sqlite_rs_n52_conc_{name}_{}_{nanos}.db",
+        std::process::id()
+    ))
+}
+
+fn cleanup(db_path: &Path) {
+    for suffix in ["", "-journal", "-wal", "-shm", "-wal-lck"] {
+        let mut os = db_path.as_os_str().to_os_string();
+        os.push(suffix);
+        let _ = std::fs::remove_file(PathBuf::from(os));
+    }
+}
+
+#[test]
+fn concurrent_readers_writers_and_checkpoints_maintain_snapshot_invariants() {
+    let db_path = temp_db_path("conc_rw_ckpt");
+    cleanup(&db_path);
+
+    {
+        let mut db = Database::create(&db_path, PageSize::new(4096).unwrap()).unwrap();
+        db.execute("PRAGMA journal_mode = WAL;").unwrap();
+        db.execute("CREATE TABLE acct (id INTEGER PRIMARY KEY, grp INT, v INT);")
+            .unwrap();
+        let mut script = String::from("BEGIN;");
+        for i in 1..=20 {
+            let _ = write!(script, "INSERT INTO acct VALUES ({i}, 0, 100);");
+        }
+        script.push_str("COMMIT;");
+        db.execute(&script).unwrap();
+    }
+
+    let done = Arc::new(AtomicBool::new(false));
+    let mut handles = Vec::new();
+
+    // 2 writer threads committing batches under PRAGMA busy_timeout = 5000
+    for w in 1..=2_i64 {
+        let path = db_path.clone();
+        handles.push(thread::spawn(move || {
+            let mut db = Database::open(&path).unwrap();
+            db.execute("PRAGMA busy_timeout = 5000;").unwrap();
+            for batch in 1..=15_i64 {
+                let base_id = w * 1000 + batch * 10;
+                // Insert 2 rows per batch that always sum to 200.
+                db.execute(&format!(
+                    "INSERT INTO acct VALUES ({}, {w}, 75), ({}, {w}, 125);",
+                    base_id + 1,
+                    base_id + 2
+                ))
+                .unwrap();
+            }
+        }));
+    }
+
+    // 3 reader threads pinning deferred snapshots and checking invariant: SUM(v) == COUNT(*) * 100
+    for _ in 0..3 {
+        let path = db_path.clone();
+        let stop = Arc::clone(&done);
+        handles.push(thread::spawn(move || {
+            let mut db = Database::open(&path).unwrap();
+            db.execute("PRAGMA busy_timeout = 5000;").unwrap();
+            while !stop.load(Ordering::Acquire) {
+                let mut tx = db.begin_deferred().unwrap();
+                let res = tx.query("SELECT COUNT(*), SUM(v) FROM acct;").unwrap().rows;
+                let cnt = match res[0][0] {
+                    Value::Integer(n) => n,
+                    ref other => panic!("unexpected count: {other:?}"),
+                };
+                let sum = match res[0][1] {
+                    Value::Integer(n) => n,
+                    ref other => panic!("unexpected sum: {other:?}"),
+                };
+                assert!(cnt >= 20 && cnt % 2 == 0, "unexpected cnt={cnt}");
+                assert_eq!(sum, cnt * 100, "torn snapshot: cnt={cnt}, sum={sum}");
+                tx.commit().unwrap();
+            }
+        }));
+    }
+
+    // 1 checkpointer thread running PASSIVE/FULL checkpoints concurrently
+    let ckpt_path = db_path.clone();
+    let ckpt_stop = Arc::clone(&done);
+    let ckpt_handle = thread::spawn(move || {
+        let mut db = Database::open(&ckpt_path).unwrap();
+        db.execute("PRAGMA busy_timeout = 5000;").unwrap();
+        while !ckpt_stop.load(Ordering::Acquire) {
+            let _ = db.query("PRAGMA wal_checkpoint(PASSIVE);").unwrap();
+            thread::sleep(Duration::from_millis(2));
+        }
+    });
+
+    // Wait for writers (first 2 handles), then signal readers & checkpointer to stop.
+    for h in handles.drain(..2) {
+        h.join().unwrap();
+    }
+    done.store(true, Ordering::Release);
+    for h in handles {
+        h.join().unwrap();
+    }
+    ckpt_handle.join().unwrap();
+
+    let mut db = Database::open(&db_path).unwrap();
+    let ckpt = db.query("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+    assert_eq!(ckpt.rows[0][0], Value::Integer(0));
+    let final_row = db.query("SELECT COUNT(*), SUM(v) FROM acct;").unwrap().rows;
+    assert_eq!(
+        final_row,
+        vec![vec![Value::Integer(80), Value::Integer(8000)]]
+    );
+    assert_eq!(
+        db.query("PRAGMA integrity_check;").unwrap().rows[0][0],
+        Value::Text("ok".to_owned())
+    );
+    drop(db);
+    cleanup(&db_path);
+}
+
+#[test]
+fn stale_upgrade_returns_busy_snapshot_and_active_writer_returns_busy_without_deadlock() {
+    let db_path = temp_db_path("upgrade_busy_snapshot");
+    cleanup(&db_path);
+
+    let mut db_a = Database::create(&db_path, PageSize::new(4096).unwrap()).unwrap();
+    db_a.execute("PRAGMA journal_mode = WAL;").unwrap();
+    db_a.execute("CREATE TABLE t (id INTEGER PRIMARY KEY);")
+        .unwrap();
+    db_a.execute("INSERT INTO t VALUES (1);").unwrap();
+
+    let mut db_b = Database::open(&db_path).unwrap();
+    db_a.execute("PRAGMA busy_timeout = 5000;").unwrap();
+    db_b.execute("PRAGMA busy_timeout = 5000;").unwrap();
+
+    // Case 1: Stale snapshot upgrade -> BusySnapshot immediately
+    let mut tx_a = db_a.begin_deferred().unwrap();
+    assert_eq!(
+        tx_a.query("SELECT COUNT(*) FROM t;").unwrap().rows,
+        vec![vec![Value::Integer(1)]]
+    );
+    db_b.execute("INSERT INTO t VALUES (2);").unwrap();
+    let err1 = tx_a.execute("INSERT INTO t VALUES (3);").unwrap_err();
+    assert!(
+        matches!(
+            err1,
+            EngineError::Transaction(TransactionError::BusySnapshot)
+        ),
+        "expected BusySnapshot, got {err1:?}"
+    );
+    let _ = tx_a.rollback();
+
+    // Case 2: Upgrade while another writer holds L1/Reserved -> immediate Busy (never hangs for 5s)
+    let mut tx_a2 = db_a.begin_deferred().unwrap();
+    assert_eq!(
+        tx_a2.query("SELECT COUNT(*) FROM t;").unwrap().rows,
+        vec![vec![Value::Integer(2)]]
+    );
+    let tx_b = db_b.begin_deferred().unwrap();
+    let mut tx_b = tx_b;
+    tx_b.execute("INSERT INTO t VALUES (100);").unwrap();
+    let start = std::time::Instant::now();
+    let err2 = tx_a2.execute("INSERT INTO t VALUES (4);").unwrap_err();
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "upgrade_to_write must not sleep holding Shared lock"
+    );
+    assert!(
+        matches!(
+            err2,
+            EngineError::Transaction(TransactionError::Storage(sqlite_core::StorageError::Busy))
+        ),
+        "expected Busy when upgrading against active writer, got {err2:?}"
+    );
+    let _ = tx_a2.rollback();
+    tx_b.commit().unwrap();
+
+    drop(db_a);
+    drop(db_b);
+    cleanup(&db_path);
+}
+
+#[test]
+fn checkpoints_respect_in_process_pinned_readers() {
+    let db_path = temp_db_path("ckpt_inproc_readers");
+    cleanup(&db_path);
+
+    let mut db_w = Database::create(&db_path, PageSize::new(4096).unwrap()).unwrap();
+    db_w.execute("PRAGMA journal_mode = WAL;").unwrap();
+    db_w.execute("PRAGMA wal_autocheckpoint = 0;").unwrap();
+    db_w.execute("CREATE TABLE t (id INTEGER PRIMARY KEY);")
+        .unwrap();
+    db_w.execute("INSERT INTO t VALUES (1);").unwrap();
+
+    let mut db_r = Database::open(&db_path).unwrap();
+    let mut tx_r = db_r.begin_deferred().unwrap();
+    assert_eq!(
+        tx_r.query("SELECT id FROM t;").unwrap().rows,
+        vec![vec![Value::Integer(1)]]
+    );
+
+    db_w.execute("INSERT INTO t VALUES (2);").unwrap();
+    let r_restart = db_w.query("PRAGMA wal_checkpoint(RESTART);").unwrap().rows;
+    assert_eq!(r_restart[0][0], Value::Integer(1));
+    let r_trunc = db_w.query("PRAGMA wal_checkpoint(TRUNCATE);").unwrap().rows;
+    assert_eq!(r_trunc[0][0], Value::Integer(1));
+
+    assert_eq!(
+        tx_r.query("SELECT id FROM t;").unwrap().rows,
+        vec![vec![Value::Integer(1)]]
+    );
+    tx_r.commit().unwrap();
+
+    let r_trunc2 = db_w.query("PRAGMA wal_checkpoint(TRUNCATE);").unwrap().rows;
+    assert_eq!(r_trunc2[0][0], Value::Integer(0));
+
+    drop(db_r);
+    drop(db_w);
+    cleanup(&db_path);
+}

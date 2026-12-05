@@ -25,10 +25,10 @@ use crate::execution::expression::{
     max_record_cols_needed, resolve_bound_column_index,
 };
 use crate::execution::pragma::{
-    execute_read_pragma, execute_write_pragma, is_mutating_pragma, journal_mode_query_result,
-    parse_journal_mode_name, parse_synchronous_mode_arg, parse_wal_autocheckpoint_arg,
-    parse_wal_checkpoint_mode_arg, validate_pragma_schema, wal_autocheckpoint_query_result,
-    wal_checkpoint_query_result,
+    busy_timeout_query_result, execute_read_pragma, execute_write_pragma, is_mutating_pragma,
+    journal_mode_query_result, parse_busy_timeout_arg, parse_journal_mode_name,
+    parse_synchronous_mode_arg, parse_wal_autocheckpoint_arg, parse_wal_checkpoint_mode_arg,
+    validate_pragma_schema, wal_autocheckpoint_query_result, wal_checkpoint_query_result,
 };
 use crate::execution::prepared::{
     CompiledPreparedPlan, PlanSchemaStamp, PreparedStatement, validate_preparable_statement,
@@ -360,6 +360,9 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
             if name.eq_ignore_ascii_case("wal_autocheckpoint") {
                 return self.execute_wal_autocheckpoint_pragma(schema.as_deref(), arg.as_ref());
             }
+            if name.eq_ignore_ascii_case("busy_timeout") {
+                return self.execute_busy_timeout_pragma(schema.as_deref(), arg.as_ref());
+            }
             if let Some(arg) = arg {
                 if name.eq_ignore_ascii_case("journal_mode") {
                     return self.execute_journal_mode_pragma(schema.as_deref(), arg);
@@ -584,6 +587,14 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
                     );
                 }
                 Statement::Pragma {
+                    ref schema,
+                    ref name,
+                    ref arg,
+                } if name.eq_ignore_ascii_case("busy_timeout") => {
+                    results
+                        .push(self.execute_busy_timeout_pragma(schema.as_deref(), arg.as_ref())?);
+                }
+                Statement::Pragma {
                     ref name, ref arg, ..
                 } if !is_mutating_pragma(name, arg.as_ref()) => {
                     results.push(self.execute_shared_read_statement(stmt)?);
@@ -681,6 +692,20 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
         Ok(wal_autocheckpoint_query_result(
             self.tx_manager.wal_autocheckpoint(),
         ))
+    }
+
+    fn execute_busy_timeout_pragma(
+        &mut self,
+        schema_name: Option<&str>,
+        arg: Option<&crate::sql::PragmaArg>,
+    ) -> Result<ExecutionResult, EngineError> {
+        validate_pragma_schema(schema_name)?;
+        if let Some(arg) = arg {
+            let ms = parse_busy_timeout_arg(arg)?;
+            self.tx_manager
+                .set_busy_timeout(std::time::Duration::from_millis(ms));
+        }
+        Ok(busy_timeout_query_result(self.tx_manager.busy_timeout()))
     }
 
     fn execute_shared_read_statement(

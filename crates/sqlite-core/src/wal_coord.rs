@@ -47,6 +47,7 @@ pub(crate) struct WalCoordinationEntry {
     pub(crate) last_observed_hdr: Option<[u8; WAL_HEADER_SIZE]>,
     pub(crate) last_base_window: Option<([u8; 20], u64)>,
     pub(crate) last_base_modified: Option<std::time::SystemTime>,
+    pub(crate) last_wal_epoch: u64,
     pub(crate) last_generation: Option<WalGeneration>,
 }
 
@@ -62,6 +63,7 @@ impl WalCoordinationEntry {
             last_observed_hdr: None,
             last_base_window: None,
             last_base_modified: None,
+            last_wal_epoch: 0,
             last_generation: None,
         }
     }
@@ -78,6 +80,7 @@ impl WalCoordinationEntry {
         self.last_observed_hdr = None;
         self.last_base_window = None;
         self.last_base_modified = None;
+        self.last_wal_epoch = 0;
     }
 }
 
@@ -190,6 +193,12 @@ pub(crate) fn sync_wal_from_store<S: PageStore>(
         .unwrap_or_else(std::sync::PoisonError::into_inner);
 
     if !wal_exists || wal_hdr.is_none() {
+        let wal_epoch = pager
+            .store()
+            .read_wal_checkpoint_epoch()
+            .map_err(|err| WalError::Io(std::io::Error::other(err.to_string())))?;
+        let epoch_changed = coord.last_wal_epoch != wal_epoch;
+        coord.last_wal_epoch = wal_epoch;
         let had_state = coord.last_observed_len != 0
             || coord.last_observed_hdr.is_some()
             || coord
@@ -198,7 +207,7 @@ pub(crate) fn sync_wal_from_store<S: PageStore>(
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .generation()
                 .is_some();
-        if !base_changed && had_state {
+        if !base_changed && (had_state || epoch_changed) {
             drop(coord);
             pager.invalidate_base_clean_pages();
             coord = wal_coord

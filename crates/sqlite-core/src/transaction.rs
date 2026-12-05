@@ -271,6 +271,12 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
         self.busy_timeout = timeout;
     }
 
+    /// Returns the configured lock-contention wait duration (`SQLITE_BUSY` timeout).
+    #[must_use]
+    pub const fn busy_timeout(&self) -> Duration {
+        self.busy_timeout
+    }
+
     /// Returns cumulative rollback-journal and page-flush I/O telemetry for this handle.
     #[must_use]
     pub const fn io_stats(&self) -> TransactionIoStats {
@@ -655,6 +661,7 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
     ///
     /// Returns [`TransactionError::Storage`] with [`StorageError::ReadOnly`] if
     /// read-only or [`StorageError::Busy`] if another writer is active.
+    #[allow(clippy::too_many_lines)]
     pub fn begin(&mut self) -> Result<WriteTransaction<'_, S, J>, TransactionError> {
         if !self.pager.store().is_writable() {
             return Err(TransactionError::Storage(StorageError::ReadOnly));
@@ -666,13 +673,25 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
         let deadline = Instant::now() + timeout;
         let mut backoff = Duration::from_millis(1);
 
+        let mut held_wal_l1 = false;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
-            self.pager
-                .store_mut()
-                .acquire_lock_with_timeout(LockLevel::Shared, remaining)?;
+            let want_wal_l1 = self.is_wal_mode();
+            if want_wal_l1 {
+                self.pager
+                    .store_mut()
+                    .acquire_wal_writer_lock_with_timeout(remaining)?;
+                held_wal_l1 = true;
+            }
 
             let attempt = (|| -> Result<(), TransactionError> {
+                self.pager.store_mut().acquire_lock_with_timeout(
+                    LockLevel::Shared,
+                    deadline.saturating_duration_since(Instant::now()),
+                )?;
+                if !want_wal_l1 && self.is_wal_mode() {
+                    return Err(TransactionError::Storage(StorageError::Busy));
+                }
                 if self.journal.exists()? {
                     self.pager.store_mut().acquire_lock_with_timeout(
                         LockLevel::Pending,
@@ -697,13 +716,24 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
 
             match attempt {
                 Ok(()) => break,
-                Err(TransactionError::Storage(StorageError::Busy)) if Instant::now() < deadline => {
+                Err(TransactionError::Storage(StorageError::Busy))
+                    if (!want_wal_l1 && self.is_wal_mode()) || Instant::now() < deadline =>
+                {
                     let _ = self.pager.store_mut().release_lock();
-                    std::thread::sleep(backoff);
-                    backoff = (backoff * 2).min(Duration::from_millis(10));
+                    if held_wal_l1 {
+                        let _ = self.pager.store_mut().release_wal_writer_lock();
+                        held_wal_l1 = false;
+                    }
+                    if want_wal_l1 || !self.is_wal_mode() {
+                        std::thread::sleep(backoff);
+                        backoff = (backoff * 2).min(Duration::from_millis(10));
+                    }
                 }
                 Err(err) => {
                     let _ = self.pager.store_mut().release_lock();
+                    if held_wal_l1 {
+                        let _ = self.pager.store_mut().release_wal_writer_lock();
+                    }
                     return Err(err);
                 }
             }
@@ -713,6 +743,9 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
         let sync_res = if is_wal {
             self.sync_and_refresh_wal().map(|_| ())
         } else {
+            if held_wal_l1 {
+                let _ = self.pager.store_mut().release_wal_writer_lock();
+            }
             if self.pager.wal_read_mark().is_some() {
                 self.clear_wal_mode_state();
             }
@@ -720,6 +753,7 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
         };
         if let Err(err) = sync_res {
             let _ = self.pager.store_mut().release_lock();
+            let _ = self.pager.store_mut().release_wal_writer_lock();
             return Err(err);
         }
         #[cfg(feature = "write-profile")]
@@ -1091,28 +1125,37 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
 
         let timeout = self.busy_timeout;
         let deadline = Instant::now() + timeout;
-        self.pager
-            .store_mut()
-            .acquire_lock_with_timeout(LockLevel::Shared, timeout)?;
+        let mut backoff = Duration::from_millis(1);
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            self.pager
+                .store_mut()
+                .acquire_wal_writer_lock_with_timeout(remaining)?;
 
-        let lock_res = (|| -> Result<(), TransactionError> {
-            self.pager.store_mut().acquire_lock_with_timeout(
-                LockLevel::Reserved,
-                deadline.saturating_duration_since(Instant::now()),
-            )?;
-            self.pager.store_mut().acquire_lock_with_timeout(
-                LockLevel::Pending,
-                deadline.saturating_duration_since(Instant::now()),
-            )?;
-            self.pager.store_mut().acquire_lock_with_timeout(
-                LockLevel::Exclusive,
-                deadline.saturating_duration_since(Instant::now()),
-            )?;
-            Ok(())
-        })();
-        if let Err(err) = lock_res {
-            let _ = self.pager.store_mut().release_lock();
-            return Err(err);
+            let lock_res = (|| -> Result<(), TransactionError> {
+                self.pager.store_mut().acquire_lock_with_timeout(
+                    LockLevel::Shared,
+                    deadline.saturating_duration_since(Instant::now()),
+                )?;
+                self.pager.store_mut().acquire_lock(LockLevel::Reserved)?;
+                self.pager.store_mut().acquire_lock(LockLevel::Pending)?;
+                self.pager.store_mut().acquire_lock(LockLevel::Exclusive)?;
+                Ok(())
+            })();
+            match lock_res {
+                Ok(()) => break,
+                Err(TransactionError::Storage(StorageError::Busy)) if Instant::now() < deadline => {
+                    let _ = self.pager.store_mut().release_lock();
+                    let _ = self.pager.store_mut().release_wal_writer_lock();
+                    std::thread::sleep(backoff);
+                    backoff = (backoff * 2).min(Duration::from_millis(10));
+                }
+                Err(err) => {
+                    let _ = self.pager.store_mut().release_lock();
+                    let _ = self.pager.store_mut().release_wal_writer_lock();
+                    return Err(err);
+                }
+            }
         }
 
         if !self
@@ -1123,6 +1166,7 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
             .is_empty()
         {
             let _ = self.pager.store_mut().release_lock();
+            let _ = self.pager.store_mut().release_wal_writer_lock();
             return Err(TransactionError::Storage(StorageError::Busy));
         }
 
@@ -1130,6 +1174,7 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
             self.clear_wal_mode_state();
             let res = self.pager.validate_cache().map(|_| ()).map_err(Into::into);
             let _ = self.pager.store_mut().release_lock();
+            let _ = self.pager.store_mut().release_wal_writer_lock();
             return res;
         }
 
@@ -1259,9 +1304,11 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
                     .wal
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let _ = wal.truncate(0);
                 wal.remove()?;
             }
             remove_shm_sidecar_if_exists(self.pager.store().database_path())?;
+            let _ = self.pager.store_mut().remove_wal_writer_lock_file();
 
             self.clear_wal_mode_state();
             self.pager.mark_unvalidated();
@@ -1270,6 +1317,7 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
         })();
 
         let _ = self.pager.store_mut().release_lock();
+        let _ = self.pager.store_mut().release_wal_writer_lock();
         op_res
     }
 
@@ -1300,42 +1348,73 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
             self.busy_timeout
         };
         let lock_deadline = Instant::now() + lock_timeout;
+        let mut backoff = Duration::from_millis(1);
 
-        if let Err(err) = self
-            .pager
-            .store_mut()
-            .acquire_lock_with_timeout(LockLevel::Shared, lock_timeout)
-        {
-            if matches!(err, StorageError::Busy) {
-                let (mx, nb) = self.current_wal_checkpoint_counts();
-                return Ok(CheckpointOutcome {
-                    busy: true,
-                    log_frames: i64::from(mx),
-                    checkpointed_frames: i64::from(nb),
-                });
+        loop {
+            let remaining = lock_deadline.saturating_duration_since(Instant::now());
+            if let Err(err) = self
+                .pager
+                .store_mut()
+                .acquire_wal_writer_lock_with_timeout(remaining)
+            {
+                if matches!(err, StorageError::Busy) {
+                    let (mx, nb) = self.current_wal_checkpoint_counts();
+                    return Ok(CheckpointOutcome {
+                        busy: true,
+                        log_frames: i64::from(mx),
+                        checkpointed_frames: i64::from(nb),
+                    });
+                }
+                return Err(err.into());
             }
-            return Err(err.into());
-        }
 
-        if let Err(err) = self.pager.store_mut().acquire_lock_with_timeout(
-            LockLevel::Reserved,
-            lock_deadline.saturating_duration_since(Instant::now()),
-        ) {
+            let l2_res = (|| -> Result<(), StorageError> {
+                self.pager.store_mut().acquire_lock_with_timeout(
+                    LockLevel::Shared,
+                    lock_deadline.saturating_duration_since(Instant::now()),
+                )?;
+                self.pager.store_mut().acquire_lock(LockLevel::Reserved)?;
+                Ok(())
+            })();
+            if let Err(err) = l2_res {
+                let _ = self.pager.store_mut().release_lock();
+                let _ = self.pager.store_mut().release_wal_writer_lock();
+                if matches!(err, StorageError::Busy) {
+                    if mode != CheckpointMode::Passive && Instant::now() < lock_deadline {
+                        std::thread::sleep(backoff);
+                        backoff = (backoff * 2).min(Duration::from_millis(10));
+                        continue;
+                    }
+                    let (mx, nb) = self.current_wal_checkpoint_counts();
+                    return Ok(CheckpointOutcome {
+                        busy: true,
+                        log_frames: i64::from(mx),
+                        checkpointed_frames: i64::from(nb),
+                    });
+                }
+                return Err(err.into());
+            }
+
+            let res = self.checkpoint_locked(mode);
             let _ = self.pager.store_mut().release_lock();
-            if matches!(err, StorageError::Busy) {
-                let (mx, nb) = self.current_wal_checkpoint_counts();
-                return Ok(CheckpointOutcome {
-                    busy: true,
-                    log_frames: i64::from(mx),
-                    checkpointed_frames: i64::from(nb),
-                });
+            let _ = self.pager.store_mut().release_wal_writer_lock();
+            if let Ok(outcome) = &res
+                && outcome.busy
+                && mode != CheckpointMode::Passive
+                && Instant::now() < lock_deadline
+                && self
+                    .wal_coord
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .active_readers
+                    .is_empty()
+            {
+                std::thread::sleep(backoff);
+                backoff = (backoff * 2).min(Duration::from_millis(10));
+                continue;
             }
-            return Err(err.into());
+            return res;
         }
-
-        let res = self.checkpoint_locked(mode, lock_deadline);
-        let _ = self.pager.store_mut().release_lock();
-        res
     }
 
     /// Runs a best-effort `PASSIVE` auto-checkpoint if `autocheckpoint > 0` and
@@ -1377,7 +1456,6 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
     fn checkpoint_locked(
         &mut self,
         mode: CheckpointMode,
-        lock_deadline: Instant,
     ) -> Result<CheckpointOutcome, TransactionError> {
         let _ = self.sync_and_refresh_wal()?;
 
@@ -1424,10 +1502,7 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
                         checkpointed_frames: 0,
                     });
                 }
-                if self
-                    .acquire_exclusive_for_wal_reset(lock_deadline)?
-                    .is_err()
-                {
+                if self.acquire_exclusive_for_wal_reset()?.is_err() {
                     return Ok(CheckpointOutcome {
                         busy: true,
                         log_frames: 0,
@@ -1442,6 +1517,7 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
                     wal.truncate(0)?;
                     wal.sync()?;
                 }
+                let _ = self.pager.store_mut().bump_wal_checkpoint_epoch()?;
                 self.reset_wal_after_truncate();
             }
             return Ok(CheckpointOutcome {
@@ -1472,31 +1548,27 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
         }
 
         if n_backfill < backfill_limit {
-            if !has_active_readers
-                && self
-                    .acquire_exclusive_for_wal_reset(lock_deadline)?
-                    .is_err()
-            {
+            if !has_active_readers {
+                if self.acquire_exclusive_for_wal_reset()?.is_err() {
+                    return Ok(CheckpointOutcome {
+                        busy: true,
+                        log_frames: i64::from(mx_frame),
+                        checkpointed_frames: i64::from(n_backfill),
+                    });
+                }
+                self.backfill_wal_frames(n_backfill, backfill_limit)?;
+            } else if self.pager.store_mut().has_external_shared_readers()? {
                 return Ok(CheckpointOutcome {
                     busy: true,
                     log_frames: i64::from(mx_frame),
                     checkpointed_frames: i64::from(n_backfill),
                 });
+            } else {
+                let guard = WalCheckpointLockGuard::suspend(self)?;
+                guard.mgr.backfill_wal_frames(n_backfill, backfill_limit)?;
             }
-            if has_active_readers {
-                self.pager
-                    .store_mut()
-                    .set_wal_checkpoint_os_lock_suspended(true)?;
-            }
-            let backfill_res = self.backfill_wal_frames(n_backfill, backfill_limit);
-            if has_active_readers {
-                let _ = self
-                    .pager
-                    .store_mut()
-                    .set_wal_checkpoint_os_lock_suspended(false);
-            }
-            backfill_res?;
             n_backfill = backfill_limit;
+            let _ = self.pager.store_mut().bump_wal_checkpoint_epoch()?;
             let base_window = self.pager.store().read_version_window()?;
             let mut coord = self
                 .wal_coord
@@ -1520,16 +1592,14 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
                         checkpointed_frames: i64::from(n_backfill),
                     });
                 }
-                if self
-                    .acquire_exclusive_for_wal_reset(lock_deadline)?
-                    .is_err()
-                {
+                if self.acquire_exclusive_for_wal_reset()?.is_err() {
                     return Ok(CheckpointOutcome {
                         busy: true,
                         log_frames: i64::from(mx_frame),
                         checkpointed_frames: i64::from(n_backfill),
                     });
                 }
+                let _ = self.pager.store_mut().bump_wal_checkpoint_epoch()?;
                 self.wal_coord
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1548,10 +1618,7 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
                         checkpointed_frames: i64::from(n_backfill),
                     });
                 }
-                if self
-                    .acquire_exclusive_for_wal_reset(lock_deadline)?
-                    .is_err()
-                {
+                if self.acquire_exclusive_for_wal_reset()?.is_err() {
                     return Ok(CheckpointOutcome {
                         busy: true,
                         log_frames: i64::from(mx_frame),
@@ -1568,6 +1635,7 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
                         wal.sync()?;
                     }
                 }
+                let _ = self.pager.store_mut().bump_wal_checkpoint_epoch()?;
                 self.reset_wal_after_truncate();
                 Ok(CheckpointOutcome {
                     busy: false,
@@ -1578,15 +1646,9 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
         }
     }
 
-    fn acquire_exclusive_for_wal_reset(
-        &mut self,
-        deadline: Instant,
-    ) -> Result<Result<(), ()>, TransactionError> {
+    fn acquire_exclusive_for_wal_reset(&mut self) -> Result<Result<(), ()>, TransactionError> {
         for level in [LockLevel::Pending, LockLevel::Exclusive] {
-            match self.pager.store_mut().acquire_lock_with_timeout(
-                level,
-                deadline.saturating_duration_since(Instant::now()),
-            ) {
+            match self.pager.store_mut().acquire_lock(level) {
                 Ok(()) => {}
                 Err(StorageError::Busy) => return Ok(Err(())),
                 Err(err) => return Err(err.into()),
@@ -2197,6 +2259,7 @@ impl<'a, S: WritablePageStore + LockableStore, J: JournalStore> ReadTransaction<
     /// Returns [`TransactionError::Storage`] with [`StorageError::ReadOnly`] if read-only,
     /// [`StorageError::Busy`] if another writer holds `Reserved`, or
     /// [`TransactionError::BusySnapshot`] if the pinned WAL snapshot is stale.
+    #[allow(clippy::too_many_lines)]
     pub fn upgrade_to_write(mut self) -> Result<WriteTransaction<'a, S, J>, TransactionError> {
         if self.state != TransactionState::Active {
             return Err(TransactionError::NotActive(self.state));
@@ -2210,6 +2273,22 @@ impl<'a, S: WritablePageStore + LockableStore, J: JournalStore> ReadTransaction<
             }
         }
 
+        let is_wal = self.is_wal_mode();
+        if is_wal {
+            let l1_res = self
+                .manager
+                .as_deref_mut()
+                .ok_or(TransactionError::NotActive(self.state))?
+                .pager
+                .store_mut()
+                .acquire_wal_writer_lock();
+            if let Err(err) = l1_res {
+                self.release_pin_and_lock();
+                self.state = TransactionState::RolledBack;
+                return Err(err.into());
+            }
+        }
+
         let lock_res = {
             let mgr = self
                 .manager
@@ -2218,12 +2297,14 @@ impl<'a, S: WritablePageStore + LockableStore, J: JournalStore> ReadTransaction<
             mgr.pager.store_mut().acquire_lock(LockLevel::Reserved)
         };
         if let Err(err) = lock_res {
+            if is_wal && let Some(mgr) = self.manager.as_deref_mut() {
+                let _ = mgr.pager.store_mut().release_wal_writer_lock();
+            }
             self.release_pin_and_lock();
             self.state = TransactionState::RolledBack;
             return Err(err.into());
         }
 
-        let is_wal = self.is_wal_mode();
         let pin_opt = self.manager.as_deref().and_then(|m| m.pinned_snapshot);
         if let Some(pin) = pin_opt {
             if !is_wal {
@@ -2241,12 +2322,18 @@ impl<'a, S: WritablePageStore + LockableStore, J: JournalStore> ReadTransaction<
             let (curr_gen, curr_mx) = match sync_res {
                 Ok(pair) => pair,
                 Err(err) => {
+                    if let Some(mgr) = self.manager.as_deref_mut() {
+                        let _ = mgr.pager.store_mut().release_wal_writer_lock();
+                    }
                     self.release_pin_and_lock();
                     self.state = TransactionState::RolledBack;
                     return Err(err.into());
                 }
             };
             if curr_gen != pin.generation || curr_mx != pin.read_mark {
+                if let Some(mgr) = self.manager.as_deref_mut() {
+                    let _ = mgr.pager.store_mut().release_wal_writer_lock();
+                }
                 self.release_pin_and_lock();
                 self.state = TransactionState::RolledBack;
                 return Err(TransactionError::BusySnapshot);
@@ -3008,6 +3095,7 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> WriteTransaction<'_,
                 Arc::clone(&self.manager.wal),
             );
             let _ = self.manager.pager.store_mut().release_lock();
+            let _ = self.manager.pager.store_mut().release_wal_writer_lock();
             #[cfg(feature = "write-profile")]
             {
                 let total_commit_ns = commit_t0.elapsed().as_nanos();
@@ -3177,6 +3265,7 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> WriteTransaction<'_,
 
         self.manager.pager.discard_dirty_pages();
         let _ = self.manager.pager.store_mut().release_lock();
+        let _ = self.manager.pager.store_mut().release_wal_writer_lock();
         self.state = TransactionState::RolledBack;
         Ok(TransactionState::RolledBack)
     }
@@ -3186,6 +3275,34 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> Drop for WriteTransa
     fn drop(&mut self) {
         if self.state == TransactionState::Active {
             let _ = self.rollback_inner();
+        }
+    }
+}
+
+struct WalCheckpointLockGuard<'a, S: WritablePageStore + LockableStore, J: JournalStore> {
+    mgr: &'a mut TransactionManager<S, J>,
+    active: bool,
+}
+
+impl<'a, S: WritablePageStore + LockableStore, J: JournalStore> WalCheckpointLockGuard<'a, S, J> {
+    fn suspend(mgr: &'a mut TransactionManager<S, J>) -> Result<Self, StorageError> {
+        mgr.pager
+            .store_mut()
+            .set_wal_checkpoint_os_lock_suspended(true)?;
+        Ok(Self { mgr, active: true })
+    }
+}
+
+impl<S: WritablePageStore + LockableStore, J: JournalStore> Drop
+    for WalCheckpointLockGuard<'_, S, J>
+{
+    fn drop(&mut self) {
+        if self.active {
+            let _ = self
+                .mgr
+                .pager
+                .store_mut()
+                .set_wal_checkpoint_os_lock_suspended(false);
         }
     }
 }

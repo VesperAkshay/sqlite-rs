@@ -2,8 +2,9 @@
 //! with both single-process coordination and cross-process OS file locks.
 
 use std::collections::HashMap;
-use std::fs::File;
-use std::path::PathBuf;
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -38,6 +39,8 @@ struct ResourceLockState {
     handles: HashMap<u64, LockLevel>,
     os_lock: Option<LockLevel>,
     os_holder: Option<File>,
+    wal_writer_owner: Option<u64>,
+    wal_epoch: u64,
 }
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -96,7 +99,7 @@ pub(crate) fn transition_lock(
         state.os_lock = desired_os;
     }
 
-    if state.handles.is_empty() && state.os_lock.is_none() {
+    if state.handles.is_empty() && state.os_lock.is_none() && state.wal_writer_owner.is_none() {
         reg.remove(key);
     }
 
@@ -253,6 +256,264 @@ fn map_try_lock(res: Result<(), std::fs::TryLockError>) -> Result<(), StorageErr
         Ok(()) => Ok(()),
         Err(std::fs::TryLockError::WouldBlock) => Err(StorageError::Busy),
         Err(std::fs::TryLockError::Error(err)) => Err(StorageError::Io(err)),
+    }
+}
+
+/// Returns the WAL writer lock sidecar path (`<db>-wal-lck`) for `db_path`.
+#[must_use]
+pub(crate) fn wal_lock_path_for(db_path: &Path) -> PathBuf {
+    let mut os = db_path.as_os_str().to_os_string();
+    os.push("-wal-lck");
+    PathBuf::from(os)
+}
+
+/// Acquires the L1 WAL writer/checkpointer lock (`<db>-wal-lck`) without blocking.
+pub(crate) fn acquire_wal_writer_lock(
+    key: &LockKey,
+    handle_id: u64,
+    lck_file: Option<&mut Option<File>>,
+    #[cfg(unix)] lck_dev_ino: Option<&mut Option<(u64, u64)>>,
+) -> Result<(), StorageError> {
+    let mut reg = registry()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let state = reg.entry(key.clone()).or_default();
+    if let Some(owner) = state.wal_writer_owner {
+        if owner == handle_id {
+            return Ok(());
+        }
+        return Err(StorageError::Busy);
+    }
+
+    if let (LockKey::File(db_path), Some(slot)) = (key, lck_file) {
+        let lck_path = wal_lock_path_for(db_path);
+        #[cfg(unix)]
+        let mut dev_ino_slot = lck_dev_ino;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let mut acquired = false;
+            for _ in 0..4 {
+                if slot.is_none() {
+                    let opened = OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .create(true)
+                        .truncate(false)
+                        .open(&lck_path)?;
+                    let meta = opened.metadata()?;
+                    if let Some(di) = dev_ino_slot.as_deref_mut() {
+                        *di = Some((meta.dev(), meta.ino()));
+                    }
+                    *slot = Some(opened);
+                }
+                let f = slot.as_ref().expect("opened above");
+                map_try_lock(f.try_lock())?;
+                let expected = dev_ino_slot.as_deref().and_then(|d| *d);
+                match std::fs::metadata(&lck_path) {
+                    Ok(path_meta) if expected == Some((path_meta.dev(), path_meta.ino())) => {
+                        acquired = true;
+                        break;
+                    }
+                    Ok(_) | Err(_) => {
+                        let _ = f.unlock();
+                        *slot = None;
+                        if let Some(di) = dev_ino_slot.as_deref_mut() {
+                            *di = None;
+                        }
+                    }
+                }
+            }
+            if !acquired {
+                return Err(StorageError::Busy);
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            if slot.is_none() {
+                let opened = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(&lck_path)?;
+                *slot = Some(opened);
+            }
+            let f = slot.as_ref().expect("opened above");
+            map_try_lock(f.try_lock())?;
+        }
+    }
+
+    state.wal_writer_owner = Some(handle_id);
+    Ok(())
+}
+
+/// Releases the L1 WAL writer/checkpointer lock (`<db>-wal-lck`), keeping the
+/// cached file handle open for future transactions.
+pub(crate) fn release_wal_writer_lock(
+    key: &LockKey,
+    handle_id: u64,
+    lck_file: Option<&File>,
+) -> Result<(), StorageError> {
+    let mut reg = registry()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(state) = reg.get_mut(key) else {
+        return Ok(());
+    };
+    if state.wal_writer_owner == Some(handle_id) {
+        if let Some(f) = lck_file {
+            f.unlock()?;
+        }
+        state.wal_writer_owner = None;
+    }
+    if state.handles.is_empty() && state.os_lock.is_none() && state.wal_writer_owner.is_none() {
+        reg.remove(key);
+    }
+    Ok(())
+}
+
+/// Reads the 8-byte monotonic WAL checkpoint/reset epoch from `<db>-wal-lck` (or in-memory state).
+pub(crate) fn read_wal_checkpoint_epoch(
+    key: &LockKey,
+    lck_file: Option<&File>,
+) -> Result<u64, StorageError> {
+    match key {
+        LockKey::Memory(_) => {
+            let reg = registry()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Ok(reg.get(key).map_or(0, |s| s.wal_epoch))
+        }
+        LockKey::File(db_path) => {
+            let lck_path = wal_lock_path_for(db_path);
+            let tmp_file: Option<File>;
+            let mut file_ref = match lck_file {
+                Some(f) => f,
+                None => match File::open(&lck_path) {
+                    Ok(f) => {
+                        tmp_file = Some(f);
+                        tmp_file.as_ref().expect("just set")
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+                    Err(err) => return Err(StorageError::Io(err)),
+                },
+            };
+            let mut buf = [0_u8; 8];
+            file_ref.seek(SeekFrom::Start(0))?;
+            let mut total = 0;
+            while total < buf.len() {
+                match file_ref.read(&mut buf[total..]) {
+                    Ok(0) => return Ok(0),
+                    Ok(n) => total += n,
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(err) => return Err(StorageError::Io(err)),
+                }
+            }
+            Ok(u64::from_le_bytes(buf))
+        }
+    }
+}
+
+/// Increments the 8-byte monotonic WAL checkpoint/reset epoch while holding L1.
+pub(crate) fn bump_wal_checkpoint_epoch(
+    key: &LockKey,
+    lck_file: Option<&mut Option<File>>,
+) -> Result<u64, StorageError> {
+    match key {
+        LockKey::Memory(_) => {
+            let mut reg = registry()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let state = reg.entry(key.clone()).or_default();
+            state.wal_epoch = state.wal_epoch.wrapping_add(1).max(1);
+            Ok(state.wal_epoch)
+        }
+        LockKey::File(db_path) => {
+            let Some(slot) = lck_file else {
+                return Ok(0);
+            };
+            if slot.is_none() {
+                let lck_path = wal_lock_path_for(db_path);
+                let opened = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(&lck_path)?;
+                *slot = Some(opened);
+            }
+            let f = slot.as_mut().expect("opened above");
+            let mut buf = [0_u8; 8];
+            f.seek(SeekFrom::Start(0))?;
+            let mut total = 0;
+            let curr = loop {
+                if total == buf.len() {
+                    break u64::from_le_bytes(buf);
+                }
+                match f.read(&mut buf[total..]) {
+                    Ok(0) => break 0,
+                    Ok(n) => total += n,
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(err) => return Err(StorageError::Io(err)),
+                }
+            };
+            let next = curr.wrapping_add(1).max(1);
+            f.seek(SeekFrom::Start(0))?;
+            f.write_all(&next.to_le_bytes())?;
+            Ok(next)
+        }
+    }
+}
+
+/// Probes inside the in-process lock-table mutex whether any external OS process
+/// holds a `Shared` lock on `<db>` without leaving `<db>` unprotected across I/O.
+pub(crate) fn has_external_shared_readers(
+    key: &LockKey,
+    caller_file: Option<&File>,
+) -> Result<bool, StorageError> {
+    let mut reg = registry()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(state) = reg.get_mut(key) else {
+        return Ok(false);
+    };
+    match state.os_lock {
+        Some(LockLevel::Exclusive) => Ok(false),
+        Some(LockLevel::Shared | LockLevel::Reserved | LockLevel::Pending) => {
+            let Some(holder) = state.os_holder.take() else {
+                return Ok(false);
+            };
+            holder.unlock()?;
+            let external = match holder.try_lock() {
+                Ok(()) => {
+                    let _ = holder.unlock();
+                    false
+                }
+                Err(std::fs::TryLockError::WouldBlock) => true,
+                Err(std::fs::TryLockError::Error(err)) => {
+                    let _ = holder.try_lock_shared();
+                    state.os_holder = Some(holder);
+                    return Err(StorageError::Io(err));
+                }
+            };
+            map_try_lock(holder.try_lock_shared())?;
+            state.os_holder = Some(holder);
+            Ok(external)
+        }
+        Some(LockLevel::Unlocked) | None => {
+            let Some(file) = caller_file else {
+                return Ok(false);
+            };
+            match file.try_lock() {
+                Ok(()) => {
+                    let _ = file.unlock();
+                    Ok(false)
+                }
+                Err(std::fs::TryLockError::WouldBlock) => Ok(true),
+                Err(std::fs::TryLockError::Error(err)) => Err(StorageError::Io(err)),
+            }
+        }
     }
 }
 

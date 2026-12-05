@@ -9,7 +9,9 @@ use std::time::Duration;
 use sqlite_types::{DatabaseHeader, decode_database_header_with_file_len};
 
 use crate::lock::{
-    LockKey, next_lock_id, retry_on_busy, set_wal_checkpoint_os_lock_suspended, transition_lock,
+    LockKey, acquire_wal_writer_lock, bump_wal_checkpoint_epoch, has_external_shared_readers,
+    next_lock_id, read_wal_checkpoint_epoch, release_wal_writer_lock, retry_on_busy,
+    set_wal_checkpoint_os_lock_suspended, transition_lock, wal_lock_path_for,
 };
 use crate::{LockLevel, PageId, PageSize, StorageError};
 
@@ -80,6 +82,15 @@ pub trait PageStore {
     fn last_modified(&self) -> Option<std::time::SystemTime> {
         None
     }
+
+    /// Reads the monotonic cross-process WAL checkpoint/reset epoch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if reading the sidecar fails.
+    fn read_wal_checkpoint_epoch(&self) -> Result<u64, StorageError> {
+        Ok(0)
+    }
 }
 
 /// SQLite 5-state lock management for a storage handle.
@@ -125,6 +136,64 @@ pub trait LockableStore: PageStore {
     ///
     /// Returns [`StorageError`] if unlocking or re-acquiring the OS lock fails.
     fn set_wal_checkpoint_os_lock_suspended(&mut self, _suspend: bool) -> Result<(), StorageError> {
+        Ok(())
+    }
+
+    /// Acquires the L1 WAL writer/checkpointer lock (`<db>-wal-lck` on disk) without blocking.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Busy`] on contention or [`StorageError::Io`] on OS failure.
+    fn acquire_wal_writer_lock(&mut self) -> Result<(), StorageError> {
+        Ok(())
+    }
+
+    /// Acquires the L1 WAL writer/checkpointer lock, retrying on [`StorageError::Busy`]
+    /// up to `timeout`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Busy`] if `timeout` expires while contended.
+    fn acquire_wal_writer_lock_with_timeout(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<(), StorageError> {
+        retry_on_busy(timeout, || self.acquire_wal_writer_lock())
+    }
+
+    /// Releases the L1 WAL writer/checkpointer lock while keeping the cached handle open.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if unlocking fails.
+    fn release_wal_writer_lock(&mut self) -> Result<(), StorageError> {
+        Ok(())
+    }
+
+    /// Increments the monotonic cross-process WAL checkpoint/reset epoch (caller holds L1).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if updating the sidecar fails.
+    fn bump_wal_checkpoint_epoch(&mut self) -> Result<u64, StorageError> {
+        Ok(0)
+    }
+
+    /// Returns `true` if another OS process holds a `Shared` lock on the database file.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if probing the OS lock fails.
+    fn has_external_shared_readers(&mut self) -> Result<bool, StorageError> {
+        Ok(false)
+    }
+
+    /// Drops the cached L1 handle and removes `<db>-wal-lck` (caller holds L2 `Exclusive`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if removing the sidecar fails.
+    fn remove_wal_writer_lock_file(&mut self) -> Result<(), StorageError> {
         Ok(())
     }
 }
@@ -232,6 +301,9 @@ pub trait WritablePageStore: PageStore {
 pub struct DatabaseFile {
     file: Mutex<File>,
     lock_file: File,
+    wal_lck_file: Mutex<Option<File>>,
+    #[cfg(unix)]
+    wal_lck_dev_ino: Mutex<Option<(u64, u64)>>,
     lock_key: LockKey,
     lock_handle_id: u64,
     lock_level: LockLevel,
@@ -364,6 +436,9 @@ impl DatabaseFile {
             return Ok(Self {
                 file: Mutex::new(file),
                 lock_file,
+                wal_lck_file: Mutex::new(None),
+                #[cfg(unix)]
+                wal_lck_dev_ino: Mutex::new(None),
                 lock_key: LockKey::File(canonical_path),
                 lock_handle_id: next_lock_id(),
                 lock_level: LockLevel::Unlocked,
@@ -400,6 +475,9 @@ impl DatabaseFile {
         Ok(Self {
             file: Mutex::new(file),
             lock_file,
+            wal_lck_file: Mutex::new(None),
+            #[cfg(unix)]
+            wal_lck_dev_ino: Mutex::new(None),
             lock_key: LockKey::File(canonical_path),
             lock_handle_id: next_lock_id(),
             lock_level: LockLevel::Unlocked,
@@ -513,6 +591,11 @@ impl Drop for DatabaseFile {
             LockLevel::Unlocked,
             Some(&self.lock_file),
         );
+        let lck_guard = self
+            .wal_lck_file
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = release_wal_writer_lock(&self.lock_key, self.lock_handle_id, lck_guard.as_ref());
     }
 }
 
@@ -582,6 +665,14 @@ impl PageStore for DatabaseFile {
     fn last_modified(&self) -> Option<std::time::SystemTime> {
         self.cached_modified
     }
+
+    fn read_wal_checkpoint_epoch(&self) -> Result<u64, StorageError> {
+        let lck_guard = self
+            .wal_lck_file
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        read_wal_checkpoint_epoch(&self.lock_key, lck_guard.as_ref())
+    }
 }
 
 impl LockableStore for DatabaseFile {
@@ -607,6 +698,75 @@ impl LockableStore for DatabaseFile {
 
     fn set_wal_checkpoint_os_lock_suspended(&mut self, suspend: bool) -> Result<(), StorageError> {
         set_wal_checkpoint_os_lock_suspended(&self.lock_key, Some(&self.lock_file), suspend)
+    }
+
+    fn acquire_wal_writer_lock(&mut self) -> Result<(), StorageError> {
+        let mut lck_guard = self
+            .wal_lck_file
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        #[cfg(unix)]
+        let mut dev_ino_guard = self
+            .wal_lck_dev_ino
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        acquire_wal_writer_lock(
+            &self.lock_key,
+            self.lock_handle_id,
+            Some(&mut *lck_guard),
+            #[cfg(unix)]
+            Some(&mut *dev_ino_guard),
+        )
+    }
+
+    fn release_wal_writer_lock(&mut self) -> Result<(), StorageError> {
+        let lck_guard = self
+            .wal_lck_file
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        release_wal_writer_lock(&self.lock_key, self.lock_handle_id, lck_guard.as_ref())
+    }
+
+    fn bump_wal_checkpoint_epoch(&mut self) -> Result<u64, StorageError> {
+        let mut lck_guard = self
+            .wal_lck_file
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        bump_wal_checkpoint_epoch(&self.lock_key, Some(&mut *lck_guard))
+    }
+
+    fn has_external_shared_readers(&mut self) -> Result<bool, StorageError> {
+        has_external_shared_readers(&self.lock_key, Some(&self.lock_file))
+    }
+
+    fn remove_wal_writer_lock_file(&mut self) -> Result<(), StorageError> {
+        let mut lck_guard = self
+            .wal_lck_file
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(f) = lck_guard.as_mut() {
+            let _ = f.set_len(0);
+        }
+        let _ = release_wal_writer_lock(&self.lock_key, self.lock_handle_id, lck_guard.as_ref());
+        *lck_guard = None;
+        #[cfg(unix)]
+        {
+            *self
+                .wal_lck_dev_ino
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        }
+        if let LockKey::File(db_path) = &self.lock_key {
+            let lck_path = wal_lock_path_for(db_path);
+            match std::fs::remove_file(&lck_path) {
+                Ok(()) => {}
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::NotFound
+                        || err.kind() == std::io::ErrorKind::PermissionDenied => {}
+                Err(err) => return Err(StorageError::Io(err)),
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1038,6 +1198,10 @@ impl PageStore for MemoryPageStore {
         window.copy_from_slice(&guard[24..44]);
         Ok(Some((window, file_len)))
     }
+
+    fn read_wal_checkpoint_epoch(&self) -> Result<u64, StorageError> {
+        read_wal_checkpoint_epoch(&self.lock_key, None)
+    }
 }
 
 impl LockableStore for MemoryPageStore {
@@ -1061,6 +1225,24 @@ impl LockableStore for MemoryPageStore {
             self.usable_size = usable_size;
         }
         Ok(())
+    }
+
+    fn acquire_wal_writer_lock(&mut self) -> Result<(), StorageError> {
+        acquire_wal_writer_lock(
+            &self.lock_key,
+            self.lock_handle_id,
+            None,
+            #[cfg(unix)]
+            None,
+        )
+    }
+
+    fn release_wal_writer_lock(&mut self) -> Result<(), StorageError> {
+        release_wal_writer_lock(&self.lock_key, self.lock_handle_id, None)
+    }
+
+    fn bump_wal_checkpoint_epoch(&mut self) -> Result<u64, StorageError> {
+        bump_wal_checkpoint_epoch(&self.lock_key, None)
     }
 }
 

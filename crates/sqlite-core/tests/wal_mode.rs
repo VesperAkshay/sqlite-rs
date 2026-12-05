@@ -1138,3 +1138,35 @@ fn empty_wal_repeated_reads_stay_cache_warm_and_detect_external_unlink() {
     drop(db);
     cleanup(&db_path);
 }
+
+#[test]
+fn pragma_busy_timeout_query_set_clamp_and_errors() {
+    let db_path = temp_db_path("pragma_busy_timeout");
+    cleanup(&db_path);
+
+    let mut db = Database::create(&db_path, PageSize::new(4096).unwrap()).unwrap();
+    assert_eq!(
+        db.query("PRAGMA busy_timeout;").unwrap().rows,
+        vec![vec![Value::Integer(0)]]
+    );
+    assert_eq!(
+        db.query("PRAGMA busy_timeout = 2500;").unwrap().rows,
+        vec![vec![Value::Integer(2500)]]
+    );
+    assert_eq!(
+        db.query("PRAGMA busy_timeout;").unwrap().rows,
+        vec![vec![Value::Integer(2500)]]
+    );
+    assert_eq!(
+        db.query("PRAGMA busy_timeout = -42;").unwrap().rows,
+        vec![vec![Value::Integer(0)]]
+    );
+    assert_eq!(
+        db.query("PRAGMA busy_timeout;").unwrap().rows,
+        vec![vec![Value::Integer(0)]]
+    );
+    assert!(db.query("PRAGMA busy_timeout = 'not_an_int';").is_err());
+
+    drop(db);
+    cleanup(&db_path);
+}
