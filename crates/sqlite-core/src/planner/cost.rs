@@ -213,6 +213,28 @@ impl CostModel {
             total_cost: inner_scan + pair_cost + tie_bias,
         }
     }
+
+    /// Estimates incremental cost and output cardinality for an in-memory hash join building on
+    /// `inner_schema` and probing with `outer_rows`.
+    #[must_use]
+    pub fn estimate_hash_join_cost(
+        outer_rows: f64,
+        inner_schema: &TableSchema,
+        stats: &DatabaseStats,
+        inner_rows: f64,
+    ) -> AccessPathCost {
+        let (_, inner_pages) = Self::estimate_table_size(inner_schema, stats);
+        let safe_outer = outer_rows.max(1.0);
+        let safe_inner = inner_rows.max(1.0);
+        let inner_scan = inner_pages * PAGE_SEQ_COST + safe_inner * CPU_ROW_COST;
+        let build_cost = safe_inner * 0.25;
+        let probe_cost = safe_outer * 0.12;
+        let out_rows = (safe_outer * safe_inner * UNANALYZED_EQ_SELECTIVITY).max(1.0);
+        AccessPathCost {
+            scan_rows: out_rows,
+            total_cost: inner_scan + build_cost + probe_cost,
+        }
+    }
 }
 
 fn apply_residual_selectivity(input_rows: f64, residual_conjuncts: usize) -> f64 {

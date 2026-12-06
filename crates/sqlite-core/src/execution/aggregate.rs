@@ -658,6 +658,37 @@ impl<'a> StreamingAggregator<'a> {
         })
     }
 
+    pub(crate) fn single_scalar_column(&self) -> Option<usize> {
+        if self.scalar_accs.is_none() || !self.sample_cols.is_empty() {
+            return None;
+        }
+        let mut target: Option<usize> = None;
+        for src in &self.agg_sources {
+            match src {
+                ArgSource::Wildcard => {}
+                ArgSource::Column(col_idx) => match target {
+                    Some(prev) if prev != *col_idx => return None,
+                    _ => target = Some(*col_idx),
+                },
+                ArgSource::General => return None,
+            }
+        }
+        target
+    }
+
+    #[inline]
+    pub(crate) fn step_scalar_single_col(&mut self, val: ValueRef<'_>, owned_allocs: &mut u64) {
+        if let Some(accs) = &mut self.scalar_accs {
+            for (acc, &src) in accs.iter_mut().zip(&self.agg_sources) {
+                match (&mut *acc, src) {
+                    (Accumulator::CountAll(n), _) => *n = n.saturating_add(1),
+                    (_, ArgSource::Column(_)) => acc.step_borrowed(val, owned_allocs),
+                    _ => {}
+                }
+            }
+        }
+    }
+
     pub(crate) fn step_row<'r, R: BorrowedRowAccess<'r>>(
         &mut self,
         row: &R,

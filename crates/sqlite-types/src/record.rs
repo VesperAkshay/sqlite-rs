@@ -799,6 +799,49 @@ impl RecordScratch {
     }
 }
 
+/// Decodes a single column `col_idx` directly from a SQLite record buffer without allocating
+/// header descriptor storage. Returns `Ok(None)` when the record has fewer than `col_idx + 1`
+/// columns (truncated tail for `ALTER TABLE ADD COLUMN` defaults).
+///
+/// # Errors
+/// Returns [`RecordError`] if header varints, serial types, payload bounds, or UTF-8 text are malformed.
+pub fn read_single_column_ref(
+    input: &[u8],
+    col_idx: usize,
+) -> Result<Option<ValueRef<'_>>, RecordError> {
+    let (header_size, header_varint_size) = decode_varint(input)?;
+    let header_size = usize::try_from(header_size).map_err(|_| RecordError::LengthOverflow)?;
+    if header_size < header_varint_size || header_size > input.len() {
+        return Err(RecordError::InvalidHeaderSize);
+    }
+    let mut header_cursor = header_varint_size;
+    let mut payload_cursor = header_size;
+
+    for idx in 0..=col_idx {
+        if header_cursor >= header_size {
+            if payload_cursor != input.len() {
+                return Err(RecordError::TrailingBytes);
+            }
+            return Ok(None);
+        }
+        let (serial, consumed) = decode_varint(&input[header_cursor..header_size])?;
+        header_cursor += consumed;
+        let val_len = serial_value_len(serial)?;
+        let end = payload_cursor
+            .checked_add(val_len)
+            .ok_or(RecordError::LengthOverflow)?;
+        if end > input.len() {
+            return Err(RecordError::UnexpectedEof);
+        }
+        if idx == col_idx {
+            let mut cursor = payload_cursor;
+            return decode_value_ref(serial, input, &mut cursor).map(Some);
+        }
+        payload_cursor = end;
+    }
+    Ok(None)
+}
+
 /// Borrowed view over a SQLite record buffer with lazy per-column [`ValueRef`] decoding.
 #[derive(Debug, Clone, Copy)]
 pub struct BorrowedRecord<'buf, 'scratch> {

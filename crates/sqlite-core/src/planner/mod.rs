@@ -9,8 +9,8 @@ use std::fmt;
 
 pub use cost::{AccessPathCost, CostModel, DEFAULT_UNANALYZED_ROWS};
 pub use physical::{
-    DmlAccessPlan, PhysicalOperator, PhysicalPlan, PhysicalPlanner, RangeBoundExpr, TxControlOp,
-    explain_physical_plan,
+    DmlAccessPlan, HashJoinKey, PhysicalOperator, PhysicalPlan, PhysicalPlanner, RangeBoundExpr,
+    TxControlOp, explain_physical_plan,
 };
 pub use plan::{
     CachedIndexTarget, ConstantSelectPlan, DeletePlan, InsertPlan, InsertPlanCache, LogicalJoin,

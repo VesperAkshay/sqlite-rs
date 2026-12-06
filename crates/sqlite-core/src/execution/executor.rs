@@ -1,7 +1,7 @@
 //! Top-level SQL execution engine integrating parser, catalog, planners, and transactions.
 
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -20,7 +20,8 @@ use crate::execution::aggregate::{
     eval_aggregate, resolve_order_by_collations, sort_entries,
 };
 use crate::execution::expression::{
-    AggregateBinding, LazyIndexRow, LazyTableRow, collect_expr_required_cols, eval_bound_expr_ref,
+    AggregateBinding, CompiledFilter, LazyIndexRow, LazyTableRow, apply_optional_value_affinity,
+    collect_expr_required_cols, comparison_side_affinities, eval_bound_expr_ref,
     eval_bound_expr_with_params, eval_expr_with_params, is_truthy, is_truthy_ref,
     max_record_cols_needed, resolve_bound_column_index,
 };
@@ -37,9 +38,9 @@ use crate::execution::scan::{materialize_row, materialize_row_owned};
 use crate::execution::vacuum::build_vacuum_shadow_pages;
 use crate::execution::{EngineError, ExecutionResult, ExecutionStats, QueryResult};
 use crate::planner::{
-    DeletePlan, DmlAccessPlan, InsertPlan, InsertPlanCache, PhysicalOperator, PhysicalPlan,
-    PhysicalPlanner, PlanBuilder, ProjectedColumn, RangeBoundExpr, ResolvedInsertTarget,
-    TxControlOp, UpdatePlan, explain_physical_plan, validate_insert_values,
+    DeletePlan, DmlAccessPlan, HashJoinKey, InsertPlan, InsertPlanCache, PhysicalOperator,
+    PhysicalPlan, PhysicalPlanner, PlanBuilder, ProjectedColumn, RangeBoundExpr,
+    ResolvedInsertTarget, TxControlOp, UpdatePlan, explain_physical_plan, validate_insert_values,
 };
 use crate::schema::table::apply_value_affinity;
 use crate::schema::{BoundColumn, Catalog, DatabaseStats, IndexSchema, SchemaError, TableSchema};
@@ -3314,6 +3315,40 @@ fn eval_physical_query<R: QueryReader>(
                     stats,
                 );
             }
+            if let PhysicalOperator::IndexNestedLoopJoin {
+                left,
+                left_columns,
+                right_schema,
+                right_index,
+                right_columns,
+                join_type,
+                lookup_keys,
+                covering,
+                residual_on,
+                ..
+            } = input.as_ref()
+            {
+                return eval_streaming_index_join_aggregate(
+                    left,
+                    left_columns,
+                    right_schema,
+                    right_index.as_ref(),
+                    right_columns,
+                    *join_type,
+                    lookup_keys,
+                    *covering,
+                    residual_on.as_ref(),
+                    row_columns,
+                    group_by,
+                    aggregates,
+                    having.as_ref(),
+                    projections,
+                    order_by,
+                    params,
+                    reader,
+                    stats,
+                );
+            }
             let rows = eval_row_stream(input, reader, params, stats)?;
             eval_aggregate(
                 &rows,
@@ -3338,6 +3373,7 @@ fn eval_physical_query<R: QueryReader>(
         | PhysicalOperator::IndexRangeScan { .. }
         | PhysicalOperator::NestedLoopJoin { .. }
         | PhysicalOperator::IndexNestedLoopJoin { .. }
+        | PhysicalOperator::HashJoin { .. }
         | PhysicalOperator::Filter { .. } => {
             unreachable!(
                 "scan, join, and filter operators always feed Projection, Sort, or Aggregate"
@@ -3485,7 +3521,7 @@ fn parse_filtered_record<'buf, 'scratch>(
     rowid: i64,
     rowid_alias: Option<usize>,
     row_columns: &[BoundColumn],
-    filter: Option<&Expr>,
+    filter: Option<&CompiledFilter<'_>>,
     filter_max_cols: usize,
     all_max_cols: usize,
     params: &[Value],
@@ -3496,8 +3532,7 @@ fn parse_filtered_record<'buf, 'scratch>(
             .parse(payload, Some(filter_max_cols))
             .map_err(|e| EngineError::Execution(format!("corrupt record header: {e}")))?;
         let lazy = LazyTableRow::new(rowid, rowid_alias, rec, row_columns, decoded_cell);
-        let cond = eval_bound_expr_ref(pred, row_columns, &lazy, &[], &[], params)?;
-        if !is_truthy_ref(cond.as_ref()) {
+        if !pred.is_truthy(row_columns, &lazy, params)? {
             return Ok(None);
         }
         scratch
@@ -3792,6 +3827,9 @@ fn eval_streaming_rowid_projection<R: QueryReader>(
             let mut scratch = RecordScratch::new();
             let decoded_cell = Cell::new(0_u64);
             let mut owned_allocs = 0_u64;
+            let compiled_filter = filter
+                .map(|pred| CompiledFilter::compile(pred, row_columns, params))
+                .transpose()?;
 
             let mut on_row = |rowid: i64, payload: &[u8]| -> Result<ScanControl, EngineError> {
                 if !rowid_matches_extra_bounds(rowid, extra_lower.as_ref(), extra_upper.as_ref()) {
@@ -3803,7 +3841,7 @@ fn eval_streaming_rowid_projection<R: QueryReader>(
                     rowid,
                     rowid_alias,
                     row_columns,
-                    filter,
+                    compiled_filter.as_ref(),
                     filter_max_cols,
                     all_max_cols,
                     params,
@@ -4472,6 +4510,9 @@ fn eval_streaming_projection<R: QueryReader>(
     let mut scratch = RecordScratch::new();
     let decoded_cell = Cell::new(0_u64);
     let mut owned_allocs = 0_u64;
+    let compiled_filter = filter
+        .map(|pred| CompiledFilter::compile(pred, row_columns, params))
+        .transpose()?;
 
     let mut on_row = |rowid: i64, payload: &[u8]| -> Result<ScanControl, EngineError> {
         let Some(record) = parse_filtered_record(
@@ -4480,7 +4521,7 @@ fn eval_streaming_projection<R: QueryReader>(
             rowid,
             rowid_alias,
             row_columns,
-            filter,
+            compiled_filter.as_ref(),
             filter_max_cols,
             all_max_cols,
             params,
@@ -4611,6 +4652,9 @@ fn eval_streaming_sort<R: QueryReader>(
     let mut scratch = RecordScratch::new();
     let decoded_cell = Cell::new(0_u64);
     let mut owned_allocs = 0_u64;
+    let compiled_filter = filter
+        .map(|pred| CompiledFilter::compile(pred, row_columns, params))
+        .transpose()?;
 
     let mut on_row = |rowid: i64, payload: &[u8]| -> Result<ScanControl, EngineError> {
         let Some(record) = parse_filtered_record(
@@ -4619,7 +4663,7 @@ fn eval_streaming_sort<R: QueryReader>(
             rowid,
             rowid_alias,
             row_columns,
-            filter,
+            compiled_filter.as_ref(),
             filter_max_cols,
             all_max_cols,
             params,
@@ -4668,7 +4712,7 @@ fn eval_streaming_sort<R: QueryReader>(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn eval_streaming_aggregate<R: QueryReader>(
     schema: &TableSchema,
     filter: Option<&Expr>,
@@ -4749,6 +4793,47 @@ fn eval_streaming_aggregate<R: QueryReader>(
     let mut scratch = RecordScratch::new();
     let decoded_cell = Cell::new(0_u64);
     let mut owned_allocs = 0_u64;
+    let compiled_filter = filter
+        .map(|pred| CompiledFilter::compile(pred, row_columns, params))
+        .transpose()?;
+
+    if let Some(agg_col) = aggregator.single_scalar_column()
+        && compiled_filter
+            .as_ref()
+            .is_none_or(|cf| cf.single_col_index() == Some(agg_col))
+    {
+        let default_val = row_columns
+            .get(agg_col)
+            .map_or(sqlite_types::ValueRef::Null, |bc| {
+                bc.column.default_value.as_ref()
+            });
+        let mut decoded_count = 0_u64;
+        let filter_ref = compiled_filter.as_ref();
+        let mut on_row = |rowid: i64, payload: &[u8]| -> Result<ScanControl, EngineError> {
+            let val = if rowid_alias == Some(agg_col) {
+                sqlite_types::ValueRef::Integer(rowid)
+            } else {
+                decoded_count = decoded_count.saturating_add(1);
+                match sqlite_types::read_single_column_ref(payload, agg_col)
+                    .map_err(|e| EngineError::Execution(format!("corrupt record header: {e}")))?
+                {
+                    Some(v) => v,
+                    None => default_val,
+                }
+            };
+            if let Some(cf) = filter_ref
+                && !cf.is_truthy_col_val(val)
+            {
+                return Ok(ScanControl::Continue);
+            }
+            aggregator.step_scalar_single_col(val, &mut owned_allocs);
+            Ok(ScanControl::Continue)
+        };
+        reader.visit_table_stream_with_metrics(schema.root_page, stats, &mut on_row)?;
+        stats.values_decoded = stats.values_decoded.saturating_add(decoded_count);
+        stats.owned_values_allocated = stats.owned_values_allocated.saturating_add(owned_allocs);
+        return aggregator.finalize(having, projections, order_by, params, stats);
+    }
 
     let mut on_row = |rowid: i64, payload: &[u8]| -> Result<ScanControl, EngineError> {
         let Some(record) = parse_filtered_record(
@@ -4757,7 +4842,7 @@ fn eval_streaming_aggregate<R: QueryReader>(
             rowid,
             rowid_alias,
             row_columns,
-            filter,
+            compiled_filter.as_ref(),
             filter_max_cols,
             all_max_cols,
             params,
@@ -5010,6 +5095,26 @@ fn eval_row_stream<R: QueryReader>(
             reader,
             stats,
         ),
+        PhysicalOperator::HashJoin {
+            left,
+            right,
+            join_type,
+            left_columns,
+            right_columns,
+            hash_keys,
+            residual_on,
+        } => eval_hash_join(
+            left,
+            right,
+            *join_type,
+            left_columns,
+            right_columns,
+            hash_keys,
+            residual_on.as_ref(),
+            params,
+            reader,
+            stats,
+        ),
         PhysicalOperator::Filter {
             input,
             row_columns,
@@ -5093,7 +5198,214 @@ fn eval_nested_loop_join<R: QueryReader>(
     Ok(out)
 }
 
+struct HashBuildEntry {
+    row_idx: usize,
+    keys: Vec<Value>,
+    next: Option<usize>,
+}
+
 #[allow(clippy::too_many_arguments)]
+fn eval_hash_join<R: QueryReader>(
+    left: &PhysicalOperator,
+    right: &PhysicalOperator,
+    join_type: JoinType,
+    left_columns: &[BoundColumn],
+    right_columns: &[BoundColumn],
+    hash_keys: &[HashJoinKey],
+    residual_on: Option<&Expr>,
+    params: &[Value],
+    reader: &mut R,
+    stats: &mut ExecutionStats,
+) -> Result<Vec<Vec<Value>>, EngineError> {
+    let left_rows = eval_row_stream(left, reader, params, stats)?;
+    let right_rows = eval_row_stream(right, reader, params, stats)?;
+    let mut joined_cols = left_columns.to_vec();
+    joined_cols.extend(right_columns.iter().cloned());
+
+    let side_affs: Vec<(Option<Affinity>, Option<Affinity>)> = hash_keys
+        .iter()
+        .map(|hk| comparison_side_affinities(hk.left_affinity, hk.right_affinity))
+        .collect();
+
+    let mut heads: HashMap<u64, usize> = HashMap::with_capacity(right_rows.len());
+    let mut entries: Vec<HashBuildEntry> = Vec::with_capacity(right_rows.len());
+
+    for (row_idx, rrow) in right_rows.iter().enumerate() {
+        let mut keys = Vec::with_capacity(hash_keys.len());
+        let mut has_null = false;
+        for (k, hk) in hash_keys.iter().enumerate() {
+            let raw =
+                eval_bound_expr_with_params(&hk.right_expr, right_columns, rrow, &[], &[], params)?;
+            let val = apply_optional_value_affinity(side_affs[k].1, raw);
+            if matches!(val, Value::Null) {
+                has_null = true;
+                break;
+            }
+            keys.push(val);
+        }
+        if has_null {
+            continue;
+        }
+        let hash = hash_join_keys(&keys, hash_keys);
+        let entry_idx = entries.len();
+        let prev = heads.insert(hash, entry_idx);
+        entries.push(HashBuildEntry {
+            row_idx,
+            keys,
+            next: prev,
+        });
+    }
+
+    let mut out = Vec::new();
+    let mut probe_keys = Vec::with_capacity(hash_keys.len());
+    let mut combined_buf = Vec::new();
+
+    for lrow in &left_rows {
+        probe_keys.clear();
+        let mut has_null = false;
+        for (k, hk) in hash_keys.iter().enumerate() {
+            let raw =
+                eval_bound_expr_with_params(&hk.left_expr, left_columns, lrow, &[], &[], params)?;
+            let val = apply_optional_value_affinity(side_affs[k].0, raw);
+            if matches!(val, Value::Null) {
+                has_null = true;
+                break;
+            }
+            probe_keys.push(val);
+        }
+
+        if has_null {
+            if join_type == JoinType::Left {
+                let mut combined = Vec::with_capacity(lrow.len() + right_columns.len());
+                combined.extend_from_slice(lrow);
+                combined.resize(lrow.len() + right_columns.len(), Value::Null);
+                out.push(combined);
+            }
+            continue;
+        }
+
+        let hash = hash_join_keys(&probe_keys, hash_keys);
+        let mut matched = false;
+        let mut cur = heads.get(&hash).copied();
+        while let Some(entry_idx) = cur {
+            let entry = &entries[entry_idx];
+            if keys_equal_collated(&probe_keys, &entry.keys, hash_keys) {
+                let rrow = &right_rows[entry.row_idx];
+                combined_buf.clear();
+                combined_buf.extend_from_slice(lrow);
+                combined_buf.extend_from_slice(rrow);
+                let ok = match residual_on {
+                    Some(pred) => is_truthy(&eval_bound_expr_with_params(
+                        pred,
+                        &joined_cols,
+                        &combined_buf,
+                        &[],
+                        &[],
+                        params,
+                    )?),
+                    None => true,
+                };
+                if ok {
+                    out.push(combined_buf.clone());
+                    matched = true;
+                }
+            }
+            cur = entry.next;
+        }
+
+        if join_type == JoinType::Left && !matched {
+            let mut combined = Vec::with_capacity(lrow.len() + right_columns.len());
+            combined.extend_from_slice(lrow);
+            combined.resize(lrow.len() + right_columns.len(), Value::Null);
+            out.push(combined);
+        }
+    }
+
+    Ok(out)
+}
+
+fn keys_equal_collated(lhs: &[Value], rhs: &[Value], specs: &[HashJoinKey]) -> bool {
+    lhs.iter()
+        .zip(rhs.iter())
+        .zip(specs.iter())
+        .all(|((l, r), spec)| {
+            l.as_ref().sqlite_cmp_collation(r.as_ref(), spec.collation) == std::cmp::Ordering::Equal
+        })
+}
+
+fn hash_join_keys(keys: &[Value], specs: &[HashJoinKey]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |h: &mut u64, byte: u8| {
+        *h ^= u64::from(byte);
+        *h = h.wrapping_mul(0x0100_0000_01b3);
+    };
+    let mix_u64 = |h: &mut u64, v: u64| {
+        for b in v.to_le_bytes() {
+            mix(h, b);
+        }
+    };
+    for (val, spec) in keys.iter().zip(specs) {
+        match val {
+            Value::Null => mix(&mut h, 0),
+            Value::Integer(i) => {
+                mix(&mut h, 1);
+                mix_u64(&mut h, i.cast_unsigned());
+            }
+            Value::Real(f) => {
+                if f.is_finite()
+                    && f.fract() == 0.0
+                    && *f >= -9_223_372_036_854_775_808.0_f64
+                    && *f < 9_223_372_036_854_775_808.0_f64
+                {
+                    #[allow(clippy::cast_possible_truncation)]
+                    let i = *f as i64;
+                    mix(&mut h, 1);
+                    mix_u64(&mut h, i.cast_unsigned());
+                } else if f.is_nan() {
+                    mix(&mut h, 0);
+                } else {
+                    mix(&mut h, 2);
+                    let bits = if *f == 0.0 {
+                        0.0_f64.to_bits()
+                    } else {
+                        f.to_bits()
+                    };
+                    mix_u64(&mut h, bits);
+                }
+            }
+            Value::Text(s) => {
+                mix(&mut h, 3);
+                let bytes = match spec.collation {
+                    sqlite_types::Collation::Rtrim => s.trim_end_matches(' ').as_bytes(),
+                    _ => s.as_bytes(),
+                };
+                mix_u64(&mut h, bytes.len() as u64);
+                match spec.collation {
+                    sqlite_types::Collation::NoCase => {
+                        for &b in bytes {
+                            mix(&mut h, b.to_ascii_lowercase());
+                        }
+                    }
+                    sqlite_types::Collation::Binary | sqlite_types::Collation::Rtrim => {
+                        for &b in bytes {
+                            mix(&mut h, b);
+                        }
+                    }
+                }
+            }
+            Value::Blob(b) => {
+                mix(&mut h, 4);
+                mix_u64(&mut h, b.len() as u64);
+                for &byte in b {
+                    mix(&mut h, byte);
+                }
+            }
+        }
+    }
+    h
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn eval_index_nested_loop_join<R: QueryReader>(
     left: &PhysicalOperator,
     left_columns: &[BoundColumn],
@@ -5108,13 +5420,197 @@ fn eval_index_nested_loop_join<R: QueryReader>(
     reader: &mut R,
     stats: &mut ExecutionStats,
 ) -> Result<Vec<Vec<Value>>, EngineError> {
+    let mut out = Vec::new();
+    for_each_index_nested_loop_match(
+        left,
+        left_columns,
+        right_schema,
+        right_index,
+        right_columns,
+        join_type,
+        lookup_keys,
+        covering,
+        residual_on,
+        params,
+        reader,
+        stats,
+        &mut |combined| {
+            out.push(combined.to_vec());
+            Ok(())
+        },
+    )?;
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn eval_streaming_index_join_aggregate<R: QueryReader>(
+    left: &PhysicalOperator,
+    left_columns: &[BoundColumn],
+    right_schema: &TableSchema,
+    right_index: Option<&crate::schema::IndexSchema>,
+    right_columns: &[BoundColumn],
+    join_type: JoinType,
+    lookup_keys: &[(Expr, usize)],
+    covering: bool,
+    residual_on: Option<&Expr>,
+    row_columns: &[BoundColumn],
+    group_by: &[Expr],
+    aggregates: &[Expr],
+    having: Option<&Expr>,
+    projections: &[ProjectedColumn],
+    order_by: &[OrderByItem],
+    params: &[Value],
+    reader: &mut R,
+    stats: &mut ExecutionStats,
+) -> Result<QueryResult, EngineError> {
+    if group_by.is_empty()
+        && having.is_none()
+        && order_by.is_empty()
+        && !aggregates.is_empty()
+        && aggregates.iter().all(is_plain_count_all)
+        && !projections.iter().any(|p| expr_has_column_ref(&p.expr))
+        && join_type == JoinType::Inner
+        && residual_on.is_none()
+    {
+        let left_rows = eval_row_stream(left, reader, params, stats)?;
+        let mut probe_vals = Vec::with_capacity(lookup_keys.len());
+        let specs = right_index.map(crate::schema::IndexSchema::specs);
+        let mut total = 0_u64;
+
+        for lrow in &left_rows {
+            probe_vals.clear();
+            let mut has_null = false;
+            for (outer_expr, right_col_idx) in lookup_keys {
+                let raw =
+                    eval_bound_expr_with_params(outer_expr, left_columns, lrow, &[], &[], params)?;
+                if matches!(raw, Value::Null) {
+                    has_null = true;
+                    break;
+                }
+                let aff = right_schema.columns[*right_col_idx].affinity;
+                probe_vals.push(apply_value_affinity(aff, raw));
+            }
+            if has_null {
+                continue;
+            }
+            match (right_index, specs.as_deref()) {
+                (Some(index), Some(specs)) => {
+                    let mut on_entry = |_payload: &[u8]| -> Result<ScanControl, EngineError> {
+                        total = total.saturating_add(1);
+                        Ok(ScanControl::Continue)
+                    };
+                    reader.visit_index_range_stream_with_metrics(
+                        IndexSeekRequest {
+                            root_page: index.root_page,
+                            specs,
+                            eq_prefix: &probe_vals,
+                            range_lower: None,
+                            range_upper: None,
+                            reverse: false,
+                        },
+                        stats,
+                        &mut on_entry,
+                    )?;
+                }
+                _ => {
+                    if let Some(Value::Integer(rowid)) = probe_vals.first()
+                        && reader
+                            .lookup_table_row_with_metrics(right_schema.root_page, *rowid, stats)?
+                            .is_some()
+                    {
+                        total = total.saturating_add(1);
+                    }
+                }
+            }
+        }
+
+        let count_val = Value::Integer(i64::try_from(total).unwrap_or(i64::MAX));
+        let bindings: Vec<AggregateBinding<'_>> = aggregates
+            .iter()
+            .map(|expr| AggregateBinding {
+                expr,
+                value: &count_val,
+            })
+            .collect();
+        let headers: Vec<String> = projections.iter().map(|c| c.name.clone()).collect();
+        let mut row = Vec::with_capacity(projections.len());
+        for proj in projections {
+            row.push(eval_bound_expr_with_params(
+                &proj.expr,
+                row_columns,
+                &[],
+                &[],
+                &bindings,
+                params,
+            )?);
+        }
+        return Ok(QueryResult {
+            columns: headers,
+            rows: vec![row],
+        });
+    }
+
+    let mut aggregator = StreamingAggregator::new(
+        row_columns,
+        group_by,
+        aggregates,
+        having,
+        projections,
+        order_by,
+    )?;
+    let mut owned_allocs = 0_u64;
+    for_each_index_nested_loop_match(
+        left,
+        left_columns,
+        right_schema,
+        right_index,
+        right_columns,
+        join_type,
+        lookup_keys,
+        covering,
+        residual_on,
+        params,
+        reader,
+        stats,
+        &mut |combined| aggregator.step_row(&combined, params, &mut owned_allocs),
+    )?;
+    stats.owned_values_allocated = stats.owned_values_allocated.saturating_add(owned_allocs);
+    aggregator.finalize(having, projections, order_by, params, stats)
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn for_each_index_nested_loop_match<R: QueryReader, F>(
+    left: &PhysicalOperator,
+    left_columns: &[BoundColumn],
+    right_schema: &TableSchema,
+    right_index: Option<&crate::schema::IndexSchema>,
+    right_columns: &[BoundColumn],
+    join_type: JoinType,
+    lookup_keys: &[(Expr, usize)],
+    covering: bool,
+    residual_on: Option<&Expr>,
+    params: &[Value],
+    reader: &mut R,
+    stats: &mut ExecutionStats,
+    on_match: &mut F,
+) -> Result<(), EngineError>
+where
+    F: FnMut(&[Value]) -> Result<(), EngineError>,
+{
     let left_rows = eval_row_stream(left, reader, params, stats)?;
     let mut joined_cols = left_columns.to_vec();
     joined_cols.extend(right_columns.iter().cloned());
-    let mut out = Vec::new();
+
+    let specs = right_index.map(crate::schema::IndexSchema::specs);
+    let mut probe_vals = Vec::with_capacity(lookup_keys.len());
+    let mut matched_rowids = Vec::new();
+    let mut index_scratch = RecordScratch::new();
+    let mut rrow_buf = Vec::with_capacity(right_schema.columns.len());
+    let mut combined_buf = Vec::new();
+    let rowid_alias = right_schema.rowid_alias_index();
 
     for lrow in &left_rows {
-        let mut probe_vals = Vec::with_capacity(lookup_keys.len());
+        probe_vals.clear();
         let mut has_null = false;
         for (outer_expr, right_col_idx) in lookup_keys {
             let raw =
@@ -5127,36 +5623,122 @@ fn eval_index_nested_loop_join<R: QueryReader>(
             probe_vals.push(apply_value_affinity(aff, raw));
         }
 
-        let mut right_candidates = Vec::new();
+        let mut matched = false;
         if !has_null {
-            match right_index {
-                Some(index) => {
-                    let specs = index.specs();
-                    let entries = reader.seek_index_range_with_metrics(
+            match (right_index, specs.as_deref()) {
+                (Some(index), Some(specs)) if covering => {
+                    let rowid_pos = index.columns.len();
+                    let mut on_entry = |payload: &[u8]| -> Result<ScanControl, EngineError> {
+                        let rec = index_scratch.parse(payload, None).map_err(|e| {
+                            EngineError::Execution(format!("corrupt index record: {e}"))
+                        })?;
+                        rrow_buf.clear();
+                        rrow_buf.resize(right_schema.columns.len(), Value::Null);
+                        for (pos, idx_col) in index.columns.iter().enumerate() {
+                            if let Some(vr) = rec.get_column(pos).map_err(|e| {
+                                EngineError::Execution(format!("corrupt index column: {e}"))
+                            })? {
+                                rrow_buf[idx_col.column_index] = vr.to_owned();
+                            }
+                        }
+                        if let Some(alias_idx) = rowid_alias
+                            && let Some(sqlite_types::ValueRef::Integer(rowid)) =
+                                rec.get_column(rowid_pos).map_err(|e| {
+                                    EngineError::Execution(format!("corrupt index rowid: {e}"))
+                                })?
+                        {
+                            rrow_buf[alias_idx] = Value::Integer(rowid);
+                        }
+                        combined_buf.clear();
+                        combined_buf.extend_from_slice(lrow);
+                        combined_buf.extend_from_slice(&rrow_buf);
+                        let ok = match residual_on {
+                            Some(pred) => is_truthy(&eval_bound_expr_with_params(
+                                pred,
+                                &joined_cols,
+                                &combined_buf,
+                                &[],
+                                &[],
+                                params,
+                            )?),
+                            None => true,
+                        };
+                        if ok {
+                            matched = true;
+                            on_match(&combined_buf)?;
+                        }
+                        Ok(ScanControl::Continue)
+                    };
+                    reader.visit_index_range_stream_with_metrics(
                         IndexSeekRequest {
                             root_page: index.root_page,
-                            specs: &specs,
+                            specs,
                             eq_prefix: &probe_vals,
                             range_lower: None,
                             range_upper: None,
                             reverse: false,
                         },
                         stats,
+                        &mut on_entry,
                     )?;
-                    for entry in &entries {
-                        if let Some(rrow) = materialize_index_entry(
-                            right_schema,
-                            index,
-                            entry,
-                            covering,
-                            reader,
+                }
+                (Some(index), Some(specs)) => {
+                    matched_rowids.clear();
+                    let rowid_pos = index.columns.len();
+                    let mut on_entry = |payload: &[u8]| -> Result<ScanControl, EngineError> {
+                        let rec = index_scratch.parse(payload, None).map_err(|e| {
+                            EngineError::Execution(format!("corrupt index record: {e}"))
+                        })?;
+                        if let Some(sqlite_types::ValueRef::Integer(rowid)) =
+                            rec.get_column(rowid_pos).map_err(|e| {
+                                EngineError::Execution(format!("corrupt index rowid: {e}"))
+                            })?
+                        {
+                            matched_rowids.push(rowid);
+                        }
+                        Ok(ScanControl::Continue)
+                    };
+                    reader.visit_index_range_stream_with_metrics(
+                        IndexSeekRequest {
+                            root_page: index.root_page,
+                            specs,
+                            eq_prefix: &probe_vals,
+                            range_lower: None,
+                            range_upper: None,
+                            reverse: false,
+                        },
+                        stats,
+                        &mut on_entry,
+                    )?;
+                    for &rowid in &matched_rowids {
+                        if let Some(cell) = reader.lookup_table_row_with_metrics(
+                            right_schema.root_page,
+                            rowid,
                             stats,
                         )? {
-                            right_candidates.push(rrow);
+                            let rrow = materialize_row(right_schema, &cell);
+                            combined_buf.clear();
+                            combined_buf.extend_from_slice(lrow);
+                            combined_buf.extend_from_slice(&rrow);
+                            let ok = match residual_on {
+                                Some(pred) => is_truthy(&eval_bound_expr_with_params(
+                                    pred,
+                                    &joined_cols,
+                                    &combined_buf,
+                                    &[],
+                                    &[],
+                                    params,
+                                )?),
+                                None => true,
+                            };
+                            if ok {
+                                matched = true;
+                                on_match(&combined_buf)?;
+                            }
                         }
                     }
                 }
-                None => {
+                _ => {
                     if let Some(Value::Integer(rowid)) = probe_vals.first()
                         && let Some(cell) = reader.lookup_table_row_with_metrics(
                             right_schema.root_page,
@@ -5164,43 +5746,39 @@ fn eval_index_nested_loop_join<R: QueryReader>(
                             stats,
                         )?
                     {
-                        right_candidates.push(materialize_row(right_schema, &cell));
+                        let rrow = materialize_row(right_schema, &cell);
+                        combined_buf.clear();
+                        combined_buf.extend_from_slice(lrow);
+                        combined_buf.extend_from_slice(&rrow);
+                        let ok = match residual_on {
+                            Some(pred) => is_truthy(&eval_bound_expr_with_params(
+                                pred,
+                                &joined_cols,
+                                &combined_buf,
+                                &[],
+                                &[],
+                                params,
+                            )?),
+                            None => true,
+                        };
+                        if ok {
+                            matched = true;
+                            on_match(&combined_buf)?;
+                        }
                     }
                 }
             }
         }
 
-        let mut matched = false;
-        for rrow in right_candidates {
-            let mut combined = Vec::with_capacity(lrow.len() + rrow.len());
-            combined.extend_from_slice(lrow);
-            combined.extend_from_slice(&rrow);
-            let ok = match residual_on {
-                Some(pred) => is_truthy(&eval_bound_expr_with_params(
-                    pred,
-                    &joined_cols,
-                    &combined,
-                    &[],
-                    &[],
-                    params,
-                )?),
-                None => true,
-            };
-            if ok {
-                out.push(combined);
-                matched = true;
-            }
-        }
-
         if join_type == JoinType::Left && !matched {
-            let mut combined = Vec::with_capacity(lrow.len() + right_columns.len());
-            combined.extend_from_slice(lrow);
-            combined.resize(lrow.len() + right_columns.len(), Value::Null);
-            out.push(combined);
+            combined_buf.clear();
+            combined_buf.extend_from_slice(lrow);
+            combined_buf.resize(lrow.len() + right_columns.len(), Value::Null);
+            on_match(&combined_buf)?;
         }
     }
 
-    Ok(out)
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

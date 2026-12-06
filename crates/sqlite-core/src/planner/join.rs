@@ -2,10 +2,11 @@
 
 use std::collections::HashSet;
 
-use sqlite_types::Affinity;
+use sqlite_types::{Affinity, Collation};
 
+use crate::execution::expression::{binary_compare_collation_in_bound, expr_affinity_in_bound};
 use crate::planner::physical::{
-    PhysicalOperator, col_is_index_compatible, combine_conjuncts, flatten_and,
+    HashJoinKey, PhysicalOperator, col_is_index_compatible, combine_conjuncts, flatten_and,
     plan_table_source_costed,
 };
 use crate::planner::{CostModel, SelectPlan, TableBinding};
@@ -17,12 +18,13 @@ struct JoinStepResult {
     columns: Vec<BoundColumn>,
     est_rows: f64,
     est_cost: f64,
+    left_order_by_satisfied: bool,
 }
 
 pub(crate) fn plan_join_pipeline(
     select: &SelectPlan,
     stats: &DatabaseStats,
-) -> (PhysicalOperator, Vec<BoundColumn>) {
+) -> (PhysicalOperator, Vec<BoundColumn>, bool) {
     let first_table = TableBinding {
         schema: select.schema.clone(),
         indexes: select.indexes.clone(),
@@ -91,13 +93,14 @@ pub(crate) fn plan_join_pipeline(
 
     let mut current = if inner_tables.len() == 1 {
         let tbl = &inner_tables[0];
-        let (op, est_rows, est_cost) =
+        let (op, est_rows, est_cost, left_order_by_satisfied) =
             plan_table_source_costed(tbl, &pushed_single[0], select, stats);
         JoinStepResult {
             op,
             columns: BoundColumn::from_table(&tbl.qualifier, &tbl.schema),
             est_rows,
             est_cost,
+            left_order_by_satisfied,
         }
     } else {
         plan_reordered_inner_group(
@@ -136,7 +139,7 @@ pub(crate) fn plan_join_pipeline(
         };
     }
 
-    (current.op, current.columns)
+    (current.op, current.columns, current.left_order_by_satisfied)
 }
 
 fn plan_reordered_inner_group(
@@ -147,17 +150,18 @@ fn plan_reordered_inner_group(
     stats: &DatabaseStats,
 ) -> JoinStepResult {
     let n = tables.len();
-    let mut best_overall: Option<JoinStepResult> = None;
+    let mut best_overall: Option<(JoinStepResult, f64)> = None;
 
     for start_idx in 0..n {
         let start_tbl = &tables[start_idx];
-        let (start_op, start_rows, start_cost) =
+        let (start_op, start_rows, start_cost, left_order_by_satisfied) =
             plan_table_source_costed(start_tbl, &pushed_single[start_idx], select, stats);
         let mut chain = JoinStepResult {
             op: start_op,
             columns: BoundColumn::from_table(&start_tbl.qualifier, &start_tbl.schema),
             est_rows: start_rows,
             est_cost: start_cost,
+            left_order_by_satisfied,
         };
 
         let mut joined = vec![false; n];
@@ -223,15 +227,24 @@ fn plan_reordered_inner_group(
             };
         }
 
+        let effective_cost = if !select.order_by.is_empty() && !chain.left_order_by_satisfied {
+            let r = chain.est_rows.max(1.0);
+            chain.est_cost + r * r.max(2.0).log2() * 0.08
+        } else {
+            chain.est_cost
+        };
+
         if best_overall
             .as_ref()
-            .is_none_or(|b| chain.est_cost < b.est_cost)
+            .is_none_or(|(_, best_cost)| effective_cost < *best_cost)
         {
-            best_overall = Some(chain);
+            best_overall = Some((chain, effective_cost));
         }
     }
 
-    best_overall.expect("at least one table in inner join group")
+    best_overall
+        .map(|(res, _)| res)
+        .expect("at least one table in inner join group")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -265,8 +278,22 @@ fn build_join_step_from_ref(
         return indexed;
     }
 
+    if let Some(hashed) = try_hash_join(
+        left,
+        right,
+        &right_cols,
+        &combined_cols,
+        join_type,
+        on_conjuncts,
+        right_pushed_where,
+        select,
+        stats,
+    ) {
+        return hashed;
+    }
+
     // Fallback: materialized NestedLoopJoin (with index scan possible on `right` for its own pushed filter).
-    let (right_op, _right_rows, _right_cost) =
+    let (right_op, _right_rows, _right_cost, _) =
         plan_table_source_costed(right, right_pushed_where, select, stats);
     let step_cost =
         CostModel::estimate_join_step_cost(left.est_rows, &right.schema, stats, None, false);
@@ -283,6 +310,7 @@ fn build_join_step_from_ref(
         columns: combined_cols,
         est_rows: step_cost.scan_rows,
         est_cost: left.est_cost + step_cost.total_cost,
+        left_order_by_satisfied: left.left_order_by_satisfied,
     }
 }
 
@@ -339,6 +367,134 @@ fn try_best_index_join(
     }
 
     best.map(|(res, _)| res)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_hash_join(
+    left: &JoinStepResult,
+    right: &TableBinding,
+    right_cols: &[BoundColumn],
+    combined_cols: &[BoundColumn],
+    join_type: JoinType,
+    on_conjuncts: &[Expr],
+    right_pushed_where: &[Expr],
+    select: &SelectPlan,
+    stats: &DatabaseStats,
+) -> Option<JoinStepResult> {
+    let mut used = vec![false; on_conjuncts.len()];
+    let mut hash_keys = Vec::new();
+
+    for (idx, expr) in on_conjuncts.iter().enumerate() {
+        let Expr::Binary {
+            left: lhs,
+            op: BinaryOp::Eq,
+            right: rhs,
+        } = expr
+        else {
+            continue;
+        };
+        let (left_expr, right_expr) = if is_side_join_expr(lhs, &left.columns, right_cols)
+            && is_side_join_expr(rhs, right_cols, &left.columns)
+        {
+            (lhs.as_ref().clone(), rhs.as_ref().clone())
+        } else if is_side_join_expr(rhs, &left.columns, right_cols)
+            && is_side_join_expr(lhs, right_cols, &left.columns)
+        {
+            (rhs.as_ref().clone(), lhs.as_ref().clone())
+        } else {
+            continue;
+        };
+
+        let left_affinity = expr_affinity_in_bound(&left_expr, &left.columns);
+        let right_affinity = expr_affinity_in_bound(&right_expr, right_cols);
+        let collation =
+            binary_compare_collation_in_bound(lhs, rhs, combined_cols).unwrap_or(Collation::Binary);
+        used[idx] = true;
+        hash_keys.push(HashJoinKey {
+            left_expr,
+            right_expr,
+            left_affinity,
+            right_affinity,
+            collation,
+        });
+    }
+
+    if hash_keys.is_empty() {
+        return None;
+    }
+
+    let residual: Vec<Expr> = on_conjuncts
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !used[*i])
+        .map(|(_, e)| e.clone())
+        .collect();
+    let (right_op, right_rows, _right_cost, _) =
+        plan_table_source_costed(right, right_pushed_where, select, stats);
+    let step_cost =
+        CostModel::estimate_hash_join_cost(left.est_rows, &right.schema, stats, right_rows);
+
+    Some(JoinStepResult {
+        op: PhysicalOperator::HashJoin {
+            left: Box::new(left.op.clone()),
+            right: Box::new(right_op),
+            join_type,
+            left_columns: left.columns.clone(),
+            right_columns: right_cols.to_vec(),
+            hash_keys,
+            residual_on: combine_conjuncts(&residual),
+        },
+        columns: combined_cols.to_vec(),
+        est_rows: step_cost.scan_rows,
+        est_cost: left.est_cost + step_cost.total_cost,
+        left_order_by_satisfied: left.left_order_by_satisfied,
+    })
+}
+
+fn is_side_join_expr(expr: &Expr, side: &[BoundColumn], other: &[BoundColumn]) -> bool {
+    fn check(expr: &Expr, side: &[BoundColumn], other: &[BoundColumn], saw_col: &mut bool) -> bool {
+        match expr {
+            Expr::Literal(_) | Expr::Parameter { .. } => true,
+            Expr::Column { table, name } => {
+                *saw_col = true;
+                if let Some(q) = table {
+                    side.iter().any(|c| {
+                        c.qualifier.eq_ignore_ascii_case(q)
+                            && c.column.name.eq_ignore_ascii_case(name)
+                    })
+                } else {
+                    let in_side = side
+                        .iter()
+                        .filter(|c| c.column.name.eq_ignore_ascii_case(name))
+                        .count();
+                    let in_other = other
+                        .iter()
+                        .any(|c| c.column.name.eq_ignore_ascii_case(name));
+                    in_side == 1 && !in_other
+                }
+            }
+            Expr::Function { args, .. } => args.iter().all(|a| check(a, side, other, saw_col)),
+            Expr::Unary { expr, .. } | Expr::Collate { expr, .. } => {
+                check(expr, side, other, saw_col)
+            }
+            Expr::Binary { left, right, .. } => {
+                check(left, side, other, saw_col) && check(right, side, other, saw_col)
+            }
+            Expr::Between {
+                expr, low, high, ..
+            } => {
+                check(expr, side, other, saw_col)
+                    && check(low, side, other, saw_col)
+                    && check(high, side, other, saw_col)
+            }
+            Expr::InList { expr, list, .. } => {
+                check(expr, side, other, saw_col)
+                    && list.iter().all(|item| check(item, side, other, saw_col))
+            }
+        }
+    }
+    let mut saw_col = false;
+    check(expr, side, other, &mut saw_col) && saw_col
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -421,6 +577,7 @@ fn try_secondary_index_join(
         columns: combined_cols.to_vec(),
         est_rows: step_cost.scan_rows,
         est_cost: left.est_cost + step_cost.total_cost,
+        left_order_by_satisfied: left.left_order_by_satisfied,
     })
 }
 
@@ -479,6 +636,7 @@ fn try_rowid_lookup_join(
         columns: combined_cols.to_vec(),
         est_rows: step_cost.scan_rows,
         est_cost: left.est_cost + step_cost.total_cost,
+        left_order_by_satisfied: left.left_order_by_satisfied,
     })
 }
 

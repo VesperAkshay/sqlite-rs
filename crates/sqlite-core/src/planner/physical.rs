@@ -1,6 +1,6 @@
 //! Physical query planning with range scans, sort elimination, covering checks, and EXPLAIN.
 
-use sqlite_types::{Collation, Value};
+use sqlite_types::{Affinity, Collation, Value};
 
 use crate::planner::join::plan_join_pipeline;
 use crate::planner::{
@@ -21,6 +21,21 @@ pub enum TxControlOp {
     Commit,
     /// Roll back the active write transaction (`ROLLBACK`).
     Rollback,
+}
+
+/// Equi-join key specification for [`PhysicalOperator::HashJoin`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct HashJoinKey {
+    /// Key expression evaluated against the probe (left) row.
+    pub left_expr: Expr,
+    /// Key expression evaluated against the build (right) row.
+    pub right_expr: Expr,
+    /// Declared/inferred affinity of the left key expression.
+    pub left_affinity: Option<Affinity>,
+    /// Declared/inferred affinity of the right key expression.
+    pub right_affinity: Option<Affinity>,
+    /// Resolved SQLite collation for key comparison and hashing.
+    pub collation: Collation,
 }
 
 /// Range bound expression attached to an [`PhysicalOperator::IndexRangeScan`].
@@ -231,6 +246,23 @@ pub enum PhysicalOperator {
         /// Additional non-index `ON` predicates.
         residual_on: Option<Expr>,
     },
+    /// In-memory hash join building on `right` and probing from `left`.
+    HashJoin {
+        /// Probe (left) row stream.
+        left: Box<PhysicalOperator>,
+        /// Build (right) row stream.
+        right: Box<PhysicalOperator>,
+        /// Join flavor (`Inner` or `Left`).
+        join_type: JoinType,
+        /// Column layout produced by `left`.
+        left_columns: Vec<BoundColumn>,
+        /// Column layout produced by `right`.
+        right_columns: Vec<BoundColumn>,
+        /// Equi-join key specifications.
+        hash_keys: Vec<HashJoinKey>,
+        /// Additional non-hash `ON` predicates evaluated after bucket match.
+        residual_on: Option<Expr>,
+    },
     /// Filters scanned rows using `predicate`.
     Filter {
         /// Upstream row source.
@@ -424,7 +456,7 @@ impl PhysicalPlanner {
             return Self::plan_simple_single_table(select, stats);
         }
 
-        let (source_op, row_columns) = if select.joins.is_empty() {
+        let (source_op, row_columns, join_order_satisfied) = if select.joins.is_empty() {
             let mut conjuncts = Vec::new();
             if let Some(ref filter) = select.filter {
                 flatten_and(filter, &mut conjuncts);
@@ -434,8 +466,8 @@ impl PhysicalPlanner {
                 indexes: select.indexes.clone(),
                 qualifier: select.from_qualifier.clone(),
             };
-            let (scan, _, _) = plan_table_source_costed(&table, &conjuncts, &select, stats);
-            (scan, select.output_columns.clone())
+            let (scan, _, _, _) = plan_table_source_costed(&table, &conjuncts, &select, stats);
+            (scan, select.output_columns.clone(), false)
         } else {
             plan_join_pipeline(&select, stats)
         };
@@ -450,7 +482,7 @@ impl PhysicalPlanner {
                 projections: select.projections,
                 order_by: select.order_by,
             }
-        } else if select.order_by.is_empty() {
+        } else if select.order_by.is_empty() || join_order_satisfied {
             PhysicalOperator::Projection {
                 input: Box::new(source_op),
                 row_columns,
@@ -702,6 +734,24 @@ fn collect_op_lines(op: &PhysicalOperator, out: &mut Vec<String>) {
                 *covering,
             ));
         }
+        PhysicalOperator::HashJoin {
+            left,
+            right,
+            join_type,
+            ..
+        } => {
+            collect_op_lines(left, out);
+            collect_op_lines(right, out);
+            let prefix = match join_type {
+                JoinType::Inner => "INNER HASH JOIN",
+                JoinType::Left => "LEFT HASH JOIN",
+            };
+            if let Some(tbl) = op_table_name(right) {
+                out.push(format!("{prefix} TABLE {tbl}"));
+            } else {
+                out.push(prefix.to_owned());
+            }
+        }
         PhysicalOperator::Filter { input, .. } => {
             collect_op_lines(input, out);
             out.push("FILTER".to_owned());
@@ -759,6 +809,16 @@ fn collect_op_lines(op: &PhysicalOperator, out: &mut Vec<String>) {
                 out.push("LIMIT".to_owned());
             }
         }
+    }
+}
+
+fn op_table_name(op: &PhysicalOperator) -> Option<&str> {
+    match op {
+        PhysicalOperator::TableScan { schema }
+        | PhysicalOperator::RowidScan { schema, .. }
+        | PhysicalOperator::IndexRangeScan { schema, .. } => Some(&schema.name),
+        PhysicalOperator::Filter { input, .. } => op_table_name(input),
+        _ => None,
     }
 }
 
@@ -903,13 +963,30 @@ fn select_dml_access_plan(
     DmlAccessPlan::TableScan
 }
 
+#[allow(clippy::too_many_lines)]
 pub(crate) fn plan_table_source_costed(
     table: &TableBinding,
     conjuncts: &[Expr],
     full_select: &SelectPlan,
     stats: &DatabaseStats,
-) -> (PhysicalOperator, f64, f64) {
+) -> (PhysicalOperator, f64, f64, bool) {
     let table_cols = BoundColumn::from_table(&table.qualifier, &table.schema);
+    let order_by_for_table = if !full_select.joins.is_empty()
+        && !full_select.order_by.is_empty()
+        && full_select.group_by.is_empty()
+        && full_select.aggregates.is_empty()
+        && full_select.order_by.iter().all(|item| {
+            let refs = crate::planner::join::referenced_qualifiers(
+                &item.expr,
+                &full_select.output_columns,
+            );
+            refs.len() == 1 && refs[0].eq_ignore_ascii_case(&table.qualifier)
+        }) {
+        full_select.order_by.clone()
+    } else {
+        Vec::new()
+    };
+
     let single_select = SelectPlan {
         schema: table.schema.clone(),
         indexes: table.indexes.clone(),
@@ -926,14 +1003,21 @@ pub(crate) fn plan_table_source_costed(
         group_by: Vec::new(),
         having: None,
         aggregates: Vec::new(),
-        order_by: Vec::new(),
+        order_by: order_by_for_table,
         limit: None,
         offset: None,
     };
     let seq_cost = CostModel::estimate_table_scan_cost(&single_select, stats, conjuncts.len());
-    if let Some(cand) = select_best_index(&single_select, conjuncts, stats) {
+    let rowid_cand = if single_select.order_by.is_empty() {
+        None
+    } else {
+        select_rowid_candidate(&single_select, conjuncts)
+    };
+    let chosen = select_best_index(&single_select, conjuncts, stats);
+    if let Some(cand) = chosen {
         let covering = full_select.joins.is_empty() && cand.covering;
         let residual_expr = combine_conjuncts(&cand.residual);
+        let order_satisfied = cand.order_by_eliminated;
         let mut op = PhysicalOperator::IndexRangeScan {
             schema: table.schema.clone(),
             index: cand.index,
@@ -951,7 +1035,33 @@ pub(crate) fn plan_table_source_costed(
                 predicate,
             };
         }
-        return (op, cand.estimated_rows, cand.estimated_cost);
+        return (
+            op,
+            cand.estimated_rows,
+            cand.estimated_cost,
+            order_satisfied,
+        );
+    }
+
+    if let Some(rc) = rowid_cand
+        && rc.order_by_eliminated
+    {
+        let residual_expr = combine_conjuncts(&rc.residual);
+        let mut op = PhysicalOperator::RowidScan {
+            schema: table.schema.clone(),
+            eq_expr: rc.eq_expr,
+            range_lower: rc.range_lower,
+            range_upper: rc.range_upper,
+            reverse: rc.reverse,
+        };
+        if let Some(predicate) = residual_expr {
+            op = PhysicalOperator::Filter {
+                input: Box::new(op),
+                row_columns: table_cols,
+                predicate,
+            };
+        }
+        return (op, seq_cost.scan_rows, seq_cost.total_cost, true);
     }
 
     let mut op = PhysicalOperator::TableScan {
@@ -964,7 +1074,7 @@ pub(crate) fn plan_table_source_costed(
             predicate,
         };
     }
-    (op, seq_cost.scan_rows, seq_cost.total_cost)
+    (op, seq_cost.scan_rows, seq_cost.total_cost, false)
 }
 
 struct IndexCandidate {

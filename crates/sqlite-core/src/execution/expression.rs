@@ -742,6 +742,242 @@ fn column_expr_collation(expr: &Expr, columns: ColumnScope<'_>) -> Option<sqlite
     }
 }
 
+pub(crate) fn binary_compare_collation_in_bound(
+    left: &Expr,
+    right: &Expr,
+    columns: &[BoundColumn],
+) -> Result<sqlite_types::Collation, EngineError> {
+    binary_compare_collation(left, right, ColumnScope::Bound(columns))
+}
+
+pub(crate) fn expr_affinity_in_bound(expr: &Expr, columns: &[BoundColumn]) -> Option<Affinity> {
+    expr_affinity(expr, ColumnScope::Bound(columns))
+}
+
+pub(crate) fn comparison_side_affinities(
+    aff_l: Option<Affinity>,
+    aff_r: Option<Affinity>,
+) -> (Option<Affinity>, Option<Affinity>) {
+    let is_numeric = |a| {
+        matches!(
+            a,
+            Some(Affinity::Integer | Affinity::Real | Affinity::Numeric)
+        )
+    };
+    if is_numeric(aff_l) && !is_numeric(aff_r) {
+        (None, Some(Affinity::Numeric))
+    } else if is_numeric(aff_r) && !is_numeric(aff_l) {
+        (Some(Affinity::Numeric), None)
+    } else if aff_l == Some(Affinity::Text) && matches!(aff_r, None | Some(Affinity::Blob)) {
+        (None, Some(Affinity::Text))
+    } else if aff_r == Some(Affinity::Text) && matches!(aff_l, None | Some(Affinity::Blob)) {
+        (Some(Affinity::Text), None)
+    } else {
+        (None, None)
+    }
+}
+
+pub(crate) fn apply_optional_value_affinity(aff: Option<Affinity>, val: Value) -> Value {
+    match aff {
+        Some(a) => apply_value_affinity(a, val),
+        None => val,
+    }
+}
+
+/// Pre-compiled row predicate that resolves column indices, affinities, and collations once
+/// before a scan loop to avoid repeated AST/schema lookups per row.
+pub(crate) enum CompiledFilter<'a> {
+    AlwaysFalse,
+    CompareColConst {
+        col_idx: usize,
+        op: BinaryOp,
+        rhs: Value,
+        cast_lhs: Option<Affinity>,
+        collation: sqlite_types::Collation,
+    },
+    And(Vec<CompiledFilter<'a>>),
+    Fallback(&'a Expr),
+}
+
+impl<'a> CompiledFilter<'a> {
+    pub(crate) fn compile(
+        expr: &'a Expr,
+        columns: &[BoundColumn],
+        params: &[Value],
+    ) -> Result<Self, EngineError> {
+        match expr {
+            Expr::Binary {
+                left,
+                op: BinaryOp::And,
+                right,
+            } => Ok(Self::And(vec![
+                Self::compile(left, columns, params)?,
+                Self::compile(right, columns, params)?,
+            ])),
+            Expr::Binary { left, op, right }
+                if matches!(
+                    op,
+                    BinaryOp::Eq
+                        | BinaryOp::Neq
+                        | BinaryOp::Lt
+                        | BinaryOp::Lte
+                        | BinaryOp::Gt
+                        | BinaryOp::Gte
+                ) =>
+            {
+                let collation = binary_compare_collation_in_bound(left, right, columns)?;
+                let aff_l = expr_affinity_in_bound(left, columns);
+                let aff_r = expr_affinity_in_bound(right, columns);
+                if let Expr::Column { table, name } = left.as_ref()
+                    && matches!(right.as_ref(), Expr::Literal(_) | Expr::Parameter { .. })
+                {
+                    let col_idx = resolve_bound_column_index(table.as_deref(), name, columns)?;
+                    let raw_rhs =
+                        eval_bound_expr_with_params(right, columns, &[], &[], &[], params)?;
+                    if matches!(raw_rhs, Value::Null) {
+                        return Ok(Self::AlwaysFalse);
+                    }
+                    let (cast_lhs, cast_rhs) = comparison_side_affinities(aff_l, aff_r);
+                    let rhs = apply_optional_value_affinity(cast_rhs, raw_rhs);
+                    return Ok(Self::CompareColConst {
+                        col_idx,
+                        op: *op,
+                        rhs,
+                        cast_lhs,
+                        collation,
+                    });
+                }
+                if let Expr::Column { table, name } = right.as_ref()
+                    && matches!(left.as_ref(), Expr::Literal(_) | Expr::Parameter { .. })
+                {
+                    let col_idx = resolve_bound_column_index(table.as_deref(), name, columns)?;
+                    let raw_lhs =
+                        eval_bound_expr_with_params(left, columns, &[], &[], &[], params)?;
+                    if matches!(raw_lhs, Value::Null) {
+                        return Ok(Self::AlwaysFalse);
+                    }
+                    let (cast_lhs, cast_rhs) = comparison_side_affinities(aff_l, aff_r);
+                    let rhs = apply_optional_value_affinity(cast_lhs, raw_lhs);
+                    let flipped = match op {
+                        BinaryOp::Lt => BinaryOp::Gt,
+                        BinaryOp::Lte => BinaryOp::Gte,
+                        BinaryOp::Gt => BinaryOp::Lt,
+                        BinaryOp::Gte => BinaryOp::Lte,
+                        other => *other,
+                    };
+                    return Ok(Self::CompareColConst {
+                        col_idx,
+                        op: flipped,
+                        rhs,
+                        cast_lhs: cast_rhs,
+                        collation,
+                    });
+                }
+                Ok(Self::Fallback(expr))
+            }
+            _ => Ok(Self::Fallback(expr)),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn single_col_index(&self) -> Option<usize> {
+        match self {
+            Self::CompareColConst { col_idx, .. } => Some(*col_idx),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_truthy_col_val(&self, val: ValueRef<'_>) -> bool {
+        let Self::CompareColConst {
+            op,
+            rhs,
+            cast_lhs,
+            collation,
+            ..
+        } = self
+        else {
+            return false;
+        };
+        if matches!(val, ValueRef::Null) {
+            return false;
+        }
+        let cmp = if let Some(aff) = cast_lhs {
+            let converted = apply_value_affinity_ref(*aff, EvalVal::Borrowed(val));
+            converted
+                .as_ref()
+                .sqlite_cmp_collation(rhs.as_ref(), *collation)
+        } else {
+            val.sqlite_cmp_collation(rhs.as_ref(), *collation)
+        };
+        match op {
+            BinaryOp::Eq => cmp == Ordering::Equal,
+            BinaryOp::Neq => cmp != Ordering::Equal,
+            BinaryOp::Lt => cmp == Ordering::Less,
+            BinaryOp::Lte => cmp != Ordering::Greater,
+            BinaryOp::Gt => cmp == Ordering::Greater,
+            BinaryOp::Gte => cmp != Ordering::Less,
+            _ => unreachable!("non-comparison operator"),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_truthy<'r, R: BorrowedRowAccess<'r>>(
+        &self,
+        columns: &[BoundColumn],
+        row: &R,
+        params: &'r [Value],
+    ) -> Result<bool, EngineError>
+    where
+        'a: 'r,
+    {
+        match self {
+            Self::AlwaysFalse => Ok(false),
+            Self::CompareColConst {
+                col_idx,
+                op,
+                rhs,
+                cast_lhs,
+                collation,
+            } => {
+                let lhs = row.col_ref(*col_idx)?;
+                if matches!(lhs, ValueRef::Null) {
+                    return Ok(false);
+                }
+                let cmp = if let Some(aff) = cast_lhs {
+                    let converted = apply_value_affinity_ref(*aff, EvalVal::Borrowed(lhs));
+                    converted
+                        .as_ref()
+                        .sqlite_cmp_collation(rhs.as_ref(), *collation)
+                } else {
+                    lhs.sqlite_cmp_collation(rhs.as_ref(), *collation)
+                };
+                Ok(match op {
+                    BinaryOp::Eq => cmp == Ordering::Equal,
+                    BinaryOp::Neq => cmp != Ordering::Equal,
+                    BinaryOp::Lt => cmp == Ordering::Less,
+                    BinaryOp::Lte => cmp != Ordering::Greater,
+                    BinaryOp::Gt => cmp == Ordering::Greater,
+                    BinaryOp::Gte => cmp != Ordering::Less,
+                    _ => unreachable!("non-comparison operator"),
+                })
+            }
+            Self::And(parts) => {
+                for p in parts {
+                    if !p.is_truthy(columns, row, params)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            Self::Fallback(expr) => {
+                let cond = eval_bound_expr_ref(expr, columns, row, &[], &[], params)?;
+                Ok(is_truthy_ref(cond.as_ref()))
+            }
+        }
+    }
+}
+
 fn binary_compare_collation(
     left: &Expr,
     right: &Expr,
@@ -797,23 +1033,16 @@ fn apply_comparison_affinity_ref<'a>(
     rhs: EvalVal<'a>,
     aff_r: Option<Affinity>,
 ) -> (EvalVal<'a>, EvalVal<'a>) {
-    let is_numeric = |a| {
-        matches!(
-            a,
-            Some(Affinity::Integer | Affinity::Real | Affinity::Numeric)
-        )
+    let (cast_l, cast_r) = comparison_side_affinities(aff_l, aff_r);
+    let lhs = match cast_l {
+        Some(a) => apply_value_affinity_ref(a, lhs),
+        None => lhs,
     };
-    if is_numeric(aff_l) && !is_numeric(aff_r) {
-        (lhs, apply_value_affinity_ref(Affinity::Numeric, rhs))
-    } else if is_numeric(aff_r) && !is_numeric(aff_l) {
-        (apply_value_affinity_ref(Affinity::Numeric, lhs), rhs)
-    } else if aff_l == Some(Affinity::Text) && matches!(aff_r, None | Some(Affinity::Blob)) {
-        (lhs, apply_value_affinity_ref(Affinity::Text, rhs))
-    } else if aff_r == Some(Affinity::Text) && matches!(aff_l, None | Some(Affinity::Blob)) {
-        (apply_value_affinity_ref(Affinity::Text, lhs), rhs)
-    } else {
-        (lhs, rhs)
-    }
+    let rhs = match cast_r {
+        Some(a) => apply_value_affinity_ref(a, rhs),
+        None => rhs,
+    };
+    (lhs, rhs)
 }
 
 fn apply_value_affinity_ref(affinity: Affinity, value: EvalVal<'_>) -> EvalVal<'_> {

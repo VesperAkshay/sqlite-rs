@@ -977,7 +977,8 @@ fn leaf_scan_is_index(plan: &PhysicalPlan) -> Option<bool> {
             PhysicalOperator::ConstantRow
             | PhysicalOperator::TableScan { .. }
             | PhysicalOperator::RowidScan { .. }
-            | PhysicalOperator::NestedLoopJoin { .. } => false,
+            | PhysicalOperator::NestedLoopJoin { .. }
+            | PhysicalOperator::HashJoin { .. } => false,
             PhysicalOperator::Projection { input, .. }
             | PhysicalOperator::Filter { input, .. }
             | PhysicalOperator::Sort { input, .. }
