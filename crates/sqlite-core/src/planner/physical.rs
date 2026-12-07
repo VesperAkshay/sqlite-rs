@@ -274,11 +274,11 @@ pub enum PhysicalOperator {
         /// Additional non-index `ON` predicates.
         residual_on: Option<Expr>,
     },
-    /// In-memory hash join building on `right` and probing from `left`.
+    /// In-memory hash join building on one side and probing from the other.
     HashJoin {
-        /// Probe (left) row stream.
+        /// Left row stream.
         left: Box<PhysicalOperator>,
-        /// Build (right) row stream.
+        /// Right row stream.
         right: Box<PhysicalOperator>,
         /// Join flavor (`Inner` or `Left`).
         join_type: JoinType,
@@ -290,6 +290,9 @@ pub enum PhysicalOperator {
         hash_keys: Vec<HashJoinKey>,
         /// Additional non-hash `ON` predicates evaluated after bucket match.
         residual_on: Option<Expr>,
+        /// When `true`, build the hash table on `left` and stream `right` as probe (only valid
+        /// for `INNER JOIN` when `ORDER BY` does not require left-stream order).
+        build_on_left: bool,
     },
     /// Filters scanned rows using `predicate`.
     Filter {

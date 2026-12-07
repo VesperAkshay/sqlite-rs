@@ -18,8 +18,8 @@ pub use cursor::{
     count_table_btree_with_metrics, lookup_table_row, lookup_table_row_with_metrics,
     max_table_rowid, scan_index_btree, scan_index_btree_with_metrics, scan_table_btree,
     scan_table_btree_with_metrics, seek_index_eq, seek_index_range, seek_index_range_with_metrics,
-    visit_index_range_stream_with_metrics, visit_table_btree_range_stream,
-    visit_table_btree_range_stream_dir, visit_table_btree_stream,
+    visit_index_range_stream_resumable_with_metrics, visit_index_range_stream_with_metrics,
+    visit_table_btree_range_stream, visit_table_btree_range_stream_dir, visit_table_btree_stream,
 };
 pub use index_mutate::{
     apply_index_delete, apply_index_insert, plan_index_delete, plan_index_insert,

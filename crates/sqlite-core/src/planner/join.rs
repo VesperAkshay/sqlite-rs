@@ -440,6 +440,9 @@ fn try_hash_join(
     let step_cost =
         CostModel::estimate_hash_join_cost(left.est_rows, &right.schema, stats, right_rows);
 
+    let build_on_left =
+        join_type == JoinType::Inner && !left.left_order_by_satisfied && left.est_rows < right_rows;
+
     Some(JoinStepResult {
         op: PhysicalOperator::HashJoin {
             left: Box::new(left.op.clone()),
@@ -449,11 +452,12 @@ fn try_hash_join(
             right_columns: right_cols.to_vec(),
             hash_keys,
             residual_on: combine_conjuncts(&residual),
+            build_on_left,
         },
         columns: combined_cols.to_vec(),
         est_rows: step_cost.scan_rows,
         est_cost: left.est_cost + step_cost.total_cost,
-        left_order_by_satisfied: left.left_order_by_satisfied,
+        left_order_by_satisfied: left.left_order_by_satisfied && !build_on_left,
     })
 }
 

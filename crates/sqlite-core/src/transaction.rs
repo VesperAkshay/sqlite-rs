@@ -2346,6 +2346,48 @@ impl<'a, S: WritablePageStore + LockableStore, J: JournalStore> ReadTransaction<
         )
     }
 
+    /// Resumable variant of [`ReadTransaction::visit_index_range_stream_with_metrics`].
+    ///
+    /// # Errors
+    /// Returns [`PagerStreamError::Pager`] on inactive transaction or B-tree/pager failure,
+    /// or [`PagerStreamError::Callback`] if `on_entry` fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn visit_index_range_stream_resumable_with_metrics<E, F>(
+        &self,
+        root_page: PageId,
+        specs: &[IndexColumnSpec],
+        eq_prefix: &[Value],
+        range_lower: Option<&IndexRangeBound>,
+        range_upper: Option<&IndexRangeBound>,
+        resume_after: Option<&[Value]>,
+        reverse: bool,
+        on_entry: F,
+    ) -> Result<BtreeScanMetrics, PagerStreamError<E>>
+    where
+        F: FnMut(&[u8]) -> Result<ScanControl, E>,
+    {
+        if self.state != TransactionState::Active {
+            return Err(PagerStreamError::Pager(PagerError::Storage(
+                StorageError::Io(std::io::Error::other("transaction is not active")),
+            )));
+        }
+        let mgr = self.manager.as_deref().ok_or_else(|| {
+            PagerStreamError::Pager(PagerError::Storage(StorageError::Io(
+                std::io::Error::other("transaction is not active"),
+            )))
+        })?;
+        mgr.pager.visit_index_range_stream_resumable_with_metrics(
+            root_page,
+            specs,
+            eq_prefix,
+            range_lower,
+            range_upper,
+            resume_after,
+            reverse,
+            on_entry,
+        )
+    }
+
     fn release_pin_and_lock(&mut self) {
         if let Some(manager) = self.manager.as_deref_mut() {
             if let Some(pin) = manager.pinned_snapshot.take() {
@@ -2925,6 +2967,45 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> WriteTransaction<'_,
             reverse,
             on_entry,
         )
+    }
+
+    /// Resumable variant of [`WriteTransaction::visit_index_range_stream_with_metrics`].
+    ///
+    /// # Errors
+    /// Returns [`PagerStreamError::Pager`] on inactive transaction or B-tree/pager failure,
+    /// or [`PagerStreamError::Callback`] if `on_entry` fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn visit_index_range_stream_resumable_with_metrics<E, F>(
+        &self,
+        root_page: PageId,
+        specs: &[IndexColumnSpec],
+        eq_prefix: &[Value],
+        range_lower: Option<&IndexRangeBound>,
+        range_upper: Option<&IndexRangeBound>,
+        resume_after: Option<&[Value]>,
+        reverse: bool,
+        on_entry: F,
+    ) -> Result<BtreeScanMetrics, PagerStreamError<E>>
+    where
+        F: FnMut(&[u8]) -> Result<ScanControl, E>,
+    {
+        if self.state != TransactionState::Active {
+            return Err(PagerStreamError::Pager(PagerError::Storage(
+                StorageError::Io(std::io::Error::other("transaction is not active")),
+            )));
+        }
+        self.manager
+            .pager
+            .visit_index_range_stream_resumable_with_metrics(
+                root_page,
+                specs,
+                eq_prefix,
+                range_lower,
+                range_upper,
+                resume_after,
+                reverse,
+                on_entry,
+            )
     }
 
     /// Returns the highest `rowid` in the table B-tree rooted at `root_page` in `O(height)` reads,

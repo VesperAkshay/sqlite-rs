@@ -1,7 +1,7 @@
 //! Top-level SQL execution engine integrating parser, catalog, planners, and transactions.
 
 use std::cell::Cell;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -22,8 +22,7 @@ use crate::execution::aggregate::{
 };
 use crate::execution::expression::{
     AggregateBinding, CompiledFilter, LazyIndexRow, LazyTableRow, OuterFrame, SubqueryDriver,
-    SubqueryEnv, apply_optional_value_affinity, check_constraint_passes,
-    collect_expr_required_cols, comparison_side_affinities, eval_bound_expr_ref,
+    SubqueryEnv, check_constraint_passes, collect_expr_required_cols, eval_bound_expr_ref,
     eval_bound_expr_ref_with_sq, eval_bound_expr_with_params, eval_bound_expr_with_sq,
     eval_expr_with_params, is_truthy, is_truthy_ref, max_record_cols_needed,
     resolve_bound_column_index, with_session_counters,
@@ -2968,13 +2967,13 @@ fn eval_rowid_bound(
     })
 }
 
-struct EvalIndexSeekBounds {
-    eq_vals: Vec<Value>,
-    lower_bound: Option<IndexRangeBound>,
-    upper_bound: Option<IndexRangeBound>,
+pub(super) struct EvalIndexSeekBounds {
+    pub(super) eq_vals: Vec<Value>,
+    pub(super) lower_bound: Option<IndexRangeBound>,
+    pub(super) upper_bound: Option<IndexRangeBound>,
 }
 
-fn eval_index_seek_bounds(
+pub(super) fn eval_index_seek_bounds(
     schema: &TableSchema,
     index: &crate::schema::IndexSchema,
     eq_prefix: &[Expr],
@@ -3326,17 +3325,19 @@ fn accumulate_btree_metrics(stats: &mut ExecutionStats, m: BtreeScanMetrics) {
     stats.rows_examined = stats.rows_examined.saturating_add(m.rows_examined);
 }
 
-struct IndexSeekRequest<'a> {
-    root_page: PageId,
-    specs: &'a [IndexColumnSpec],
-    eq_prefix: &'a [Value],
-    range_lower: Option<&'a IndexRangeBound>,
-    range_upper: Option<&'a IndexRangeBound>,
-    reverse: bool,
+pub(super) struct IndexSeekRequest<'a> {
+    pub(super) root_page: PageId,
+    pub(super) specs: &'a [IndexColumnSpec],
+    pub(super) eq_prefix: &'a [Value],
+    pub(super) range_lower: Option<&'a IndexRangeBound>,
+    pub(super) range_upper: Option<&'a IndexRangeBound>,
+    pub(super) reverse: bool,
 }
 
-type StreamRowVisitor<'a> = &'a mut dyn FnMut(i64, &[u8]) -> Result<ScanControl, EngineError>;
-type StreamIndexVisitor<'a> = &'a mut dyn FnMut(&[u8]) -> Result<ScanControl, EngineError>;
+pub(super) type StreamRowVisitor<'a> =
+    &'a mut dyn FnMut(i64, &[u8]) -> Result<ScanControl, EngineError>;
+pub(super) type StreamIndexVisitor<'a> =
+    &'a mut dyn FnMut(&[u8]) -> Result<ScanControl, EngineError>;
 
 fn map_stream_err(err: PagerStreamError<EngineError>) -> EngineError {
     match err {
@@ -3347,7 +3348,7 @@ fn map_stream_err(err: PagerStreamError<EngineError>) -> EngineError {
     }
 }
 
-trait QueryReader {
+pub(super) trait QueryReader {
     fn cache_stats(&self) -> CacheStats;
     fn read_table_with_metrics(
         &mut self,
@@ -3388,6 +3389,13 @@ trait QueryReader {
     fn visit_index_range_stream_with_metrics(
         &mut self,
         req: IndexSeekRequest<'_>,
+        stats: &mut ExecutionStats,
+        on_entry: StreamIndexVisitor<'_>,
+    ) -> Result<(), EngineError>;
+    fn visit_index_range_stream_resumable_with_metrics(
+        &mut self,
+        req: IndexSeekRequest<'_>,
+        resume_after: Option<&[Value]>,
         stats: &mut ExecutionStats,
         on_entry: StreamIndexVisitor<'_>,
     ) -> Result<(), EngineError>;
@@ -3493,13 +3501,24 @@ impl<S: PageStore> QueryReader for &Pager<S> {
         stats: &mut ExecutionStats,
         on_entry: StreamIndexVisitor<'_>,
     ) -> Result<(), EngineError> {
-        let m = Pager::visit_index_range_stream_with_metrics(
+        self.visit_index_range_stream_resumable_with_metrics(req, None, stats, on_entry)
+    }
+
+    fn visit_index_range_stream_resumable_with_metrics(
+        &mut self,
+        req: IndexSeekRequest<'_>,
+        resume_after: Option<&[Value]>,
+        stats: &mut ExecutionStats,
+        on_entry: StreamIndexVisitor<'_>,
+    ) -> Result<(), EngineError> {
+        let m = Pager::visit_index_range_stream_resumable_with_metrics(
             self,
             req.root_page,
             req.specs,
             req.eq_prefix,
             req.range_lower,
             req.range_upper,
+            resume_after,
             req.reverse,
             |payload| on_entry(payload),
         )
@@ -3608,13 +3627,24 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> QueryReader
         stats: &mut ExecutionStats,
         on_entry: StreamIndexVisitor<'_>,
     ) -> Result<(), EngineError> {
-        let m = WriteTransaction::visit_index_range_stream_with_metrics(
+        self.visit_index_range_stream_resumable_with_metrics(req, None, stats, on_entry)
+    }
+
+    fn visit_index_range_stream_resumable_with_metrics(
+        &mut self,
+        req: IndexSeekRequest<'_>,
+        resume_after: Option<&[Value]>,
+        stats: &mut ExecutionStats,
+        on_entry: StreamIndexVisitor<'_>,
+    ) -> Result<(), EngineError> {
+        let m = WriteTransaction::visit_index_range_stream_resumable_with_metrics(
             self,
             req.root_page,
             req.specs,
             req.eq_prefix,
             req.range_lower,
             req.range_upper,
+            resume_after,
             req.reverse,
             |payload| on_entry(payload),
         )
@@ -3723,13 +3753,24 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> QueryReader
         stats: &mut ExecutionStats,
         on_entry: StreamIndexVisitor<'_>,
     ) -> Result<(), EngineError> {
-        let m = ReadTransaction::visit_index_range_stream_with_metrics(
+        self.visit_index_range_stream_resumable_with_metrics(req, None, stats, on_entry)
+    }
+
+    fn visit_index_range_stream_resumable_with_metrics(
+        &mut self,
+        req: IndexSeekRequest<'_>,
+        resume_after: Option<&[Value]>,
+        stats: &mut ExecutionStats,
+        on_entry: StreamIndexVisitor<'_>,
+    ) -> Result<(), EngineError> {
+        let m = ReadTransaction::visit_index_range_stream_resumable_with_metrics(
             self,
             req.root_page,
             req.specs,
             req.eq_prefix,
             req.range_lower,
             req.range_upper,
+            resume_after,
             req.reverse,
             |payload| on_entry(payload),
         )
@@ -3757,18 +3798,54 @@ fn run_query_with_metrics<R: QueryReader>(
 const MAX_RECURSIVE_CTE_ITERATIONS: usize = 10_000;
 const MAX_RECURSIVE_CTE_ROWS: usize = 1_000_000;
 
-struct ExecutorSubqueryContext<'a, R: QueryReader> {
-    reader: &'a mut R,
-    params: &'a [Value],
-    stats: &'a mut ExecutionStats,
-    subqueries: Vec<PhysicalSubquery>,
-    cache: Vec<Option<QueryResult>>,
-    ctes: Vec<(String, Vec<Vec<Value>>)>,
+pub(super) struct ExecutorSubqueryContext<'a, R: QueryReader> {
+    pub(super) reader: &'a mut R,
+    pub(super) params: &'a [Value],
+    pub(super) stats: &'a mut ExecutionStats,
+    pub(super) subqueries: Vec<PhysicalSubquery>,
+    pub(super) cache: Vec<Option<QueryResult>>,
+    pub(super) ctes: Vec<(String, Vec<Vec<Value>>)>,
 }
 
 impl<R: QueryReader> ExecutorSubqueryContext<'_, R> {
-    fn has_active_scope(&self, outer: &[OuterFrame<'_>]) -> bool {
+    pub(super) fn has_active_scope(&self, outer: &[OuterFrame<'_>]) -> bool {
         !self.subqueries.is_empty() || !outer.is_empty()
+    }
+
+    fn eval_subquery_first_row(
+        &mut self,
+        query: &QueryExpr,
+        outer: &[OuterFrame<'_>],
+    ) -> Result<Option<Vec<Value>>, EngineError> {
+        let Some(idx) = self.subqueries.iter().position(|s| &s.ast == query) else {
+            return Err(EngineError::Execution(
+                "missing compiled subquery plan".to_owned(),
+            ));
+        };
+        if !self.subqueries[idx].is_correlated
+            && let Some(cached) = &self.cache[idx]
+        {
+            return Ok(cached.rows.first().cloned());
+        }
+        let op = self.subqueries[idx].op.clone();
+        let (inner_op, prev_sq_len) = match &op {
+            PhysicalOperator::SubqueryScope { input, subqueries } => {
+                let prev = self.subqueries.len();
+                self.subqueries.extend(subqueries.iter().cloned());
+                self.cache.resize(self.subqueries.len(), None);
+                (input.as_ref(), Some(prev))
+            }
+            _ => (&op, None),
+        };
+        let res = (|| {
+            let mut stream = super::stream::build_row_stream(inner_op, self, outer, 1)?;
+            stream.next_row(self)
+        })();
+        if let Some(prev) = prev_sq_len {
+            self.subqueries.truncate(prev);
+            self.cache.truncate(prev);
+        }
+        res
     }
 
     fn eval_subquery_result(
@@ -3801,11 +3878,8 @@ impl<R: QueryReader> SubqueryDriver for ExecutorSubqueryContext<'_, R> {
         query: &QueryExpr,
         outer: &[OuterFrame<'_>],
     ) -> Result<Value, EngineError> {
-        let res = self.eval_subquery_result(query, outer)?;
-        Ok(res
-            .rows
-            .into_iter()
-            .next()
+        let row = self.eval_subquery_first_row(query, outer)?;
+        Ok(row
             .and_then(|mut r| r.drain(..).next())
             .unwrap_or(Value::Null))
     }
@@ -3815,8 +3889,7 @@ impl<R: QueryReader> SubqueryDriver for ExecutorSubqueryContext<'_, R> {
         query: &QueryExpr,
         outer: &[OuterFrame<'_>],
     ) -> Result<bool, EngineError> {
-        let res = self.eval_subquery_result(query, outer)?;
-        Ok(!res.rows.is_empty())
+        Ok(self.eval_subquery_first_row(query, outer)?.is_some())
     }
 
     fn eval_in_subquery(
@@ -3860,7 +3933,7 @@ fn eval_physical_query<R: QueryReader>(
 }
 
 #[allow(clippy::too_many_lines)]
-fn eval_physical_query_with_ctx<R: QueryReader>(
+pub(super) fn eval_physical_query_with_ctx<R: QueryReader>(
     op: &PhysicalOperator,
     ctx: &mut ExecutorSubqueryContext<'_, R>,
     outer: &[OuterFrame<'_>],
@@ -4444,8 +4517,101 @@ fn eval_limit_operator<R: QueryReader>(
             return Ok(result);
         }
     }
+    if let Some(columns) = operator_output_columns(input)
+        && is_row_streamable_for_limit(input)
+    {
+        let skip = match offset {
+            Some(expr) => eval_limit_int(expr, "OFFSET", ctx.params)?.max(0),
+            None => 0,
+        };
+        let take_limit = eval_limit_int(limit, "LIMIT", ctx.params)?;
+        let skip_u = usize::try_from(skip).unwrap_or(usize::MAX);
+        let remaining =
+            (take_limit >= 0).then(|| usize::try_from(take_limit).unwrap_or(usize::MAX));
+        if remaining == Some(0) {
+            return Ok(QueryResult {
+                columns,
+                rows: Vec::new(),
+            });
+        }
+        let child_hint = remaining.map_or(64, |rem| skip_u.saturating_add(rem).clamp(1, 64));
+        let (inner_op, prev_sq_len) = match input {
+            PhysicalOperator::SubqueryScope {
+                input: inner,
+                subqueries,
+            } => {
+                let prev = ctx.subqueries.len();
+                ctx.subqueries.extend(subqueries.iter().cloned());
+                ctx.cache.resize(ctx.subqueries.len(), None);
+                (inner.as_ref(), Some(prev))
+            }
+            _ => (input, None),
+        };
+        let stream_res = (|| {
+            let mut stream = super::stream::build_row_stream(inner_op, ctx, outer, child_hint)?;
+            for _ in 0..skip_u {
+                if stream.next_row(ctx)?.is_none() {
+                    return Ok(QueryResult {
+                        columns: columns.clone(),
+                        rows: Vec::new(),
+                    });
+                }
+            }
+            let mut rows = Vec::with_capacity(remaining.unwrap_or(0).min(1024));
+            let mut left = remaining;
+            while left != Some(0) {
+                let Some(row) = stream.next_row(ctx)? else {
+                    break;
+                };
+                rows.push(row);
+                if let Some(rem) = &mut left {
+                    *rem = rem.saturating_sub(1);
+                }
+            }
+            Ok(QueryResult {
+                columns: columns.clone(),
+                rows,
+            })
+        })();
+        if let Some(prev) = prev_sq_len {
+            ctx.subqueries.truncate(prev);
+            ctx.cache.truncate(prev);
+        }
+        return stream_res;
+    }
+
     let result = eval_physical_query_with_ctx(input, ctx, outer)?;
     apply_limit(result, limit, offset, ctx.params)
+}
+
+fn operator_output_columns(op: &PhysicalOperator) -> Option<Vec<String>> {
+    match op {
+        PhysicalOperator::SubqueryScope { input, .. }
+        | PhysicalOperator::WithCtes { input, .. }
+        | PhysicalOperator::Distinct { input }
+        | PhysicalOperator::Limit { input, .. } => operator_output_columns(input),
+        PhysicalOperator::Projection { columns, .. } => {
+            Some(columns.iter().map(|c| c.name.clone()).collect())
+        }
+        PhysicalOperator::Sort { projections, .. }
+        | PhysicalOperator::Aggregate { projections, .. } => {
+            Some(projections.iter().map(|c| c.name.clone()).collect())
+        }
+        PhysicalOperator::Compound { output_columns, .. } => {
+            Some(output_columns.iter().map(|c| c.name.clone()).collect())
+        }
+        _ => None,
+    }
+}
+
+fn is_row_streamable_for_limit(op: &PhysicalOperator) -> bool {
+    match op {
+        PhysicalOperator::SubqueryScope { input, .. } | PhysicalOperator::Limit { input, .. } => {
+            is_row_streamable_for_limit(input)
+        }
+        PhysicalOperator::Projection { .. } => true,
+        _ => false,
+    }
 }
 
 fn slice_rows(rows: Vec<Vec<Value>>, skip: usize, take: Option<usize>) -> Vec<Vec<Value>> {
@@ -4555,7 +4721,7 @@ fn unwrap_rowid_scan_with_filter(
     }
 }
 
-enum RowidScanBounds {
+pub(super) enum RowidScanBounds {
     Empty,
     Point(i64),
     Range {
@@ -4566,7 +4732,7 @@ enum RowidScanBounds {
     },
 }
 
-fn eval_rowid_scan_bounds(
+pub(super) fn eval_rowid_scan_bounds(
     schema: &TableSchema,
     eq_expr: Option<&Expr>,
     range_lower: Option<&RangeBoundExpr>,
@@ -4641,7 +4807,7 @@ fn eval_rowid_scan_bounds(
     })
 }
 
-fn rowid_matches_extra_bounds(
+pub(super) fn rowid_matches_extra_bounds(
     rowid: i64,
     extra_lower: Option<&(Value, bool)>,
     extra_upper: Option<&(Value, bool)>,
@@ -4884,7 +5050,7 @@ fn eval_rowid_scan<R: QueryReader>(
     }
 }
 
-fn eval_in_probe_keys(
+pub(super) fn eval_in_probe_keys(
     schema: &TableSchema,
     index: &crate::schema::IndexSchema,
     eq_len: usize,
@@ -6123,27 +6289,13 @@ fn eval_row_stream_with_ctx<R: QueryReader>(
             }
             Ok(out)
         }
-        PhysicalOperator::HashJoin {
-            left,
-            right,
-            join_type,
-            left_columns,
-            right_columns,
-            hash_keys,
-            residual_on,
-        } => {
-            let left_rows = eval_row_stream_with_ctx(left, ctx, outer)?;
-            let right_rows = eval_row_stream_with_ctx(right, ctx, outer)?;
-            eval_hash_join_from_rows(
-                &left_rows,
-                &right_rows,
-                *join_type,
-                left_columns,
-                right_columns,
-                hash_keys,
-                residual_on.as_ref(),
-                ctx.params,
-            )
+        PhysicalOperator::HashJoin { .. } => {
+            let mut stream = super::stream::build_row_stream(op, ctx, outer, 64)?;
+            let mut out = Vec::new();
+            while let Some(row) = stream.next_row(ctx)? {
+                out.push(row);
+            }
+            Ok(out)
         }
         other => eval_row_stream(other, ctx.reader, ctx.params, ctx.stats),
     }
@@ -6260,26 +6412,22 @@ fn eval_row_stream<R: QueryReader>(
             reader,
             stats,
         ),
-        PhysicalOperator::HashJoin {
-            left,
-            right,
-            join_type,
-            left_columns,
-            right_columns,
-            hash_keys,
-            residual_on,
-        } => eval_hash_join(
-            left,
-            right,
-            *join_type,
-            left_columns,
-            right_columns,
-            hash_keys,
-            residual_on.as_ref(),
-            params,
-            reader,
-            stats,
-        ),
+        PhysicalOperator::HashJoin { .. } => {
+            let mut ctx = ExecutorSubqueryContext {
+                reader,
+                params,
+                stats,
+                subqueries: Vec::new(),
+                cache: Vec::new(),
+                ctes: Vec::new(),
+            };
+            let mut stream = super::stream::build_row_stream(op, &mut ctx, &[], 64)?;
+            let mut out = Vec::new();
+            while let Some(row) = stream.next_row(&mut ctx)? {
+                out.push(row);
+            }
+            Ok(out)
+        }
         PhysicalOperator::Filter {
             input,
             row_columns,
@@ -6363,156 +6511,13 @@ fn eval_nested_loop_join<R: QueryReader>(
     Ok(out)
 }
 
-struct HashBuildEntry {
-    row_idx: usize,
-    keys: Vec<Value>,
-    next: Option<usize>,
+pub(super) struct HashBuildEntry {
+    pub(super) row_idx: usize,
+    pub(super) keys: Vec<Value>,
+    pub(super) next: Option<usize>,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn eval_hash_join<R: QueryReader>(
-    left: &PhysicalOperator,
-    right: &PhysicalOperator,
-    join_type: JoinType,
-    left_columns: &[BoundColumn],
-    right_columns: &[BoundColumn],
-    hash_keys: &[HashJoinKey],
-    residual_on: Option<&Expr>,
-    params: &[Value],
-    reader: &mut R,
-    stats: &mut ExecutionStats,
-) -> Result<Vec<Vec<Value>>, EngineError> {
-    let left_rows = eval_row_stream(left, reader, params, stats)?;
-    let right_rows = eval_row_stream(right, reader, params, stats)?;
-    eval_hash_join_from_rows(
-        &left_rows,
-        &right_rows,
-        join_type,
-        left_columns,
-        right_columns,
-        hash_keys,
-        residual_on,
-        params,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn eval_hash_join_from_rows(
-    left_rows: &[Vec<Value>],
-    right_rows: &[Vec<Value>],
-    join_type: JoinType,
-    left_columns: &[BoundColumn],
-    right_columns: &[BoundColumn],
-    hash_keys: &[HashJoinKey],
-    residual_on: Option<&Expr>,
-    params: &[Value],
-) -> Result<Vec<Vec<Value>>, EngineError> {
-    let mut joined_cols = left_columns.to_vec();
-    joined_cols.extend(right_columns.iter().cloned());
-
-    let side_affs: Vec<(Option<Affinity>, Option<Affinity>)> = hash_keys
-        .iter()
-        .map(|hk| comparison_side_affinities(hk.left_affinity, hk.right_affinity))
-        .collect();
-
-    let mut heads: HashMap<u64, usize> = HashMap::with_capacity(right_rows.len());
-    let mut entries: Vec<HashBuildEntry> = Vec::with_capacity(right_rows.len());
-
-    for (row_idx, rrow) in right_rows.iter().enumerate() {
-        let mut keys = Vec::with_capacity(hash_keys.len());
-        let mut has_null = false;
-        for (k, hk) in hash_keys.iter().enumerate() {
-            let raw =
-                eval_bound_expr_with_params(&hk.right_expr, right_columns, rrow, &[], &[], params)?;
-            let val = apply_optional_value_affinity(side_affs[k].1, raw);
-            if matches!(val, Value::Null) {
-                has_null = true;
-                break;
-            }
-            keys.push(val);
-        }
-        if has_null {
-            continue;
-        }
-        let hash = hash_join_keys(&keys, hash_keys);
-        let entry_idx = entries.len();
-        let prev = heads.insert(hash, entry_idx);
-        entries.push(HashBuildEntry {
-            row_idx,
-            keys,
-            next: prev,
-        });
-    }
-
-    let mut out = Vec::new();
-    let mut probe_keys = Vec::with_capacity(hash_keys.len());
-    let mut combined_buf = Vec::new();
-
-    for lrow in left_rows {
-        probe_keys.clear();
-        let mut has_null = false;
-        for (k, hk) in hash_keys.iter().enumerate() {
-            let raw =
-                eval_bound_expr_with_params(&hk.left_expr, left_columns, lrow, &[], &[], params)?;
-            let val = apply_optional_value_affinity(side_affs[k].0, raw);
-            if matches!(val, Value::Null) {
-                has_null = true;
-                break;
-            }
-            probe_keys.push(val);
-        }
-
-        if has_null {
-            if join_type == JoinType::Left {
-                let mut combined = Vec::with_capacity(lrow.len() + right_columns.len());
-                combined.extend_from_slice(lrow);
-                combined.resize(lrow.len() + right_columns.len(), Value::Null);
-                out.push(combined);
-            }
-            continue;
-        }
-
-        let hash = hash_join_keys(&probe_keys, hash_keys);
-        let mut matched = false;
-        let mut cur = heads.get(&hash).copied();
-        while let Some(entry_idx) = cur {
-            let entry = &entries[entry_idx];
-            if keys_equal_collated(&probe_keys, &entry.keys, hash_keys) {
-                let rrow = &right_rows[entry.row_idx];
-                combined_buf.clear();
-                combined_buf.extend_from_slice(lrow);
-                combined_buf.extend_from_slice(rrow);
-                let ok = match residual_on {
-                    Some(pred) => is_truthy(&eval_bound_expr_with_params(
-                        pred,
-                        &joined_cols,
-                        &combined_buf,
-                        &[],
-                        &[],
-                        params,
-                    )?),
-                    None => true,
-                };
-                if ok {
-                    out.push(combined_buf.clone());
-                    matched = true;
-                }
-            }
-            cur = entry.next;
-        }
-
-        if join_type == JoinType::Left && !matched {
-            let mut combined = Vec::with_capacity(lrow.len() + right_columns.len());
-            combined.extend_from_slice(lrow);
-            combined.resize(lrow.len() + right_columns.len(), Value::Null);
-            out.push(combined);
-        }
-    }
-
-    Ok(out)
-}
-
-fn keys_equal_collated(lhs: &[Value], rhs: &[Value], specs: &[HashJoinKey]) -> bool {
+pub(super) fn keys_equal_collated(lhs: &[Value], rhs: &[Value], specs: &[HashJoinKey]) -> bool {
     lhs.iter()
         .zip(rhs.iter())
         .zip(specs.iter())
@@ -6521,7 +6526,7 @@ fn keys_equal_collated(lhs: &[Value], rhs: &[Value], specs: &[HashJoinKey]) -> b
         })
 }
 
-fn hash_join_keys(keys: &[Value], specs: &[HashJoinKey]) -> u64 {
+pub(super) fn hash_join_keys(keys: &[Value], specs: &[HashJoinKey]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mix = |h: &mut u64, byte: u8| {
         *h ^= u64::from(byte);
@@ -6767,6 +6772,200 @@ fn eval_streaming_index_join_aggregate<R: QueryReader>(
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub(super) fn probe_index_nested_loop_row<R: QueryReader, F>(
+    lrow: &[Value],
+    left_columns: &[BoundColumn],
+    right_schema: &TableSchema,
+    right_index: Option<&crate::schema::IndexSchema>,
+    specs: Option<&[IndexColumnSpec]>,
+    right_col_count: usize,
+    joined_cols: &[BoundColumn],
+    join_type: JoinType,
+    lookup_keys: &[(Expr, usize)],
+    covering: bool,
+    residual_on: Option<&Expr>,
+    params: &[Value],
+    reader: &mut R,
+    stats: &mut ExecutionStats,
+    on_match: &mut F,
+) -> Result<(), EngineError>
+where
+    F: FnMut(&[Value]) -> Result<(), EngineError>,
+{
+    let mut probe_vals = Vec::with_capacity(lookup_keys.len());
+    let mut has_null = false;
+    for (outer_expr, right_col_idx) in lookup_keys {
+        let raw = eval_bound_expr_with_params(outer_expr, left_columns, lrow, &[], &[], params)?;
+        if matches!(raw, Value::Null) {
+            has_null = true;
+            break;
+        }
+        let aff = right_schema.columns[*right_col_idx].affinity;
+        probe_vals.push(apply_value_affinity(aff, raw));
+    }
+
+    let mut matched = false;
+    let mut index_scratch = RecordScratch::new();
+    let mut rrow_buf = Vec::with_capacity(right_schema.columns.len());
+    let mut combined_buf = Vec::new();
+    let rowid_alias = right_schema.rowid_alias_index();
+
+    if !has_null {
+        match (right_index, specs) {
+            (Some(index), Some(specs)) if covering => {
+                let rowid_pos = index.columns.len();
+                let mut on_entry = |payload: &[u8]| -> Result<ScanControl, EngineError> {
+                    let rec = index_scratch.parse(payload, None).map_err(|e| {
+                        EngineError::Execution(format!("corrupt index record: {e}"))
+                    })?;
+                    rrow_buf.clear();
+                    rrow_buf.resize(right_schema.columns.len(), Value::Null);
+                    for (pos, idx_col) in index.columns.iter().enumerate() {
+                        if let Some(vr) = rec.get_column(pos).map_err(|e| {
+                            EngineError::Execution(format!("corrupt index column: {e}"))
+                        })? {
+                            rrow_buf[idx_col.column_index] = vr.to_owned();
+                        }
+                    }
+                    if let Some(alias_idx) = rowid_alias
+                        && let Some(sqlite_types::ValueRef::Integer(rowid)) =
+                            rec.get_column(rowid_pos).map_err(|e| {
+                                EngineError::Execution(format!("corrupt index rowid: {e}"))
+                            })?
+                    {
+                        rrow_buf[alias_idx] = Value::Integer(rowid);
+                    }
+                    combined_buf.clear();
+                    combined_buf.extend_from_slice(lrow);
+                    combined_buf.extend_from_slice(&rrow_buf);
+                    let ok = match residual_on {
+                        Some(pred) => is_truthy(&eval_bound_expr_with_params(
+                            pred,
+                            joined_cols,
+                            &combined_buf,
+                            &[],
+                            &[],
+                            params,
+                        )?),
+                        None => true,
+                    };
+                    if ok {
+                        matched = true;
+                        on_match(&combined_buf)?;
+                    }
+                    Ok(ScanControl::Continue)
+                };
+                reader.visit_index_range_stream_with_metrics(
+                    IndexSeekRequest {
+                        root_page: index.root_page,
+                        specs,
+                        eq_prefix: &probe_vals,
+                        range_lower: None,
+                        range_upper: None,
+                        reverse: false,
+                    },
+                    stats,
+                    &mut on_entry,
+                )?;
+            }
+            (Some(index), Some(specs)) => {
+                let mut matched_rowids = Vec::new();
+                let rowid_pos = index.columns.len();
+                let mut on_entry = |payload: &[u8]| -> Result<ScanControl, EngineError> {
+                    let rec = index_scratch.parse(payload, None).map_err(|e| {
+                        EngineError::Execution(format!("corrupt index record: {e}"))
+                    })?;
+                    if let Some(sqlite_types::ValueRef::Integer(rowid)) = rec
+                        .get_column(rowid_pos)
+                        .map_err(|e| EngineError::Execution(format!("corrupt index rowid: {e}")))?
+                    {
+                        matched_rowids.push(rowid);
+                    }
+                    Ok(ScanControl::Continue)
+                };
+                reader.visit_index_range_stream_with_metrics(
+                    IndexSeekRequest {
+                        root_page: index.root_page,
+                        specs,
+                        eq_prefix: &probe_vals,
+                        range_lower: None,
+                        range_upper: None,
+                        reverse: false,
+                    },
+                    stats,
+                    &mut on_entry,
+                )?;
+                for &rowid in &matched_rowids {
+                    if let Some(cell) = reader.lookup_table_row_with_metrics(
+                        right_schema.root_page,
+                        rowid,
+                        stats,
+                    )? {
+                        let rrow = materialize_row(right_schema, &cell);
+                        combined_buf.clear();
+                        combined_buf.extend_from_slice(lrow);
+                        combined_buf.extend_from_slice(&rrow);
+                        let ok = match residual_on {
+                            Some(pred) => is_truthy(&eval_bound_expr_with_params(
+                                pred,
+                                joined_cols,
+                                &combined_buf,
+                                &[],
+                                &[],
+                                params,
+                            )?),
+                            None => true,
+                        };
+                        if ok {
+                            matched = true;
+                            on_match(&combined_buf)?;
+                        }
+                    }
+                }
+            }
+            _ => {
+                if let Some(Value::Integer(rowid)) = probe_vals.first()
+                    && let Some(cell) = reader.lookup_table_row_with_metrics(
+                        right_schema.root_page,
+                        *rowid,
+                        stats,
+                    )?
+                {
+                    let rrow = materialize_row(right_schema, &cell);
+                    combined_buf.clear();
+                    combined_buf.extend_from_slice(lrow);
+                    combined_buf.extend_from_slice(&rrow);
+                    let ok = match residual_on {
+                        Some(pred) => is_truthy(&eval_bound_expr_with_params(
+                            pred,
+                            joined_cols,
+                            &combined_buf,
+                            &[],
+                            &[],
+                            params,
+                        )?),
+                        None => true,
+                    };
+                    if ok {
+                        matched = true;
+                        on_match(&combined_buf)?;
+                    }
+                }
+            }
+        }
+    }
+
+    if join_type == JoinType::Left && !matched {
+        combined_buf.clear();
+        combined_buf.extend_from_slice(lrow);
+        combined_buf.resize(lrow.len() + right_col_count, Value::Null);
+        on_match(&combined_buf)?;
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn for_each_index_nested_loop_match<R: QueryReader, F>(
     left: &PhysicalOperator,
     left_columns: &[BoundColumn],
@@ -6790,180 +6989,24 @@ where
     joined_cols.extend(right_columns.iter().cloned());
 
     let specs = right_index.map(crate::schema::IndexSchema::specs);
-    let mut probe_vals = Vec::with_capacity(lookup_keys.len());
-    let mut matched_rowids = Vec::new();
-    let mut index_scratch = RecordScratch::new();
-    let mut rrow_buf = Vec::with_capacity(right_schema.columns.len());
-    let mut combined_buf = Vec::new();
-    let rowid_alias = right_schema.rowid_alias_index();
-
     for lrow in &left_rows {
-        probe_vals.clear();
-        let mut has_null = false;
-        for (outer_expr, right_col_idx) in lookup_keys {
-            let raw =
-                eval_bound_expr_with_params(outer_expr, left_columns, lrow, &[], &[], params)?;
-            if matches!(raw, Value::Null) {
-                has_null = true;
-                break;
-            }
-            let aff = right_schema.columns[*right_col_idx].affinity;
-            probe_vals.push(apply_value_affinity(aff, raw));
-        }
-
-        let mut matched = false;
-        if !has_null {
-            match (right_index, specs.as_deref()) {
-                (Some(index), Some(specs)) if covering => {
-                    let rowid_pos = index.columns.len();
-                    let mut on_entry = |payload: &[u8]| -> Result<ScanControl, EngineError> {
-                        let rec = index_scratch.parse(payload, None).map_err(|e| {
-                            EngineError::Execution(format!("corrupt index record: {e}"))
-                        })?;
-                        rrow_buf.clear();
-                        rrow_buf.resize(right_schema.columns.len(), Value::Null);
-                        for (pos, idx_col) in index.columns.iter().enumerate() {
-                            if let Some(vr) = rec.get_column(pos).map_err(|e| {
-                                EngineError::Execution(format!("corrupt index column: {e}"))
-                            })? {
-                                rrow_buf[idx_col.column_index] = vr.to_owned();
-                            }
-                        }
-                        if let Some(alias_idx) = rowid_alias
-                            && let Some(sqlite_types::ValueRef::Integer(rowid)) =
-                                rec.get_column(rowid_pos).map_err(|e| {
-                                    EngineError::Execution(format!("corrupt index rowid: {e}"))
-                                })?
-                        {
-                            rrow_buf[alias_idx] = Value::Integer(rowid);
-                        }
-                        combined_buf.clear();
-                        combined_buf.extend_from_slice(lrow);
-                        combined_buf.extend_from_slice(&rrow_buf);
-                        let ok = match residual_on {
-                            Some(pred) => is_truthy(&eval_bound_expr_with_params(
-                                pred,
-                                &joined_cols,
-                                &combined_buf,
-                                &[],
-                                &[],
-                                params,
-                            )?),
-                            None => true,
-                        };
-                        if ok {
-                            matched = true;
-                            on_match(&combined_buf)?;
-                        }
-                        Ok(ScanControl::Continue)
-                    };
-                    reader.visit_index_range_stream_with_metrics(
-                        IndexSeekRequest {
-                            root_page: index.root_page,
-                            specs,
-                            eq_prefix: &probe_vals,
-                            range_lower: None,
-                            range_upper: None,
-                            reverse: false,
-                        },
-                        stats,
-                        &mut on_entry,
-                    )?;
-                }
-                (Some(index), Some(specs)) => {
-                    matched_rowids.clear();
-                    let rowid_pos = index.columns.len();
-                    let mut on_entry = |payload: &[u8]| -> Result<ScanControl, EngineError> {
-                        let rec = index_scratch.parse(payload, None).map_err(|e| {
-                            EngineError::Execution(format!("corrupt index record: {e}"))
-                        })?;
-                        if let Some(sqlite_types::ValueRef::Integer(rowid)) =
-                            rec.get_column(rowid_pos).map_err(|e| {
-                                EngineError::Execution(format!("corrupt index rowid: {e}"))
-                            })?
-                        {
-                            matched_rowids.push(rowid);
-                        }
-                        Ok(ScanControl::Continue)
-                    };
-                    reader.visit_index_range_stream_with_metrics(
-                        IndexSeekRequest {
-                            root_page: index.root_page,
-                            specs,
-                            eq_prefix: &probe_vals,
-                            range_lower: None,
-                            range_upper: None,
-                            reverse: false,
-                        },
-                        stats,
-                        &mut on_entry,
-                    )?;
-                    for &rowid in &matched_rowids {
-                        if let Some(cell) = reader.lookup_table_row_with_metrics(
-                            right_schema.root_page,
-                            rowid,
-                            stats,
-                        )? {
-                            let rrow = materialize_row(right_schema, &cell);
-                            combined_buf.clear();
-                            combined_buf.extend_from_slice(lrow);
-                            combined_buf.extend_from_slice(&rrow);
-                            let ok = match residual_on {
-                                Some(pred) => is_truthy(&eval_bound_expr_with_params(
-                                    pred,
-                                    &joined_cols,
-                                    &combined_buf,
-                                    &[],
-                                    &[],
-                                    params,
-                                )?),
-                                None => true,
-                            };
-                            if ok {
-                                matched = true;
-                                on_match(&combined_buf)?;
-                            }
-                        }
-                    }
-                }
-                _ => {
-                    if let Some(Value::Integer(rowid)) = probe_vals.first()
-                        && let Some(cell) = reader.lookup_table_row_with_metrics(
-                            right_schema.root_page,
-                            *rowid,
-                            stats,
-                        )?
-                    {
-                        let rrow = materialize_row(right_schema, &cell);
-                        combined_buf.clear();
-                        combined_buf.extend_from_slice(lrow);
-                        combined_buf.extend_from_slice(&rrow);
-                        let ok = match residual_on {
-                            Some(pred) => is_truthy(&eval_bound_expr_with_params(
-                                pred,
-                                &joined_cols,
-                                &combined_buf,
-                                &[],
-                                &[],
-                                params,
-                            )?),
-                            None => true,
-                        };
-                        if ok {
-                            matched = true;
-                            on_match(&combined_buf)?;
-                        }
-                    }
-                }
-            }
-        }
-
-        if join_type == JoinType::Left && !matched {
-            combined_buf.clear();
-            combined_buf.extend_from_slice(lrow);
-            combined_buf.resize(lrow.len() + right_columns.len(), Value::Null);
-            on_match(&combined_buf)?;
-        }
+        probe_index_nested_loop_row(
+            lrow,
+            left_columns,
+            right_schema,
+            right_index,
+            specs.as_deref(),
+            right_columns.len(),
+            &joined_cols,
+            join_type,
+            lookup_keys,
+            covering,
+            residual_on,
+            params,
+            reader,
+            stats,
+            on_match,
+        )?;
     }
 
     Ok(())
@@ -7039,7 +7082,7 @@ fn eval_index_range_scan<R: QueryReader>(
     Ok(rows)
 }
 
-fn materialize_index_entry<R: QueryReader>(
+pub(super) fn materialize_index_entry<R: QueryReader>(
     schema: &TableSchema,
     index: &crate::schema::IndexSchema,
     entry: &[Value],
@@ -7069,7 +7112,11 @@ fn materialize_index_entry<R: QueryReader>(
     }
 }
 
-fn eval_limit_int(expr: &Expr, clause: &str, params: &[Value]) -> Result<i64, EngineError> {
+pub(super) fn eval_limit_int(
+    expr: &Expr,
+    clause: &str,
+    params: &[Value],
+) -> Result<i64, EngineError> {
     match eval_expr_with_params(expr, &[], &[], &[], params)? {
         Value::Integer(n) => Ok(n),
         Value::Text(s) => s

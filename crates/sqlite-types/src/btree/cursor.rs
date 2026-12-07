@@ -848,6 +848,46 @@ pub fn visit_index_range_stream_with_metrics<P, F, E, C>(
     range_lower: Option<&IndexRangeBound>,
     range_upper: Option<&IndexRangeBound>,
     reverse: bool,
+    read_page: F,
+    metrics: &mut BtreeScanMetrics,
+    on_entry: C,
+) -> Result<(), StreamScanError<E>>
+where
+    P: AsRef<[u8]>,
+    F: FnMut(u32) -> Result<P, BtreeError>,
+    C: FnMut(&[u8]) -> Result<ScanControl, E>,
+{
+    visit_index_range_stream_resumable_with_metrics(
+        root_page,
+        usable_size,
+        specs,
+        eq_prefix,
+        range_lower,
+        range_upper,
+        None,
+        reverse,
+        read_page,
+        metrics,
+        on_entry,
+    )
+}
+
+/// Resumable variant of [`visit_index_range_stream_with_metrics`] that skips entries up to and
+/// including `resume_after` (`(indexed_cols..., rowid)`) in physical traversal order.
+///
+/// # Errors
+/// Returns [`StreamScanError::Btree`] on B-tree/overflow errors or
+/// [`StreamScanError::Callback`] if `on_entry` returns an error.
+#[allow(clippy::too_many_arguments)]
+pub fn visit_index_range_stream_resumable_with_metrics<P, F, E, C>(
+    root_page: u32,
+    usable_size: usize,
+    specs: &[IndexColumnSpec],
+    eq_prefix: &[Value],
+    range_lower: Option<&IndexRangeBound>,
+    range_upper: Option<&IndexRangeBound>,
+    resume_after: Option<&[Value]>,
+    reverse: bool,
     mut read_page: F,
     metrics: &mut BtreeScanMetrics,
     mut on_entry: C,
@@ -863,7 +903,8 @@ where
         return Ok(());
     }
     let mut visited = HashSet::new();
-    let comparator = IndexSeekComparator::new(specs, eq_prefix, range_lower, range_upper);
+    let comparator = IndexSeekComparator::new(specs, eq_prefix, range_lower, range_upper)
+        .with_resume_after(resume_after, reverse);
     let mut scratch = SeekScratch::default();
     #[cfg(feature = "write-profile")]
     crate::write_profile::with_write_profile_mut(|p| p.index_seek_calls += 1);

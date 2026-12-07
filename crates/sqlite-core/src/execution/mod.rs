@@ -6,6 +6,7 @@ pub mod expression;
 pub mod pragma;
 pub mod prepared;
 pub mod scan;
+mod stream;
 pub mod vacuum;
 
 use std::fmt;

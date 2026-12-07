@@ -479,6 +479,7 @@ pub struct IndexSeekComparator<'a> {
     eq_refs: Vec<ValueRef<'a>>,
     range_low: Option<(ValueRef<'a>, bool)>,
     range_high: Option<(ValueRef<'a>, bool)>,
+    resume_after: Option<(Vec<ValueRef<'a>>, bool)>,
 }
 
 impl<'a> IndexSeekComparator<'a> {
@@ -501,13 +502,26 @@ impl<'a> IndexSeekComparator<'a> {
             eq_refs,
             range_low: range_lower.map(|b| (b.value.as_ref(), b.inclusive)),
             range_high: range_upper.map(|b| (b.value.as_ref(), b.inclusive)),
+            resume_after: None,
         }
+    }
+
+    /// Attaches a full composite key `(key_cols..., rowid)` so subsequent chunked seeks
+    /// resume strictly after that entry in the active traversal direction (`reverse`).
+    #[must_use]
+    pub fn with_resume_after(mut self, resume_key: Option<&'a [Value]>, reverse: bool) -> Self {
+        self.resume_after =
+            resume_key.map(|key| (key.iter().map(Value::as_ref).collect(), reverse));
+        self
     }
 
     /// Returns `true` when neither an equality prefix nor any range bound is present.
     #[must_use]
     pub const fn is_unbounded(&self) -> bool {
-        self.eq_refs.is_empty() && self.range_low.is_none() && self.range_high.is_none()
+        self.eq_refs.is_empty()
+            && self.range_low.is_none()
+            && self.range_high.is_none()
+            && self.resume_after.is_none()
     }
 
     /// Classifies an encoded index `record_bytes` payload using `scratch` without allocating
@@ -517,6 +531,27 @@ impl<'a> IndexSeekComparator<'a> {
     /// Returns [`RecordError`] if the record header, serial types, payload bounds, or inspected
     /// UTF-8 text slices are malformed.
     pub fn classify_record(
+        &self,
+        record_bytes: &[u8],
+        scratch: &mut RecordScratch,
+    ) -> Result<IndexSeekPos, RecordError> {
+        let pos = self.classify_base_range(record_bytes, scratch)?;
+        if pos == IndexSeekPos::InRange
+            && let Some((resume_refs, reverse)) = &self.resume_after
+        {
+            let ord =
+                compare_index_valuerefs_to_record(resume_refs, record_bytes, self.specs, scratch)?;
+            if !*reverse && ord != Ordering::Less {
+                return Ok(IndexSeekPos::Before);
+            }
+            if *reverse && ord != Ordering::Greater {
+                return Ok(IndexSeekPos::After);
+            }
+        }
+        Ok(pos)
+    }
+
+    fn classify_base_range(
         &self,
         record_bytes: &[u8],
         scratch: &mut RecordScratch,

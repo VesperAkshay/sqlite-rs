@@ -15,7 +15,7 @@ use sqlite_types::{
     apply_table_delete, apply_table_insert, apply_table_update, collect_btree_pages,
     count_table_btree_with_metrics, insert_table_leaf_cell, lookup_table_row_with_metrics,
     max_table_rowid, scan_index_btree, scan_table_btree_with_metrics, seek_index_eq,
-    seek_index_range_with_metrics, visit_index_range_stream_with_metrics,
+    seek_index_range_with_metrics, visit_index_range_stream_resumable_with_metrics,
     visit_table_btree_range_stream_dir, visit_table_btree_stream,
 };
 
@@ -1002,6 +1002,39 @@ impl<S: PageStore> Pager<S> {
     where
         F: FnMut(&[u8]) -> Result<ScanControl, E>,
     {
+        self.visit_index_range_stream_resumable_with_metrics(
+            root_page,
+            specs,
+            eq_prefix,
+            range_lower,
+            range_upper,
+            None,
+            reverse,
+            on_entry,
+        )
+    }
+
+    /// Resumable variant of [`Pager::visit_index_range_stream_with_metrics`] that skips entries up
+    /// to and including `resume_after` (`(indexed_cols..., rowid)`) in physical traversal order.
+    ///
+    /// # Errors
+    /// Returns [`PagerStreamError::Pager`] on pager/B-tree errors or
+    /// [`PagerStreamError::Callback`] if `on_entry` returns an error.
+    #[allow(clippy::too_many_arguments)]
+    pub fn visit_index_range_stream_resumable_with_metrics<E, F>(
+        &self,
+        root_page: PageId,
+        specs: &[IndexColumnSpec],
+        eq_prefix: &[Value],
+        range_lower: Option<&IndexRangeBound>,
+        range_upper: Option<&IndexRangeBound>,
+        resume_after: Option<&[Value]>,
+        reverse: bool,
+        on_entry: F,
+    ) -> Result<BtreeScanMetrics, PagerStreamError<E>>
+    where
+        F: FnMut(&[u8]) -> Result<ScanControl, E>,
+    {
         if root_page.get() > self.page_count() {
             return Err(PagerStreamError::Pager(PagerError::PageOutOfRange(
                 root_page,
@@ -1025,13 +1058,14 @@ impl<S: PageStore> Pager<S> {
         };
 
         let mut metrics = BtreeScanMetrics::default();
-        let res = visit_index_range_stream_with_metrics(
+        let res = visit_index_range_stream_resumable_with_metrics(
             root_page.get(),
             self.store.usable_size(),
             specs,
             eq_prefix,
             range_lower,
             range_upper,
+            resume_after,
             reverse,
             &mut reader,
             &mut metrics,
