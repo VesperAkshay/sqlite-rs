@@ -1,9 +1,10 @@
 //! Recursive-descent SQL parser producing [`Statement`] ASTs.
 
 use crate::sql::ast::{
-    AlterTableAction, BinaryOp, ColumnDef, Expr, IndexColumnDef, JoinClause, JoinType, Literal,
-    OrderByItem, PragmaArg, SelectItem, SelectStatement, SortDirection, Statement, TableRef,
-    UnaryOp,
+    AlterTableAction, BinaryOp, ColumnDef, CompoundOp, CteDef, Expr, IndexColumnDef, InsertSource,
+    JoinClause, JoinType, Literal, OrderByItem, PragmaArg, QueryBody, QueryExpr, SelectItem,
+    SelectStatement, SortDirection, Statement, TableConstraint, TableRef, UnaryOp, UpsertAction,
+    UpsertClause, UpsertTarget, UpsertTargetColumn, WithClause,
 };
 use crate::sql::error::SqlError;
 use crate::sql::lexer::{Keyword, ParameterToken, Token, TokenKind, tokenize};
@@ -152,6 +153,22 @@ impl Parser<'_> {
         }
     }
 
+    fn peek_ident_eq(&self, expected: &str) -> bool {
+        matches!(
+            self.peek().map(|t| &t.kind),
+            Some(TokenKind::Identifier(ident)) if ident.eq_ignore_ascii_case(expected)
+        )
+    }
+
+    fn consume_ident_eq(&mut self, expected: &str) -> bool {
+        if self.peek_ident_eq(expected) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
     fn expect_keyword(&mut self, kw: Keyword) -> Result<(), SqlError> {
         if self.consume_keyword(kw) {
             Ok(())
@@ -202,14 +219,25 @@ impl Parser<'_> {
             self.parse_alter()
         } else if self.consume_keyword(Keyword::Pragma) {
             self.parse_pragma()
+        } else if self.consume_keyword(Keyword::With) {
+            let with = self.parse_with_clause()?;
+            if self.consume_keyword(Keyword::Select) {
+                Ok(Statement::Select(Box::new(
+                    self.parse_query_expr(Some(with))?,
+                )))
+            } else if self.consume_keyword(Keyword::Insert) {
+                self.parse_insert(Some(with))
+            } else {
+                Err(self.error_here("expected SELECT or INSERT after WITH clause"))
+            }
         } else if self.consume_keyword(Keyword::Insert) {
-            self.parse_insert()
+            self.parse_insert(None)
         } else if self.consume_keyword(Keyword::Update) {
             self.parse_update()
         } else if self.consume_keyword(Keyword::Delete) {
             self.parse_delete()
         } else if self.consume_keyword(Keyword::Select) {
-            self.parse_select()
+            Ok(Statement::Select(Box::new(self.parse_query_expr(None)?)))
         } else if self.consume_keyword(Keyword::Begin) {
             let _ = self.consume_keyword(Keyword::Transaction);
             Ok(Statement::Begin)
@@ -382,31 +410,57 @@ impl Parser<'_> {
         self.expect_kind(&TokenKind::LParen)?;
 
         let mut columns: Vec<ColumnDef> = Vec::new();
+        let mut constraints: Vec<TableConstraint> = Vec::new();
         loop {
-            if self.consume_keyword(Keyword::Primary) {
-                self.expect_keyword(Keyword::Key)?;
-                let target_cols = self.parse_parenthesized_ident_list()?;
-                let single_col_pk = target_cols.len() == 1;
-                for (ord, col_ref) in target_cols.into_iter().enumerate() {
-                    if let Some(col) = columns
-                        .iter_mut()
-                        .find(|c| c.name.eq_ignore_ascii_case(&col_ref))
-                    {
-                        col.pk_ordinal = u16::try_from(ord + 1).unwrap_or(u16::MAX);
-                        if single_col_pk {
-                            col.primary_key = true;
+            let is_table_constraint = matches!(
+                self.peek().map(|t| &t.kind),
+                Some(TokenKind::Keyword(
+                    Keyword::Primary | Keyword::Unique | Keyword::Check | Keyword::Constraint
+                ))
+            );
+            if is_table_constraint {
+                let constraint_name = if self.consume_keyword(Keyword::Constraint) {
+                    Some(self.expect_identifier()?)
+                } else {
+                    None
+                };
+                if self.consume_keyword(Keyword::Primary) {
+                    self.expect_keyword(Keyword::Key)?;
+                    let target_cols = self.parse_parenthesized_index_col_list()?;
+                    let single_col_pk = target_cols.len() == 1;
+                    for (ord, col_ref) in target_cols.iter().enumerate() {
+                        if let Some(col) = columns
+                            .iter_mut()
+                            .find(|c| c.name.eq_ignore_ascii_case(&col_ref.column))
+                        {
+                            col.pk_ordinal = u16::try_from(ord + 1).unwrap_or(u16::MAX);
+                            if single_col_pk {
+                                col.primary_key = true;
+                            }
                         }
                     }
-                }
-            } else if self.consume_keyword(Keyword::Unique) {
-                let target_cols = self.parse_parenthesized_ident_list()?;
-                for col_ref in target_cols {
-                    if let Some(col) = columns
-                        .iter_mut()
-                        .find(|c| c.name.eq_ignore_ascii_case(&col_ref))
-                    {
-                        col.unique = true;
-                    }
+                    constraints.push(TableConstraint::PrimaryKey {
+                        name: constraint_name,
+                        columns: target_cols,
+                    });
+                } else if self.consume_keyword(Keyword::Unique) {
+                    let target_cols = self.parse_parenthesized_index_col_list()?;
+                    constraints.push(TableConstraint::Unique {
+                        name: constraint_name,
+                        columns: target_cols,
+                    });
+                } else if self.consume_keyword(Keyword::Check) {
+                    self.expect_kind(&TokenKind::LParen)?;
+                    let expr = self.parse_expr()?;
+                    self.expect_kind(&TokenKind::RParen)?;
+                    constraints.push(TableConstraint::Check {
+                        name: constraint_name,
+                        expr,
+                    });
+                } else {
+                    return Err(
+                        self.error_here("expected PRIMARY KEY, UNIQUE, or CHECK after CONSTRAINT")
+                    );
                 }
             } else {
                 let (col, _) = self.parse_column_def()?;
@@ -433,27 +487,41 @@ impl Parser<'_> {
         Ok(Statement::CreateTable {
             name,
             columns,
+            constraints,
             raw_sql,
         })
     }
 
-    fn parse_parenthesized_ident_list(&mut self) -> Result<Vec<String>, SqlError> {
+    fn parse_parenthesized_index_col_list(&mut self) -> Result<Vec<IndexColumnDef>, SqlError> {
         self.expect_kind(&TokenKind::LParen)?;
-        let mut names = Vec::new();
+        let mut cols = Vec::new();
         loop {
-            names.push(self.expect_identifier()?);
-            if self.consume_keyword(Keyword::Collate) {
-                let _ = self.expect_identifier()?;
-            }
-            let _ = self.consume_keyword(Keyword::Asc) || self.consume_keyword(Keyword::Desc);
+            let column = self.expect_identifier()?;
+            let collation = if self.consume_keyword(Keyword::Collate) {
+                Some(self.expect_identifier()?)
+            } else {
+                None
+            };
+            let direction = if self.consume_keyword(Keyword::Desc) {
+                SortDirection::Desc
+            } else {
+                let _ = self.consume_keyword(Keyword::Asc);
+                SortDirection::Asc
+            };
+            cols.push(IndexColumnDef {
+                column,
+                collation,
+                direction,
+            });
             if !self.consume_kind(&TokenKind::Comma) {
                 break;
             }
         }
         self.expect_kind(&TokenKind::RParen)?;
-        Ok(names)
+        Ok(cols)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn parse_column_def(&mut self) -> Result<(ColumnDef, String), SqlError> {
         let start_byte = self.current_offset();
         let col_name = self.expect_identifier()?;
@@ -464,10 +532,15 @@ impl Parser<'_> {
         let mut default_value = None;
         let mut default_sql = None;
         let mut collation = None;
+        let mut checks = Vec::new();
 
         while let Some(tok) = self.peek() {
             match &tok.kind {
                 TokenKind::Comma | TokenKind::RParen | TokenKind::Semicolon => break,
+                TokenKind::Keyword(Keyword::Constraint) => {
+                    self.advance();
+                    let _ = self.expect_identifier()?;
+                }
                 TokenKind::Keyword(Keyword::Primary) => {
                     self.advance();
                     self.expect_keyword(Keyword::Key)?;
@@ -487,6 +560,12 @@ impl Parser<'_> {
                 TokenKind::Keyword(Keyword::Unique) => {
                     self.advance();
                     unique = true;
+                }
+                TokenKind::Keyword(Keyword::Check) => {
+                    self.advance();
+                    self.expect_kind(&TokenKind::LParen)?;
+                    checks.push(self.parse_expr()?);
+                    self.expect_kind(&TokenKind::RParen)?;
                 }
                 TokenKind::Keyword(Keyword::Default) => {
                     self.advance();
@@ -545,6 +624,7 @@ impl Parser<'_> {
                 default_value,
                 default_sql,
                 collation,
+                checks,
             },
             raw_col_def,
         ))
@@ -680,9 +760,15 @@ impl Parser<'_> {
         }
     }
 
-    fn parse_insert(&mut self) -> Result<Statement, SqlError> {
+    #[allow(clippy::too_many_lines)]
+    fn parse_insert(&mut self, with: Option<WithClause>) -> Result<Statement, SqlError> {
         self.expect_keyword(Keyword::Into)?;
         let table = self.expect_identifier()?;
+        let alias = if self.consume_keyword(Keyword::As) {
+            Some(self.expect_identifier()?)
+        } else {
+            None
+        };
 
         let columns = if self.consume_kind(&TokenKind::LParen) {
             let mut cols = Vec::new();
@@ -698,33 +784,229 @@ impl Parser<'_> {
             None
         };
 
-        self.expect_keyword(Keyword::Values)?;
-        let mut values = Vec::new();
-        loop {
-            self.expect_kind(&TokenKind::LParen)?;
-            let mut row = Vec::new();
+        let source = if self.consume_keyword(Keyword::Values) {
+            if with.is_some() {
+                return Err(self.error_here("WITH clause is only supported on INSERT ... SELECT"));
+            }
+            let mut values = Vec::new();
             loop {
-                row.push(self.parse_expr()?);
+                self.expect_kind(&TokenKind::LParen)?;
+                let mut row = Vec::new();
+                loop {
+                    row.push(self.parse_expr()?);
+                    if !self.consume_kind(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                self.expect_kind(&TokenKind::RParen)?;
+                values.push(row);
+
                 if !self.consume_kind(&TokenKind::Comma) {
                     break;
                 }
             }
-            self.expect_kind(&TokenKind::RParen)?;
-            values.push(row);
+            InsertSource::Values(values)
+        } else if self.consume_keyword(Keyword::Select) {
+            InsertSource::Select(Box::new(self.parse_query_expr(with)?))
+        } else {
+            return Err(self.error_here("expected VALUES or SELECT in INSERT"));
+        };
 
-            if !self.consume_kind(&TokenKind::Comma) {
-                break;
+        let mut on_conflict = Vec::new();
+        while self.consume_keyword(Keyword::On) {
+            if !self.consume_ident_eq("CONFLICT") {
+                return Err(self.error_here("expected CONFLICT after ON"));
             }
+            let target = if self.consume_kind(&TokenKind::LParen) {
+                let mut target_cols = Vec::new();
+                loop {
+                    let name = self.expect_identifier()?;
+                    let collation = if self.consume_keyword(Keyword::Collate) {
+                        Some(self.expect_identifier()?)
+                    } else {
+                        None
+                    };
+                    let _ =
+                        self.consume_keyword(Keyword::Asc) || self.consume_keyword(Keyword::Desc);
+                    target_cols.push(UpsertTargetColumn { name, collation });
+                    if !self.consume_kind(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                self.expect_kind(&TokenKind::RParen)?;
+                let where_clause = if self.consume_keyword(Keyword::Where) {
+                    Some(self.parse_expr()?)
+                } else {
+                    None
+                };
+                Some(UpsertTarget {
+                    columns: target_cols,
+                    where_clause,
+                })
+            } else {
+                None
+            };
+
+            if !self.consume_ident_eq("DO") {
+                return Err(self.error_here("expected DO in ON CONFLICT clause"));
+            }
+            let action = if self.consume_ident_eq("NOTHING") {
+                UpsertAction::DoNothing
+            } else if self.consume_keyword(Keyword::Update) {
+                if target.is_none() {
+                    return Err(self.error_here("ON CONFLICT DO UPDATE requires a conflict target"));
+                }
+                self.expect_keyword(Keyword::Set)?;
+                let mut assignments = Vec::new();
+                loop {
+                    let col = self.expect_identifier()?;
+                    self.expect_kind(&TokenKind::Eq)?;
+                    let val = self.parse_expr()?;
+                    assignments.push((col, val));
+                    if !self.consume_kind(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                let where_clause = if self.consume_keyword(Keyword::Where) {
+                    Some(self.parse_expr()?)
+                } else {
+                    None
+                };
+                UpsertAction::DoUpdate {
+                    assignments,
+                    where_clause,
+                }
+            } else {
+                return Err(self.error_here("expected NOTHING or UPDATE after DO"));
+            };
+
+            on_conflict.push(UpsertClause { target, action });
         }
 
         Ok(Statement::Insert {
             table,
+            alias,
             columns,
-            values,
+            source,
+            on_conflict,
         })
     }
 
-    fn parse_select(&mut self) -> Result<Statement, SqlError> {
+    fn parse_with_clause(&mut self) -> Result<WithClause, SqlError> {
+        let recursive = self.consume_ident_eq("RECURSIVE");
+        let mut ctes = Vec::new();
+        loop {
+            let name = self.expect_identifier()?;
+            let columns = if self.consume_kind(&TokenKind::LParen) {
+                let mut cols = Vec::new();
+                loop {
+                    cols.push(self.expect_identifier()?);
+                    if !self.consume_kind(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                self.expect_kind(&TokenKind::RParen)?;
+                Some(cols)
+            } else {
+                None
+            };
+            self.expect_keyword(Keyword::As)?;
+            let materialized = if self.consume_ident_eq("MATERIALIZED") {
+                Some(true)
+            } else if self.consume_keyword(Keyword::Not) {
+                if !self.consume_ident_eq("MATERIALIZED") {
+                    return Err(self.error_here("expected MATERIALIZED after NOT in CTE"));
+                }
+                Some(false)
+            } else {
+                None
+            };
+            self.expect_kind(&TokenKind::LParen)?;
+            let query = Box::new(self.parse_subquery_expr()?);
+            self.expect_kind(&TokenKind::RParen)?;
+            ctes.push(CteDef {
+                name,
+                columns,
+                materialized,
+                query,
+            });
+            if !self.consume_kind(&TokenKind::Comma) {
+                break;
+            }
+        }
+        Ok(WithClause { recursive, ctes })
+    }
+
+    fn parse_subquery_expr(&mut self) -> Result<QueryExpr, SqlError> {
+        let with = if self.consume_keyword(Keyword::With) {
+            Some(self.parse_with_clause()?)
+        } else {
+            None
+        };
+        self.expect_keyword(Keyword::Select)?;
+        self.parse_query_expr(with)
+    }
+
+    fn consume_compound_op(&mut self) -> Option<CompoundOp> {
+        if self.consume_keyword(Keyword::Union) {
+            if self.consume_keyword(Keyword::All) {
+                Some(CompoundOp::UnionAll)
+            } else {
+                Some(CompoundOp::Union)
+            }
+        } else if self.consume_keyword(Keyword::Intersect) {
+            Some(CompoundOp::Intersect)
+        } else if self.consume_keyword(Keyword::Except) {
+            Some(CompoundOp::Except)
+        } else {
+            None
+        }
+    }
+
+    fn parse_query_expr(&mut self, with: Option<WithClause>) -> Result<QueryExpr, SqlError> {
+        let first = self.parse_select_arm()?;
+        let mut body = QueryBody::Select(Box::new(first));
+        while let Some(op) = self.consume_compound_op() {
+            let prev_arm = match &body {
+                QueryBody::Select(s) => s,
+                QueryBody::Compound { right, .. } => right,
+            };
+            if !prev_arm.order_by.is_empty()
+                || prev_arm.limit.is_some()
+                || prev_arm.offset.is_some()
+            {
+                return Err(self.error_here(
+                    "ORDER BY and LIMIT clauses must follow the final compound SELECT arm",
+                ));
+            }
+            self.expect_keyword(Keyword::Select)?;
+            let next = self.parse_select_arm()?;
+            body = QueryBody::Compound {
+                left: Box::new(body),
+                op,
+                right: Box::new(next),
+            };
+        }
+
+        let (order_by, limit, offset) = match &mut body {
+            QueryBody::Select(_) => (Vec::new(), None, None),
+            QueryBody::Compound { right, .. } => (
+                std::mem::take(&mut right.order_by),
+                right.limit.take(),
+                right.offset.take(),
+            ),
+        };
+
+        Ok(QueryExpr {
+            with,
+            body,
+            order_by,
+            limit,
+            offset,
+        })
+    }
+
+    fn parse_select_arm(&mut self) -> Result<SelectStatement, SqlError> {
         let distinct = self.consume_keyword(Keyword::Distinct);
 
         let mut columns = Vec::new();
@@ -811,7 +1093,7 @@ impl Parser<'_> {
             None
         };
 
-        Ok(Statement::Select(Box::new(SelectStatement {
+        Ok(SelectStatement {
             distinct,
             columns,
             from,
@@ -822,7 +1104,7 @@ impl Parser<'_> {
             order_by,
             limit,
             offset,
-        })))
+        })
     }
 
     fn parse_joins(&mut self) -> Result<Vec<JoinClause>, SqlError> {
@@ -900,9 +1182,19 @@ impl Parser<'_> {
     }
 
     fn parse_table_ref(&mut self) -> Result<TableRef, SqlError> {
-        let name = self.expect_identifier()?;
-        let alias = self.parse_optional_alias()?;
-        Ok(TableRef { name, alias })
+        if self.consume_kind(&TokenKind::LParen) {
+            let query = self.parse_subquery_expr()?;
+            self.expect_kind(&TokenKind::RParen)?;
+            let alias = self.parse_optional_alias()?;
+            Ok(TableRef::Subquery {
+                query: Box::new(query),
+                alias,
+            })
+        } else {
+            let name = self.expect_identifier()?;
+            let alias = self.parse_optional_alias()?;
+            Ok(TableRef::Table { name, alias })
+        }
     }
 
     fn consume_join_prefix(&mut self) -> Result<Option<JoinType>, SqlError> {
@@ -1002,6 +1294,7 @@ impl Parser<'_> {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn parse_comparison(&mut self) -> Result<Expr, SqlError> {
         let mut expr = self.parse_additive()?;
 
@@ -1044,23 +1337,56 @@ impl Parser<'_> {
         }
         if self.consume_keyword(Keyword::In) {
             self.expect_kind(&TokenKind::LParen)?;
-            let mut list = Vec::new();
-            if !self.consume_kind(&TokenKind::RParen) {
-                loop {
-                    list.push(self.parse_expr()?);
-                    if !self.consume_kind(&TokenKind::Comma) {
-                        break;
-                    }
-                }
+            if self.peek_keyword(Keyword::Select) || self.peek_keyword(Keyword::With) {
+                let query = self.parse_subquery_expr()?;
                 self.expect_kind(&TokenKind::RParen)?;
+                expr = Expr::InSubquery {
+                    expr: Box::new(expr),
+                    query: Box::new(query),
+                    negated,
+                };
+            } else {
+                let mut list = Vec::new();
+                if !self.consume_kind(&TokenKind::RParen) {
+                    loop {
+                        list.push(self.parse_expr()?);
+                        if !self.consume_kind(&TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                    self.expect_kind(&TokenKind::RParen)?;
+                }
+                expr = Expr::InList {
+                    expr: Box::new(expr),
+                    list,
+                    negated,
+                };
             }
-            expr = Expr::InList {
+        } else if self.consume_keyword(Keyword::Like) {
+            let pattern = self.parse_additive()?;
+            let escape = if self.consume_keyword(Keyword::Escape) {
+                Some(Box::new(self.parse_additive()?))
+            } else {
+                None
+            };
+            expr = Expr::Like {
                 expr: Box::new(expr),
-                list,
+                pattern: Box::new(pattern),
+                escape,
                 negated,
+                is_glob: false,
+            };
+        } else if self.consume_keyword(Keyword::Glob) {
+            let pattern = self.parse_additive()?;
+            expr = Expr::Like {
+                expr: Box::new(expr),
+                pattern: Box::new(pattern),
+                escape: None,
+                negated,
+                is_glob: true,
             };
         } else if negated {
-            return Err(self.error_here("expected BETWEEN or IN after NOT"));
+            return Err(self.error_here("expected BETWEEN, IN, LIKE, or GLOB after NOT"));
         }
 
         let op = match self.peek().map(|t| &t.kind) {
@@ -1144,6 +1470,7 @@ impl Parser<'_> {
         Ok(expr)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn parse_primary(&mut self) -> Result<Expr, SqlError> {
         let offset = self.current_offset();
         match self.advance().map(|t| t.kind.clone()) {
@@ -1172,15 +1499,19 @@ impl Parser<'_> {
                 }
             }
             Some(TokenKind::Identifier(first)) => {
-                if self.consume_kind(&TokenKind::LParen) {
-                    if self.consume_kind(&TokenKind::Star) {
+                if first.eq_ignore_ascii_case("CAST") && self.consume_kind(&TokenKind::LParen) {
+                    let inner = self.parse_expr()?;
+                    self.expect_keyword(Keyword::As)?;
+                    let type_name = self.parse_cast_type_name()?;
+                    self.expect_kind(&TokenKind::RParen)?;
+                    Ok(Expr::Cast {
+                        expr: Box::new(inner),
+                        type_name,
+                    })
+                } else if self.consume_kind(&TokenKind::LParen) {
+                    let (args, wildcard, distinct) = if self.consume_kind(&TokenKind::Star) {
                         self.expect_kind(&TokenKind::RParen)?;
-                        Ok(Expr::Function {
-                            name: first,
-                            args: Vec::new(),
-                            wildcard: true,
-                            distinct: false,
-                        })
+                        (Vec::new(), true, false)
                     } else {
                         let distinct = self.consume_keyword(Keyword::Distinct);
                         let mut args = Vec::new();
@@ -1193,13 +1524,24 @@ impl Parser<'_> {
                             }
                             self.expect_kind(&TokenKind::RParen)?;
                         }
-                        Ok(Expr::Function {
-                            name: first,
-                            args,
-                            wildcard: false,
-                            distinct,
-                        })
-                    }
+                        (args, false, distinct)
+                    };
+                    let filter = if self.consume_ident_eq("FILTER") {
+                        self.expect_kind(&TokenKind::LParen)?;
+                        self.expect_keyword(Keyword::Where)?;
+                        let pred = self.parse_expr()?;
+                        self.expect_kind(&TokenKind::RParen)?;
+                        Some(Box::new(pred))
+                    } else {
+                        None
+                    };
+                    Ok(Expr::Function {
+                        name: first,
+                        args,
+                        wildcard,
+                        distinct,
+                        filter,
+                    })
                 } else if self.consume_kind(&TokenKind::Dot) {
                     let col = self.expect_identifier()?;
                     Ok(Expr::Column {
@@ -1213,13 +1555,103 @@ impl Parser<'_> {
                     })
                 }
             }
-            Some(TokenKind::LParen) => {
-                let inner = self.parse_expr()?;
+            Some(TokenKind::Keyword(Keyword::Case)) => self.parse_case_expr(),
+            Some(TokenKind::Keyword(Keyword::Exists)) => {
+                self.expect_kind(&TokenKind::LParen)?;
+                let query = self.parse_subquery_expr()?;
                 self.expect_kind(&TokenKind::RParen)?;
-                Ok(inner)
+                Ok(Expr::Exists {
+                    query: Box::new(query),
+                    negated: false,
+                })
+            }
+            Some(TokenKind::LParen) => {
+                if self.peek_keyword(Keyword::Select) || self.peek_keyword(Keyword::With) {
+                    let query = self.parse_subquery_expr()?;
+                    self.expect_kind(&TokenKind::RParen)?;
+                    Ok(Expr::ScalarSubquery(Box::new(query)))
+                } else {
+                    let inner = self.parse_expr()?;
+                    self.expect_kind(&TokenKind::RParen)?;
+                    Ok(inner)
+                }
             }
             _ => Err(SqlError::new(offset, "expected expression")),
         }
+    }
+
+    fn parse_case_expr(&mut self) -> Result<Expr, SqlError> {
+        let operand = if matches!(
+            self.peek().map(|t| &t.kind),
+            Some(TokenKind::Keyword(Keyword::When))
+        ) {
+            None
+        } else {
+            Some(Box::new(self.parse_expr()?))
+        };
+
+        let mut when_clauses = Vec::new();
+        while self.consume_keyword(Keyword::When) {
+            let cond = self.parse_expr()?;
+            self.expect_keyword(Keyword::Then)?;
+            let then_expr = self.parse_expr()?;
+            when_clauses.push((cond, then_expr));
+        }
+        if when_clauses.is_empty() {
+            return Err(self.error_here("CASE expression requires at least one WHEN clause"));
+        }
+
+        let else_clause = if self.consume_keyword(Keyword::Else) {
+            Some(Box::new(self.parse_expr()?))
+        } else {
+            None
+        };
+        self.expect_keyword(Keyword::End)?;
+
+        Ok(Expr::Case {
+            operand,
+            when_clauses,
+            else_clause,
+        })
+    }
+
+    fn parse_cast_type_name(&mut self) -> Result<String, SqlError> {
+        let mut parts = Vec::new();
+        while let Some(tok) = self.peek() {
+            match &tok.kind {
+                TokenKind::Identifier(part) => {
+                    parts.push(part.clone());
+                    self.advance();
+                }
+                TokenKind::LParen => {
+                    self.advance();
+                    let mut params = String::from("(");
+                    while let Some(inner) = self.peek() {
+                        if inner.kind == TokenKind::RParen {
+                            self.advance();
+                            params.push(')');
+                            break;
+                        }
+                        match &inner.kind {
+                            TokenKind::Integer(n) => params.push_str(&n.to_string()),
+                            TokenKind::Comma => params.push(','),
+                            _ => return Err(self.error_here("unexpected token in CAST type")),
+                        }
+                        self.advance();
+                    }
+                    if let Some(last) = parts.last_mut() {
+                        last.push_str(&params);
+                    }
+                    break;
+                }
+                TokenKind::RParen => break,
+                _ => return Err(self.error_here("expected type name in CAST")),
+            }
+        }
+        if parts.is_empty() {
+            return Err(self.error_here("expected type name in CAST"));
+        }
+        Ok(parts.join(" "))
     }
 
     fn register_parameter(
@@ -1317,7 +1749,7 @@ mod tests {
         assert!(matches!(stmts[2], Statement::Insert { .. }));
         assert!(matches!(
             &stmts[3],
-            Statement::Select(sel) if sel.filter.is_some()
+            Statement::Select(q) if matches!(&q.body, QueryBody::Select(sel) if sel.filter.is_some())
         ));
     }
 }

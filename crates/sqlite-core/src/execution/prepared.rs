@@ -349,8 +349,36 @@ fn statement_contains_parameter(stmt: &Statement) -> bool {
         | Statement::Pragma { .. }
         | Statement::Vacuum { .. } => false,
         Statement::ExplainQueryPlan(inner) => statement_contains_parameter(inner),
-        Statement::Insert { values, .. } => {
-            values.iter().any(|row| row.iter().any(expr_contains_param))
+        Statement::Insert {
+            source,
+            on_conflict,
+            ..
+        } => {
+            let src_has = match source {
+                crate::sql::InsertSource::Values(values) => {
+                    values.iter().any(|row| row.iter().any(expr_contains_param))
+                }
+                crate::sql::InsertSource::Select(query) => query_contains_param(query),
+            };
+            src_has
+                || on_conflict.iter().any(|c| {
+                    let target_has = c
+                        .target
+                        .as_ref()
+                        .and_then(|t| t.where_clause.as_ref())
+                        .is_some_and(expr_contains_param);
+                    let action_has = match &c.action {
+                        crate::sql::UpsertAction::DoNothing => false,
+                        crate::sql::UpsertAction::DoUpdate {
+                            assignments,
+                            where_clause,
+                        } => {
+                            assignments.iter().any(|(_, e)| expr_contains_param(e))
+                                || where_clause.as_ref().is_some_and(expr_contains_param)
+                        }
+                    };
+                    target_has || action_has
+                })
         }
         Statement::Update {
             assignments,
@@ -361,32 +389,65 @@ fn statement_contains_parameter(stmt: &Statement) -> bool {
                 || filter.as_ref().is_some_and(expr_contains_param)
         }
         Statement::Delete { filter, .. } => filter.as_ref().is_some_and(expr_contains_param),
-        Statement::Select(sel) => {
-            sel.columns.iter().any(|item| match item {
-                crate::sql::SelectItem::Wildcard { .. } => false,
-                crate::sql::SelectItem::Expr { expr, .. } => expr_contains_param(expr),
-            }) || sel
-                .joins
-                .iter()
-                .any(|j| j.on.as_ref().is_some_and(expr_contains_param))
-                || sel.filter.as_ref().is_some_and(expr_contains_param)
-                || sel.group_by.iter().any(expr_contains_param)
-                || sel.having.as_ref().is_some_and(expr_contains_param)
-                || sel.order_by.iter().any(|o| expr_contains_param(&o.expr))
-                || sel.limit.as_ref().is_some_and(expr_contains_param)
-                || sel.offset.as_ref().is_some_and(expr_contains_param)
+        Statement::Select(query) => query_contains_param(query),
+    }
+}
+
+fn query_contains_param(query: &crate::sql::QueryExpr) -> bool {
+    query
+        .with
+        .as_ref()
+        .is_some_and(|w| w.ctes.iter().any(|c| query_contains_param(&c.query)))
+        || query_body_contains_param(&query.body)
+        || query.order_by.iter().any(|o| expr_contains_param(&o.expr))
+        || query.limit.as_ref().is_some_and(expr_contains_param)
+        || query.offset.as_ref().is_some_and(expr_contains_param)
+}
+
+fn query_body_contains_param(body: &crate::sql::QueryBody) -> bool {
+    match body {
+        crate::sql::QueryBody::Select(sel) => select_contains_param(sel),
+        crate::sql::QueryBody::Compound { left, right, .. } => {
+            query_body_contains_param(left) || select_contains_param(right)
         }
     }
+}
+
+fn table_ref_contains_param(t: &crate::sql::TableRef) -> bool {
+    match t {
+        crate::sql::TableRef::Table { .. } => false,
+        crate::sql::TableRef::Subquery { query, .. } => query_contains_param(query),
+    }
+}
+
+fn select_contains_param(sel: &crate::sql::SelectStatement) -> bool {
+    sel.from.as_ref().is_some_and(table_ref_contains_param)
+        || sel.columns.iter().any(|item| match item {
+            crate::sql::SelectItem::Wildcard { .. } => false,
+            crate::sql::SelectItem::Expr { expr, .. } => expr_contains_param(expr),
+        })
+        || sel.joins.iter().any(|j| {
+            table_ref_contains_param(&j.table) || j.on.as_ref().is_some_and(expr_contains_param)
+        })
+        || sel.filter.as_ref().is_some_and(expr_contains_param)
+        || sel.group_by.iter().any(expr_contains_param)
+        || sel.having.as_ref().is_some_and(expr_contains_param)
+        || sel.order_by.iter().any(|o| expr_contains_param(&o.expr))
+        || sel.limit.as_ref().is_some_and(expr_contains_param)
+        || sel.offset.as_ref().is_some_and(expr_contains_param)
 }
 
 fn expr_contains_param(expr: &crate::sql::Expr) -> bool {
     match expr {
         crate::sql::Expr::Parameter { .. } => true,
         crate::sql::Expr::Literal(_) | crate::sql::Expr::Column { .. } => false,
-        crate::sql::Expr::Function { args, .. } => args.iter().any(expr_contains_param),
-        crate::sql::Expr::Unary { expr, .. } | crate::sql::Expr::Collate { expr, .. } => {
-            expr_contains_param(expr)
+        crate::sql::Expr::Function { args, filter, .. } => {
+            args.iter().any(expr_contains_param)
+                || filter.as_deref().is_some_and(expr_contains_param)
         }
+        crate::sql::Expr::Unary { expr, .. }
+        | crate::sql::Expr::Collate { expr, .. }
+        | crate::sql::Expr::Cast { expr, .. } => expr_contains_param(expr),
         crate::sql::Expr::Binary { left, right, .. } => {
             expr_contains_param(left) || expr_contains_param(right)
         }
@@ -395,6 +456,33 @@ fn expr_contains_param(expr: &crate::sql::Expr) -> bool {
         } => expr_contains_param(expr) || expr_contains_param(low) || expr_contains_param(high),
         crate::sql::Expr::InList { expr, list, .. } => {
             expr_contains_param(expr) || list.iter().any(expr_contains_param)
+        }
+        crate::sql::Expr::InSubquery { expr, query, .. } => {
+            expr_contains_param(expr) || query_contains_param(query)
+        }
+        crate::sql::Expr::Exists { query, .. } | crate::sql::Expr::ScalarSubquery(query) => {
+            query_contains_param(query)
+        }
+        crate::sql::Expr::Case {
+            operand,
+            when_clauses,
+            else_clause,
+        } => {
+            operand.as_deref().is_some_and(expr_contains_param)
+                || when_clauses
+                    .iter()
+                    .any(|(w, t)| expr_contains_param(w) || expr_contains_param(t))
+                || else_clause.as_deref().is_some_and(expr_contains_param)
+        }
+        crate::sql::Expr::Like {
+            expr,
+            pattern,
+            escape,
+            ..
+        } => {
+            expr_contains_param(expr)
+                || expr_contains_param(pattern)
+                || escape.as_deref().is_some_and(expr_contains_param)
         }
     }
 }

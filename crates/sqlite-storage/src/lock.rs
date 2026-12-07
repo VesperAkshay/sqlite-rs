@@ -1,5 +1,14 @@
 //! SQLite 5-state file locking (`UNLOCKED`, `SHARED`, `RESERVED`, `PENDING`, `EXCLUSIVE`)
 //! with both single-process coordination and cross-process OS file locks.
+//!
+//! ## Concurrency & Interoperability Scope (`#![forbid(unsafe_code)]`)
+//!
+//! Because `sqlite-storage` enforces `#![forbid(unsafe_code)]` and uses `std`-only whole-file
+//! OS locks (`std::fs::File::lock` / `lock_shared` / `try_lock` / `try_lock_shared`), live
+//! concurrent multi-process access is guaranteed for `sqlite-rs <-> sqlite-rs` processes, while
+//! `sqlite-rs <-> upstream sqlite3` interoperability is quiescent/serialized (on Unix, `flock`
+//! and SQLite's POSIX `fcntl` byte-range locks live in separate kernel lock tables and do not
+//! interlock).
 
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};

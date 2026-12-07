@@ -61,6 +61,7 @@ enum CrashAt {
     AfterJournalSyncBeforeDbWrite,
     DuringDbPageWrite { after_writes: usize },
     AfterDbFlushBeforeJournalDelete,
+    AfterJournalDeleteBeforeSnapshot,
     DuringRecoveryWrite { fail_on_write: usize },
 }
 
@@ -110,7 +111,16 @@ impl PageStore for MirrorCrashDb {
         self.shared.lock().unwrap().db.read_page(page_id, buf)
     }
     fn read_version_window(&self) -> Result<Option<([u8; 20], u64)>, StorageError> {
-        self.shared.lock().unwrap().db.read_version_window()
+        let mut disk = self.shared.lock().unwrap();
+        if disk.crash_at == CrashAt::AfterJournalDeleteBeforeSnapshot
+            && !disk.journal.exists().unwrap_or(true)
+        {
+            disk.crashed = true;
+            return Err(StorageError::Io(std::io::Error::other(
+                "injected fault in post-commit snapshot bookkeeping",
+            )));
+        }
+        disk.db.read_version_window()
     }
 }
 
@@ -431,6 +441,71 @@ fn crash_during_recovery_itself_can_be_safely_retried() {
     let rows = tm.read_table(root).unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].rowid, 1);
+}
+
+#[test]
+fn post_commit_snapshot_bookkeeping_error_never_rolls_back_durable_commit() {
+    let base_bytes = std::fs::read(oracle_path("record-oracle.db")).unwrap();
+    let shared = Arc::new(Mutex::new(SharedCrashDisk {
+        db: MemoryPageStore::from_bytes(base_bytes).unwrap(),
+        journal: MemoryJournalStore::new(),
+        crash_at: CrashAt::None,
+        crashed: false,
+        journal_syncs: 0,
+        db_writes: 0,
+    }));
+    let root = PageId::new(2).unwrap();
+
+    // Commit a new row, injecting a failure in post-commit `record_committed_snapshot()`
+    // AFTER `journal.remove()` has already succeeded.
+    {
+        let mut tm = TransactionManager::open(
+            MirrorCrashDb::new(Arc::clone(&shared)),
+            CrashJournalHandle {
+                shared: Arc::clone(&shared),
+            },
+            16,
+        )
+        .unwrap();
+        let mut tx = tm.begin().unwrap();
+        tx.insert_table_row(
+            root,
+            42,
+            &[Value::Integer(42), Value::Text("durable".into())],
+        )
+        .unwrap();
+        shared.lock().unwrap().crash_at = CrashAt::AfterJournalDeleteBeforeSnapshot;
+        let commit_res = tx.commit();
+        assert!(
+            commit_res.is_err(),
+            "post-commit snapshot bookkeeping fault should surface"
+        );
+        // `tx` was dropped here; `Drop` must NOT roll back the already-durable commit!
+    }
+
+    // Clear fault and reopen: committed row 42 must be present and intact.
+    {
+        let mut disk = shared.lock().unwrap();
+        disk.crashed = false;
+        disk.crash_at = CrashAt::None;
+        assert!(
+            !disk.journal.exists().unwrap(),
+            "journal was already removed"
+        );
+    }
+    let mut tm = TransactionManager::open(
+        MirrorCrashDb::new(Arc::clone(&shared)),
+        CrashJournalHandle {
+            shared: Arc::clone(&shared),
+        },
+        16,
+    )
+    .unwrap();
+    let rows = tm.read_table(root).unwrap();
+    assert!(
+        rows.iter().any(|r| r.rowid == 42),
+        "durable commit must survive post-commit snapshot error without Drop rollback"
+    );
 }
 
 #[test]

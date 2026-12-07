@@ -6,9 +6,10 @@ pub mod lexer;
 pub mod parser;
 
 pub use ast::{
-    AlterTableAction, BinaryOp, ColumnDef, Expr, IndexColumnDef, JoinClause, JoinType, Literal,
-    OrderByItem, PragmaArg, SelectItem, SelectStatement, SortDirection, Statement, TableRef,
-    UnaryOp,
+    AlterTableAction, BinaryOp, ColumnDef, CompoundOp, CteDef, Expr, IndexColumnDef, InsertSource,
+    JoinClause, JoinType, Literal, OrderByItem, PragmaArg, QueryBody, QueryExpr, SelectItem,
+    SelectStatement, SortDirection, Statement, TableConstraint, TableRef, UnaryOp, UpsertAction,
+    UpsertClause, UpsertTarget, UpsertTargetColumn, WithClause,
 };
 pub use error::SqlError;
 pub use lexer::{Keyword, ParameterToken, Token, TokenKind, tokenize};

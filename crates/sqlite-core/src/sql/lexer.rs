@@ -7,6 +7,8 @@ use crate::sql::SqlError;
 pub enum Keyword {
     /// `ADD`
     Add,
+    /// `ALL`
+    All,
     /// `ALTER`
     Alter,
     /// `ANALYZE`
@@ -23,12 +25,18 @@ pub enum Keyword {
     Between,
     /// `BY`
     By,
+    /// `CASE`
+    Case,
+    /// `CHECK`
+    Check,
     /// `COLLATE`
     Collate,
     /// `COLUMN`
     Column,
     /// `COMMIT`
     Commit,
+    /// `CONSTRAINT`
+    Constraint,
     /// `CREATE`
     Create,
     /// `DEFAULT`
@@ -41,6 +49,14 @@ pub enum Keyword {
     Distinct,
     /// `DROP`
     Drop,
+    /// `ELSE`
+    Else,
+    /// `END`
+    End,
+    /// `ESCAPE`
+    Escape,
+    /// `EXCEPT`
+    Except,
     /// `EXISTS`
     Exists,
     /// `EXPLAIN`
@@ -49,6 +65,8 @@ pub enum Keyword {
     False,
     /// `FROM`
     From,
+    /// `GLOB`
+    Glob,
     /// `GROUP`
     Group,
     /// `HAVING`
@@ -63,6 +81,8 @@ pub enum Keyword {
     Inner,
     /// `INSERT`
     Insert,
+    /// `INTERSECT`
+    Intersect,
     /// `INTO`
     Into,
     /// `IS`
@@ -73,6 +93,8 @@ pub enum Keyword {
     Key,
     /// `LEFT`
     Left,
+    /// `LIKE`
+    Like,
     /// `LIMIT`
     Limit,
     /// `NOT`
@@ -107,12 +129,16 @@ pub enum Keyword {
     Set,
     /// `TABLE`
     Table,
+    /// `THEN`
+    Then,
     /// `TO`
     To,
     /// `TRANSACTION`
     Transaction,
     /// `TRUE`
     True,
+    /// `UNION`
+    Union,
     /// `UNIQUE`
     Unique,
     /// `UPDATE`
@@ -121,8 +147,12 @@ pub enum Keyword {
     Vacuum,
     /// `VALUES`
     Values,
+    /// `WHEN`
+    When,
     /// `WHERE`
     Where,
+    /// `WITH`
+    With,
 }
 
 impl Keyword {
@@ -137,8 +167,10 @@ impl Keyword {
                 | Self::Analyze
                 | Self::Column
                 | Self::Default
+                | Self::Glob
                 | Self::If
                 | Self::Key
+                | Self::Like
                 | Self::Plan
                 | Self::Pragma
                 | Self::Query
@@ -491,6 +523,7 @@ const fn hex_nibble(b: u8) -> Option<u8> {
 fn keyword_from_str(word: &str) -> Option<Keyword> {
     match word.to_ascii_uppercase().as_str() {
         "ADD" => Some(Keyword::Add),
+        "ALL" => Some(Keyword::All),
         "ALTER" => Some(Keyword::Alter),
         "ANALYZE" => Some(Keyword::Analyze),
         "AND" => Some(Keyword::And),
@@ -499,19 +532,27 @@ fn keyword_from_str(word: &str) -> Option<Keyword> {
         "BEGIN" => Some(Keyword::Begin),
         "BETWEEN" => Some(Keyword::Between),
         "BY" => Some(Keyword::By),
+        "CASE" => Some(Keyword::Case),
+        "CHECK" => Some(Keyword::Check),
         "COLLATE" => Some(Keyword::Collate),
         "COLUMN" => Some(Keyword::Column),
         "COMMIT" => Some(Keyword::Commit),
+        "CONSTRAINT" => Some(Keyword::Constraint),
         "CREATE" => Some(Keyword::Create),
         "DEFAULT" => Some(Keyword::Default),
         "DELETE" => Some(Keyword::Delete),
         "DESC" => Some(Keyword::Desc),
         "DISTINCT" => Some(Keyword::Distinct),
         "DROP" => Some(Keyword::Drop),
+        "ELSE" => Some(Keyword::Else),
+        "END" => Some(Keyword::End),
+        "ESCAPE" => Some(Keyword::Escape),
+        "EXCEPT" => Some(Keyword::Except),
         "EXISTS" => Some(Keyword::Exists),
         "EXPLAIN" => Some(Keyword::Explain),
         "FALSE" => Some(Keyword::False),
         "FROM" => Some(Keyword::From),
+        "GLOB" => Some(Keyword::Glob),
         "GROUP" => Some(Keyword::Group),
         "HAVING" => Some(Keyword::Having),
         "IF" => Some(Keyword::If),
@@ -519,11 +560,13 @@ fn keyword_from_str(word: &str) -> Option<Keyword> {
         "INDEX" => Some(Keyword::Index),
         "INNER" => Some(Keyword::Inner),
         "INSERT" => Some(Keyword::Insert),
+        "INTERSECT" => Some(Keyword::Intersect),
         "INTO" => Some(Keyword::Into),
         "IS" => Some(Keyword::Is),
         "JOIN" => Some(Keyword::Join),
         "KEY" => Some(Keyword::Key),
         "LEFT" => Some(Keyword::Left),
+        "LIKE" => Some(Keyword::Like),
         "LIMIT" => Some(Keyword::Limit),
         "NOT" => Some(Keyword::Not),
         "NULL" => Some(Keyword::Null),
@@ -541,14 +584,18 @@ fn keyword_from_str(word: &str) -> Option<Keyword> {
         "SELECT" => Some(Keyword::Select),
         "SET" => Some(Keyword::Set),
         "TABLE" => Some(Keyword::Table),
+        "THEN" => Some(Keyword::Then),
         "TO" => Some(Keyword::To),
         "TRANSACTION" => Some(Keyword::Transaction),
         "TRUE" => Some(Keyword::True),
+        "UNION" => Some(Keyword::Union),
         "UNIQUE" => Some(Keyword::Unique),
         "UPDATE" => Some(Keyword::Update),
         "VACUUM" => Some(Keyword::Vacuum),
         "VALUES" => Some(Keyword::Values),
+        "WHEN" => Some(Keyword::When),
         "WHERE" => Some(Keyword::Where),
+        "WITH" => Some(Keyword::With),
         _ => None,
     }
 }

@@ -1,7 +1,7 @@
 //! Top-level SQL execution engine integrating parser, catalog, planners, and transactions.
 
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -11,19 +11,22 @@ use sqlite_storage::{
     DatabaseFile, LockableStore, MemoryPageStore, PageId, PageSize, PageStore, WritablePageStore,
 };
 use sqlite_types::{
-    Affinity, IndexColumnSpec, IndexRangeBound, RecordScratch, ScanControl, TableLeafCell, Value,
-    decode_record,
+    Affinity, Collation, IndexColumnSpec, IndexRangeBound, RecordScratch, ScanControl,
+    TableLeafCell, Value, decode_record,
 };
 
 use crate::execution::aggregate::{
-    StreamingAggregator, TopNCollector, compute_aggregate_needed_cols, deduplicate_rows,
-    eval_aggregate, resolve_order_by_collations, sort_entries,
+    SqliteGroupKey, StreamingAggregator, TopNCollector, compare_sort_keys,
+    compute_aggregate_needed_cols, deduplicate_rows, eval_aggregate_with_sq,
+    resolve_order_by_collations, sort_entries,
 };
 use crate::execution::expression::{
-    AggregateBinding, CompiledFilter, LazyIndexRow, LazyTableRow, apply_optional_value_affinity,
+    AggregateBinding, CompiledFilter, LazyIndexRow, LazyTableRow, OuterFrame, SubqueryDriver,
+    SubqueryEnv, apply_optional_value_affinity, check_constraint_passes,
     collect_expr_required_cols, comparison_side_affinities, eval_bound_expr_ref,
-    eval_bound_expr_with_params, eval_expr_with_params, is_truthy, is_truthy_ref,
-    max_record_cols_needed, resolve_bound_column_index,
+    eval_bound_expr_ref_with_sq, eval_bound_expr_with_params, eval_bound_expr_with_sq,
+    eval_expr_with_params, is_truthy, is_truthy_ref, max_record_cols_needed,
+    resolve_bound_column_index, with_session_counters,
 };
 use crate::execution::pragma::{
     busy_timeout_query_result, execute_read_pragma, execute_write_pragma, is_mutating_pragma,
@@ -38,14 +41,17 @@ use crate::execution::scan::{materialize_row, materialize_row_owned};
 use crate::execution::vacuum::build_vacuum_shadow_pages;
 use crate::execution::{EngineError, ExecutionResult, ExecutionStats, QueryResult};
 use crate::planner::{
-    DeletePlan, DmlAccessPlan, HashJoinKey, InsertPlan, InsertPlanCache, PhysicalOperator,
-    PhysicalPlan, PhysicalPlanner, PlanBuilder, ProjectedColumn, RangeBoundExpr,
-    ResolvedInsertTarget, TxControlOp, UpdatePlan, explain_physical_plan, validate_insert_values,
+    DeletePlan, DmlAccessPlan, HashJoinKey, InsertPlanCache, PhysicalCte, PhysicalInsertPlan,
+    PhysicalInsertSource, PhysicalOperator, PhysicalPlan, PhysicalPlanner, PhysicalSubquery,
+    PlanBuilder, PlannedInsertSource, PlannedUpsertAction, ProjectedColumn, RangeBoundExpr,
+    ResolvedInsertTarget, TxControlOp, UpdatePlan, UpsertConflictTarget, explain_physical_plan,
+    validate_insert_values,
 };
 use crate::schema::table::apply_value_affinity;
 use crate::schema::{BoundColumn, Catalog, DatabaseStats, IndexSchema, SchemaError, TableSchema};
 use crate::sql::{
-    Expr, JoinType, OrderByItem, Statement, parse_statement_for_prepare, parse_statements,
+    CompoundOp, Expr, InsertSource, JoinType, Literal, OrderByItem, QueryExpr, Statement,
+    parse_statement_for_prepare, parse_statements,
 };
 use crate::transaction::{ReadTransaction, TransactionManager, WriteTransaction};
 
@@ -127,6 +133,7 @@ pub struct Database<S: LockableStore, J> {
     tx_manager: TransactionManager<S, J>,
     schema: SchemaState,
     last_execution_stats: ExecutionStats,
+    session_counters: (i64, usize),
 }
 
 impl Database<DatabaseFile, FileJournalStore> {
@@ -226,7 +233,20 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
             tx_manager,
             schema: SchemaState::new(catalog, stats, loaded_schema_cookie),
             last_execution_stats: ExecutionStats::default(),
+            session_counters: (0, 0),
         })
+    }
+
+    /// Returns the rowid of the most recent successful row `INSERT` on this connection.
+    #[must_use]
+    pub const fn last_insert_rowid(&self) -> i64 {
+        self.session_counters.0
+    }
+
+    /// Returns the number of rows inserted, updated, or deleted by the most recent DML statement.
+    #[must_use]
+    pub const fn changes(&self) -> usize {
+        self.session_counters.1
     }
 
     /// Returns `true` if the database was opened in writable mode (`false` for read-only).
@@ -375,6 +395,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
         }
 
         let mut ops = Vec::new();
+        let mut counters = self.session_counters;
         let outcome = {
             let mut tx = self.tx_manager.begin()?;
             let init_res: Result<ExecutionResult, EngineError> = (|| {
@@ -392,6 +413,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
                     &mut tx,
                     &mut self.schema,
                     &mut self.last_execution_stats,
+                    &mut counters,
                     plan,
                     &mut ops,
                     params,
@@ -422,6 +444,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
         } else {
             let _ = self.schema.reload(&mut self.tx_manager);
         }
+        self.session_counters = counters;
         outcome
     }
 
@@ -432,6 +455,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
         let sync_mode = self.tx_manager.sync_mode();
         let schema = &mut self.schema;
         let tx_manager = &mut self.tx_manager;
+        let counters = self.session_counters;
         let (outcome, exec_stats) =
             tx_manager.with_shared_read_validated(|pager, validation| {
                 schema.refresh_from_pager(pager, validation.schema_cookie)?;
@@ -444,7 +468,10 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
                 let physical = ensure_compiled_parts(statement, cached, schema, None)?;
                 match physical {
                     PhysicalPlan::Query(op) => {
-                        let (query, exec_stats) = run_query_with_metrics(op, &mut &*pager, params)?;
+                        let (query, exec_stats) =
+                            with_session_counters(counters.0, counters.1, || {
+                                run_query_with_metrics(op, &mut &*pager, params)
+                            })?;
                         Ok((ExecutionResult::Query(query), Some(exec_stats)))
                     }
                     PhysicalPlan::ExplainQueryPlan(inner) => Ok((
@@ -716,6 +743,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
         let sync_mode = self.tx_manager.sync_mode();
         let schema = &mut self.schema;
         let tx_manager = &mut self.tx_manager;
+        let counters = self.session_counters;
         let (outcome, exec_stats) =
             tx_manager.with_shared_read_validated(|pager, validation| {
                 schema.refresh_from_pager(pager, validation.schema_cookie)?;
@@ -725,7 +753,10 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
                 );
                 match physical {
                     PhysicalPlan::Query(op) => {
-                        let (query, exec_stats) = run_query_with_metrics(&op, &mut &*pager, &[])?;
+                        let (query, exec_stats) =
+                            with_session_counters(counters.0, counters.1, || {
+                                run_query_with_metrics(&op, &mut &*pager, &[])
+                            })?;
                         Ok((ExecutionResult::Query(query), Some(exec_stats)))
                     }
                     PhysicalPlan::ExplainQueryPlan(inner) => Ok((
@@ -766,6 +797,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
         stmt: Statement,
     ) -> Result<ExecutionResult, EngineError> {
         let mut ops = Vec::new();
+        let mut counters = self.session_counters;
         let outcome = {
             let mut tx = self.tx_manager.begin()?;
             let init_res: Result<ExecutionResult, EngineError> = (|| {
@@ -788,6 +820,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
                     &mut tx,
                     &mut self.schema,
                     &mut self.last_execution_stats,
+                    &mut counters,
                     &plan,
                     &mut ops,
                     &[],
@@ -828,6 +861,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
             Failed(EngineError),
         }
 
+        let mut counters = self.session_counters;
         let outcome = {
             let rtx = self.tx_manager.begin_read()?;
             let cookie = rtx.current_schema_cookie();
@@ -840,21 +874,29 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
             for inner_stmt in iter {
                 if let Statement::Insert {
                     table,
+                    alias: None,
                     columns,
-                    values,
-                } = inner_stmt
+                    source: InsertSource::Values(values),
+                    on_conflict,
+                } = &inner_stmt
+                    && on_conflict.is_empty()
                 {
                     let res = (|| -> Result<usize, EngineError> {
                         let tx = upgrade_deferred_to_write(&mut active, &mut self.schema)?;
-                        try_execute_cached_insert(
+                        let (inserted, last_rid) = try_execute_cached_insert(
                             tx,
                             &self.schema.catalog,
                             &mut insert_cache,
                             &mut insert_ops,
-                            &table,
+                            table,
                             columns.as_deref(),
-                            &values,
-                        )
+                            values,
+                        )?;
+                        counters.1 = inserted;
+                        if let Some(rid) = last_rid {
+                            counters.0 = rid;
+                        }
+                        Ok(inserted)
                     })();
                     match res {
                         Ok(inserted) => {
@@ -920,6 +962,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
                             &mut active,
                             &mut self.schema,
                             &mut self.last_execution_stats,
+                            &mut counters,
                             &other,
                             &mut insert_ops,
                             &[],
@@ -939,6 +982,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
             }
             end
         };
+        self.session_counters = counters;
 
         match outcome {
             BlockEnd::Committed => {
@@ -977,6 +1021,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
             tx: Some(ActiveDeferredTx::Read(rtx)),
             schema: &mut self.schema,
             last_execution_stats: &mut self.last_execution_stats,
+            session_counters: &mut self.session_counters,
             insert_cache: InsertPlanCache::new(),
             insert_ops: Vec::new(),
         })
@@ -1040,6 +1085,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
                 tx: Some(tx),
                 schema: &mut self.schema,
                 last_execution_stats: &mut self.last_execution_stats,
+                session_counters: &mut self.session_counters,
                 insert_cache: InsertPlanCache::new(),
                 insert_ops: Vec::new(),
                 rolled_back: false,
@@ -1138,6 +1184,7 @@ fn execute_in_deferred_tx<S: LockableStore + WritablePageStore, J: JournalStore>
     active: &mut Option<ActiveDeferredTx<'_, S, J>>,
     schema: &mut SchemaState,
     exec_stats: &mut ExecutionStats,
+    session_counters: &mut (i64, usize),
     plan: &PhysicalPlan,
     insert_ops: &mut Vec<BtreeMutation>,
     params: &[Value],
@@ -1171,7 +1218,10 @@ fn execute_in_deferred_tx<S: LockableStore + WritablePageStore, J: JournalStore>
         return match plan {
             PhysicalPlan::Query(op) => {
                 let mut reader = rtx;
-                let (query, run_stats) = run_query_with_metrics(op, &mut reader, params)?;
+                let (query, run_stats) =
+                    with_session_counters(session_counters.0, session_counters.1, || {
+                        run_query_with_metrics(op, &mut reader, params)
+                    })?;
                 *exec_stats = run_stats;
                 Ok(ExecutionResult::Query(query))
             }
@@ -1196,7 +1246,15 @@ fn execute_in_deferred_tx<S: LockableStore + WritablePageStore, J: JournalStore>
     }
 
     let tx = upgrade_deferred_to_write(active, schema)?;
-    execute_in_tx_ref(tx, schema, exec_stats, plan, insert_ops, params)
+    execute_in_tx_ref(
+        tx,
+        schema,
+        exec_stats,
+        session_counters,
+        plan,
+        insert_ops,
+        params,
+    )
 }
 
 /// Interactive deferred transaction session holding a pinned read snapshot that lazily
@@ -1205,6 +1263,7 @@ pub struct DeferredSession<'tx, S: LockableStore + WritablePageStore, J: Journal
     tx: Option<ActiveDeferredTx<'tx, S, J>>,
     schema: &'tx mut SchemaState,
     last_execution_stats: &'tx mut ExecutionStats,
+    session_counters: &'tx mut (i64, usize),
     insert_cache: InsertPlanCache,
     insert_ops: Vec<BtreeMutation>,
 }
@@ -1253,20 +1312,27 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> DeferredSession<'_, 
             }
             if let Statement::Insert {
                 table,
+                alias: None,
                 columns,
-                values,
-            } = stmt
+                source: InsertSource::Values(values),
+                on_conflict,
+            } = &stmt
+                && on_conflict.is_empty()
             {
                 let tx = upgrade_deferred_to_write(&mut self.tx, self.schema)?;
-                let inserted = try_execute_cached_insert(
+                let (inserted, last_rid) = try_execute_cached_insert(
                     tx,
                     &self.schema.catalog,
                     &mut self.insert_cache,
                     &mut self.insert_ops,
-                    &table,
+                    table,
                     columns.as_deref(),
-                    &values,
+                    values,
                 )?;
+                self.session_counters.1 = inserted;
+                if let Some(rid) = last_rid {
+                    self.session_counters.0 = rid;
+                }
                 results.push(ExecutionResult::RowsAffected(inserted));
                 continue;
             }
@@ -1303,6 +1369,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> DeferredSession<'_, 
                     &mut self.tx,
                     self.schema,
                     self.last_execution_stats,
+                    self.session_counters,
                     &other,
                     &mut self.insert_ops,
                     &[],
@@ -1384,6 +1451,7 @@ pub struct TransactionSession<'tx, S: LockableStore + WritablePageStore, J: Jour
     tx: Option<WriteTransaction<'tx, S, J>>,
     schema: &'tx mut SchemaState,
     last_execution_stats: &'tx mut ExecutionStats,
+    session_counters: &'tx mut (i64, usize),
     insert_cache: InsertPlanCache,
     insert_ops: Vec<BtreeMutation>,
     rolled_back: bool,
@@ -1489,6 +1557,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> TransactionSession<'
             tx,
             self.schema,
             self.last_execution_stats,
+            self.session_counters,
             plan,
             &mut self.insert_ops,
             params,
@@ -1554,22 +1623,29 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> TransactionSession<'
         for stmt in statements {
             if let Statement::Insert {
                 table,
+                alias: None,
                 columns,
-                values,
-            } = stmt
+                source: InsertSource::Values(values),
+                on_conflict,
+            } = &stmt
+                && on_conflict.is_empty()
             {
                 let tx = self.tx.as_mut().ok_or_else(|| {
                     EngineError::Execution("transaction already closed".to_owned())
                 })?;
-                let inserted = try_execute_cached_insert(
+                let (inserted, last_rid) = try_execute_cached_insert(
                     tx,
                     &self.schema.catalog,
                     &mut self.insert_cache,
                     &mut self.insert_ops,
-                    &table,
+                    table,
                     columns.as_deref(),
-                    &values,
+                    values,
                 )?;
+                self.session_counters.1 = inserted;
+                if let Some(rid) = last_rid {
+                    self.session_counters.0 = rid;
+                }
                 results.push(ExecutionResult::RowsAffected(inserted));
                 continue;
             }
@@ -1621,6 +1697,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> TransactionSession<'
                         tx,
                         self.schema,
                         self.last_execution_stats,
+                        self.session_counters,
                         &other,
                         &mut self.insert_ops,
                         &[],
@@ -1658,18 +1735,30 @@ fn ensure_compiled_parts<'a>(
         let physical = if let (
             Statement::Insert {
                 table,
+                alias: None,
                 columns,
-                values,
+                source: InsertSource::Values(values),
+                on_conflict,
             },
             Some(cache),
         ) = (statement, insert_cache)
+            && on_conflict.is_empty()
         {
-            PhysicalPlan::TableInsert(cache.build_insert_plan(
+            let insert_plan = cache.build_insert_plan(
                 table,
                 columns.as_deref(),
                 values.clone(),
                 &schema.catalog,
-            )?)
+            )?;
+            let PlannedInsertSource::Values(rows) = insert_plan.source else {
+                unreachable!()
+            };
+            PhysicalPlan::TableInsert(PhysicalInsertPlan {
+                target: insert_plan.target,
+                alias: None,
+                source: PhysicalInsertSource::Values(rows),
+                on_conflict: Vec::new(),
+            })
         } else {
             let logical = PlanBuilder::build(statement.clone(), &schema.catalog)?;
             PhysicalPlanner::plan_with_stats(logical, &schema.stats)
@@ -1687,10 +1776,12 @@ fn ensure_compiled_parts<'a>(
     Ok(&cached.as_ref().expect("compiled plan populated").physical)
 }
 
+#[allow(clippy::too_many_lines)]
 fn execute_in_tx_ref<S: LockableStore + WritablePageStore, J: JournalStore>(
     tx: &mut WriteTransaction<'_, S, J>,
     schema: &mut SchemaState,
     exec_stats: &mut ExecutionStats,
+    session_counters: &mut (i64, usize),
     plan: &PhysicalPlan,
     insert_ops: &mut Vec<BtreeMutation>,
     params: &[Value],
@@ -1699,11 +1790,16 @@ fn execute_in_tx_ref<S: LockableStore + WritablePageStore, J: JournalStore>(
         PhysicalPlan::CreateTable {
             name,
             columns,
+            constraints,
             raw_sql,
         } => {
-            schema
-                .catalog
-                .create_table(tx, name.clone(), columns.clone(), raw_sql.clone())?;
+            schema.catalog.create_table(
+                tx,
+                name.clone(),
+                columns.clone(),
+                constraints.clone(),
+                raw_sql.clone(),
+            )?;
             schema.bump_generation();
             Ok(ExecutionResult::Ok)
         }
@@ -1731,20 +1827,36 @@ fn execute_in_tx_ref<S: LockableStore + WritablePageStore, J: JournalStore>(
             Ok(ExecutionResult::Ok)
         }
         PhysicalPlan::TableInsert(insert) => {
-            let inserted = execute_insert_with_ops(tx, insert, insert_ops, params)?;
-            Ok(ExecutionResult::RowsAffected(inserted))
+            let (changed, last_rid) =
+                with_session_counters(session_counters.0, session_counters.1, || {
+                    execute_insert_with_ops(tx, insert, insert_ops, params)
+                })?;
+            session_counters.1 = changed;
+            if let Some(rid) = last_rid {
+                session_counters.0 = rid;
+            }
+            Ok(ExecutionResult::RowsAffected(changed))
         }
         PhysicalPlan::TableUpdate { plan, access } => {
-            let updated = execute_update(tx, plan, access, params)?;
+            let updated = with_session_counters(session_counters.0, session_counters.1, || {
+                execute_update(tx, plan, access, params)
+            })?;
+            session_counters.1 = updated;
             Ok(ExecutionResult::RowsAffected(updated))
         }
         PhysicalPlan::TableDelete { plan, access } => {
-            let deleted = execute_delete(tx, plan, access, params)?;
+            let deleted = with_session_counters(session_counters.0, session_counters.1, || {
+                execute_delete(tx, plan, access, params)
+            })?;
+            session_counters.1 = deleted;
             Ok(ExecutionResult::RowsAffected(deleted))
         }
         PhysicalPlan::Query(op) => {
             let mut reader = &*tx;
-            let (query, run_stats) = run_query_with_metrics(op, &mut reader, params)?;
+            let (query, run_stats) =
+                with_session_counters(session_counters.0, session_counters.1, || {
+                    run_query_with_metrics(op, &mut reader, params)
+                })?;
             *exec_stats = run_stats;
             Ok(ExecutionResult::Query(query))
         }
@@ -1834,7 +1946,7 @@ fn try_execute_cached_insert<S: LockableStore + WritablePageStore, J: JournalSto
     table: &str,
     columns: Option<&[String]>,
     values: &[Vec<Expr>],
-) -> Result<usize, EngineError> {
+) -> Result<(usize, Option<i64>), EngineError> {
     #[cfg(feature = "write-profile")]
     let plan_started = std::time::Instant::now();
     let target = insert_cache.get_or_resolve(table, columns, catalog)?;
@@ -1852,23 +1964,58 @@ fn try_execute_cached_insert<S: LockableStore + WritablePageStore, J: JournalSto
 
 fn execute_insert_with_ops<S: LockableStore + WritablePageStore, J: JournalStore>(
     tx: &mut WriteTransaction<'_, S, J>,
-    plan: &InsertPlan,
+    plan: &PhysicalInsertPlan,
     ops: &mut Vec<BtreeMutation>,
     params: &[Value],
-) -> Result<usize, EngineError> {
+) -> Result<(usize, Option<i64>), EngineError> {
     let schema = &plan.target.schema;
-    execute_insert_rows(tx, &plan.target, plan.rows.len(), ops, |row_idx| {
-        let row_exprs = &plan.rows[row_idx];
-        let mut coerced = Vec::with_capacity(schema.columns.len());
-        for (col, maybe_expr) in schema.columns.iter().zip(row_exprs) {
-            let raw_val = match maybe_expr {
-                Some(expr) => eval_expr_with_params(expr, &schema.columns, &[], &[], params)?,
-                None => col.default_value.clone(),
-            };
-            coerced.push(col.apply_affinity(raw_val));
+    let materialized_rows: Vec<Vec<Value>> = match &plan.source {
+        PhysicalInsertSource::Values(rows) => {
+            let mut out = Vec::with_capacity(rows.len());
+            for row_exprs in rows {
+                let mut coerced = Vec::with_capacity(schema.columns.len());
+                for (col, maybe_expr) in schema.columns.iter().zip(row_exprs) {
+                    let raw_val = match maybe_expr {
+                        Some(expr) => {
+                            eval_expr_with_params(expr, &schema.columns, &[], &[], params)?
+                        }
+                        None => col.default_value.clone(),
+                    };
+                    coerced.push(col.apply_affinity(raw_val));
+                }
+                out.push(coerced);
+            }
+            out
         }
-        Ok(coerced)
-    })
+        PhysicalInsertSource::Select(sel_op) => {
+            let query_res = {
+                let mut reader = &*tx;
+                let (q, _) = run_query_with_metrics(sel_op, &mut reader, params)?;
+                q
+            };
+            let mut out = Vec::with_capacity(query_res.rows.len());
+            for src_row in query_res.rows {
+                let mut coerced: Vec<Value> = schema
+                    .columns
+                    .iter()
+                    .map(|col| col.default_value.clone())
+                    .collect();
+                for (&col_idx, raw_val) in plan.target.column_mapping.iter().zip(src_row) {
+                    coerced[col_idx] = schema.columns[col_idx].apply_affinity(raw_val);
+                }
+                out.push(coerced);
+            }
+            out
+        }
+    };
+
+    if plan.on_conflict.is_empty() {
+        execute_insert_rows(tx, &plan.target, materialized_rows.len(), ops, |row_idx| {
+            Ok(materialized_rows[row_idx].clone())
+        })
+    } else {
+        execute_upsert_rows(tx, plan, materialized_rows, ops, params)
+    }
 }
 
 fn execute_insert_direct<S: LockableStore + WritablePageStore, J: JournalStore>(
@@ -1876,7 +2023,7 @@ fn execute_insert_direct<S: LockableStore + WritablePageStore, J: JournalStore>(
     target: &ResolvedInsertTarget,
     rows: &[Vec<Expr>],
     ops: &mut Vec<BtreeMutation>,
-) -> Result<usize, EngineError> {
+) -> Result<(usize, Option<i64>), EngineError> {
     let schema = &target.schema;
     execute_insert_rows(tx, target, rows.len(), ops, |row_idx| {
         let row_exprs = &rows[row_idx];
@@ -1899,7 +2046,7 @@ fn execute_insert_rows<S, J, F>(
     row_count: usize,
     ops: &mut Vec<BtreeMutation>,
     mut eval_row: F,
-) -> Result<usize, EngineError>
+) -> Result<(usize, Option<i64>), EngineError>
 where
     S: LockableStore + WritablePageStore,
     J: JournalStore,
@@ -1925,6 +2072,7 @@ where
     } else {
         0
     };
+    let mut last_inserted_rowid = None;
 
     for row_idx in 0..row_count {
         let mut coerced = eval_row(row_idx)?;
@@ -1968,6 +2116,8 @@ where
         }
 
         validate_not_null(&target.schema, target.rowid_alias_idx, &coerced)?;
+        validate_check_constraints(&target.schema, target.rowid_alias_idx, rowid, &coerced)?;
+        last_inserted_rowid = Some(rowid);
         push_insert_row_ops(target, rowid, coerced, ops);
     }
 
@@ -1980,7 +2130,426 @@ where
     }
     tx.execute_mutations(ops)?;
     ops.clear();
-    Ok(row_count)
+    Ok((row_count, last_inserted_rowid))
+}
+
+fn validate_check_constraints(
+    schema: &TableSchema,
+    rowid_alias_idx: Option<usize>,
+    rowid: i64,
+    row: &[Value],
+) -> Result<(), EngineError> {
+    if schema.checks.is_empty() {
+        return Ok(());
+    }
+    let full_row: Option<Vec<Value>>;
+    let eval_slice: &[Value] = if let Some(alias_idx) = rowid_alias_idx {
+        let mut owned = row.to_vec();
+        owned[alias_idx] = Value::Integer(rowid);
+        full_row = Some(owned);
+        full_row.as_deref().expect("just set")
+    } else {
+        row
+    };
+    for expr in &schema.checks {
+        let val = eval_expr_with_params(expr, &schema.columns, eval_slice, &[], &[])?;
+        if !check_constraint_passes(val.as_ref()) {
+            return Err(EngineError::Execution("CHECK constraint failed".to_owned()));
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
+fn execute_upsert_rows<S: LockableStore + WritablePageStore, J: JournalStore>(
+    tx: &mut WriteTransaction<'_, S, J>,
+    plan: &PhysicalInsertPlan,
+    rows: Vec<Vec<Value>>,
+    ops: &mut Vec<BtreeMutation>,
+    params: &[Value],
+) -> Result<(usize, Option<i64>), EngineError> {
+    let target = &plan.target;
+    let schema = &target.schema;
+    let target_qual = plan.alias.as_deref().unwrap_or(&schema.name);
+    let mut upsert_cols = BoundColumn::from_table(target_qual, schema);
+    upsert_cols.extend(BoundColumn::from_table("excluded", schema));
+    let target_only_cols = BoundColumn::from_table(target_qual, schema);
+
+    tx.begin_statement_undo();
+    let res = (|| -> Result<(usize, Option<i64>), EngineError> {
+        let mut changed = 0usize;
+        let mut last_inserted_rowid = None;
+        let mut fallback_rng_state = 0u64;
+
+        for mut coerced in rows {
+            let highest_existing = tx.max_table_rowid(schema.root_page)?;
+            let mut next_auto_rowid = highest_existing.unwrap_or(0).checked_add(1);
+            if next_auto_rowid.is_none() && fallback_rng_state == 0 {
+                fallback_rng_state = tx.next_fallback_rowid_seed(schema.root_page);
+            }
+            let explicit_rowid_conflict =
+                target.rowid_alias_idx.and_then(|idx| match &coerced[idx] {
+                    Value::Integer(rid) => Some(*rid),
+                    _ => None,
+                });
+
+            let (rowid, _) = resolve_insert_rowid(
+                schema,
+                target.rowid_alias_idx,
+                &mut coerced,
+                &mut next_auto_rowid,
+                &mut fallback_rng_state,
+                |candidate| Ok(tx.lookup_table_row(schema.root_page, candidate)?.is_some()),
+            )?;
+
+            let mut conflicts: Vec<(UpsertConflictTarget, i64)> = Vec::new();
+            if let Some(explicit_rid) = explicit_rowid_conflict
+                && tx
+                    .lookup_table_row(schema.root_page, explicit_rid)?
+                    .is_some()
+            {
+                conflicts.push((UpsertConflictTarget::RowidAlias, explicit_rid));
+            }
+            for (idx_pos, idx_target) in target.indexes.iter().enumerate() {
+                if !idx_target.schema.unique {
+                    continue;
+                }
+                let mut key_vals = Vec::with_capacity(idx_target.schema.columns.len());
+                let mut has_null = false;
+                for ic in &idx_target.schema.columns {
+                    let v = if Some(ic.column_index) == target.rowid_alias_idx {
+                        Value::Integer(rowid)
+                    } else {
+                        coerced[ic.column_index].clone()
+                    };
+                    if matches!(v, Value::Null) {
+                        has_null = true;
+                        break;
+                    }
+                    key_vals.push(v);
+                }
+                if has_null {
+                    continue;
+                }
+                let mut found_rid = None;
+                let mut dummy_stats = ExecutionStats::default();
+                let mut reader = &*tx;
+                let mut on_entry = |payload: &[u8]| {
+                    let vals = decode_record(payload)
+                        .map_err(|e| EngineError::Execution(e.to_string()))?;
+                    if let Some(Value::Integer(rid)) = vals.last() {
+                        found_rid = Some(*rid);
+                    }
+                    Ok(ScanControl::Stop)
+                };
+                QueryReader::visit_index_range_stream_with_metrics(
+                    &mut reader,
+                    IndexSeekRequest {
+                        root_page: idx_target.schema.root_page,
+                        specs: &idx_target.specs,
+                        eq_prefix: &key_vals,
+                        range_lower: None,
+                        range_upper: None,
+                        reverse: false,
+                    },
+                    &mut dummy_stats,
+                    &mut on_entry,
+                )?;
+                if let Some(existing_rid) = found_rid {
+                    conflicts.push((UpsertConflictTarget::Index(idx_pos), existing_rid));
+                }
+            }
+
+            if conflicts.is_empty() {
+                validate_not_null(schema, target.rowid_alias_idx, &coerced)?;
+                validate_check_constraints(schema, target.rowid_alias_idx, rowid, &coerced)?;
+                ops.clear();
+                push_insert_row_ops(target, rowid, coerced, ops);
+                tx.execute_mutations(ops)?;
+                ops.clear();
+                changed += 1;
+                last_inserted_rowid = Some(rowid);
+            } else {
+                let matched = plan.on_conflict.iter().find_map(|c| {
+                    conflicts
+                        .iter()
+                        .find(|(ct, _)| c.target.is_none() || c.target == Some(*ct))
+                        .map(|(_, rid)| (c, *rid))
+                });
+                let Some((clause, existing_rid)) = matched else {
+                    return Err(EngineError::Execution(
+                        "UNIQUE constraint failed".to_owned(),
+                    ));
+                };
+                match &clause.action {
+                    PlannedUpsertAction::DoNothing => {}
+                    PlannedUpsertAction::DoUpdate {
+                        assignments,
+                        where_clause,
+                    } => {
+                        let existing_cell = tx
+                            .lookup_table_row(schema.root_page, existing_rid)?
+                            .ok_or_else(|| {
+                                EngineError::Execution(format!(
+                                    "conflicting row {existing_rid} disappeared"
+                                ))
+                            })?;
+                        let existing_row: Vec<Value> = schema
+                            .columns
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, col)| {
+                                if Some(idx) == target.rowid_alias_idx {
+                                    Value::Integer(existing_rid)
+                                } else {
+                                    existing_cell
+                                        .values
+                                        .get(idx)
+                                        .cloned()
+                                        .unwrap_or_else(|| col.default_value.clone())
+                                }
+                            })
+                            .collect();
+                        if let Some(alias_idx) = target.rowid_alias_idx
+                            && alias_idx < coerced.len()
+                        {
+                            coerced[alias_idx] = Value::Integer(rowid);
+                        }
+                        let mut combined_row =
+                            Vec::with_capacity(existing_row.len() + coerced.len());
+                        combined_row.extend_from_slice(&existing_row);
+                        combined_row.extend_from_slice(&coerced);
+
+                        if let Some(pred) = where_clause {
+                            let cond = eval_upsert_bound_expr(
+                                pred,
+                                &target_only_cols,
+                                &upsert_cols,
+                                &existing_row,
+                                &combined_row,
+                                params,
+                            )?;
+                            if !is_truthy(&cond) {
+                                continue;
+                            }
+                        }
+
+                        let mut updated = existing_row.clone();
+                        for (col_idx, expr) in assignments {
+                            let val = eval_upsert_bound_expr(
+                                expr,
+                                &target_only_cols,
+                                &upsert_cols,
+                                &existing_row,
+                                &combined_row,
+                                params,
+                            )?;
+                            updated[*col_idx] = schema.columns[*col_idx].apply_affinity(val);
+                        }
+
+                        let new_rowid = if let Some(alias_idx) = target.rowid_alias_idx {
+                            match updated[alias_idx] {
+                                Value::Integer(rid) => rid,
+                                Value::Null => {
+                                    return Err(EngineError::Execution(format!(
+                                        "NOT NULL constraint failed: {}.{}",
+                                        schema.name, schema.columns[alias_idx].name
+                                    )));
+                                }
+                                _ => {
+                                    return Err(EngineError::Execution(format!(
+                                        "datatype mismatch for INTEGER PRIMARY KEY column '{}'",
+                                        schema.columns[alias_idx].name
+                                    )));
+                                }
+                            }
+                        } else {
+                            existing_rid
+                        };
+                        if new_rowid != existing_rid
+                            && tx.lookup_table_row(schema.root_page, new_rowid)?.is_some()
+                        {
+                            return Err(EngineError::Execution(format!(
+                                "UNIQUE constraint failed: duplicate primary key rowid {new_rowid}"
+                            )));
+                        }
+
+                        validate_not_null(schema, target.rowid_alias_idx, &updated)?;
+                        validate_check_constraints(
+                            schema,
+                            target.rowid_alias_idx,
+                            new_rowid,
+                            &updated,
+                        )?;
+
+                        let mut new_full_row = updated.clone();
+                        if let Some(alias_idx) = target.rowid_alias_idx {
+                            new_full_row[alias_idx] = Value::Integer(new_rowid);
+                            updated[alias_idx] = Value::Null;
+                        }
+
+                        let dummy_update_plan = UpdatePlan {
+                            schema: schema.clone(),
+                            indexes: target.indexes.iter().map(|i| i.schema.clone()).collect(),
+                            assignments: assignments.clone(),
+                            filter: None,
+                            subqueries: Vec::new(),
+                        };
+                        let touches_rowid_alias = target
+                            .rowid_alias_idx
+                            .is_some_and(|a| assignments.iter().any(|(idx, _)| *idx == a));
+                        let update_ops = build_update_ops(
+                            &dummy_update_plan,
+                            &[PendingUpdate {
+                                old_rowid: existing_rid,
+                                new_rowid,
+                                old_full_row: existing_row,
+                                new_full_row,
+                                table_values: updated,
+                            }],
+                            touches_rowid_alias,
+                        );
+                        tx.execute_mutations(&update_ops)?;
+                        changed += 1;
+                    }
+                }
+            }
+        }
+        Ok((changed, last_inserted_rowid))
+    })();
+
+    match res {
+        Ok(outcome) => {
+            tx.commit_statement_undo();
+            Ok(outcome)
+        }
+        Err(err) => {
+            tx.rollback_statement_undo();
+            Err(err)
+        }
+    }
+}
+
+fn eval_upsert_bound_expr(
+    expr: &Expr,
+    target_only_cols: &[BoundColumn],
+    upsert_cols: &[BoundColumn],
+    target_row: &[Value],
+    combined_row: &[Value],
+    params: &[Value],
+) -> Result<Value, EngineError> {
+    let qualified = qualify_unqualified_columns(expr, &target_only_cols[0].qualifier);
+    eval_bound_expr_with_params(&qualified, upsert_cols, combined_row, &[], &[], params).or_else(
+        |_| eval_bound_expr_with_params(expr, target_only_cols, target_row, &[], &[], params),
+    )
+}
+
+#[allow(clippy::too_many_lines)]
+fn qualify_unqualified_columns(expr: &Expr, target_qual: &str) -> Expr {
+    match expr {
+        Expr::Literal(_) | Expr::Parameter { .. } | Expr::Column { table: Some(_), .. } => {
+            expr.clone()
+        }
+        Expr::Column { table: None, name } => Expr::Column {
+            table: Some(target_qual.to_owned()),
+            name: name.clone(),
+        },
+        Expr::Function {
+            name,
+            args,
+            wildcard,
+            distinct,
+            filter,
+        } => Expr::Function {
+            name: name.clone(),
+            args: args
+                .iter()
+                .map(|a| qualify_unqualified_columns(a, target_qual))
+                .collect(),
+            wildcard: *wildcard,
+            distinct: *distinct,
+            filter: filter
+                .as_deref()
+                .map(|f| Box::new(qualify_unqualified_columns(f, target_qual))),
+        },
+        Expr::Unary { op, expr } => Expr::Unary {
+            op: *op,
+            expr: Box::new(qualify_unqualified_columns(expr, target_qual)),
+        },
+        Expr::Collate { expr, collation } => Expr::Collate {
+            expr: Box::new(qualify_unqualified_columns(expr, target_qual)),
+            collation: collation.clone(),
+        },
+        Expr::Binary { left, op, right } => Expr::Binary {
+            left: Box::new(qualify_unqualified_columns(left, target_qual)),
+            op: *op,
+            right: Box::new(qualify_unqualified_columns(right, target_qual)),
+        },
+        Expr::Between {
+            expr,
+            low,
+            high,
+            negated,
+        } => Expr::Between {
+            expr: Box::new(qualify_unqualified_columns(expr, target_qual)),
+            low: Box::new(qualify_unqualified_columns(low, target_qual)),
+            high: Box::new(qualify_unqualified_columns(high, target_qual)),
+            negated: *negated,
+        },
+        Expr::InList {
+            expr,
+            list,
+            negated,
+        } => Expr::InList {
+            expr: Box::new(qualify_unqualified_columns(expr, target_qual)),
+            list: list
+                .iter()
+                .map(|i| qualify_unqualified_columns(i, target_qual))
+                .collect(),
+            negated: *negated,
+        },
+        Expr::InSubquery { .. } | Expr::Exists { .. } | Expr::ScalarSubquery(_) => expr.clone(),
+        Expr::Case {
+            operand,
+            when_clauses,
+            else_clause,
+        } => Expr::Case {
+            operand: operand
+                .as_deref()
+                .map(|o| Box::new(qualify_unqualified_columns(o, target_qual))),
+            when_clauses: when_clauses
+                .iter()
+                .map(|(w, t)| {
+                    (
+                        qualify_unqualified_columns(w, target_qual),
+                        qualify_unqualified_columns(t, target_qual),
+                    )
+                })
+                .collect(),
+            else_clause: else_clause
+                .as_deref()
+                .map(|e| Box::new(qualify_unqualified_columns(e, target_qual))),
+        },
+        Expr::Cast { expr, type_name } => Expr::Cast {
+            expr: Box::new(qualify_unqualified_columns(expr, target_qual)),
+            type_name: type_name.clone(),
+        },
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+            negated,
+            is_glob,
+        } => Expr::Like {
+            expr: Box::new(qualify_unqualified_columns(expr, target_qual)),
+            pattern: Box::new(qualify_unqualified_columns(pattern, target_qual)),
+            escape: escape
+                .as_deref()
+                .map(|e| Box::new(qualify_unqualified_columns(e, target_qual))),
+            negated: *negated,
+            is_glob: *is_glob,
+        },
+    }
 }
 
 #[inline]
@@ -2104,6 +2673,7 @@ fn execute_update<S: LockableStore + WritablePageStore, J: JournalStore>(
         };
 
         validate_not_null(&plan.schema, rowid_alias_idx, &updated)?;
+        validate_check_constraints(&plan.schema, rowid_alias_idx, new_rowid, &updated)?;
         staged.push(PendingUpdate {
             old_rowid,
             new_rowid,
@@ -3184,6 +3754,93 @@ fn run_query_with_metrics<R: QueryReader>(
     Ok((result, stats))
 }
 
+const MAX_RECURSIVE_CTE_ITERATIONS: usize = 10_000;
+const MAX_RECURSIVE_CTE_ROWS: usize = 1_000_000;
+
+struct ExecutorSubqueryContext<'a, R: QueryReader> {
+    reader: &'a mut R,
+    params: &'a [Value],
+    stats: &'a mut ExecutionStats,
+    subqueries: Vec<PhysicalSubquery>,
+    cache: Vec<Option<QueryResult>>,
+    ctes: Vec<(String, Vec<Vec<Value>>)>,
+}
+
+impl<R: QueryReader> ExecutorSubqueryContext<'_, R> {
+    fn has_active_scope(&self, outer: &[OuterFrame<'_>]) -> bool {
+        !self.subqueries.is_empty() || !outer.is_empty()
+    }
+
+    fn eval_subquery_result(
+        &mut self,
+        query: &QueryExpr,
+        outer: &[OuterFrame<'_>],
+    ) -> Result<QueryResult, EngineError> {
+        let Some(idx) = self.subqueries.iter().position(|s| &s.ast == query) else {
+            return Err(EngineError::Execution(
+                "missing compiled subquery plan".to_owned(),
+            ));
+        };
+        if !self.subqueries[idx].is_correlated
+            && let Some(cached) = &self.cache[idx]
+        {
+            return Ok(cached.clone());
+        }
+        let op = self.subqueries[idx].op.clone();
+        let res = eval_physical_query_with_ctx(&op, self, outer)?;
+        if !self.subqueries[idx].is_correlated {
+            self.cache[idx] = Some(res.clone());
+        }
+        Ok(res)
+    }
+}
+
+impl<R: QueryReader> SubqueryDriver for ExecutorSubqueryContext<'_, R> {
+    fn eval_scalar(
+        &mut self,
+        query: &QueryExpr,
+        outer: &[OuterFrame<'_>],
+    ) -> Result<Value, EngineError> {
+        let res = self.eval_subquery_result(query, outer)?;
+        Ok(res
+            .rows
+            .into_iter()
+            .next()
+            .and_then(|mut r| r.drain(..).next())
+            .unwrap_or(Value::Null))
+    }
+
+    fn eval_exists(
+        &mut self,
+        query: &QueryExpr,
+        outer: &[OuterFrame<'_>],
+    ) -> Result<bool, EngineError> {
+        let res = self.eval_subquery_result(query, outer)?;
+        Ok(!res.rows.is_empty())
+    }
+
+    fn eval_in_subquery(
+        &mut self,
+        query: &QueryExpr,
+        outer: &[OuterFrame<'_>],
+    ) -> Result<(Vec<Value>, Option<Affinity>, Collation), EngineError> {
+        let (aff, coll) = self
+            .subqueries
+            .iter()
+            .find(|s| &s.ast == query)
+            .map_or((Affinity::Blob, Collation::Binary), |s| {
+                (s.output_affinity, s.output_collation)
+            });
+        let res = self.eval_subquery_result(query, outer)?;
+        let vals = res
+            .rows
+            .into_iter()
+            .filter_map(|mut r| r.drain(..).next())
+            .collect();
+        Ok((vals, Some(aff), coll))
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn eval_physical_query<R: QueryReader>(
     op: &PhysicalOperator,
@@ -3191,59 +3848,124 @@ fn eval_physical_query<R: QueryReader>(
     params: &[Value],
     stats: &mut ExecutionStats,
 ) -> Result<QueryResult, EngineError> {
+    let mut ctx = ExecutorSubqueryContext {
+        reader,
+        params,
+        stats,
+        subqueries: Vec::new(),
+        cache: Vec::new(),
+        ctes: Vec::new(),
+    };
+    eval_physical_query_with_ctx(op, &mut ctx, &[])
+}
+
+#[allow(clippy::too_many_lines)]
+fn eval_physical_query_with_ctx<R: QueryReader>(
+    op: &PhysicalOperator,
+    ctx: &mut ExecutorSubqueryContext<'_, R>,
+    outer: &[OuterFrame<'_>],
+) -> Result<QueryResult, EngineError> {
     match op {
+        PhysicalOperator::SubqueryScope { input, subqueries } => {
+            let prev_len = ctx.subqueries.len();
+            ctx.subqueries.extend(subqueries.iter().cloned());
+            ctx.cache.resize(ctx.subqueries.len(), None);
+            let res = eval_physical_query_with_ctx(input, ctx, outer);
+            ctx.subqueries.truncate(prev_len);
+            ctx.cache.truncate(prev_len);
+            res
+        }
+        PhysicalOperator::WithCtes { ctes, input } => {
+            let prev_ctes_len = ctx.ctes.len();
+            for cte in ctes {
+                let rows = eval_cte_rows(cte, ctx)?;
+                ctx.ctes.push((cte.name.clone(), rows));
+            }
+            let res = eval_physical_query_with_ctx(input, ctx, outer);
+            ctx.ctes.truncate(prev_ctes_len);
+            res
+        }
+        PhysicalOperator::Compound {
+            left,
+            op,
+            right,
+            output_columns,
+            order_by,
+            limit,
+            offset,
+        } => {
+            let left_res = eval_physical_query_with_ctx(left, ctx, outer)?;
+            let right_res = eval_physical_query_with_ctx(right, ctx, outer)?;
+            let mut rows = apply_compound_set_op(left_res.rows, *op, right_res.rows);
+            if !order_by.is_empty() {
+                sort_compound_rows(&mut rows, output_columns, order_by, ctx.stats)?;
+            }
+            if let Some(lim_expr) = limit {
+                let skip = match offset {
+                    Some(expr) => eval_limit_int(expr, "OFFSET", ctx.params)?.max(0),
+                    None => 0,
+                };
+                let take_limit = eval_limit_int(lim_expr, "LIMIT", ctx.params)?;
+                let skip_u = usize::try_from(skip).unwrap_or(usize::MAX);
+                let take_u =
+                    (take_limit >= 0).then(|| usize::try_from(take_limit).unwrap_or(usize::MAX));
+                rows = slice_rows(rows, skip_u, take_u);
+            }
+            Ok(QueryResult {
+                columns: output_columns.iter().map(|c| c.name.clone()).collect(),
+                rows,
+            })
+        }
         PhysicalOperator::Limit {
             input,
             limit,
             offset,
-        } => eval_limit_operator(input, limit, offset.as_ref(), reader, params, stats),
+        } => eval_limit_operator(input, limit, offset.as_ref(), ctx, outer),
         PhysicalOperator::Projection {
             input,
             row_columns,
             columns,
         } => {
-            if let Some((schema, filter)) = unwrap_table_scan_with_filter(input) {
-                return eval_streaming_projection(
-                    schema,
-                    filter,
-                    row_columns,
-                    columns,
-                    None,
-                    params,
-                    reader,
-                    stats,
-                );
+            if !ctx.has_active_scope(outer) {
+                if let Some((schema, filter)) = unwrap_table_scan_with_filter(input) {
+                    return eval_streaming_projection(
+                        schema,
+                        filter,
+                        row_columns,
+                        columns,
+                        None,
+                        ctx.params,
+                        ctx.reader,
+                        ctx.stats,
+                    );
+                }
+                if let Some((scan, filter)) = unwrap_rowid_scan_with_filter(input) {
+                    return eval_streaming_rowid_projection(
+                        &scan,
+                        filter,
+                        row_columns,
+                        columns,
+                        None,
+                        ctx.params,
+                        ctx.reader,
+                        ctx.stats,
+                    );
+                }
+                if let Some((scan, filter)) = unwrap_index_scan_with_filter(input) {
+                    return eval_streaming_index_projection(
+                        &scan,
+                        filter,
+                        row_columns,
+                        columns,
+                        None,
+                        ctx.params,
+                        ctx.reader,
+                        ctx.stats,
+                    );
+                }
             }
-            if let Some((scan, filter)) = unwrap_rowid_scan_with_filter(input) {
-                return eval_streaming_rowid_projection(
-                    &scan,
-                    filter,
-                    row_columns,
-                    columns,
-                    None,
-                    params,
-                    reader,
-                    stats,
-                );
-            }
-            if let Some((scan, filter)) = unwrap_index_scan_with_filter(input) {
-                return eval_streaming_index_projection(
-                    &scan,
-                    filter,
-                    row_columns,
-                    columns,
-                    None,
-                    params,
-                    reader,
-                    stats,
-                );
-            }
-            eval_projection(
-                eval_row_stream(input, reader, params, stats)?,
-                row_columns,
-                columns,
-                params,
-            )
+            let stream_rows = eval_row_stream_with_ctx(input, ctx, outer)?;
+            eval_projection_with_ctx(stream_rows, row_columns, columns, ctx, outer)
         }
         PhysicalOperator::Sort {
             input,
@@ -3251,7 +3973,9 @@ fn eval_physical_query<R: QueryReader>(
             order_by,
             projections,
         } => {
-            if let Some((schema, filter)) = unwrap_table_scan_with_filter(input) {
+            if !ctx.has_active_scope(outer)
+                && let Some((schema, filter)) = unwrap_table_scan_with_filter(input)
+            {
                 return eval_streaming_sort(
                     schema,
                     filter,
@@ -3259,19 +3983,20 @@ fn eval_physical_query<R: QueryReader>(
                     order_by,
                     projections,
                     None,
-                    params,
-                    reader,
-                    stats,
+                    ctx.params,
+                    ctx.reader,
+                    ctx.stats,
                 );
             }
-            eval_sort(
-                eval_row_stream(input, reader, params, stats)?,
+            let stream_rows = eval_row_stream_with_ctx(input, ctx, outer)?;
+            eval_sort_with_ctx(
+                stream_rows,
                 row_columns,
                 order_by,
                 projections,
                 None,
-                params,
-                stats,
+                ctx,
+                outer,
             )
         }
         PhysicalOperator::Aggregate {
@@ -3283,74 +4008,83 @@ fn eval_physical_query<R: QueryReader>(
             projections,
             order_by,
         } => {
-            if let Some((schema, filter)) = unwrap_table_scan_with_filter(input) {
-                return eval_streaming_aggregate(
-                    schema,
-                    filter,
-                    row_columns,
-                    group_by,
-                    aggregates,
-                    having.as_ref(),
-                    projections,
-                    order_by,
-                    params,
-                    reader,
-                    stats,
-                );
-            }
-            if let Some((scan, filter)) = unwrap_index_scan_with_filter(input)
-                && scan.covering
-            {
-                return eval_streaming_index_aggregate(
-                    &scan,
-                    filter,
-                    row_columns,
-                    group_by,
-                    aggregates,
-                    having.as_ref(),
-                    projections,
-                    order_by,
-                    params,
-                    reader,
-                    stats,
-                );
-            }
-            if let PhysicalOperator::IndexNestedLoopJoin {
-                left,
-                left_columns,
-                right_schema,
-                right_index,
-                right_columns,
-                join_type,
-                lookup_keys,
-                covering,
-                residual_on,
-                ..
-            } = input.as_ref()
-            {
-                return eval_streaming_index_join_aggregate(
+            if !ctx.has_active_scope(outer) {
+                if let Some((schema, filter)) = unwrap_table_scan_with_filter(input) {
+                    return eval_streaming_aggregate(
+                        schema,
+                        filter,
+                        row_columns,
+                        group_by,
+                        aggregates,
+                        having.as_ref(),
+                        projections,
+                        order_by,
+                        ctx.params,
+                        ctx.reader,
+                        ctx.stats,
+                    );
+                }
+                if let Some((scan, filter)) = unwrap_index_scan_with_filter(input)
+                    && scan.covering
+                {
+                    return eval_streaming_index_aggregate(
+                        &scan,
+                        filter,
+                        row_columns,
+                        group_by,
+                        aggregates,
+                        having.as_ref(),
+                        projections,
+                        order_by,
+                        ctx.params,
+                        ctx.reader,
+                        ctx.stats,
+                    );
+                }
+                if let PhysicalOperator::IndexNestedLoopJoin {
                     left,
                     left_columns,
                     right_schema,
-                    right_index.as_ref(),
+                    right_index,
                     right_columns,
-                    *join_type,
+                    join_type,
                     lookup_keys,
-                    *covering,
-                    residual_on.as_ref(),
-                    row_columns,
-                    group_by,
-                    aggregates,
-                    having.as_ref(),
-                    projections,
-                    order_by,
-                    params,
-                    reader,
-                    stats,
-                );
+                    covering,
+                    residual_on,
+                    ..
+                } = input.as_ref()
+                {
+                    return eval_streaming_index_join_aggregate(
+                        left,
+                        left_columns,
+                        right_schema,
+                        right_index.as_ref(),
+                        right_columns,
+                        *join_type,
+                        lookup_keys,
+                        *covering,
+                        residual_on.as_ref(),
+                        row_columns,
+                        group_by,
+                        aggregates,
+                        having.as_ref(),
+                        projections,
+                        order_by,
+                        ctx.params,
+                        ctx.reader,
+                        ctx.stats,
+                    );
+                }
             }
-            let rows = eval_row_stream(input, reader, params, stats)?;
-            eval_aggregate(
+            let rows = eval_row_stream_with_ctx(input, ctx, outer)?;
+            let params = ctx.params;
+            let mut stats_placeholder = std::mem::take(ctx.stats);
+            let sq = if ctx.has_active_scope(outer) {
+                Some(SubqueryEnv { driver: ctx, outer })
+            } else {
+                None
+            };
+            let res = eval_aggregate_with_sq(
                 &rows,
                 row_columns,
                 group_by,
@@ -3359,11 +4093,14 @@ fn eval_physical_query<R: QueryReader>(
                 projections,
                 order_by,
                 params,
-                stats,
-            )
+                &mut stats_placeholder,
+                sq,
+            );
+            *ctx.stats = stats_placeholder;
+            res
         }
         PhysicalOperator::Distinct { input } => {
-            let mut result = eval_physical_query(input, reader, params, stats)?;
+            let mut result = eval_physical_query_with_ctx(input, ctx, outer)?;
             result.rows = deduplicate_rows(result.rows);
             Ok(result)
         }
@@ -3374,7 +4111,9 @@ fn eval_physical_query<R: QueryReader>(
         | PhysicalOperator::NestedLoopJoin { .. }
         | PhysicalOperator::IndexNestedLoopJoin { .. }
         | PhysicalOperator::HashJoin { .. }
-        | PhysicalOperator::Filter { .. } => {
+        | PhysicalOperator::Filter { .. }
+        | PhysicalOperator::SubqueryScan { .. }
+        | PhysicalOperator::CteScan { .. } => {
             unreachable!(
                 "scan, join, and filter operators always feed Projection, Sort, or Aggregate"
             )
@@ -3382,136 +4121,339 @@ fn eval_physical_query<R: QueryReader>(
     }
 }
 
+fn eval_cte_rows<R: QueryReader>(
+    cte: &PhysicalCte,
+    ctx: &mut ExecutorSubqueryContext<'_, R>,
+) -> Result<Vec<Vec<Value>>, EngineError> {
+    if !cte.recursive {
+        return eval_physical_query_with_ctx(&cte.op, ctx, &[]).map(|r| r.rows);
+    }
+    let PhysicalOperator::Compound {
+        left: anchor,
+        op,
+        right: recursive_term,
+        output_columns,
+        order_by,
+        limit,
+        offset,
+    } = &cte.op
+    else {
+        return eval_physical_query_with_ctx(&cte.op, ctx, &[]).map(|r| r.rows);
+    };
+
+    let mut working = eval_physical_query_with_ctx(anchor, ctx, &[])?.rows;
+    let is_union_distinct = *op == CompoundOp::Union;
+    let mut seen: BTreeSet<SqliteGroupKey> = BTreeSet::new();
+    let mut all_rows = Vec::new();
+    if is_union_distinct {
+        for row in working.drain(..) {
+            if seen.insert(SqliteGroupKey(row.clone())) {
+                all_rows.push(row);
+            }
+        }
+        working.clone_from(&all_rows);
+    } else {
+        all_rows.extend(working.iter().cloned());
+    }
+
+    let cte_slot = ctx.ctes.len();
+    ctx.ctes.push((cte.name.clone(), Vec::new()));
+
+    for iter in 0..MAX_RECURSIVE_CTE_ITERATIONS {
+        if working.is_empty() {
+            break;
+        }
+        ctx.ctes[cte_slot].1 = working;
+        let next_res = eval_physical_query_with_ctx(recursive_term, ctx, &[]);
+        let next_rows = match next_res {
+            Ok(r) => r.rows,
+            Err(e) => {
+                ctx.ctes.truncate(cte_slot);
+                return Err(e);
+            }
+        };
+
+        let mut new_rows = Vec::new();
+        if is_union_distinct {
+            for row in next_rows {
+                if seen.insert(SqliteGroupKey(row.clone())) {
+                    new_rows.push(row);
+                }
+            }
+        } else {
+            new_rows = next_rows;
+        }
+
+        if all_rows.len().saturating_add(new_rows.len()) > MAX_RECURSIVE_CTE_ROWS {
+            ctx.ctes.truncate(cte_slot);
+            return Err(EngineError::Execution(format!(
+                "recursive CTE '{}' exceeded maximum row limit ({MAX_RECURSIVE_CTE_ROWS})",
+                cte.name
+            )));
+        }
+        all_rows.extend(new_rows.iter().cloned());
+        working = new_rows;
+
+        if iter + 1 == MAX_RECURSIVE_CTE_ITERATIONS && !working.is_empty() {
+            ctx.ctes.truncate(cte_slot);
+            return Err(EngineError::Execution(format!(
+                "recursive CTE '{}' exceeded maximum iteration limit ({MAX_RECURSIVE_CTE_ITERATIONS})",
+                cte.name
+            )));
+        }
+    }
+
+    ctx.ctes.truncate(cte_slot);
+
+    if !order_by.is_empty() {
+        sort_compound_rows(&mut all_rows, output_columns, order_by, ctx.stats)?;
+    }
+    if let Some(lim_expr) = limit {
+        let skip = match offset {
+            Some(expr) => eval_limit_int(expr, "OFFSET", ctx.params)?.max(0),
+            None => 0,
+        };
+        let take_limit = eval_limit_int(lim_expr, "LIMIT", ctx.params)?;
+        let skip_u = usize::try_from(skip).unwrap_or(usize::MAX);
+        let take_u = (take_limit >= 0).then(|| usize::try_from(take_limit).unwrap_or(usize::MAX));
+        all_rows = slice_rows(all_rows, skip_u, take_u);
+    }
+
+    Ok(all_rows)
+}
+
+fn apply_compound_set_op(
+    mut left: Vec<Vec<Value>>,
+    op: CompoundOp,
+    right: Vec<Vec<Value>>,
+) -> Vec<Vec<Value>> {
+    match op {
+        CompoundOp::UnionAll => {
+            left.extend(right);
+            left
+        }
+        CompoundOp::Union => {
+            left.extend(right);
+            deduplicate_rows(left)
+        }
+        CompoundOp::Intersect => {
+            let right_set: BTreeSet<SqliteGroupKey> =
+                right.into_iter().map(SqliteGroupKey).collect();
+            let filtered: Vec<Vec<Value>> = left
+                .into_iter()
+                .filter(|r| right_set.contains(&SqliteGroupKey(r.clone())))
+                .collect();
+            deduplicate_rows(filtered)
+        }
+        CompoundOp::Except => {
+            let right_set: BTreeSet<SqliteGroupKey> =
+                right.into_iter().map(SqliteGroupKey).collect();
+            let filtered: Vec<Vec<Value>> = left
+                .into_iter()
+                .filter(|r| !right_set.contains(&SqliteGroupKey(r.clone())))
+                .collect();
+            deduplicate_rows(filtered)
+        }
+    }
+}
+
+fn sort_compound_rows(
+    rows: &mut Vec<Vec<Value>>,
+    output_columns: &[ProjectedColumn],
+    order_by: &[OrderByItem],
+    stats: &mut ExecutionStats,
+) -> Result<(), EngineError> {
+    let mut col_indices = Vec::with_capacity(order_by.len());
+    let mut collations = Vec::with_capacity(order_by.len());
+    for item in order_by {
+        let mut coll = Collation::Binary;
+        let mut inner = &item.expr;
+        while let Expr::Collate { expr, collation } = inner {
+            coll = crate::schema::table::parse_collation_name(
+                Some(collation.as_str()),
+                Collation::Binary,
+            )?;
+            inner = expr;
+        }
+        let idx = match inner {
+            Expr::Literal(Literal::Integer(pos)) => usize::try_from(*pos - 1).map_err(|_| {
+                EngineError::Execution("compound ORDER BY position out of range".to_owned())
+            })?,
+            Expr::Column { table: None, name } => output_columns
+                .iter()
+                .position(|c| c.name.eq_ignore_ascii_case(name))
+                .ok_or_else(|| {
+                    EngineError::Execution(format!("unknown ORDER BY column '{name}'"))
+                })?,
+            _ => {
+                return Err(EngineError::Execution(
+                    "unsupported compound ORDER BY expression".to_owned(),
+                ));
+            }
+        };
+        if idx >= output_columns.len() {
+            return Err(EngineError::Execution(
+                "compound ORDER BY position out of range".to_owned(),
+            ));
+        }
+        col_indices.push(idx);
+        collations.push(coll);
+    }
+
+    let mut entries: Vec<(Vec<Value>, Vec<Value>)> = rows
+        .drain(..)
+        .map(|row| {
+            let keys = col_indices
+                .iter()
+                .map(|&idx| row.get(idx).cloned().unwrap_or(Value::Null))
+                .collect();
+            (row, keys)
+        })
+        .collect();
+    sort_entries(&mut entries, order_by, &collations, stats);
+    *rows = entries.into_iter().map(|(r, _)| r).collect();
+    let _ = compare_sort_keys;
+    Ok(())
+}
+
 #[allow(clippy::too_many_lines)]
 fn eval_limit_operator<R: QueryReader>(
     input: &PhysicalOperator,
     limit: &Expr,
     offset: Option<&Expr>,
-    reader: &mut R,
-    params: &[Value],
-    stats: &mut ExecutionStats,
+    ctx: &mut ExecutorSubqueryContext<'_, R>,
+    outer: &[OuterFrame<'_>],
 ) -> Result<QueryResult, EngineError> {
-    if let PhysicalOperator::Projection {
-        input: proj_input,
-        row_columns,
-        columns,
-    } = input
-    {
-        if let Some((schema, filter)) = unwrap_table_scan_with_filter(proj_input) {
-            let skip = match offset {
-                Some(expr) => eval_limit_int(expr, "OFFSET", params)?.max(0),
-                None => 0,
-            };
-            let take_limit = eval_limit_int(limit, "LIMIT", params)?;
-            return eval_streaming_projection(
-                schema,
-                filter,
-                row_columns,
-                columns,
-                Some((
-                    usize::try_from(skip).unwrap_or(usize::MAX),
-                    (take_limit >= 0).then(|| usize::try_from(take_limit).unwrap_or(usize::MAX)),
-                )),
-                params,
-                reader,
-                stats,
-            );
+    let params = ctx.params;
+    if !ctx.has_active_scope(outer) {
+        if let PhysicalOperator::Projection {
+            input: proj_input,
+            row_columns,
+            columns,
+        } = input
+        {
+            if let Some((schema, filter)) = unwrap_table_scan_with_filter(proj_input) {
+                let skip = match offset {
+                    Some(expr) => eval_limit_int(expr, "OFFSET", params)?.max(0),
+                    None => 0,
+                };
+                let take_limit = eval_limit_int(limit, "LIMIT", params)?;
+                return eval_streaming_projection(
+                    schema,
+                    filter,
+                    row_columns,
+                    columns,
+                    Some((
+                        usize::try_from(skip).unwrap_or(usize::MAX),
+                        (take_limit >= 0)
+                            .then(|| usize::try_from(take_limit).unwrap_or(usize::MAX)),
+                    )),
+                    params,
+                    ctx.reader,
+                    ctx.stats,
+                );
+            }
+            if let Some((scan, filter)) = unwrap_rowid_scan_with_filter(proj_input) {
+                let skip = match offset {
+                    Some(expr) => eval_limit_int(expr, "OFFSET", params)?.max(0),
+                    None => 0,
+                };
+                let take_limit = eval_limit_int(limit, "LIMIT", params)?;
+                return eval_streaming_rowid_projection(
+                    &scan,
+                    filter,
+                    row_columns,
+                    columns,
+                    Some((
+                        usize::try_from(skip).unwrap_or(usize::MAX),
+                        (take_limit >= 0)
+                            .then(|| usize::try_from(take_limit).unwrap_or(usize::MAX)),
+                    )),
+                    params,
+                    ctx.reader,
+                    ctx.stats,
+                );
+            }
+            if let Some((scan, filter)) = unwrap_index_scan_with_filter(proj_input) {
+                let skip = match offset {
+                    Some(expr) => eval_limit_int(expr, "OFFSET", params)?.max(0),
+                    None => 0,
+                };
+                let take_limit = eval_limit_int(limit, "LIMIT", params)?;
+                return eval_streaming_index_projection(
+                    &scan,
+                    filter,
+                    row_columns,
+                    columns,
+                    Some((
+                        usize::try_from(skip).unwrap_or(usize::MAX),
+                        (take_limit >= 0)
+                            .then(|| usize::try_from(take_limit).unwrap_or(usize::MAX)),
+                    )),
+                    params,
+                    ctx.reader,
+                    ctx.stats,
+                );
+            }
         }
-        if let Some((scan, filter)) = unwrap_rowid_scan_with_filter(proj_input) {
+        if let PhysicalOperator::Sort {
+            input: sort_input,
+            row_columns,
+            order_by,
+            projections,
+        } = input
+        {
             let skip = match offset {
                 Some(expr) => eval_limit_int(expr, "OFFSET", params)?.max(0),
                 None => 0,
             };
             let take_limit = eval_limit_int(limit, "LIMIT", params)?;
-            return eval_streaming_rowid_projection(
-                &scan,
-                filter,
-                row_columns,
-                columns,
-                Some((
-                    usize::try_from(skip).unwrap_or(usize::MAX),
-                    (take_limit >= 0).then(|| usize::try_from(take_limit).unwrap_or(usize::MAX)),
-                )),
-                params,
-                reader,
-                stats,
-            );
-        }
-        if let Some((scan, filter)) = unwrap_index_scan_with_filter(proj_input) {
-            let skip = match offset {
-                Some(expr) => eval_limit_int(expr, "OFFSET", params)?.max(0),
-                None => 0,
-            };
-            let take_limit = eval_limit_int(limit, "LIMIT", params)?;
-            return eval_streaming_index_projection(
-                &scan,
-                filter,
-                row_columns,
-                columns,
-                Some((
-                    usize::try_from(skip).unwrap_or(usize::MAX),
-                    (take_limit >= 0).then(|| usize::try_from(take_limit).unwrap_or(usize::MAX)),
-                )),
-                params,
-                reader,
-                stats,
-            );
+            if take_limit == 0 {
+                return Ok(QueryResult {
+                    columns: projections.iter().map(|c| c.name.clone()).collect(),
+                    rows: Vec::new(),
+                });
+            }
+            let skip_u = usize::try_from(skip).unwrap_or(usize::MAX);
+            let take_u =
+                (take_limit >= 0).then(|| usize::try_from(take_limit).unwrap_or(usize::MAX));
+            let top_n = take_u.map(|l| skip_u.saturating_add(l));
+            let mut result =
+                if let Some((schema, filter)) = unwrap_table_scan_with_filter(sort_input) {
+                    eval_streaming_sort(
+                        schema,
+                        filter,
+                        row_columns,
+                        order_by,
+                        projections,
+                        top_n,
+                        params,
+                        ctx.reader,
+                        ctx.stats,
+                    )?
+                } else {
+                    let rows = eval_row_stream_with_ctx(sort_input, ctx, outer)?;
+                    eval_sort_with_ctx(rows, row_columns, order_by, projections, top_n, ctx, outer)?
+                };
+            if skip_u > 0 {
+                result.rows = result.rows.into_iter().skip(skip_u).collect();
+            }
+            if let Some(l) = take_u {
+                result.rows.truncate(l);
+            }
+            return Ok(result);
         }
     }
-    if let PhysicalOperator::Sort {
-        input: sort_input,
-        row_columns,
-        order_by,
-        projections,
-    } = input
-    {
-        let skip = match offset {
-            Some(expr) => eval_limit_int(expr, "OFFSET", params)?.max(0),
-            None => 0,
-        };
-        let take_limit = eval_limit_int(limit, "LIMIT", params)?;
-        if take_limit == 0 {
-            return Ok(QueryResult {
-                columns: projections.iter().map(|c| c.name.clone()).collect(),
-                rows: Vec::new(),
-            });
-        }
-        let skip_u = usize::try_from(skip).unwrap_or(usize::MAX);
-        let take_u = (take_limit >= 0).then(|| usize::try_from(take_limit).unwrap_or(usize::MAX));
-        let top_n = take_u.map(|l| skip_u.saturating_add(l));
-        let mut result = if let Some((schema, filter)) = unwrap_table_scan_with_filter(sort_input) {
-            eval_streaming_sort(
-                schema,
-                filter,
-                row_columns,
-                order_by,
-                projections,
-                top_n,
-                params,
-                reader,
-                stats,
-            )?
-        } else {
-            eval_sort(
-                eval_row_stream(sort_input, reader, params, stats)?,
-                row_columns,
-                order_by,
-                projections,
-                top_n,
-                params,
-                stats,
-            )?
-        };
-        if skip_u > 0 {
-            result.rows = result.rows.into_iter().skip(skip_u).collect();
-        }
-        if let Some(l) = take_u {
-            result.rows.truncate(l);
-        }
-        return Ok(result);
+    let result = eval_physical_query_with_ctx(input, ctx, outer)?;
+    apply_limit(result, limit, offset, ctx.params)
+}
+
+fn slice_rows(rows: Vec<Vec<Value>>, skip: usize, take: Option<usize>) -> Vec<Vec<Value>> {
+    let iter = rows.into_iter().skip(skip);
+    match take {
+        Some(n) => iter.take(n).collect(),
+        None => iter.collect(),
     }
-    let result = eval_physical_query(input, reader, params, stats)?;
-    apply_limit(result, limit, offset, params)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4453,15 +5395,45 @@ fn eval_streaming_index_aggregate<R: QueryReader>(
 
 fn expr_has_column_ref(expr: &Expr) -> bool {
     match expr {
-        Expr::Literal(_) | Expr::Parameter { .. } | Expr::Function { .. } => false,
-        Expr::Column { .. } => true,
-        Expr::Unary { expr, .. } | Expr::Collate { expr, .. } => expr_has_column_ref(expr),
+        Expr::Literal(_) | Expr::Parameter { .. } => false,
+        Expr::Column { .. }
+        | Expr::InSubquery { .. }
+        | Expr::Exists { .. }
+        | Expr::ScalarSubquery(_) => true,
+        Expr::Function { args, filter, .. } => {
+            args.iter().any(expr_has_column_ref)
+                || filter.as_deref().is_some_and(expr_has_column_ref)
+        }
+        Expr::Unary { expr, .. } | Expr::Collate { expr, .. } | Expr::Cast { expr, .. } => {
+            expr_has_column_ref(expr)
+        }
         Expr::Binary { left, right, .. } => expr_has_column_ref(left) || expr_has_column_ref(right),
         Expr::Between {
             expr, low, high, ..
         } => expr_has_column_ref(expr) || expr_has_column_ref(low) || expr_has_column_ref(high),
         Expr::InList { expr, list, .. } => {
             expr_has_column_ref(expr) || list.iter().any(expr_has_column_ref)
+        }
+        Expr::Case {
+            operand,
+            when_clauses,
+            else_clause,
+        } => {
+            operand.as_deref().is_some_and(expr_has_column_ref)
+                || when_clauses
+                    .iter()
+                    .any(|(w, t)| expr_has_column_ref(w) || expr_has_column_ref(t))
+                || else_clause.as_deref().is_some_and(expr_has_column_ref)
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+            ..
+        } => {
+            expr_has_column_ref(expr)
+                || expr_has_column_ref(pattern)
+                || escape.as_deref().is_some_and(expr_has_column_ref)
         }
     }
 }
@@ -4473,6 +5445,7 @@ fn is_plain_count_all(expr: &Expr) -> bool {
             name,
             wildcard: true,
             distinct: false,
+            filter: None,
             ..
         } if name.eq_ignore_ascii_case("COUNT")
     )
@@ -4579,7 +5552,7 @@ fn collect_cols_with_aliases(
             }
             Ok(())
         }
-        Expr::Unary { expr, .. } | Expr::Collate { expr, .. } => {
+        Expr::Unary { expr, .. } | Expr::Collate { expr, .. } | Expr::Cast { expr, .. } => {
             collect_cols_with_aliases(expr, row_columns, aliases, needed)
         }
         Expr::Binary { left, right, .. } => {
@@ -4600,9 +5573,51 @@ fn collect_cols_with_aliases(
             }
             Ok(())
         }
-        Expr::Function { args, .. } => {
+        Expr::InSubquery { expr, .. } => {
+            collect_cols_with_aliases(expr, row_columns, aliases, needed)?;
+            needed.fill(true);
+            Ok(())
+        }
+        Expr::Exists { .. } | Expr::ScalarSubquery(_) => {
+            needed.fill(true);
+            Ok(())
+        }
+        Expr::Function { args, filter, .. } => {
             for arg in args {
                 collect_cols_with_aliases(arg, row_columns, aliases, needed)?;
+            }
+            if let Some(pred) = filter {
+                collect_cols_with_aliases(pred, row_columns, aliases, needed)?;
+            }
+            Ok(())
+        }
+        Expr::Case {
+            operand,
+            when_clauses,
+            else_clause,
+        } => {
+            if let Some(op) = operand {
+                collect_cols_with_aliases(op, row_columns, aliases, needed)?;
+            }
+            for (w, t) in when_clauses {
+                collect_cols_with_aliases(w, row_columns, aliases, needed)?;
+                collect_cols_with_aliases(t, row_columns, aliases, needed)?;
+            }
+            if let Some(el) = else_clause {
+                collect_cols_with_aliases(el, row_columns, aliases, needed)?;
+            }
+            Ok(())
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+            ..
+        } => {
+            collect_cols_with_aliases(expr, row_columns, aliases, needed)?;
+            collect_cols_with_aliases(pattern, row_columns, aliases, needed)?;
+            if let Some(esc) = escape {
+                collect_cols_with_aliases(esc, row_columns, aliases, needed)?;
             }
             Ok(())
         }
@@ -4885,24 +5900,32 @@ fn apply_limit(
     Ok(result)
 }
 
-fn eval_projection(
+fn eval_projection_with_ctx<R: QueryReader>(
     source_rows: Vec<Vec<Value>>,
     row_columns: &[BoundColumn],
     columns: &[crate::planner::ProjectedColumn],
-    params: &[Value],
+    ctx: &mut ExecutorSubqueryContext<'_, R>,
+    outer: &[OuterFrame<'_>],
 ) -> Result<QueryResult, EngineError> {
     let headers: Vec<String> = columns.iter().map(|c| c.name.clone()).collect();
     let mut rows = Vec::with_capacity(source_rows.len());
+    let params = ctx.params;
     for row in source_rows {
         let mut projected = Vec::with_capacity(columns.len());
         for proj in columns {
-            projected.push(eval_bound_expr_with_params(
+            let sq = if ctx.has_active_scope(outer) {
+                Some(SubqueryEnv { driver: ctx, outer })
+            } else {
+                None
+            };
+            projected.push(eval_bound_expr_with_sq(
                 &proj.expr,
                 row_columns,
                 &row,
                 &[],
                 &[],
                 params,
+                sq,
             )?);
         }
         rows.push(projected);
@@ -4913,14 +5936,14 @@ fn eval_projection(
     })
 }
 
-fn eval_sort(
+fn eval_sort_with_ctx<R: QueryReader>(
     source_rows: Vec<Vec<Value>>,
     row_columns: &[BoundColumn],
     order_by: &[crate::sql::OrderByItem],
     projections: &[crate::planner::ProjectedColumn],
     top_n: Option<usize>,
-    params: &[Value],
-    stats: &mut ExecutionStats,
+    ctx: &mut ExecutorSubqueryContext<'_, R>,
+    outer: &[OuterFrame<'_>],
 ) -> Result<QueryResult, EngineError> {
     let headers: Vec<String> = projections.iter().map(|c| c.name.clone()).collect();
     if top_n == Some(0) {
@@ -4936,17 +5959,24 @@ fn eval_sort(
         Vec::new()
     };
     let mut top_n_collector = top_n.map(|k| TopNCollector::new(k, order_by, &collations));
+    let params = ctx.params;
 
     for row in source_rows {
         let mut projected = Vec::with_capacity(projections.len());
         for proj in projections {
-            projected.push(eval_bound_expr_with_params(
+            let sq = if ctx.has_active_scope(outer) {
+                Some(SubqueryEnv { driver: ctx, outer })
+            } else {
+                None
+            };
+            projected.push(eval_bound_expr_with_sq(
                 &proj.expr,
                 row_columns,
                 &row,
                 &[],
                 &[],
                 params,
+                sq,
             )?);
         }
         let aliases: Vec<(&str, &Value)> = projections
@@ -4956,13 +5986,19 @@ fn eval_sort(
             .collect();
         let mut sort_keys = Vec::with_capacity(order_by.len());
         for item in order_by {
-            sort_keys.push(eval_bound_expr_with_params(
+            let sq = if ctx.has_active_scope(outer) {
+                Some(SubqueryEnv { driver: ctx, outer })
+            } else {
+                None
+            };
+            sort_keys.push(eval_bound_expr_with_sq(
                 &item.expr,
                 row_columns,
                 &row,
                 &aliases,
                 &[],
                 params,
+                sq,
             )?);
         }
         if let Some(ref mut collector) = top_n_collector {
@@ -4973,15 +6009,144 @@ fn eval_sort(
     }
 
     let rows = if let Some(collector) = top_n_collector {
-        collector.into_sorted_rows(stats)
+        collector.into_sorted_rows(ctx.stats)
     } else {
-        sort_entries(&mut entries, order_by, &collations, stats);
+        sort_entries(&mut entries, order_by, &collations, ctx.stats);
         entries.into_iter().map(|(row, _)| row).collect()
     };
     Ok(QueryResult {
         columns: headers,
         rows,
     })
+}
+
+#[allow(clippy::too_many_lines)]
+fn eval_row_stream_with_ctx<R: QueryReader>(
+    op: &PhysicalOperator,
+    ctx: &mut ExecutorSubqueryContext<'_, R>,
+    outer: &[OuterFrame<'_>],
+) -> Result<Vec<Vec<Value>>, EngineError> {
+    match op {
+        PhysicalOperator::SubqueryScan { input, .. } => {
+            eval_physical_query_with_ctx(input, ctx, outer).map(|r| r.rows)
+        }
+        PhysicalOperator::CteScan { cte_name, .. } => ctx
+            .ctes
+            .iter()
+            .rev()
+            .find(|(name, _)| name.eq_ignore_ascii_case(cte_name))
+            .map(|(_, rows)| rows.clone())
+            .ok_or_else(|| EngineError::Execution(format!("unknown CTE '{cte_name}'"))),
+        PhysicalOperator::Filter {
+            input,
+            row_columns,
+            predicate,
+        } => {
+            let mut rows = eval_row_stream_with_ctx(input, ctx, outer)?;
+            let params = ctx.params;
+            let mut write_idx = 0usize;
+            for read_idx in 0..rows.len() {
+                let sq = if ctx.has_active_scope(outer) {
+                    Some(SubqueryEnv { driver: ctx, outer })
+                } else {
+                    None
+                };
+                let cond = eval_bound_expr_ref_with_sq(
+                    predicate,
+                    row_columns,
+                    &&rows[read_idx][..],
+                    &[],
+                    &[],
+                    params,
+                    sq,
+                )?;
+                if is_truthy_ref(cond.as_ref()) {
+                    if write_idx != read_idx {
+                        rows.swap(write_idx, read_idx);
+                    }
+                    write_idx += 1;
+                }
+            }
+            rows.truncate(write_idx);
+            Ok(rows)
+        }
+        PhysicalOperator::NestedLoopJoin {
+            left,
+            right,
+            join_type,
+            left_columns,
+            right_columns,
+            on,
+        } => {
+            let left_rows = eval_row_stream_with_ctx(left, ctx, outer)?;
+            let right_rows = eval_row_stream_with_ctx(right, ctx, outer)?;
+            let mut joined_cols = left_columns.clone();
+            joined_cols.extend(right_columns.iter().cloned());
+            let params = ctx.params;
+            let mut out = Vec::new();
+            for lrow in &left_rows {
+                let mut matched = false;
+                for rrow in &right_rows {
+                    let mut combined = Vec::with_capacity(lrow.len() + rrow.len());
+                    combined.extend_from_slice(lrow);
+                    combined.extend_from_slice(rrow);
+                    let ok = match on {
+                        Some(pred) => {
+                            let sq = if ctx.has_active_scope(outer) {
+                                Some(SubqueryEnv { driver: ctx, outer })
+                            } else {
+                                None
+                            };
+                            is_truthy(&eval_bound_expr_with_sq(
+                                pred,
+                                &joined_cols,
+                                &combined,
+                                &[],
+                                &[],
+                                params,
+                                sq,
+                            )?)
+                        }
+                        None => true,
+                    };
+                    if ok {
+                        out.push(combined);
+                        matched = true;
+                    }
+                }
+                if *join_type == JoinType::Left && !matched {
+                    let mut combined = Vec::with_capacity(lrow.len() + right_columns.len());
+                    combined.extend_from_slice(lrow);
+                    combined.resize(lrow.len() + right_columns.len(), Value::Null);
+                    out.push(combined);
+                }
+            }
+            Ok(out)
+        }
+        PhysicalOperator::HashJoin {
+            left,
+            right,
+            join_type,
+            left_columns,
+            right_columns,
+            hash_keys,
+            residual_on,
+        } => {
+            let left_rows = eval_row_stream_with_ctx(left, ctx, outer)?;
+            let right_rows = eval_row_stream_with_ctx(right, ctx, outer)?;
+            eval_hash_join_from_rows(
+                &left_rows,
+                &right_rows,
+                *join_type,
+                left_columns,
+                right_columns,
+                hash_keys,
+                residual_on.as_ref(),
+                ctx.params,
+            )
+        }
+        other => eval_row_stream(other, ctx.reader, ctx.params, ctx.stats),
+    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -5219,6 +6384,29 @@ fn eval_hash_join<R: QueryReader>(
 ) -> Result<Vec<Vec<Value>>, EngineError> {
     let left_rows = eval_row_stream(left, reader, params, stats)?;
     let right_rows = eval_row_stream(right, reader, params, stats)?;
+    eval_hash_join_from_rows(
+        &left_rows,
+        &right_rows,
+        join_type,
+        left_columns,
+        right_columns,
+        hash_keys,
+        residual_on,
+        params,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_hash_join_from_rows(
+    left_rows: &[Vec<Value>],
+    right_rows: &[Vec<Value>],
+    join_type: JoinType,
+    left_columns: &[BoundColumn],
+    right_columns: &[BoundColumn],
+    hash_keys: &[HashJoinKey],
+    residual_on: Option<&Expr>,
+    params: &[Value],
+) -> Result<Vec<Vec<Value>>, EngineError> {
     let mut joined_cols = left_columns.to_vec();
     joined_cols.extend(right_columns.iter().cloned());
 
@@ -5260,7 +6448,7 @@ fn eval_hash_join<R: QueryReader>(
     let mut probe_keys = Vec::with_capacity(hash_keys.len());
     let mut combined_buf = Vec::new();
 
-    for lrow in &left_rows {
+    for lrow in left_rows {
         probe_keys.clear();
         let mut has_null = false;
         for (k, hk) in hash_keys.iter().enumerate() {

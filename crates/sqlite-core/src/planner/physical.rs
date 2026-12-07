@@ -1,15 +1,19 @@
 //! Physical query planning with range scans, sort elimination, covering checks, and EXPLAIN.
 
+use std::sync::Arc;
+
 use sqlite_types::{Affinity, Collation, Value};
 
 use crate::planner::join::plan_join_pipeline;
 use crate::planner::{
-    ConstantSelectPlan, CostModel, DeletePlan, InsertPlan, LogicalPlan, ProjectedColumn,
-    SelectPlan, TableBinding, UpdatePlan,
+    CompoundSelectPlan, ConstantSelectPlan, CostModel, DeletePlan, LogicalCte, LogicalPlan,
+    LogicalSubquery, PlannedInsertSource, PlannedUpsertClause, ProjectedColumn,
+    ResolvedInsertTarget, SelectPlan, TableBinding, TableSource, UpdatePlan, WithQueryPlan,
 };
-use crate::schema::{BoundColumn, DatabaseStats, IndexSchema, TableSchema};
+use crate::schema::{BoundColumn, ColumnSchema, DatabaseStats, IndexSchema, TableSchema};
 use crate::sql::{
-    BinaryOp, ColumnDef, Expr, IndexColumnDef, JoinType, Literal, OrderByItem, SortDirection,
+    BinaryOp, ColumnDef, CompoundOp, Expr, IndexColumnDef, JoinType, Literal, OrderByItem,
+    QueryExpr, SortDirection, TableConstraint,
 };
 
 /// Transaction-control directive emitted by [`PhysicalPlanner`].
@@ -77,6 +81,28 @@ pub enum DmlAccessPlan {
     TableScan,
 }
 
+/// Physical row source for `INSERT INTO`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PhysicalInsertSource {
+    /// Pre-validated `VALUES` rows aligned to `target.schema.columns`.
+    Values(Vec<Vec<Option<Expr>>>),
+    /// Physical `SELECT` plan whose output is materialized before mutating.
+    Select(Box<PhysicalOperator>),
+}
+
+/// Physical execution plan for `INSERT INTO` / `UPSERT`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PhysicalInsertPlan {
+    /// Resolved target table, column mapping, and indexes.
+    pub target: Arc<ResolvedInsertTarget>,
+    /// Optional target table alias.
+    pub alias: Option<String>,
+    /// Physical row source.
+    pub source: PhysicalInsertSource,
+    /// Validated `ON CONFLICT` clauses.
+    pub on_conflict: Vec<PlannedUpsertClause>,
+}
+
 /// Physical execution plan passed from the planner into the query executor.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PhysicalPlan {
@@ -86,6 +112,8 @@ pub enum PhysicalPlan {
         name: String,
         /// Declared column definitions.
         columns: Vec<ColumnDef>,
+        /// Table-level constraints in declaration order.
+        constraints: Vec<TableConstraint>,
         /// Original `CREATE TABLE` DDL string.
         raw_sql: String,
     },
@@ -124,7 +152,7 @@ pub enum PhysicalPlan {
         action: crate::sql::AlterTableAction,
     },
     /// Batch-validated table + index insertion.
-    TableInsert(InsertPlan),
+    TableInsert(PhysicalInsertPlan),
     /// Filtered B-tree table + index update with planned access path.
     TableUpdate {
         /// Logical update plan (schema, indexes, assignments, predicate).
@@ -323,6 +351,85 @@ pub enum PhysicalOperator {
         /// Optional row skip count expression.
         offset: Option<Expr>,
     },
+    /// Compound set operation (`UNION`, `UNION ALL`, `INTERSECT`, `EXCEPT`).
+    Compound {
+        /// Left arm physical operator.
+        left: Box<PhysicalOperator>,
+        /// Compound set operator.
+        op: CompoundOp,
+        /// Right arm physical operator.
+        right: Box<PhysicalOperator>,
+        /// Output column names (from the leftmost arm).
+        output_columns: Vec<ProjectedColumn>,
+        /// Optional compound-level `ORDER BY`.
+        order_by: Vec<OrderByItem>,
+        /// Optional compound-level `LIMIT`.
+        limit: Option<Expr>,
+        /// Optional compound-level `OFFSET`.
+        offset: Option<Expr>,
+    },
+    /// Derived table scan `(SELECT ...)`.
+    SubqueryScan {
+        /// Inner query physical operator.
+        input: Box<PhysicalOperator>,
+        /// Assigned qualifier / alias.
+        qualifier: String,
+        /// Output columns bound with `qualifier`.
+        columns: Vec<BoundColumn>,
+    },
+    /// Scan of a materialized or recursive CTE from the enclosing [`PhysicalOperator::WithCtes`].
+    CteScan {
+        /// CTE name.
+        cte_name: String,
+        /// Active qualifier / alias.
+        qualifier: String,
+        /// Output columns bound with `qualifier`.
+        columns: Vec<BoundColumn>,
+    },
+    /// Enclosing `WITH [RECURSIVE]` scope defining CTEs before executing `input`.
+    WithCtes {
+        /// Ordered CTEs to materialize / evaluate.
+        ctes: Vec<PhysicalCte>,
+        /// Main query physical operator.
+        input: Box<PhysicalOperator>,
+    },
+    /// Attaches compiled expression-level subqueries (`IN`, `EXISTS`, scalar) to `input`.
+    SubqueryScope {
+        /// Wrapped physical operator.
+        input: Box<PhysicalOperator>,
+        /// Compiled subqueries referenced by expressions in `input`.
+        subqueries: Vec<PhysicalSubquery>,
+    },
+}
+
+/// Compiled expression-level subquery (`IN`, `EXISTS`, or scalar).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PhysicalSubquery {
+    /// AST node used to match this subquery during expression evaluation.
+    pub ast: QueryExpr,
+    /// Compiled physical operator for the subquery.
+    pub op: PhysicalOperator,
+    /// Whether the subquery references any enclosing outer scope column.
+    pub is_correlated: bool,
+    /// Output column affinity of the subquery.
+    pub output_affinity: Affinity,
+    /// Output column collation of the subquery.
+    pub output_collation: Collation,
+}
+
+/// Compiled CTE definition inside [`PhysicalOperator::WithCtes`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct PhysicalCte {
+    /// CTE name.
+    pub name: String,
+    /// Output column schemas.
+    pub columns: Vec<ColumnSchema>,
+    /// Optional materialization hint.
+    pub materialized: Option<bool>,
+    /// Whether this CTE uses `WITH RECURSIVE` working-table iteration.
+    pub recursive: bool,
+    /// Compiled physical operator for the CTE.
+    pub op: PhysicalOperator,
 }
 
 /// Transforms validated [`LogicalPlan`] trees into concrete [`PhysicalPlan`] pipelines.
@@ -342,10 +449,12 @@ impl PhysicalPlanner {
             LogicalPlan::CreateTable {
                 name,
                 columns,
+                constraints,
                 raw_sql,
             } => PhysicalPlan::CreateTable {
                 name,
                 columns,
+                constraints,
                 raw_sql,
             },
             LogicalPlan::CreateIndex {
@@ -368,7 +477,20 @@ impl PhysicalPlanner {
                 PhysicalPlan::DropIndex { name, if_exists }
             }
             LogicalPlan::AlterTable { table, action } => PhysicalPlan::AlterTable { table, action },
-            LogicalPlan::Insert(insert) => PhysicalPlan::TableInsert(insert),
+            LogicalPlan::Insert(insert) => {
+                let source = match insert.source {
+                    PlannedInsertSource::Values(rows) => PhysicalInsertSource::Values(rows),
+                    PlannedInsertSource::Select(logical) => {
+                        PhysicalInsertSource::Select(Box::new(Self::plan_query_op(*logical, stats)))
+                    }
+                };
+                PhysicalPlan::TableInsert(PhysicalInsertPlan {
+                    target: insert.target,
+                    alias: insert.alias,
+                    source,
+                    on_conflict: insert.on_conflict,
+                })
+            }
             LogicalPlan::Update(update) => {
                 let access = select_dml_access_plan(
                     &update.schema,
@@ -406,12 +528,78 @@ impl PhysicalPlanner {
                 PhysicalPlan::Query(Self::plan_select_op(*select, stats))
             }
             LogicalPlan::ConstantSelect(select) => {
-                PhysicalPlan::Query(Self::plan_constant_select_op(select))
+                PhysicalPlan::Query(Self::plan_constant_select_op(select, stats))
+            }
+            LogicalPlan::CompoundSelect(compound) => {
+                PhysicalPlan::Query(Self::plan_compound_op(*compound, stats))
+            }
+            LogicalPlan::WithQuery(with_q) => {
+                PhysicalPlan::Query(Self::plan_with_query_op(*with_q, stats))
             }
         }
     }
 
-    fn plan_constant_select_op(select: ConstantSelectPlan) -> PhysicalOperator {
+    pub(crate) fn plan_query_op(logical: LogicalPlan, stats: &DatabaseStats) -> PhysicalOperator {
+        match logical {
+            LogicalPlan::Select(select) => Self::plan_select_op(*select, stats),
+            LogicalPlan::ConstantSelect(select) => Self::plan_constant_select_op(select, stats),
+            LogicalPlan::CompoundSelect(compound) => Self::plan_compound_op(*compound, stats),
+            LogicalPlan::WithQuery(with_q) => Self::plan_with_query_op(*with_q, stats),
+            _ => unreachable!("plan_query_op called on non-query LogicalPlan"),
+        }
+    }
+
+    pub(crate) fn compile_subqueries(
+        subqueries: Vec<LogicalSubquery>,
+        stats: &DatabaseStats,
+    ) -> Vec<PhysicalSubquery> {
+        subqueries
+            .into_iter()
+            .map(|sq| PhysicalSubquery {
+                ast: sq.ast,
+                op: Self::plan_query_op(sq.plan, stats),
+                is_correlated: sq.is_correlated,
+                output_affinity: sq.output_affinity,
+                output_collation: sq.output_collation,
+            })
+            .collect()
+    }
+
+    fn plan_compound_op(compound: CompoundSelectPlan, stats: &DatabaseStats) -> PhysicalOperator {
+        PhysicalOperator::Compound {
+            left: Box::new(Self::plan_query_op(*compound.left, stats)),
+            op: compound.op,
+            right: Box::new(Self::plan_query_op(*compound.right, stats)),
+            output_columns: compound.output_columns,
+            order_by: compound.order_by,
+            limit: compound.limit,
+            offset: compound.offset,
+        }
+    }
+
+    fn plan_with_query_op(with_q: WithQueryPlan, stats: &DatabaseStats) -> PhysicalOperator {
+        let ctes = with_q
+            .ctes
+            .into_iter()
+            .map(|cte: LogicalCte| PhysicalCte {
+                name: cte.name,
+                columns: cte.columns,
+                materialized: cte.materialized,
+                recursive: cte.recursive,
+                op: Self::plan_query_op(*cte.query, stats),
+            })
+            .collect();
+        PhysicalOperator::WithCtes {
+            ctes,
+            input: Box::new(Self::plan_query_op(*with_q.body, stats)),
+        }
+    }
+
+    fn plan_constant_select_op(
+        mut select: ConstantSelectPlan,
+        stats: &DatabaseStats,
+    ) -> PhysicalOperator {
+        let subqueries = std::mem::take(&mut select.subqueries);
         let mut op = PhysicalOperator::ConstantRow;
         if let Some(predicate) = select.filter {
             op = PhysicalOperator::Filter {
@@ -446,16 +634,35 @@ impl PhysicalPlanner {
                 offset: select.offset,
             };
         }
+        if !subqueries.is_empty() {
+            op = PhysicalOperator::SubqueryScope {
+                input: Box::new(op),
+                subqueries: Self::compile_subqueries(subqueries, stats),
+            };
+        }
         op
     }
 
-    fn plan_select_op(select: SelectPlan, stats: &DatabaseStats) -> PhysicalOperator {
+    fn plan_select_op(mut select: SelectPlan, stats: &DatabaseStats) -> PhysicalOperator {
         let is_aggregate = !select.group_by.is_empty() || !select.aggregates.is_empty();
 
-        if select.joins.is_empty() && !is_aggregate && !select.distinct {
-            return Self::plan_simple_single_table(select, stats);
+        if select.joins.is_empty()
+            && !is_aggregate
+            && !select.distinct
+            && matches!(select.from_source, TableSource::BaseTable)
+        {
+            let subqueries = std::mem::take(&mut select.subqueries);
+            let op = Self::plan_simple_single_table(select, stats);
+            if !subqueries.is_empty() {
+                return PhysicalOperator::SubqueryScope {
+                    input: Box::new(op),
+                    subqueries: Self::compile_subqueries(subqueries, stats),
+                };
+            }
+            return op;
         }
 
+        let subqueries = std::mem::take(&mut select.subqueries);
         let (source_op, row_columns, join_order_satisfied) = if select.joins.is_empty() {
             let mut conjuncts = Vec::new();
             if let Some(ref filter) = select.filter {
@@ -465,6 +672,7 @@ impl PhysicalPlanner {
                 schema: select.schema.clone(),
                 indexes: select.indexes.clone(),
                 qualifier: select.from_qualifier.clone(),
+                source: select.from_source.clone(),
             };
             let (scan, _, _, _) = plan_table_source_costed(&table, &conjuncts, &select, stats);
             (scan, select.output_columns.clone(), false)
@@ -508,6 +716,12 @@ impl PhysicalPlanner {
                 input: Box::new(op),
                 limit,
                 offset: select.offset,
+            };
+        }
+        if !subqueries.is_empty() {
+            op = PhysicalOperator::SubqueryScope {
+                input: Box::new(op),
+                subqueries: Self::compile_subqueries(subqueries, stats),
             };
         }
         op
@@ -784,7 +998,8 @@ fn collect_op_lines(op: &PhysicalOperator, out: &mut Vec<String>) {
             collect_op_lines(input, out);
             out.push("USE TEMP B-TREE FOR ORDER BY".to_owned());
         }
-        PhysicalOperator::Projection { input, .. } => {
+        PhysicalOperator::Projection { input, .. }
+        | PhysicalOperator::SubqueryScope { input, .. } => {
             collect_op_lines(input, out);
         }
         PhysicalOperator::Limit {
@@ -808,6 +1023,37 @@ fn collect_op_lines(op: &PhysicalOperator, out: &mut Vec<String>) {
             } else {
                 out.push("LIMIT".to_owned());
             }
+        }
+        PhysicalOperator::Compound {
+            left, op, right, ..
+        } => {
+            collect_op_lines(left, out);
+            collect_op_lines(right, out);
+            let op_name = match op {
+                CompoundOp::Union => "UNION",
+                CompoundOp::UnionAll => "UNION ALL",
+                CompoundOp::Intersect => "INTERSECT",
+                CompoundOp::Except => "EXCEPT",
+            };
+            out.push(format!("Compound ({op_name})"));
+        }
+        PhysicalOperator::SubqueryScan {
+            input, qualifier, ..
+        } => {
+            collect_op_lines(input, out);
+            out.push(format!("SubqueryScan {qualifier}"));
+        }
+        PhysicalOperator::CteScan { cte_name, .. } => {
+            out.push(format!("CteScan {cte_name}"));
+        }
+        PhysicalOperator::WithCtes { ctes, input } => {
+            for cte in ctes {
+                collect_op_lines(&cte.op, out);
+                if cte.recursive {
+                    out.push(format!("RecursiveCte {}", cte.name));
+                }
+            }
+            collect_op_lines(input, out);
         }
     }
 }
@@ -938,6 +1184,7 @@ fn select_dml_access_plan(
             schema: schema.clone(),
             indexes: indexes.to_vec(),
             from_qualifier: schema.name.clone(),
+            from_source: TableSource::BaseTable,
             joins: Vec::new(),
             output_columns: Vec::new(),
             distinct: false,
@@ -949,6 +1196,7 @@ fn select_dml_access_plan(
             order_by: Vec::new(),
             limit: None,
             offset: None,
+            subqueries: Vec::new(),
         };
         if let Some(cand) = select_best_index(&dummy_select, &conjuncts, stats) {
             return DmlAccessPlan::IndexSeek {
@@ -971,16 +1219,53 @@ pub(crate) fn plan_table_source_costed(
     stats: &DatabaseStats,
 ) -> (PhysicalOperator, f64, f64, bool) {
     let table_cols = BoundColumn::from_table(&table.qualifier, &table.schema);
+    match &table.source {
+        TableSource::Subquery(sub_plan) => {
+            let sub_op = PhysicalPlanner::plan_query_op((**sub_plan).clone(), stats);
+            let mut op = PhysicalOperator::SubqueryScan {
+                input: Box::new(sub_op),
+                qualifier: table.qualifier.clone(),
+                columns: table_cols.clone(),
+            };
+            if let Some(pred) = combine_conjuncts(conjuncts) {
+                op = PhysicalOperator::Filter {
+                    input: Box::new(op),
+                    row_columns: table_cols,
+                    predicate: pred,
+                };
+            }
+            return (op, 100.0, 100.0, false);
+        }
+        TableSource::Cte(cte_name) => {
+            let mut op = PhysicalOperator::CteScan {
+                cte_name: cte_name.clone(),
+                qualifier: table.qualifier.clone(),
+                columns: table_cols.clone(),
+            };
+            if let Some(pred) = combine_conjuncts(conjuncts) {
+                op = PhysicalOperator::Filter {
+                    input: Box::new(op),
+                    row_columns: table_cols,
+                    predicate: pred,
+                };
+            }
+            return (op, 100.0, 100.0, false);
+        }
+        TableSource::BaseTable => {}
+    }
     let order_by_for_table = if !full_select.joins.is_empty()
         && !full_select.order_by.is_empty()
         && full_select.group_by.is_empty()
         && full_select.aggregates.is_empty()
         && full_select.order_by.iter().all(|item| {
-            let refs = crate::planner::join::referenced_qualifiers(
-                &item.expr,
-                &full_select.output_columns,
-            );
-            refs.len() == 1 && refs[0].eq_ignore_ascii_case(&table.qualifier)
+            matches!(
+                crate::planner::join::referenced_qualifiers(
+                    &item.expr,
+                    &full_select.output_columns,
+                ),
+                crate::planner::join::QualifierRefs::Resolved(ref refs)
+                    if refs.len() == 1 && refs[0].eq_ignore_ascii_case(&table.qualifier)
+            )
         }) {
         full_select.order_by.clone()
     } else {
@@ -991,6 +1276,7 @@ pub(crate) fn plan_table_source_costed(
         schema: table.schema.clone(),
         indexes: table.indexes.clone(),
         from_qualifier: table.qualifier.clone(),
+        from_source: table.source.clone(),
         joins: Vec::new(),
         output_columns: table_cols.clone(),
         distinct: false,
@@ -1006,6 +1292,7 @@ pub(crate) fn plan_table_source_costed(
         order_by: order_by_for_table,
         limit: None,
         offset: None,
+        subqueries: Vec::new(),
     };
     let seq_cost = CostModel::estimate_table_scan_cost(&single_select, stats, conjuncts.len());
     let rowid_cand = if single_select.order_by.is_empty() {
@@ -1615,7 +1902,10 @@ fn is_covering_index(
 
 fn collect_expr_col_indices(expr: &Expr, schema: &TableSchema, out: &mut Vec<usize>) {
     match expr {
-        Expr::Literal(_) | Expr::Parameter { .. } => {}
+        Expr::Literal(_)
+        | Expr::Parameter { .. }
+        | Expr::Exists { .. }
+        | Expr::ScalarSubquery(_) => {}
         Expr::Column { name, .. } => {
             if let Some(idx) = schema.column_index(name)
                 && !out.contains(&idx)
@@ -1628,7 +1918,10 @@ fn collect_expr_col_indices(expr: &Expr, schema: &TableSchema, out: &mut Vec<usi
                 collect_expr_col_indices(arg, schema, out);
             }
         }
-        Expr::Unary { expr, .. } | Expr::Collate { expr, .. } => {
+        Expr::Unary { expr, .. }
+        | Expr::Collate { expr, .. }
+        | Expr::Cast { expr, .. }
+        | Expr::InSubquery { expr, .. } => {
             collect_expr_col_indices(expr, schema, out);
         }
         Expr::Binary { left, right, .. } => {
@@ -1646,6 +1939,34 @@ fn collect_expr_col_indices(expr: &Expr, schema: &TableSchema, out: &mut Vec<usi
             collect_expr_col_indices(expr, schema, out);
             for item in list {
                 collect_expr_col_indices(item, schema, out);
+            }
+        }
+        Expr::Case {
+            operand,
+            when_clauses,
+            else_clause,
+        } => {
+            if let Some(op) = operand {
+                collect_expr_col_indices(op, schema, out);
+            }
+            for (w, t) in when_clauses {
+                collect_expr_col_indices(w, schema, out);
+                collect_expr_col_indices(t, schema, out);
+            }
+            if let Some(el) = else_clause {
+                collect_expr_col_indices(el, schema, out);
+            }
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+            ..
+        } => {
+            collect_expr_col_indices(expr, schema, out);
+            collect_expr_col_indices(pattern, schema, out);
+            if let Some(esc) = escape {
+                collect_expr_col_indices(esc, schema, out);
             }
         }
     }
@@ -1678,8 +1999,13 @@ pub(crate) fn combine_conjuncts(conjuncts: &[Expr]) -> Option<Expr> {
 fn is_bind_constant_expr(expr: &Expr) -> bool {
     match expr {
         Expr::Literal(_) | Expr::Parameter { .. } => true,
-        Expr::Column { .. } | Expr::Function { .. } | Expr::Collate { .. } => false,
-        Expr::Unary { expr, .. } => is_bind_constant_expr(expr),
+        Expr::Column { .. }
+        | Expr::Function { .. }
+        | Expr::Collate { .. }
+        | Expr::InSubquery { .. }
+        | Expr::Exists { .. }
+        | Expr::ScalarSubquery(_) => false,
+        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } => is_bind_constant_expr(expr),
         Expr::Binary { left, right, .. } => {
             is_bind_constant_expr(left) && is_bind_constant_expr(right)
         }
@@ -1690,6 +2016,27 @@ fn is_bind_constant_expr(expr: &Expr) -> bool {
         }
         Expr::InList { expr, list, .. } => {
             is_bind_constant_expr(expr) && list.iter().all(is_bind_constant_expr)
+        }
+        Expr::Case {
+            operand,
+            when_clauses,
+            else_clause,
+        } => {
+            operand.as_deref().is_none_or(is_bind_constant_expr)
+                && when_clauses
+                    .iter()
+                    .all(|(w, t)| is_bind_constant_expr(w) && is_bind_constant_expr(t))
+                && else_clause.as_deref().is_none_or(is_bind_constant_expr)
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+            ..
+        } => {
+            is_bind_constant_expr(expr)
+                && is_bind_constant_expr(pattern)
+                && escape.as_deref().is_none_or(is_bind_constant_expr)
         }
     }
 }

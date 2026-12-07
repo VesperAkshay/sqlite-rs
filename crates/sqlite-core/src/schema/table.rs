@@ -7,8 +7,8 @@ use sqlite_types::{Affinity, Collation, IndexColumnSpec, Value};
 
 use crate::schema::SchemaError;
 use crate::sql::{
-    ColumnDef, IndexColumnDef, Keyword, Literal, SortDirection, Statement, Token, TokenKind,
-    parse_statement, tokenize,
+    ColumnDef, Expr, IndexColumnDef, Keyword, Literal, SortDirection, Statement, TableConstraint,
+    Token, TokenKind, parse_statement, tokenize,
 };
 
 /// Column definition resolved with SQLite type affinity and rowid-alias status.
@@ -158,7 +158,10 @@ fn int_to_f64(val: i64) -> f64 {
 
 #[allow(clippy::float_cmp)]
 pub(crate) fn real_to_exact_i64(num: f64) -> Option<i64> {
-    if !num.is_finite() || num.fract() != 0.0 {
+    if !num.is_finite()
+        || num.fract() != 0.0
+        || !(-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&num)
+    {
         return None;
     }
     #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
@@ -180,6 +183,8 @@ pub struct TableSchema {
     pub root_page: PageId,
     /// Ordered column definitions.
     pub columns: Vec<ColumnSchema>,
+    /// `CHECK (<expr>)` constraints declared on columns or table.
+    pub checks: Vec<Expr>,
     /// Original `CREATE TABLE` SQL stored in `sqlite_schema.sql`.
     pub raw_sql: String,
 }
@@ -194,6 +199,7 @@ impl TableSchema {
         root_page: PageId,
         name: String,
         columns: Vec<ColumnDef>,
+        constraints: Vec<TableConstraint>,
         raw_sql: String,
     ) -> Result<Self, SchemaError> {
         if columns.is_empty() {
@@ -205,8 +211,9 @@ impl TableSchema {
         let mut seen = HashSet::with_capacity(columns.len());
         let mut pk_count = 0usize;
         let mut resolved = Vec::with_capacity(columns.len());
+        let mut checks = Vec::new();
 
-        for def in columns {
+        for mut def in columns {
             let lower = def.name.to_ascii_lowercase();
             if !seen.insert(lower) {
                 return Err(SchemaError::InvalidTableDefinition(format!(
@@ -218,7 +225,14 @@ impl TableSchema {
                 pk_count += 1;
             }
             let _ = parse_collation_name(def.collation.as_deref(), Collation::Binary)?;
+            checks.append(&mut def.checks);
             resolved.push(ColumnSchema::from_def(def));
+        }
+
+        for constraint in constraints {
+            if let TableConstraint::Check { expr, .. } = constraint {
+                checks.push(expr);
+            }
         }
 
         if pk_count > 1 {
@@ -239,6 +253,7 @@ impl TableSchema {
             name,
             root_page,
             columns: resolved,
+            checks,
             raw_sql,
         })
     }
@@ -252,12 +267,113 @@ impl TableSchema {
             Statement::CreateTable {
                 name,
                 columns,
+                constraints,
                 raw_sql,
-            } => Self::from_create_table(root_page, name, columns, raw_sql),
+            } => Self::from_create_table(root_page, name, columns, constraints, raw_sql),
             _ => Err(SchemaError::InvalidCatalogRow(format!(
                 "expected CREATE TABLE SQL in sqlite_schema, found: {sql}"
             ))),
         }
+    }
+
+    /// Derives the ordered, deduplicated list of constraint-backed `sqlite_autoindex_*`
+    /// column schemas for this table, matching SQLite `build.c` order.
+    ///
+    /// # Errors
+    /// Returns [`SchemaError`] if `self.raw_sql` cannot be parsed or references an unknown column.
+    pub fn autoindex_definitions(&self) -> Result<Vec<Vec<IndexColumnSchema>>, SchemaError> {
+        let Statement::CreateTable {
+            columns,
+            constraints,
+            ..
+        } = parse_statement(&self.raw_sql)?
+        else {
+            return Err(SchemaError::InvalidCatalogRow(format!(
+                "expected CREATE TABLE SQL for '{}'",
+                self.name
+            )));
+        };
+
+        let mut defs: Vec<Vec<IndexColumnSchema>> = Vec::new();
+        for def in &columns {
+            let Some(col_idx) = self.column_index(&def.name) else {
+                continue;
+            };
+            let col = &self.columns[col_idx];
+            if def.primary_key && !col.is_rowid_alias {
+                push_unique_autoindex(
+                    &mut defs,
+                    vec![IndexColumnSchema {
+                        column_name: col.name.clone(),
+                        column_index: col_idx,
+                        collation: col.collation,
+                        descending: false,
+                    }],
+                );
+            }
+            if def.unique {
+                push_unique_autoindex(
+                    &mut defs,
+                    vec![IndexColumnSchema {
+                        column_name: col.name.clone(),
+                        column_index: col_idx,
+                        collation: col.collation,
+                        descending: false,
+                    }],
+                );
+            }
+        }
+
+        for constraint in &constraints {
+            match constraint {
+                TableConstraint::PrimaryKey {
+                    columns: pk_cols, ..
+                } => {
+                    if pk_cols.len() == 1
+                        && self
+                            .column_index(&pk_cols[0].column)
+                            .is_some_and(|idx| self.columns[idx].is_rowid_alias)
+                    {
+                        continue;
+                    }
+                    let resolved = self.resolve_index_col_defs(pk_cols)?;
+                    push_unique_autoindex(&mut defs, resolved);
+                }
+                TableConstraint::Unique {
+                    columns: uq_cols, ..
+                } => {
+                    let resolved = self.resolve_index_col_defs(uq_cols)?;
+                    push_unique_autoindex(&mut defs, resolved);
+                }
+                TableConstraint::Check { .. } => {}
+            }
+        }
+
+        Ok(defs)
+    }
+
+    fn resolve_index_col_defs(
+        &self,
+        cols: &[IndexColumnDef],
+    ) -> Result<Vec<IndexColumnSchema>, SchemaError> {
+        let mut resolved = Vec::with_capacity(cols.len());
+        for col_def in cols {
+            let col_idx = self.column_index(&col_def.column).ok_or_else(|| {
+                SchemaError::InvalidTableDefinition(format!(
+                    "table '{}' has no column named '{}'",
+                    self.name, col_def.column
+                ))
+            })?;
+            let col = &self.columns[col_idx];
+            let collation = parse_collation_name(col_def.collation.as_deref(), col.collation)?;
+            resolved.push(IndexColumnSchema {
+                column_name: col.name.clone(),
+                column_index: col_idx,
+                collation,
+                descending: col_def.direction == SortDirection::Desc,
+            });
+        }
+        Ok(resolved)
     }
 
     /// Returns the index of the `INTEGER PRIMARY KEY` rowid-alias column, if any.
@@ -301,8 +417,10 @@ pub struct IndexSchema {
     pub unique: bool,
     /// Ordered indexed columns.
     pub columns: Vec<IndexColumnSchema>,
-    /// Original `CREATE [UNIQUE] INDEX` SQL stored in `sqlite_schema.sql`.
+    /// Original `CREATE [UNIQUE] INDEX` SQL stored in `sqlite_schema.sql` (`""` for autoindexes).
     pub raw_sql: String,
+    /// `true` when this index is a constraint-backed `sqlite_autoindex_*` (`sql IS NULL`).
+    pub is_autoindex: bool,
 }
 
 impl IndexSchema {
@@ -352,6 +470,7 @@ impl IndexSchema {
             unique,
             columns: resolved,
             raw_sql,
+            is_autoindex: false,
         })
     }
 
@@ -529,9 +648,36 @@ pub(crate) fn rewrite_add_column_sql(
         })?;
     let mut depth = 0_usize;
     let mut close_pos = None;
+    let mut at_item_start = false;
+    let mut last_top_comma_pos: Option<usize> = None;
     for tok in &tokens[lparen_idx..] {
+        if depth == 1 && at_item_start {
+            let is_tbl_constraint = matches!(
+                &tok.kind,
+                TokenKind::Keyword(
+                    Keyword::Primary | Keyword::Unique | Keyword::Check | Keyword::Constraint
+                )
+            ) || matches!(
+                &tok.kind,
+                TokenKind::Identifier(s) if s.eq_ignore_ascii_case("FOREIGN")
+            );
+            if is_tbl_constraint && let Some(comma_pos) = last_top_comma_pos {
+                close_pos = Some(comma_pos);
+                break;
+            }
+            at_item_start = false;
+        }
         match tok.kind {
-            TokenKind::LParen => depth += 1,
+            TokenKind::LParen => {
+                depth += 1;
+                if depth == 1 {
+                    at_item_start = true;
+                }
+            }
+            TokenKind::Comma if depth == 1 => {
+                last_top_comma_pos = Some(tok.start);
+                at_item_start = true;
+            }
             TokenKind::RParen => {
                 depth = depth.saturating_sub(1);
                 if depth == 0 {
@@ -559,6 +705,7 @@ pub(crate) fn rewrite_add_column_sql(
 /// Rewrites `old_col` -> `new_col` across column declarations and table-level
 /// `PRIMARY KEY(...)` / `UNIQUE(...)` constraint lists inside `CREATE TABLE` DDL,
 /// rejecting unsupported table-level constraint expressions and validating round-trip parsing.
+#[allow(clippy::too_many_lines)]
 pub(crate) fn rewrite_rename_column_in_table_sql(
     raw_sql: &str,
     old_col: &str,
@@ -579,6 +726,7 @@ pub(crate) fn rewrite_rename_column_in_table_sql(
     let mut depth = 1_usize;
     let mut at_item_start = true;
     let mut in_table_constraint_list = false;
+    let mut in_check_expr = false;
 
     while idx < tokens.len() && depth > 0 {
         let tok = &tokens[idx];
@@ -595,6 +743,7 @@ pub(crate) fn rewrite_rename_column_in_table_sql(
                 depth -= 1;
                 if depth == 1 {
                     in_table_constraint_list = false;
+                    in_check_expr = false;
                     at_item_start = false;
                 }
                 idx += 1;
@@ -610,20 +759,41 @@ pub(crate) fn rewrite_rename_column_in_table_sql(
             _ => {}
         }
 
+        if depth >= 2 && in_check_expr {
+            let followed_by_lparen = tokens
+                .get(idx + 1)
+                .is_some_and(|next| matches!(next.kind, TokenKind::LParen));
+            if !followed_by_lparen
+                && let Some(ident) = token_ident_name(raw_sql, tok)
+                && ident.eq_ignore_ascii_case(old_col)
+            {
+                edits.push((tok.start, tok.end));
+            }
+            idx += 1;
+            continue;
+        }
+
+        if depth == 1 && matches!(tok.kind, TokenKind::Keyword(Keyword::Check)) {
+            in_check_expr = true;
+            at_item_start = false;
+            idx += 1;
+            continue;
+        }
+
         if depth == 1 && at_item_start {
             at_item_start = false;
             match &tok.kind {
+                TokenKind::Keyword(Keyword::Constraint) => {
+                    at_item_start = true;
+                    idx += 2;
+                    continue;
+                }
                 TokenKind::Keyword(Keyword::Primary | Keyword::Unique) => {
                     in_table_constraint_list = true;
                     idx += 1;
                     continue;
                 }
-                TokenKind::Identifier(word)
-                    if matches!(
-                        word.to_ascii_uppercase().as_str(),
-                        "CONSTRAINT" | "CHECK" | "FOREIGN"
-                    ) =>
-                {
+                TokenKind::Identifier(word) if word.eq_ignore_ascii_case("FOREIGN") => {
                     return Err(SchemaError::InvalidAlterTable(format!(
                         "ALTER TABLE RENAME COLUMN does not support table-level {word} constraints"
                     )));
@@ -742,4 +912,28 @@ fn validate_rewritten_index_ddl(sql: &str) -> Result<(), SchemaError> {
             "rewritten DDL is not a valid CREATE INDEX statement: {sql}"
         ))),
     }
+}
+
+fn push_unique_autoindex(
+    defs: &mut Vec<Vec<IndexColumnSchema>>,
+    candidate: Vec<IndexColumnSchema>,
+) {
+    let exists = defs.iter().any(|existing| {
+        existing.len() == candidate.len()
+            && existing.iter().zip(&candidate).all(|(a, b)| {
+                a.column_index == b.column_index
+                    && a.collation == b.collation
+                    && a.descending == b.descending
+            })
+    });
+    if !exists {
+        defs.push(candidate);
+    }
+}
+
+/// Parses the 1-based trailing ordinal from `sqlite_autoindex_<tbl>_<i>`.
+pub(crate) fn parse_autoindex_ordinal(name: &str) -> Option<usize> {
+    let (_, suffix) = name.rsplit_once('_')?;
+    let ord = suffix.parse::<usize>().ok()?;
+    (ord >= 1).then_some(ord)
 }

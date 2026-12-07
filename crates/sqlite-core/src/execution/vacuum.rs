@@ -3,11 +3,11 @@
 use sqlite_journal::MemoryJournalStore;
 use sqlite_pager::{BtreeMutation, Pager};
 use sqlite_storage::{MemoryPageStore, PageId, PageStore};
-use sqlite_types::{BtreeError, Collation, IndexColumnSpec, Value, scan_index_btree};
+use sqlite_types::{BtreeError, IndexColumnSpec, Value, scan_index_btree};
 
 use crate::execution::EngineError;
-use crate::schema::{Catalog, TableSchema};
-use crate::sql::{Keyword, Statement, Token, TokenKind, parse_statement, tokenize};
+use crate::schema::Catalog;
+use crate::sql::{Statement, parse_statement};
 use crate::transaction::{TransactionManager, WriteTransaction};
 
 struct PageBytes(sqlite_pager::Page);
@@ -57,7 +57,6 @@ pub(crate) fn build_vacuum_shadow_pages<S: PageStore>(
     {
         let mut tx = shadow_tx.begin()?;
         rebuild_tables_and_rows(pager, target_catalog, &mut tx, &mut shadow_catalog)?;
-        rebuild_explicit_indexes(target_catalog, &mut tx, &mut shadow_catalog)?;
         rebuild_autoindexes(
             pager,
             target_catalog,
@@ -65,6 +64,7 @@ pub(crate) fn build_vacuum_shadow_pages<S: PageStore>(
             &mut tx,
             &mut shadow_catalog,
         )?;
+        rebuild_explicit_indexes(target_catalog, &mut tx, &mut shadow_catalog)?;
         tx.commit()?;
     }
 
@@ -173,6 +173,7 @@ fn rebuild_tables_and_rows<S: PageStore>(
         let Statement::CreateTable {
             name,
             columns,
+            constraints,
             raw_sql,
         } = parse_statement(&table.raw_sql)?
         else {
@@ -183,7 +184,7 @@ fn rebuild_tables_and_rows<S: PageStore>(
         };
 
         let created_root = shadow_catalog
-            .create_table_for_vacuum(tx, name, columns, raw_sql)?
+            .create_table_for_vacuum(tx, name, columns, constraints, raw_sql)?
             .root_page;
 
         let raw_cells = src_pager
@@ -211,6 +212,9 @@ fn rebuild_explicit_indexes(
     shadow_catalog: &mut Catalog,
 ) -> Result<(), EngineError> {
     for index in target_catalog.indexes() {
+        if index.is_autoindex {
+            continue;
+        }
         let Statement::CreateIndex {
             name,
             table,
@@ -243,19 +247,26 @@ fn rebuild_autoindexes<S: PageStore>(
                 auto.name, auto.table_name
             ))
         })?;
-        let derived_specs = derive_table_autoindex_specs(table)?;
+        let derived_defs = table.autoindex_definitions()?;
         let ordinal = parse_autoindex_ordinal(&auto.name).ok_or_else(|| {
             EngineError::Execution(format!(
                 "cannot derive auto-index ordinal for '{}'",
                 auto.name
             ))
         })?;
-        let specs = derived_specs.get(ordinal - 1).cloned().ok_or_else(|| {
+        let cols = derived_defs.get(ordinal - 1).ok_or_else(|| {
             EngineError::Execution(format!(
                 "cannot derive key specification for auto-index '{}' on table '{}'",
                 auto.name, table.name
             ))
         })?;
+        let specs: Vec<IndexColumnSpec> = cols
+            .iter()
+            .map(|c| IndexColumnSpec {
+                collation: c.collation,
+                descending: c.descending,
+            })
+            .collect();
 
         let usable_size = src_pager.usable_size();
         let entries = scan_index_btree(auto.root_page.get(), usable_size, |pg| {
@@ -293,291 +304,4 @@ fn parse_autoindex_ordinal(name: &str) -> Option<usize> {
     let suffix = name.rsplit('_').next()?;
     let n = suffix.parse::<usize>().ok()?;
     (n >= 1).then_some(n)
-}
-
-fn derive_table_autoindex_specs(
-    table: &TableSchema,
-) -> Result<Vec<Vec<IndexColumnSpec>>, EngineError> {
-    let tokens = tokenize(&table.raw_sql)?;
-    let (body_start, body_end) = find_create_table_body(&tokens, &table.name)?;
-    let items = split_top_level_comma_items(&tokens[body_start..body_end]);
-
-    let mut col_collations = vec![Collation::Binary; table.columns.len()];
-    let mut specs_list: Vec<Vec<IndexColumnSpec>> = Vec::new();
-    let mut deferred_table_constraints: Vec<&[Token]> = Vec::new();
-
-    for item in items {
-        let trimmed = strip_constraint_name(item);
-        if is_table_constraint_start(trimmed) {
-            deferred_table_constraints.push(trimmed);
-            continue;
-        }
-        parse_column_autoindex_constraints(trimmed, table, &mut col_collations, &mut specs_list)?;
-    }
-
-    for constraint in deferred_table_constraints {
-        parse_table_autoindex_constraint(constraint, table, &col_collations, &mut specs_list)?;
-    }
-
-    Ok(specs_list)
-}
-
-fn find_create_table_body(
-    tokens: &[Token],
-    table_name: &str,
-) -> Result<(usize, usize), EngineError> {
-    let open_idx = tokens
-        .iter()
-        .position(|t| t.kind == TokenKind::LParen)
-        .ok_or_else(|| {
-            EngineError::Execution(format!("malformed CREATE TABLE DDL for '{table_name}'"))
-        })?;
-    let mut depth = 0_usize;
-    for (idx, tok) in tokens.iter().enumerate().skip(open_idx) {
-        match tok.kind {
-            TokenKind::LParen => depth += 1,
-            TokenKind::RParen => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return Ok((open_idx + 1, idx));
-                }
-            }
-            _ => {}
-        }
-    }
-    Err(EngineError::Execution(format!(
-        "unterminated CREATE TABLE DDL for '{table_name}'"
-    )))
-}
-
-fn split_top_level_comma_items(tokens: &[Token]) -> Vec<&[Token]> {
-    let mut out = Vec::new();
-    let mut depth = 0_usize;
-    let mut start = 0_usize;
-    for (i, tok) in tokens.iter().enumerate() {
-        match tok.kind {
-            TokenKind::LParen => depth += 1,
-            TokenKind::RParen => depth = depth.saturating_sub(1),
-            TokenKind::Comma if depth == 0 => {
-                out.push(&tokens[start..i]);
-                start = i + 1;
-            }
-            _ => {}
-        }
-    }
-    if start < tokens.len() {
-        out.push(&tokens[start..]);
-    }
-    out
-}
-
-fn strip_constraint_name(tokens: &[Token]) -> &[Token] {
-    if matches!(
-        tokens.first().map(|t| &t.kind),
-        Some(TokenKind::Identifier(s)) if s.eq_ignore_ascii_case("CONSTRAINT")
-    ) {
-        return tokens.get(2..).unwrap_or(&[]);
-    }
-    tokens
-}
-
-fn is_table_constraint_start(tokens: &[Token]) -> bool {
-    match tokens.first().map(|t| &t.kind) {
-        Some(TokenKind::Keyword(Keyword::Primary | Keyword::Unique)) => true,
-        Some(TokenKind::Identifier(s))
-            if s.eq_ignore_ascii_case("CHECK") || s.eq_ignore_ascii_case("FOREIGN") =>
-        {
-            true
-        }
-        _ => false,
-    }
-}
-
-fn parse_column_autoindex_constraints(
-    tokens: &[Token],
-    table: &TableSchema,
-    col_collations: &mut [Collation],
-    out: &mut Vec<Vec<IndexColumnSpec>>,
-) -> Result<(), EngineError> {
-    let Some(col_name) = token_ident(tokens.first()) else {
-        return Err(EngineError::Execution(format!(
-            "cannot derive column name in '{}' for auto-index VACUUM",
-            table.name
-        )));
-    };
-    let col_idx = table.column_index(&col_name).ok_or_else(|| {
-        EngineError::Execution(format!(
-            "unknown column '{col_name}' in '{}' DDL",
-            table.name
-        ))
-    })?;
-    let mut pk_desc: Option<bool> = None;
-    let mut has_unique = false;
-    let mut depth = 0_usize;
-    let mut i = 1_usize;
-
-    while i < tokens.len() {
-        match &tokens[i].kind {
-            TokenKind::LParen => depth += 1,
-            TokenKind::RParen => depth = depth.saturating_sub(1),
-            TokenKind::Keyword(Keyword::Collate) if depth == 0 => {
-                let collation_ident = token_ident(tokens.get(i + 1)).ok_or_else(|| {
-                    EngineError::Execution("expected collation name after COLLATE".to_owned())
-                })?;
-                col_collations[col_idx] = parse_collation_name(&collation_ident)?;
-                i += 2;
-                continue;
-            }
-            TokenKind::Keyword(Keyword::Primary) if depth == 0 => {
-                if matches!(
-                    tokens.get(i + 1).map(|t| &t.kind),
-                    Some(TokenKind::Keyword(Keyword::Key))
-                ) {
-                    let desc = matches!(
-                        tokens.get(i + 2).map(|t| &t.kind),
-                        Some(TokenKind::Keyword(Keyword::Desc))
-                    );
-                    pk_desc = Some(desc);
-                }
-            }
-            TokenKind::Keyword(Keyword::Unique) if depth == 0 => {
-                has_unique = true;
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-
-    if let Some(descending) = pk_desc
-        && !table.columns[col_idx].is_rowid_alias
-    {
-        out.push(vec![IndexColumnSpec {
-            collation: col_collations[col_idx],
-            descending,
-        }]);
-    }
-    if has_unique {
-        out.push(vec![IndexColumnSpec {
-            collation: col_collations[col_idx],
-            descending: false,
-        }]);
-    }
-    Ok(())
-}
-
-fn parse_table_autoindex_constraint(
-    tokens: &[Token],
-    table: &TableSchema,
-    col_collations: &[Collation],
-    out: &mut Vec<Vec<IndexColumnSpec>>,
-) -> Result<(), EngineError> {
-    let (is_pk, paren_start) = match tokens.first().map(|t| &t.kind) {
-        Some(TokenKind::Keyword(Keyword::Primary))
-            if matches!(
-                tokens.get(1).map(|t| &t.kind),
-                Some(TokenKind::Keyword(Keyword::Key))
-            ) =>
-        {
-            (true, 2_usize)
-        }
-        Some(TokenKind::Keyword(Keyword::Unique)) => (false, 1_usize),
-        _ => return Ok(()),
-    };
-    if tokens.get(paren_start).map(|t| &t.kind) != Some(&TokenKind::LParen) {
-        return Err(EngineError::Execution(format!(
-            "unsupported constraint syntax in '{}'",
-            table.name
-        )));
-    }
-    let inner_end = tokens
-        .iter()
-        .rposition(|t| t.kind == TokenKind::RParen)
-        .ok_or_else(|| {
-            EngineError::Execution(format!("unclosed constraint list in '{}'", table.name))
-        })?;
-    let col_items = split_top_level_comma_items(&tokens[paren_start + 1..inner_end]);
-    let is_single_col = col_items.len() == 1;
-    let mut specs = Vec::with_capacity(col_items.len());
-    let mut single_col_idx: Option<usize> = None;
-
-    for col_item in col_items {
-        let Some(name) = token_ident(col_item.first()) else {
-            return Err(EngineError::Execution(format!(
-                "unsupported expression inside key constraint on '{}'",
-                table.name
-            )));
-        };
-        let col_idx = table.column_index(&name).ok_or_else(|| {
-            EngineError::Execution(format!(
-                "constraint column '{name}' missing on '{}'",
-                table.name
-            ))
-        })?;
-        single_col_idx = is_single_col.then_some(col_idx);
-        let mut collation = col_collations[col_idx];
-        let mut descending = false;
-        let mut pos = 1_usize;
-        while pos < col_item.len() {
-            match &col_item[pos].kind {
-                TokenKind::Keyword(Keyword::Collate) => {
-                    let coll_name = token_ident(col_item.get(pos + 1)).ok_or_else(|| {
-                        EngineError::Execution("expected collation name".to_owned())
-                    })?;
-                    collation = parse_collation_name(&coll_name)?;
-                    pos += 2;
-                }
-                TokenKind::Keyword(Keyword::Asc) => {
-                    descending = false;
-                    pos += 1;
-                }
-                TokenKind::Keyword(Keyword::Desc) => {
-                    descending = true;
-                    pos += 1;
-                }
-                _ => {
-                    return Err(EngineError::Execution(format!(
-                        "unsupported token in key constraint on '{}'",
-                        table.name
-                    )));
-                }
-            }
-        }
-        specs.push(IndexColumnSpec {
-            collation,
-            descending,
-        });
-    }
-
-    if is_pk
-        && let Some(idx) = single_col_idx
-        && table.columns[idx].is_rowid_alias
-    {
-        return Ok(());
-    }
-    out.push(specs);
-    Ok(())
-}
-
-fn parse_collation_name(name: &str) -> Result<Collation, EngineError> {
-    if name.eq_ignore_ascii_case("BINARY") {
-        Ok(Collation::Binary)
-    } else if name.eq_ignore_ascii_case("NOCASE") {
-        Ok(Collation::NoCase)
-    } else if name.eq_ignore_ascii_case("RTRIM") {
-        Ok(Collation::Rtrim)
-    } else {
-        Err(EngineError::Execution(format!(
-            "unsupported collation sequence '{name}' in auto-index VACUUM"
-        )))
-    }
-}
-
-fn token_ident(tok: Option<&Token>) -> Option<String> {
-    match tok?.kind {
-        TokenKind::Identifier(ref s) => Some(s.clone()),
-        TokenKind::Keyword(kw) if kw.is_non_reserved_ident() => {
-            Some(format!("{kw:?}").to_ascii_lowercase())
-        }
-        _ => None,
-    }
 }

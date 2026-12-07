@@ -153,7 +153,7 @@ impl<'a> BtreePageView<'a> {
         }
 
         if first_freeblock != 0 {
-            validate_freeblocks(page, first_freeblock, effective_content_start)?;
+            validate_freeblocks(page, first_freeblock, effective_content_start, usable_size)?;
         }
 
         Ok(Self {
@@ -317,11 +317,12 @@ pub(crate) fn read_u32_be(input: &[u8], offset: usize) -> Result<u32, BtreeError
     Ok(u32::from_be_bytes(array))
 }
 
-/// Validates the singly linked freeblock chain on a B-tree page.
+/// Validates the singly linked freeblock chain on a B-tree page against `usable_size`.
 fn validate_freeblocks(
     page: &[u8],
     first_freeblock: u16,
     content_start: usize,
+    usable_size: usize,
 ) -> Result<(), BtreeError> {
     let mut current = usize::from(first_freeblock);
 
@@ -330,7 +331,7 @@ fn validate_freeblocks(
             .checked_add(4)
             .ok_or(BtreeError::InvalidFreeblock(first_freeblock))?;
 
-        if current < content_start || fb_end > page.len() {
+        if current < content_start || fb_end > usable_size {
             let offset_u16 = u16::try_from(current).unwrap_or(u16::MAX);
             return Err(BtreeError::InvalidFreeblock(offset_u16));
         }
@@ -338,7 +339,7 @@ fn validate_freeblocks(
         let next = usize::from(read_u16_be(page, current)?);
         let size = usize::from(read_u16_be(page, current + 2)?);
 
-        if size < 4 || current.saturating_add(size) > page.len() {
+        if size < 4 || current.saturating_add(size) > usable_size {
             let offset_u16 = u16::try_from(current).unwrap_or(u16::MAX);
             return Err(BtreeError::InvalidFreeblock(offset_u16));
         }
@@ -573,6 +574,61 @@ mod tests {
         assert_eq!(
             bad_view.cell_pointer(0),
             Err(BtreeError::InvalidCellPointer(505))
+        );
+    }
+
+    #[test]
+    fn freeblock_validation_enforces_usable_size_and_chain_invariants() {
+        // 512-byte page with usable_size = 480 (32-byte reserved suffix).
+        let make_leaf_page = |content_start: u16, first_fb: u16, cell_count: u16| {
+            let mut page = vec![0_u8; 512];
+            page[0] = 0x0D; // leaf table on page 2
+            page[1..3].copy_from_slice(&first_fb.to_be_bytes());
+            page[3..5].copy_from_slice(&cell_count.to_be_bytes());
+            page[5..7].copy_from_slice(&content_start.to_be_bytes());
+            page
+        };
+
+        // 1. Freeblock ending at exact usable_size (470 + 10 == 480) passes.
+        let mut exact = make_leaf_page(460, 470, 0);
+        exact[470..472].copy_from_slice(&0_u16.to_be_bytes());
+        exact[472..474].copy_from_slice(&10_u16.to_be_bytes());
+        assert!(BtreePageView::parse_with_usable(&exact, 2, 480).is_ok());
+
+        // 2. Freeblock exceeding usable_size by 1 byte (470 + 11 == 481 > 480) fails cleanly.
+        let mut over_one = make_leaf_page(460, 470, 0);
+        over_one[470..472].copy_from_slice(&0_u16.to_be_bytes());
+        over_one[472..474].copy_from_slice(&11_u16.to_be_bytes());
+        assert_eq!(
+            BtreePageView::parse_with_usable(&over_one, 2, 480).unwrap_err(),
+            BtreeError::InvalidFreeblock(470)
+        );
+
+        // 3. Freeblock header overlapping cell pointer array (content_start = 100, cell_count = 1 -> ptr_end = 10, fb = 8 < 100).
+        let mut overlap = make_leaf_page(100, 8, 1);
+        overlap[8..10].copy_from_slice(&100_u16.to_be_bytes());
+        overlap[10..12].copy_from_slice(&0_u16.to_be_bytes());
+        overlap[12..14].copy_from_slice(&8_u16.to_be_bytes());
+        assert_eq!(
+            BtreePageView::parse_with_usable(&overlap, 2, 480).unwrap_err(),
+            BtreeError::InvalidFreeblock(8)
+        );
+
+        // 4. Multiple valid freeblocks pass.
+        let mut multi = make_leaf_page(400, 410, 0);
+        multi[410..412].copy_from_slice(&440_u16.to_be_bytes());
+        multi[412..414].copy_from_slice(&12_u16.to_be_bytes());
+        multi[440..442].copy_from_slice(&0_u16.to_be_bytes());
+        multi[442..444].copy_from_slice(&40_u16.to_be_bytes());
+        assert!(BtreePageView::parse_with_usable(&multi, 2, 480).is_ok());
+
+        // 5. Self-cyclic freeblock chain fails cleanly.
+        let mut cyclic = make_leaf_page(400, 410, 0);
+        cyclic[410..412].copy_from_slice(&410_u16.to_be_bytes());
+        cyclic[412..414].copy_from_slice(&8_u16.to_be_bytes());
+        assert_eq!(
+            BtreePageView::parse_with_usable(&cyclic, 2, 480).unwrap_err(),
+            BtreeError::InvalidFreeblock(410)
         );
     }
 }

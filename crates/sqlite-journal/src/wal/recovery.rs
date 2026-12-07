@@ -424,3 +424,158 @@ const fn empty_outcome(
         },
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wal::checksum::{ChecksumEndian, WalChecksum, wal_checksum_bytes};
+    use crate::wal::format::{WAL_FRAME_HEADER_SIZE, WAL_HEADER_SIZE, WalFrameHeader, WalHeader};
+    use crate::wal::store::{MemoryWalStore, WalStore};
+    use sqlite_storage::PageId;
+
+    #[allow(clippy::too_many_arguments)]
+    fn append_frame(
+        store: &mut MemoryWalStore,
+        page_size: PageSize,
+        frame_index: u32,
+        page_id: u32,
+        db_size_after_commit: u32,
+        salt1: u32,
+        salt2: u32,
+        prev_cksum: WalChecksum,
+        fill_byte: u8,
+    ) -> WalChecksum {
+        let mut page = vec![fill_byte; page_size.as_usize()];
+        page[0..4].copy_from_slice(&page_id.to_be_bytes());
+        let mut prefix = [0u8; 8];
+        prefix[0..4].copy_from_slice(&page_id.to_be_bytes());
+        prefix[4..8].copy_from_slice(&db_size_after_commit.to_be_bytes());
+        let s = wal_checksum_bytes(ChecksumEndian::Little, prev_cksum, &prefix).unwrap();
+        let checksum = wal_checksum_bytes(ChecksumEndian::Little, s, &page).unwrap();
+
+        let frame_hdr = WalFrameHeader {
+            page_id: PageId::new(page_id).unwrap(),
+            db_size_after_commit,
+            salt1,
+            salt2,
+            checksum,
+        };
+        let mut hdr_bytes = [0u8; WAL_FRAME_HEADER_SIZE];
+        frame_hdr.encode_into(&mut hdr_bytes);
+
+        let offset = u64::try_from(WAL_HEADER_SIZE).unwrap()
+            + u64::from(frame_index - 1)
+                * u64::try_from(WAL_FRAME_HEADER_SIZE + page_size.as_usize()).unwrap();
+        let mut buf = Vec::with_capacity(WAL_FRAME_HEADER_SIZE + page_size.as_usize());
+        buf.extend_from_slice(&hdr_bytes);
+        buf.extend_from_slice(&page);
+        store.write_raw_at(offset, &buf).unwrap();
+        checksum
+    }
+
+    fn assert_full_vs_incremental_equiv(
+        store: &MemoryWalStore,
+        inc_index: &mut WalIndex,
+        page_size: PageSize,
+        expect_incremental_some: bool,
+    ) {
+        let inc_res = recover_wal_incremental(store, inc_index).unwrap();
+        assert_eq!(
+            inc_res.is_some(),
+            expect_incremental_some,
+            "unexpected incremental return"
+        );
+        if inc_res.is_none() {
+            let full = recover_wal(store, Some(page_size)).unwrap();
+            if let Some(new_idx) = full.index {
+                *inc_index = new_idx;
+            }
+            return;
+        }
+        let full = recover_wal(store, Some(page_size)).unwrap();
+        let full_idx = full.index.expect("full recovery index");
+        assert_eq!(
+            inc_index.max_committed_frame(),
+            full_idx.max_committed_frame()
+        );
+        assert_eq!(inc_index.generation(), full_idx.generation());
+        assert_eq!(
+            inc_index.committed_db_pages(),
+            full_idx.committed_db_pages()
+        );
+        for pg in 1..=10 {
+            let pid = PageId::new(pg).unwrap();
+            assert_eq!(
+                inc_index.lookup_page(pid, inc_index.max_committed_frame()),
+                full_idx.lookup_page(pid, full_idx.max_committed_frame()),
+                "frame mismatch for page {pg}"
+            );
+        }
+    }
+
+    #[test]
+    fn recover_wal_and_incremental_are_equivalent_across_eight_scenarios() {
+        let ps = PageSize::new(512).unwrap();
+        let (s1a, s1b) = (0x1111_2222, 0x3333_4444);
+        let hdr1 = WalHeader::new(ChecksumEndian::Little, ps, 1, s1a, s1b);
+        let mut store = MemoryWalStore::new();
+        store.write_raw_at(0, &hdr1.encode()).unwrap();
+
+        // 1. Complete committed transaction (frames 1..=2)
+        let mut cksum = append_frame(&mut store, ps, 1, 1, 0, s1a, s1b, hdr1.checksum, 0xA1);
+        cksum = append_frame(&mut store, ps, 2, 2, 2, s1a, s1b, cksum, 0xA2);
+        let mut idx = recover_wal(&store, Some(ps)).unwrap().index.unwrap();
+        assert_full_vs_incremental_equiv(&store, &mut idx, ps, true);
+        assert_eq!(idx.max_committed_frame(), 2);
+
+        // 2. Complete uncommitted trailing frames (frame 3)
+        let cksum_uncommitted = append_frame(&mut store, ps, 3, 2, 0, s1a, s1b, cksum, 0xB2);
+        assert_full_vs_incremental_equiv(&store, &mut idx, ps, true);
+        assert_eq!(idx.max_committed_frame(), 2);
+
+        // 3. Partial trailing frame (frame 4 truncated mid-payload)
+        let _ = append_frame(&mut store, ps, 4, 3, 3, s1a, s1b, cksum_uncommitted, 0xB3);
+        let full_len_4 = store.inspect_header().unwrap().file_len;
+        store.truncate(full_len_4 - 10).unwrap();
+        assert_full_vs_incremental_equiv(&store, &mut idx, ps, true);
+        assert_eq!(idx.max_committed_frame(), 2);
+
+        // 4. Partial trailing frame completed by a later append (now frames 3..=4 commit!)
+        let cksum_f4 = append_frame(&mut store, ps, 4, 3, 3, s1a, s1b, cksum_uncommitted, 0xB3);
+        assert_full_vs_incremental_equiv(&store, &mut idx, ps, true);
+        assert_eq!(idx.max_committed_frame(), 4);
+
+        // 5. Multiple uncommitted transactions (frames 5 and 6, neither commits)
+        let cksum_f5 = append_frame(&mut store, ps, 5, 1, 0, s1a, s1b, cksum_f4, 0xC1);
+        let _cksum_f6 = append_frame(&mut store, ps, 6, 2, 0, s1a, s1b, cksum_f5, 0xC2);
+        assert_full_vs_incremental_equiv(&store, &mut idx, ps, true);
+        assert_eq!(idx.max_committed_frame(), 4);
+
+        // 6. New WAL generation (salt rotation) -> incremental returns None, full rescan matches
+        let (s2a, s2b) = (0x5555_6666, 0x7777_8888);
+        let hdr2 = WalHeader::new(ChecksumEndian::Little, ps, 2, s2a, s2b);
+        store.write_raw_at(0, &hdr2.encode()).unwrap();
+        let cksum_gen2 = append_frame(&mut store, ps, 1, 1, 1, s2a, s2b, hdr2.checksum, 0xD1);
+        assert_full_vs_incremental_equiv(&store, &mut idx, ps, false);
+        assert_eq!(idx.max_committed_frame(), 1);
+
+        // 7. WAL shrunk below indexed frame -> incremental returns None, full rescan matches
+        let _ = append_frame(&mut store, ps, 2, 2, 2, s2a, s2b, cksum_gen2, 0xD2);
+        assert_full_vs_incremental_equiv(&store, &mut idx, ps, true);
+        assert_eq!(idx.max_committed_frame(), 2);
+        let one_frame_len =
+            u64::try_from(WAL_HEADER_SIZE + WAL_FRAME_HEADER_SIZE + ps.as_usize()).unwrap();
+        store.truncate(one_frame_len).unwrap();
+        assert_full_vs_incremental_equiv(&store, &mut idx, ps, false);
+        assert_eq!(idx.max_committed_frame(), 1);
+
+        // 8. Checkpoint followed by RESTART wrap (new salt, truncated to 1 committed frame)
+        let (s3a, s3b) = (0x9999_AAAA, 0xBBBB_CCCC);
+        let hdr3 = WalHeader::new(ChecksumEndian::Little, ps, 3, s3a, s3b);
+        store.truncate(0).unwrap();
+        store.write_raw_at(0, &hdr3.encode()).unwrap();
+        let _ = append_frame(&mut store, ps, 1, 2, 3, s3a, s3b, hdr3.checksum, 0xE2);
+        assert_full_vs_incremental_equiv(&store, &mut idx, ps, false);
+        assert_eq!(idx.max_committed_frame(), 1);
+    }
+}

@@ -978,13 +978,18 @@ fn leaf_scan_is_index(plan: &PhysicalPlan) -> Option<bool> {
             | PhysicalOperator::TableScan { .. }
             | PhysicalOperator::RowidScan { .. }
             | PhysicalOperator::NestedLoopJoin { .. }
-            | PhysicalOperator::HashJoin { .. } => false,
+            | PhysicalOperator::HashJoin { .. }
+            | PhysicalOperator::Compound { .. }
+            | PhysicalOperator::CteScan { .. } => false,
             PhysicalOperator::Projection { input, .. }
             | PhysicalOperator::Filter { input, .. }
             | PhysicalOperator::Sort { input, .. }
             | PhysicalOperator::Aggregate { input, .. }
             | PhysicalOperator::Distinct { input }
-            | PhysicalOperator::Limit { input, .. } => visit(input),
+            | PhysicalOperator::Limit { input, .. }
+            | PhysicalOperator::SubqueryScan { input, .. }
+            | PhysicalOperator::WithCtes { input, .. }
+            | PhysicalOperator::SubqueryScope { input, .. } => visit(input),
         }
     }
     match plan {

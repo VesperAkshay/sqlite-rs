@@ -180,58 +180,65 @@ pub(crate) fn sync_wal_from_store<S: PageStore>(
     sqlite_types::write_profile::with_write_profile_mut(|p| {
         p.wal_header_validations += 1;
     });
-    let (wal_exists, wal_len, wal_hdr) = {
+    let (wal_len, disk_state) = {
         let wal = wal_store_arc
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let probe = wal.inspect_header()?;
-        (probe.exists, probe.file_len, probe.header)
+        let state = WalDiskState::classify(probe.exists, probe.file_len, probe.header);
+        (probe.file_len, state)
     };
 
     let mut coord = wal_coord
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-    if !wal_exists || wal_hdr.is_none() {
-        let wal_epoch = pager
-            .store()
-            .read_wal_checkpoint_epoch()
-            .map_err(|err| WalError::Io(std::io::Error::other(err.to_string())))?;
-        let epoch_changed = coord.last_wal_epoch != wal_epoch;
-        coord.last_wal_epoch = wal_epoch;
-        let had_state = coord.last_observed_len != 0
-            || coord.last_observed_hdr.is_some()
-            || coord
+    let wal_hdr = match disk_state {
+        WalDiskState::Missing | WalDiskState::Empty | WalDiskState::TruncatedHeader { .. } => {
+            // Upstream SQLite (`wal.c:walIndexRecover` at `if( nSize>WAL_HDRSIZE )`) treats
+            // missing, empty (0 B), and truncated (< 32 B) WAL files as having 0 committed
+            // frames (`rc == SQLITE_OK`, `mxFrame == 0`).
+            let wal_epoch = pager
+                .store()
+                .read_wal_checkpoint_epoch()
+                .map_err(|err| WalError::Io(std::io::Error::other(err.to_string())))?;
+            let epoch_changed = coord.last_wal_epoch != wal_epoch;
+            coord.last_wal_epoch = wal_epoch;
+            let had_state = coord.last_observed_len != 0
+                || coord.last_observed_hdr.is_some()
+                || coord
+                    .index
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .generation()
+                    .is_some();
+            if !base_changed && (had_state || epoch_changed) {
+                drop(coord);
+                pager.invalidate_base_clean_pages();
+                coord = wal_coord
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+            if had_state {
+                *coord
+                    .index
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = WalIndex::new(page_size);
+                coord.generation_seq = coord.generation_seq.wrapping_add(1).max(1);
+                coord.n_backfill = 0;
+                coord.restart_pending = false;
+            }
+            coord.last_observed_len = wal_len;
+            coord.last_observed_hdr = None;
+            let mx = coord
                 .index
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .generation()
-                .is_some();
-        if !base_changed && (had_state || epoch_changed) {
-            drop(coord);
-            pager.invalidate_base_clean_pages();
-            coord = wal_coord
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                .max_committed_frame();
+            return Ok((coord.generation_seq, mx));
         }
-        if had_state {
-            *coord
-                .index
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = WalIndex::new(page_size);
-            coord.generation_seq = coord.generation_seq.wrapping_add(1).max(1);
-            coord.n_backfill = 0;
-            coord.restart_pending = false;
-        }
-        coord.last_observed_len = wal_len;
-        coord.last_observed_hdr = None;
-        let mx = coord
-            .index
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .max_committed_frame();
-        return Ok((coord.generation_seq, mx));
-    }
+        WalDiskState::HasHeader(hdr) => Some(hdr),
+    };
 
     if coord.last_observed_hdr == wal_hdr && coord.last_observed_len == wal_len {
         let mx = coord
@@ -293,11 +300,153 @@ pub(crate) fn sync_wal_from_store<S: PageStore>(
     Ok((coord.generation_seq, outcome.report.max_committed_frame))
 }
 
+/// On-disk WAL classification matching upstream SQLite `wal.c:walIndexRecover` boundaries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WalDiskState {
+    Missing,
+    Empty,
+    TruncatedHeader { actual_bytes: u64 },
+    HasHeader([u8; 32]),
+}
+
+impl WalDiskState {
+    pub(crate) const fn classify(exists: bool, file_len: u64, header: Option<[u8; 32]>) -> Self {
+        if !exists {
+            Self::Missing
+        } else if file_len == 0 {
+            Self::Empty
+        } else if let Some(hdr) = header {
+            Self::HasHeader(hdr)
+        } else {
+            Self::TruncatedHeader {
+                actual_bytes: file_len,
+            }
+        }
+    }
+}
+
 #[allow(dead_code)]
 pub(crate) const fn sync_mode_display(mode: WalSyncMode) -> &'static str {
     match mode {
         WalSyncMode::Off => "off",
         WalSyncMode::Normal => "normal",
         WalSyncMode::Full => "full",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlite_journal::{
+        ChecksumEndian, MemoryWalStore, WAL_FORMAT_VERSION, WAL_HEADER_SIZE, WalHeader, WalStore,
+        wal_checksum_bytes,
+    };
+    use sqlite_storage::{MemoryPageStore, PageId, WritablePageStore};
+
+    #[allow(clippy::type_complexity)]
+    fn make_sync_env(
+        page_size: PageSize,
+        wal: MemoryWalStore,
+    ) -> (
+        Pager<MemoryPageStore>,
+        Arc<Mutex<WalCoordinationEntry>>,
+        Arc<Mutex<Box<dyn WalStore + Send>>>,
+    ) {
+        let mut store = MemoryPageStore::new_empty(page_size).unwrap();
+        let mut p1 = vec![0u8; page_size.as_usize()];
+        p1[..16].copy_from_slice(b"SQLite format 3\0");
+        p1[16..18].copy_from_slice(&u16::try_from(page_size.as_usize()).unwrap().to_be_bytes());
+        p1[18] = 2;
+        p1[19] = 2;
+        store.write_page(PageId::new(1).unwrap(), &p1).unwrap();
+        let pager = Pager::open(store, 16).unwrap();
+        let coord = Arc::new(Mutex::new(WalCoordinationEntry::new(page_size)));
+        let wal_arc: Arc<Mutex<Box<dyn WalStore + Send>>> = Arc::new(Mutex::new(Box::new(wal)));
+        (pager, coord, wal_arc)
+    }
+
+    #[test]
+    fn wal_disk_state_classification_and_sync_match_sqlite_semantics() {
+        assert_eq!(
+            WalDiskState::classify(false, 0, None),
+            WalDiskState::Missing
+        );
+        assert_eq!(WalDiskState::classify(true, 0, None), WalDiskState::Empty);
+        assert_eq!(
+            WalDiskState::classify(true, 16, None),
+            WalDiskState::TruncatedHeader { actual_bytes: 16 }
+        );
+        let dummy = [0u8; 32];
+        assert_eq!(
+            WalDiskState::classify(true, 32, Some(dummy)),
+            WalDiskState::HasHeader(dummy)
+        );
+
+        let ps = PageSize::new(4096).unwrap();
+
+        // Missing -> Ok(0 frames)
+        let (mut p, c, w) = make_sync_env(ps, MemoryWalStore::new());
+        assert_eq!(sync_wal_from_store(&mut p, &w, &c).unwrap().1, 0);
+
+        // Empty (0 B) -> Ok(0 frames)
+        let mut empty_wal = MemoryWalStore::new();
+        empty_wal.write_raw_at(0, &[]).unwrap();
+        let (mut p, c, w) = make_sync_env(ps, empty_wal);
+        assert_eq!(sync_wal_from_store(&mut p, &w, &c).unwrap().1, 0);
+
+        // Truncated (16 B) -> Ok(0 frames)
+        let mut trunc_wal = MemoryWalStore::new();
+        trunc_wal.write_raw_at(0, &[0x37; 16]).unwrap();
+        let (mut p, c, w) = make_sync_env(ps, trunc_wal);
+        assert_eq!(sync_wal_from_store(&mut p, &w, &c).unwrap().1, 0);
+
+        // Bad magic (>= 32 B) -> Ok(0 frames)
+        let mut bad_magic = MemoryWalStore::new();
+        bad_magic.write_raw_at(0, &[0xDE; WAL_HEADER_SIZE]).unwrap();
+        let (mut p, c, w) = make_sync_env(ps, bad_magic);
+        assert_eq!(sync_wal_from_store(&mut p, &w, &c).unwrap().1, 0);
+
+        // Bad header checksum (>= 32 B) -> Ok(0 frames)
+        let hdr = WalHeader::new(ChecksumEndian::Little, ps, 1, 0x1234_5678, 0x9ABC_DEF0);
+        let mut bad_cksum_bytes = hdr.encode();
+        bad_cksum_bytes[24] ^= 0xFF;
+        let mut bad_cksum = MemoryWalStore::new();
+        bad_cksum.write_raw_at(0, &bad_cksum_bytes).unwrap();
+        let (mut p, c, w) = make_sync_env(ps, bad_cksum);
+        assert_eq!(sync_wal_from_store(&mut p, &w, &c).unwrap().1, 0);
+
+        // Mismatched page size (valid 1024-byte WAL vs 4096-byte DB) -> Err(PageSizeMismatch)
+        let mismatch_hdr = WalHeader::new(
+            ChecksumEndian::Little,
+            PageSize::new(1024).unwrap(),
+            1,
+            1,
+            2,
+        );
+        let mut mismatch_wal = MemoryWalStore::new();
+        mismatch_wal
+            .write_raw_at(0, &mismatch_hdr.encode())
+            .unwrap();
+        let (mut p, c, w) = make_sync_env(ps, mismatch_wal);
+        assert!(matches!(
+            sync_wal_from_store(&mut p, &w, &c),
+            Err(WalError::PageSizeMismatch { .. })
+        ));
+
+        // Unsupported format version (valid checksum, version != 3007000) -> Err(UnsupportedFormatVersion)
+        let ver_hdr = WalHeader::new(ChecksumEndian::Little, ps, 1, 1, 2);
+        let mut ver_bytes = ver_hdr.encode();
+        ver_bytes[4..8].copy_from_slice(&(WAL_FORMAT_VERSION + 1).to_be_bytes());
+        let (s0, s1) =
+            wal_checksum_bytes(ChecksumEndian::Little, (0, 0), &ver_bytes[..24]).unwrap();
+        ver_bytes[24..28].copy_from_slice(&s0.to_be_bytes());
+        ver_bytes[28..32].copy_from_slice(&s1.to_be_bytes());
+        let mut ver_wal = MemoryWalStore::new();
+        ver_wal.write_raw_at(0, &ver_bytes).unwrap();
+        let (mut p, c, w) = make_sync_env(ps, ver_wal);
+        assert!(matches!(
+            sync_wal_from_store(&mut p, &w, &c),
+            Err(WalError::UnsupportedFormatVersion(_))
+        ));
     }
 }

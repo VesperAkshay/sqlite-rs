@@ -9,13 +9,16 @@ use std::fmt;
 
 pub use cost::{AccessPathCost, CostModel, DEFAULT_UNANALYZED_ROWS};
 pub use physical::{
-    DmlAccessPlan, HashJoinKey, PhysicalOperator, PhysicalPlan, PhysicalPlanner, RangeBoundExpr,
-    TxControlOp, explain_physical_plan,
+    DmlAccessPlan, HashJoinKey, PhysicalCte, PhysicalInsertPlan, PhysicalInsertSource,
+    PhysicalOperator, PhysicalPlan, PhysicalPlanner, PhysicalSubquery, RangeBoundExpr, TxControlOp,
+    explain_physical_plan,
 };
 pub use plan::{
-    CachedIndexTarget, ConstantSelectPlan, DeletePlan, InsertPlan, InsertPlanCache, LogicalJoin,
-    LogicalPlan, PlanBuilder, ProjectedColumn, ResolvedInsertTarget, SelectPlan, TableBinding,
-    UpdatePlan, validate_insert_values,
+    CachedIndexTarget, CompoundSelectPlan, ConstantSelectPlan, DeletePlan, InsertPlan,
+    InsertPlanCache, LogicalCte, LogicalJoin, LogicalPlan, LogicalSubquery, PlanBuilder,
+    PlannedInsertSource, PlannedUpsertAction, PlannedUpsertClause, ProjectedColumn,
+    ResolvedInsertTarget, SelectPlan, TableBinding, TableSource, UpdatePlan, UpsertConflictTarget,
+    WithQueryPlan, validate_insert_values,
 };
 
 /// Errors produced while validating and planning SQL statements.
@@ -70,6 +73,12 @@ pub enum PlanError {
     },
     /// Aggregate function appeared where aggregates are disallowed (e.g. `WHERE`, `ON`, nested).
     AggregateNotAllowed(String),
+    /// Invalid `ON CONFLICT` / `UPSERT` specification.
+    InvalidUpsert(String),
+    /// Invalid `CHECK` or table constraint expression.
+    InvalidConstraint(String),
+    /// Invalid subquery, compound `SELECT`, or CTE construct.
+    InvalidQuery(String),
 }
 
 impl fmt::Display for PlanError {
@@ -105,6 +114,9 @@ impl fmt::Display for PlanError {
                 write!(f, "wrong number/kind of arguments to {name}: {message}")
             }
             Self::AggregateNotAllowed(msg) => write!(f, "misuse of aggregate: {msg}"),
+            Self::InvalidUpsert(msg) | Self::InvalidConstraint(msg) | Self::InvalidQuery(msg) => {
+                write!(f, "{msg}")
+            }
         }
     }
 }

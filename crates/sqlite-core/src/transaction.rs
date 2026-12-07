@@ -778,6 +778,7 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
             max_rowids: Vec::new(),
             hot_journal_active: false,
             schema_modified: false,
+            commit_phase: CommitPhase::Active,
         })
     }
 
@@ -2484,6 +2485,7 @@ impl<'a, S: WritablePageStore + LockableStore, J: JournalStore> ReadTransaction<
             max_rowids: Vec::new(),
             hot_journal_active: false,
             schema_modified: false,
+            commit_phase: CommitPhase::Active,
         })
     }
 
@@ -2523,6 +2525,14 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> Drop for ReadTransac
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CommitPhase {
+    Active,
+    JournalDurable,
+    DatabaseDurable,
+    Committed,
+}
+
 /// An active write transaction with 5-state locking and rollback-journal or WAL durability.
 ///
 /// Dropping an [`Active`](TransactionState::Active) transaction without calling
@@ -2539,6 +2549,7 @@ pub struct WriteTransaction<'a, S: WritablePageStore + LockableStore, J: Journal
     max_rowids: Vec<(PageId, Option<i64>)>,
     hot_journal_active: bool,
     schema_modified: bool,
+    commit_phase: CommitPhase,
 }
 
 impl<S: WritablePageStore + LockableStore, J: JournalStore> WriteTransaction<'_, S, J> {
@@ -2993,6 +3004,22 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> WriteTransaction<'_,
         Ok(())
     }
 
+    /// Starts a statement-level Layer A undo savepoint for multi-batch DML (e.g. `UPSERT`).
+    pub fn begin_statement_undo(&mut self) {
+        self.manager.pager.begin_statement_undo();
+    }
+
+    /// Commits the active statement-level undo savepoint, discarding retained pre-images.
+    pub fn commit_statement_undo(&mut self) {
+        self.manager.pager.commit_statement_undo();
+    }
+
+    /// Rolls back all mutations accumulated since [`Self::begin_statement_undo`].
+    pub fn rollback_statement_undo(&mut self) {
+        self.manager.pager.rollback_statement_undo();
+        self.max_rowids.clear();
+    }
+
     fn update_max_rowids_after_mutations(&mut self, ops: &[BtreeMutation]) {
         for op in ops {
             match op {
@@ -3156,6 +3183,7 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> WriteTransaction<'_,
 
         if dirty.is_empty() && !grew {
             let _ = self.manager.pager.store_mut().release_lock();
+            self.commit_phase = CommitPhase::Committed;
             self.state = TransactionState::Committed;
             let threshold = self.manager.wal_autocheckpoint;
             self.manager.checkpoint_passive_if_needed(threshold);
@@ -3275,6 +3303,8 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> WriteTransaction<'_,
                 idx_arc,
                 Arc::clone(&self.manager.wal),
             );
+            self.commit_phase = CommitPhase::Committed;
+            self.state = TransactionState::Committed;
             let _ = self.manager.pager.store_mut().release_lock();
             let _ = self.manager.pager.store_mut().release_wal_writer_lock();
             #[cfg(feature = "write-profile")]
@@ -3288,7 +3318,6 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> WriteTransaction<'_,
                     p.wal_index_cache_unlock_ns += total_commit_ns.saturating_sub(accounted);
                 });
             }
-            self.state = TransactionState::Committed;
             let threshold = self.manager.wal_autocheckpoint;
             self.manager.checkpoint_passive_if_needed(threshold);
             return Ok(TransactionState::Committed);
@@ -3382,6 +3411,7 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> WriteTransaction<'_,
         #[cfg(feature = "write-profile")]
         let jsync2_ns = jsync2_started.elapsed().as_nanos();
         self.hot_journal_active = true;
+        self.commit_phase = CommitPhase::JournalDurable;
 
         // Phase 3: Write and sync all dirty database pages (plus updated Page 1 header).
         let flushed = self.manager.pager.flush_for_commit(self.schema_modified)?;
@@ -3390,14 +3420,20 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> WriteTransaction<'_,
             self.manager.io_stats.db_syncs += 1;
         }
         self.manager.io_stats.commits += 1;
+        self.commit_phase = CommitPhase::DatabaseDurable;
 
-        // Phase 4: Delete rollback journal (commit complete), record snapshot, and unlock.
+        // Phase 4: Delete rollback journal (commit complete), mark Committed BEFORE post-commit bookkeeping.
         #[cfg(feature = "write-profile")]
         let remove_started = Instant::now();
         self.manager.journal.remove()?;
         self.hot_journal_active = false;
+        self.commit_phase = CommitPhase::Committed;
+        self.state = TransactionState::Committed;
         let snapshot_res = self.manager.pager.record_committed_snapshot();
         let _ = self.manager.pager.store_mut().release_lock();
+        if snapshot_res.is_err() {
+            self.manager.pager.invalidate_clean_pages();
+        }
         snapshot_res?;
         #[cfg(feature = "write-profile")]
         {
@@ -3415,7 +3451,6 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> WriteTransaction<'_,
                 p.journal_remove_unlock_ns += remove_ns;
             });
         }
-        self.state = TransactionState::Committed;
         Ok(TransactionState::Committed)
     }
 
@@ -3430,7 +3465,7 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> WriteTransaction<'_,
     }
 
     fn rollback_inner(&mut self) -> Result<TransactionState, TransactionError> {
-        if self.state != TransactionState::Active {
+        if self.state != TransactionState::Active || self.commit_phase == CommitPhase::Committed {
             return Err(TransactionError::NotActive(self.state));
         }
 
@@ -3454,7 +3489,7 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> WriteTransaction<'_,
 
 impl<S: WritablePageStore + LockableStore, J: JournalStore> Drop for WriteTransaction<'_, S, J> {
     fn drop(&mut self) {
-        if self.state == TransactionState::Active {
+        if self.state == TransactionState::Active && self.commit_phase != CommitPhase::Committed {
             let _ = self.rollback_inner();
         }
     }

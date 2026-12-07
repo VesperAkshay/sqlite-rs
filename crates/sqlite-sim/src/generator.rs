@@ -160,7 +160,7 @@ fn gen_create_table(rng: &mut SimRng, state: &mut ShadowState) -> SimOp {
         },
     ];
 
-    let col_defs: Vec<String> = cols
+    let mut col_defs: Vec<String> = cols
         .iter()
         .map(|c| {
             let mut s = format!("{} {}", c.name, c.col_type);
@@ -170,6 +170,9 @@ fn gen_create_table(rng: &mut SimRng, state: &mut ShadowState) -> SimOp {
             if c.not_null {
                 s.push_str(" NOT NULL");
             }
+            if c.name == "code" && rng.chance_pct(35) {
+                s.push_str(" UNIQUE");
+            }
             if let Some(def) = &c.default_sql {
                 s.push_str(" DEFAULT ");
                 s.push_str(def);
@@ -177,6 +180,9 @@ fn gen_create_table(rng: &mut SimRng, state: &mut ShadowState) -> SimOp {
             s
         })
         .collect();
+    if rng.chance_pct(40) {
+        col_defs.push("CHECK (code IS NULL OR code >= -1000000)".to_owned());
+    }
 
     let sql = format!("CREATE TABLE {table_name} ({});", col_defs.join(", "));
     state.create_table(ShadowTable {
@@ -213,7 +219,17 @@ fn gen_insert(rng: &mut SimRng, state: &mut ShadowState) -> SimOp {
 
     if negative_probe && !tbl.sample_rowids.is_empty() && rng.chance_pct(55) {
         let dup_id = tbl.sample_rowids[rng.gen_usize(tbl.sample_rowids.len())];
-        let sql = format!("INSERT INTO {} (id, code) VALUES ({dup_id}, 99);", tbl.name);
+        let sql = match rng.gen_usize(3) {
+            0 => format!(
+                "INSERT INTO {} (id, code) VALUES ({dup_id}, 99) ON CONFLICT(id) DO NOTHING;",
+                tbl.name
+            ),
+            1 => format!(
+                "INSERT INTO {} (id, code) VALUES ({dup_id}, 77) ON CONFLICT(id) DO UPDATE SET code = COALESCE(code, 0) + excluded.code;",
+                tbl.name
+            ),
+            _ => format!("INSERT INTO {} (id, code) VALUES ({dup_id}, 99);", tbl.name),
+        };
         return SimOp::ExecSql {
             sql,
             policy: ParityPolicy::Strict,
@@ -333,6 +349,7 @@ fn gen_delete(rng: &mut SimRng, state: &ShadowState) -> SimOp {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn gen_select(rng: &mut SimRng, state: &ShadowState) -> SimOp {
     let tbl = pick_table(rng, state);
     if rng.chance_pct(8) {
@@ -346,7 +363,7 @@ fn gen_select(rng: &mut SimRng, state: &ShadowState) -> SimOp {
     let col_list = proj.join(", ");
     let c1 = tbl.columns.get(1).map_or("id", |c| c.name.as_str());
 
-    match rng.gen_usize(6) {
+    match rng.gen_usize(11) {
         0 => {
             let limit = 1 + rng.gen_usize(8);
             let offset = rng.gen_usize(3);
@@ -401,8 +418,52 @@ fn gen_select(rng: &mut SimRng, state: &ShadowState) -> SimOp {
                 }
             }
         }
+        5 => SimOp::ExecSql {
+            sql: format!(
+                "SELECT id, CASE WHEN {c1} IS NULL THEN 'null' WHEN {c1} > 0 THEN 'pos' ELSE 'nonpos' END, COALESCE({c1}, -1) FROM {} WHERE CAST({c1} AS INTEGER) LIKE '%0%' OR {c1} IS NULL ORDER BY id ASC;",
+                tbl.name
+            ),
+            policy: ParityPolicy::Strict,
+        },
+        6 => SimOp::ExecSql {
+            sql: format!(
+                "SELECT COUNT(*), COUNT(*) FILTER (WHERE {c1} IS NOT NULL) FROM {};",
+                tbl.name
+            ),
+            policy: ParityPolicy::Strict,
+        },
+        7 => {
+            let op = ["UNION", "UNION ALL", "INTERSECT", "EXCEPT"][rng.gen_usize(4)];
+            SimOp::ExecSql {
+                sql: format!(
+                    "SELECT id FROM {} WHERE id <= 10 {op} SELECT id FROM {} WHERE id >= 5 ORDER BY 1 ASC;",
+                    tbl.name, tbl.name
+                ),
+                policy: ParityPolicy::Strict,
+            }
+        }
+        8 => {
+            let not_kw = if rng.chance_pct(40) { "NOT " } else { "" };
+            SimOp::ExecSql {
+                sql: format!(
+                    "SELECT id FROM {} AS t WHERE {not_kw}EXISTS (SELECT 1 FROM {} AS s WHERE s.id = t.id AND s.{c1} IS NOT NULL) ORDER BY id ASC;",
+                    tbl.name, tbl.name
+                ),
+                policy: ParityPolicy::Strict,
+            }
+        }
+        9 => SimOp::ExecSql {
+            sql: format!(
+                "SELECT sub.id, sub.v FROM (SELECT id, {c1} AS v FROM {} WHERE id >= 0) AS sub ORDER BY sub.id ASC LIMIT 10;",
+                tbl.name
+            ),
+            policy: ParityPolicy::Strict,
+        },
         _ => SimOp::ExecSql {
-            sql: format!("SELECT COUNT(*) FROM {};", tbl.name),
+            sql: format!(
+                "WITH cte AS (SELECT id, {c1} AS v FROM {} WHERE id <= 20) SELECT id, v FROM cte WHERE id IN (SELECT id FROM cte) ORDER BY id ASC;",
+                tbl.name
+            ),
             policy: ParityPolicy::Strict,
         },
     }
@@ -757,7 +818,7 @@ fn gen_pragma(rng: &mut SimRng, state: &mut ShadowState, mode: StoreMode) -> Sim
 }
 
 fn gen_wal_pragma(rng: &mut SimRng) -> SimOp {
-    match rng.gen_usize(6) {
+    match rng.gen_usize(11) {
         0 => SimOp::ExecSql {
             sql: "PRAGMA wal_checkpoint(PASSIVE);".to_owned(),
             policy: ParityPolicy::OkOnly,

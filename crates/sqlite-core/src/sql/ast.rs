@@ -3,12 +3,14 @@
 /// A parsed top-level SQL statement.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Statement {
-    /// `CREATE TABLE <name> (<columns...>)`
+    /// `CREATE TABLE <name> (<columns...>, [<constraints...>])`
     CreateTable {
         /// Table name.
         name: String,
         /// Declared columns.
         columns: Vec<ColumnDef>,
+        /// Table-level constraints in declaration order.
+        constraints: Vec<TableConstraint>,
         /// Original `CREATE TABLE` DDL snippet stored in `sqlite_schema.sql`.
         raw_sql: String,
     },
@@ -46,14 +48,18 @@ pub enum Statement {
         /// Specific schema alteration.
         action: AlterTableAction,
     },
-    /// `INSERT INTO <table> [(columns...)] VALUES (...), ...`
+    /// `INSERT INTO <table> [AS <alias>] [(columns...)] VALUES ... | SELECT ... [ON CONFLICT ...]`
     Insert {
         /// Target table name.
         table: String,
+        /// Optional target table alias for `ON CONFLICT ... DO UPDATE`.
+        alias: Option<String>,
         /// Optional explicit target column list.
         columns: Option<Vec<String>>,
-        /// Row value expressions.
-        values: Vec<Vec<Expr>>,
+        /// Row source (`VALUES` or `SELECT`).
+        source: InsertSource,
+        /// Optional `ON CONFLICT` clauses in declaration order.
+        on_conflict: Vec<UpsertClause>,
     },
     /// `UPDATE <table> SET col = expr, ... [WHERE <expr>]`
     Update {
@@ -71,8 +77,8 @@ pub enum Statement {
         /// Optional `WHERE` predicate.
         filter: Option<Expr>,
     },
-    /// `SELECT [DISTINCT] <items> FROM <table> [JOIN ...] [WHERE <expr>] [GROUP BY ...] [HAVING <expr>] [ORDER BY ...] [LIMIT <expr> [OFFSET <expr>]]`
-    Select(Box<SelectStatement>),
+    /// `[WITH ...] SELECT ...` (including compound `UNION`/`INTERSECT`/`EXCEPT` queries).
+    Select(Box<QueryExpr>),
     /// `BEGIN [TRANSACTION]`
     Begin,
     /// `COMMIT [TRANSACTION]`
@@ -169,6 +175,150 @@ pub struct ColumnDef {
     pub default_sql: Option<String>,
     /// Optional column collation (`BINARY`, `NOCASE`, `RTRIM`).
     pub collation: Option<String>,
+    /// Column-level `CHECK (<expr>)` constraints.
+    pub checks: Vec<Expr>,
+}
+
+/// Table-level constraint inside a `CREATE TABLE` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TableConstraint {
+    /// `[CONSTRAINT <name>] PRIMARY KEY (col [COLLATE ...] [ASC|DESC], ...)`
+    PrimaryKey {
+        /// Optional constraint name.
+        name: Option<String>,
+        /// Ordered key columns.
+        columns: Vec<IndexColumnDef>,
+    },
+    /// `[CONSTRAINT <name>] UNIQUE (col [COLLATE ...] [ASC|DESC], ...)`
+    Unique {
+        /// Optional constraint name.
+        name: Option<String>,
+        /// Ordered unique columns.
+        columns: Vec<IndexColumnDef>,
+    },
+    /// `[CONSTRAINT <name>] CHECK (<expr>)`
+    Check {
+        /// Optional constraint name.
+        name: Option<String>,
+        /// Boolean check expression.
+        expr: Expr,
+    },
+}
+
+/// Row source for an `INSERT` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub enum InsertSource {
+    /// `VALUES (...), ...`
+    Values(Vec<Vec<Expr>>),
+    /// `SELECT ...` (including `WITH` and compound queries).
+    Select(Box<QueryExpr>),
+}
+
+/// Single `ON CONFLICT` upsert clause on an `INSERT` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UpsertClause {
+    /// Optional conflict target (`None` only valid with `DO NOTHING`).
+    pub target: Option<UpsertTarget>,
+    /// Conflict resolution action.
+    pub action: UpsertAction,
+}
+
+/// Conflict target specification inside `ON CONFLICT (<cols...>) [WHERE <expr>]`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UpsertTarget {
+    /// Target indexed columns.
+    pub columns: Vec<UpsertTargetColumn>,
+    /// Optional partial-index `WHERE` predicate.
+    pub where_clause: Option<Expr>,
+}
+
+/// Single column in an `ON CONFLICT` target list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpsertTargetColumn {
+    /// Column name.
+    pub name: String,
+    /// Optional explicit collation override.
+    pub collation: Option<String>,
+}
+
+/// Action to execute on an `ON CONFLICT` match.
+#[derive(Debug, Clone, PartialEq)]
+pub enum UpsertAction {
+    /// `DO NOTHING`
+    DoNothing,
+    /// `DO UPDATE SET col = expr, ... [WHERE <expr>]`
+    DoUpdate {
+        /// Column assignments `(column_name, value_expr)`.
+        assignments: Vec<(String, Expr)>,
+        /// Optional `WHERE` predicate controlling whether the update applies.
+        where_clause: Option<Expr>,
+    },
+}
+
+/// Compound set operator between two `SELECT` arms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompoundOp {
+    /// `UNION` (deduplicating).
+    Union,
+    /// `UNION ALL` (preserving duplicates).
+    UnionAll,
+    /// `INTERSECT` (deduplicating).
+    Intersect,
+    /// `EXCEPT` (deduplicating).
+    Except,
+}
+
+/// Body of a query expression: either a single `SELECT` or a left-associative compound tree.
+#[derive(Debug, Clone, PartialEq)]
+pub enum QueryBody {
+    /// Single `SELECT` arm.
+    Select(Box<SelectStatement>),
+    /// Left-associative compound query `(left <op> right)`.
+    Compound {
+        /// Left-hand query body.
+        left: Box<QueryBody>,
+        /// Compound set operator.
+        op: CompoundOp,
+        /// Right-hand `SELECT` arm.
+        right: Box<SelectStatement>,
+    },
+}
+
+/// Single Common Table Expression definition in a `WITH` clause.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CteDef {
+    /// CTE name.
+    pub name: String,
+    /// Optional explicit column rename list.
+    pub columns: Option<Vec<String>>,
+    /// Optional materialization hint (`Some(true)` = `MATERIALIZED`, `Some(false)` = `NOT MATERIALIZED`).
+    pub materialized: Option<bool>,
+    /// CTE body query.
+    pub query: Box<QueryExpr>,
+}
+
+/// `WITH [RECURSIVE] cte1 AS (...), ...` clause.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WithClause {
+    /// Whether `RECURSIVE` was specified.
+    pub recursive: bool,
+    /// Ordered CTE definitions.
+    pub ctes: Vec<CteDef>,
+}
+
+/// Full query expression with optional `WITH` clause, body, and trailing `ORDER BY`/`LIMIT`/`OFFSET`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct QueryExpr {
+    /// Optional `WITH` clause.
+    pub with: Option<WithClause>,
+    /// Single `SELECT` or compound query body.
+    pub body: QueryBody,
+    /// Compound-level `ORDER BY` (empty for single `SELECT`, where `SelectStatement::order_by` is used).
+    pub order_by: Vec<OrderByItem>,
+    /// Compound-level `LIMIT`.
+    pub limit: Option<Expr>,
+    /// Compound-level `OFFSET`.
+    pub offset: Option<Expr>,
 }
 
 /// Parsed body of a `SELECT` statement.
@@ -196,13 +346,23 @@ pub struct SelectStatement {
     pub offset: Option<Expr>,
 }
 
-/// Table reference with optional alias in a `FROM` or `JOIN` clause.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TableRef {
-    /// Catalog table name.
-    pub name: String,
-    /// Optional correlation alias (e.g., `d` in `departments d`).
-    pub alias: Option<String>,
+/// Table or derived-table reference with optional alias in a `FROM` or `JOIN` clause.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TableRef {
+    /// Named catalog table or CTE.
+    Table {
+        /// Catalog table or CTE name.
+        name: String,
+        /// Optional correlation alias (e.g., `d` in `departments d`).
+        alias: Option<String>,
+    },
+    /// Derived table subquery `(SELECT ...) [[AS] alias]`.
+    Subquery {
+        /// Subquery expression.
+        query: Box<QueryExpr>,
+        /// Optional alias.
+        alias: Option<String>,
+    },
 }
 
 /// Supported SQL join variants.
@@ -279,9 +439,9 @@ pub enum Expr {
         /// Column name.
         name: String,
     },
-    /// Function or aggregate invocation (e.g. `COUNT(*)`, `COUNT(DISTINCT col)`, `AVG(x)`).
+    /// Function or aggregate invocation (e.g. `COUNT(*)`, `COUNT(DISTINCT col) FILTER (WHERE ...)`).
     Function {
-        /// Function name (e.g., `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`).
+        /// Function name (e.g., `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `COALESCE`).
         name: String,
         /// Argument expressions (`empty` when `wildcard` is `true`).
         args: Vec<Expr>,
@@ -289,6 +449,8 @@ pub enum Expr {
         wildcard: bool,
         /// `true` when `DISTINCT` modifier was supplied inside arguments.
         distinct: bool,
+        /// Optional aggregate `FILTER (WHERE <expr>)` predicate.
+        filter: Option<Box<Expr>>,
     },
     /// Unary prefix/postfix expression.
     Unary {
@@ -332,6 +494,53 @@ pub enum Expr {
         list: Vec<Expr>,
         /// `true` for `NOT IN (...)`, `false` for `IN (...)`.
         negated: bool,
+    },
+    /// `<expr> [NOT] IN (<subquery>)`
+    InSubquery {
+        /// Subject expression.
+        expr: Box<Expr>,
+        /// Subquery returning a single column.
+        query: Box<QueryExpr>,
+        /// `true` for `NOT IN (...)`, `false` for `IN (...)`.
+        negated: bool,
+    },
+    /// `[NOT] EXISTS (<subquery>)`
+    Exists {
+        /// Subquery to test for non-emptiness.
+        query: Box<QueryExpr>,
+        /// `true` for `NOT EXISTS (...)`, `false` for `EXISTS (...)`.
+        negated: bool,
+    },
+    /// Scalar subquery `(<subquery>)`
+    ScalarSubquery(Box<QueryExpr>),
+    /// `CASE [operand] WHEN <cond> THEN <result> ... [ELSE <default>] END`
+    Case {
+        /// Optional simple-CASE operand (`None` for searched `CASE`).
+        operand: Option<Box<Expr>>,
+        /// `(when_expr, then_expr)` branches in order.
+        when_clauses: Vec<(Expr, Expr)>,
+        /// Optional `ELSE` fallback expression.
+        else_clause: Option<Box<Expr>>,
+    },
+    /// `CAST(<expr> AS <type_name>)`
+    Cast {
+        /// Expression to cast.
+        expr: Box<Expr>,
+        /// Target SQLite type name.
+        type_name: String,
+    },
+    /// `<expr> [NOT] LIKE <pattern> [ESCAPE <escape>]` or `<expr> [NOT] GLOB <pattern>`
+    Like {
+        /// Subject expression.
+        expr: Box<Expr>,
+        /// Pattern expression.
+        pattern: Box<Expr>,
+        /// Optional `ESCAPE` expression (only valid for `LIKE`).
+        escape: Option<Box<Expr>>,
+        /// `true` for `NOT LIKE` / `NOT GLOB`.
+        negated: bool,
+        /// `true` for `GLOB`, `false` for `LIKE`.
+        is_glob: bool,
     },
 }
 

@@ -10,18 +10,19 @@ use std::rc::Rc;
 use sqlite_types::{Collation, Value, ValueRef};
 
 use crate::execution::expression::{
-    AggregateBinding, BorrowedRowAccess, EvalVal, Numeric, eval_bound_expr_ref,
-    eval_bound_expr_with_params, int_to_f64, is_truthy, resolve_bound_column_index,
-    value_ref_to_numeric,
+    AggregateBinding, BorrowedRowAccess, EvalVal, Numeric, SubqueryEnv, eval_bound_expr_ref,
+    eval_bound_expr_with_sq, int_to_f64, is_truthy, is_truthy_ref, resolve_bound_column_index,
+    value_ref_to_numeric, value_to_text_cow,
 };
 use crate::execution::{EngineError, ExecutionStats, QueryResult};
 use crate::planner::ProjectedColumn;
+use crate::planner::plan::is_aggregate_function_name;
 use crate::schema::BoundColumn;
 use crate::schema::table::real_to_exact_i64;
 use crate::sql::{Expr, OrderByItem, SortDirection};
 
 #[derive(Clone)]
-struct SqliteGroupKey(Vec<Value>);
+pub(crate) struct SqliteGroupKey(pub(crate) Vec<Value>);
 
 impl PartialEq for SqliteGroupKey {
     fn eq(&self, other: &Self) -> bool {
@@ -150,6 +151,7 @@ enum Accumulator {
     },
     SumOrAvg {
         is_avg: bool,
+        is_total: bool,
         has_value: bool,
         int_sum: i64,
         int_overflowed: bool,
@@ -161,6 +163,10 @@ enum Accumulator {
     MinMax {
         is_max: bool,
         best: Option<Value>,
+    },
+    GroupConcat {
+        buf: Option<String>,
+        distinct_seen: Option<Vec<Value>>,
     },
 }
 
@@ -186,6 +192,7 @@ impl Accumulator {
             }),
             "SUM" => Ok(Self::SumOrAvg {
                 is_avg: false,
+                is_total: false,
                 has_value: false,
                 int_sum: 0,
                 int_overflowed: false,
@@ -194,8 +201,20 @@ impl Accumulator {
                 count: 0,
                 distinct_seen,
             }),
+            "TOTAL" => Ok(Self::SumOrAvg {
+                is_avg: false,
+                is_total: true,
+                has_value: false,
+                int_sum: 0,
+                int_overflowed: false,
+                float_sum: 0.0,
+                float_mode: true,
+                count: 0,
+                distinct_seen,
+            }),
             "AVG" => Ok(Self::SumOrAvg {
                 is_avg: true,
+                is_total: false,
                 has_value: false,
                 int_sum: 0,
                 int_overflowed: false,
@@ -212,6 +231,10 @@ impl Accumulator {
                 is_max: true,
                 best: None,
             }),
+            "GROUP_CONCAT" => Ok(Self::GroupConcat {
+                buf: None,
+                distinct_seen,
+            }),
             other => Err(EngineError::Execution(format!(
                 "unsupported aggregate function: {other}"
             ))),
@@ -227,8 +250,44 @@ impl Accumulator {
         params: &'r [Value],
         owned_allocs: &mut u64,
     ) -> Result<(), EngineError> {
+        if let Expr::Function {
+            filter: Some(pred), ..
+        } = expr
+        {
+            let cond = eval_bound_expr_ref(pred, row_columns, row, &[], &[], params)?;
+            if !is_truthy_ref(cond.as_ref()) {
+                return Ok(());
+            }
+        }
         if let Self::CountAll(n) = self {
             *n = n.saturating_add(1);
+            return Ok(());
+        }
+        if let Self::GroupConcat { buf, distinct_seen } = self {
+            let Expr::Function { args, .. } = expr else {
+                return Ok(());
+            };
+            let val = eval_bound_expr_ref(&args[0], row_columns, row, &[], &[], params)?;
+            if matches!(val.as_ref(), ValueRef::Null) {
+                return Ok(());
+            }
+            if is_seen_distinct(distinct_seen.as_mut(), val.as_ref(), owned_allocs) {
+                return Ok(());
+            }
+            let item_text = value_to_text_cow(val.as_ref());
+            if let Some(existing) = buf {
+                if args.len() == 2 {
+                    let sep_v = eval_bound_expr_ref(&args[1], row_columns, row, &[], &[], params)?;
+                    if !matches!(sep_v.as_ref(), ValueRef::Null) {
+                        existing.push_str(&value_to_text_cow(sep_v.as_ref()));
+                    }
+                } else {
+                    existing.push(',');
+                }
+                existing.push_str(&item_text);
+            } else {
+                *buf = Some(item_text.into_owned());
+            }
             return Ok(());
         }
         match arg_source {
@@ -334,6 +393,7 @@ impl Accumulator {
                     }
                 }
             },
+            Self::GroupConcat { .. } => unreachable!("handled in step_fast"),
         }
     }
 
@@ -344,6 +404,7 @@ impl Accumulator {
             }
             Self::SumOrAvg {
                 is_avg,
+                is_total,
                 has_value,
                 int_sum,
                 int_overflowed,
@@ -352,6 +413,9 @@ impl Accumulator {
                 count,
                 ..
             } => {
+                if is_total {
+                    return Ok(Value::Real(if has_value { float_sum } else { 0.0 }));
+                }
                 if !has_value {
                     return Ok(Value::Null);
                 }
@@ -368,6 +432,7 @@ impl Accumulator {
                 }
             }
             Self::MinMax { best, .. } => Ok(best.unwrap_or(Value::Null)),
+            Self::GroupConcat { buf, .. } => Ok(buf.map_or(Value::Null, Value::Text)),
         }
     }
 }
@@ -480,18 +545,31 @@ fn resolve_agg_sources(
     let mut sources = Vec::with_capacity(aggregates.len());
     for expr in aggregates {
         if let Expr::Function {
+            name,
             wildcard: false,
             args,
+            filter: None,
             ..
         } = expr
         {
-            if let Some(idx) = resolve_expr_col(&args[0], row_columns)? {
+            if name.eq_ignore_ascii_case("GROUP_CONCAT") {
+                sources.push(ArgSource::General);
+            } else if let Some(idx) = resolve_expr_col(&args[0], row_columns)? {
                 sources.push(ArgSource::Column(idx));
             } else {
                 sources.push(ArgSource::General);
             }
-        } else {
+        } else if matches!(
+            expr,
+            Expr::Function {
+                wildcard: true,
+                filter: None,
+                ..
+            }
+        ) {
             sources.push(ArgSource::Wildcard);
+        } else {
+            sources.push(ArgSource::General);
         }
     }
     Ok(sources)
@@ -504,7 +582,15 @@ fn collect_non_agg_cols(
     needed: &mut [bool],
 ) -> Result<(), EngineError> {
     match expr {
-        Expr::Literal(_) | Expr::Parameter { .. } | Expr::Function { .. } => Ok(()),
+        Expr::Literal(_) | Expr::Parameter { .. } => Ok(()),
+        Expr::Function { name, args, .. } => {
+            if !is_aggregate_function_name(name) {
+                for arg in args {
+                    collect_non_agg_cols(arg, row_columns, aliases, needed)?;
+                }
+            }
+            Ok(())
+        }
         Expr::Column { table, name } => {
             if table.is_none() && aliases.iter().any(|a| a.eq_ignore_ascii_case(name)) {
                 return Ok(());
@@ -515,7 +601,7 @@ fn collect_non_agg_cols(
             }
             Ok(())
         }
-        Expr::Unary { expr, .. } | Expr::Collate { expr, .. } => {
+        Expr::Unary { expr, .. } | Expr::Collate { expr, .. } | Expr::Cast { expr, .. } => {
             collect_non_agg_cols(expr, row_columns, aliases, needed)
         }
         Expr::Binary { left, right, .. } => {
@@ -533,6 +619,45 @@ fn collect_non_agg_cols(
             collect_non_agg_cols(expr, row_columns, aliases, needed)?;
             for item in list {
                 collect_non_agg_cols(item, row_columns, aliases, needed)?;
+            }
+            Ok(())
+        }
+        Expr::InSubquery { expr, .. } => {
+            collect_non_agg_cols(expr, row_columns, aliases, needed)?;
+            needed.fill(true);
+            Ok(())
+        }
+        Expr::Exists { .. } | Expr::ScalarSubquery(_) => {
+            needed.fill(true);
+            Ok(())
+        }
+        Expr::Case {
+            operand,
+            when_clauses,
+            else_clause,
+        } => {
+            if let Some(op) = operand {
+                collect_non_agg_cols(op, row_columns, aliases, needed)?;
+            }
+            for (w, t) in when_clauses {
+                collect_non_agg_cols(w, row_columns, aliases, needed)?;
+                collect_non_agg_cols(t, row_columns, aliases, needed)?;
+            }
+            if let Some(el) = else_clause {
+                collect_non_agg_cols(el, row_columns, aliases, needed)?;
+            }
+            Ok(())
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+            ..
+        } => {
+            collect_non_agg_cols(expr, row_columns, aliases, needed)?;
+            collect_non_agg_cols(pattern, row_columns, aliases, needed)?;
+            if let Some(esc) = escape {
+                collect_non_agg_cols(esc, row_columns, aliases, needed)?;
             }
             Ok(())
         }
@@ -797,12 +922,25 @@ impl<'a> StreamingAggregator<'a> {
     }
 
     pub(crate) fn finalize(
+        self,
+        having: Option<&Expr>,
+        projections: &[ProjectedColumn],
+        order_by: &[OrderByItem],
+        params: &[Value],
+        stats: &mut ExecutionStats,
+    ) -> Result<QueryResult, EngineError> {
+        self.finalize_with_sq(having, projections, order_by, params, stats, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn finalize_with_sq(
         mut self,
         having: Option<&Expr>,
         projections: &[ProjectedColumn],
         order_by: &[OrderByItem],
         params: &[Value],
         stats: &mut ExecutionStats,
+        mut sq: Option<SubqueryEnv<'_, '_>>,
     ) -> Result<QueryResult, EngineError> {
         let headers: Vec<String> = projections.iter().map(|c| c.name.clone()).collect();
         let buckets = if let Some(accs) = self.scalar_accs.take() {
@@ -823,29 +961,30 @@ impl<'a> StreamingAggregator<'a> {
             self.buckets
         };
 
-        let mut entries: Vec<(Vec<Value>, Vec<Value>)> = Vec::with_capacity(buckets.len());
+        let mut entries = Vec::with_capacity(buckets.len());
         for bucket in buckets {
-            let agg_vals: Vec<Value> = bucket
+            let values: Vec<Value> = bucket
                 .accumulators
                 .into_iter()
                 .map(Accumulator::finalize)
-                .collect::<Result<Vec<_>, _>>()?;
+                .collect::<Result<Vec<Value>, _>>()?;
             let bindings: Vec<AggregateBinding<'_>> = self
                 .aggregates
                 .iter()
-                .zip(&agg_vals)
+                .zip(&values)
                 .map(|(expr, value)| AggregateBinding { expr, value })
                 .collect();
 
             let mut projected = Vec::with_capacity(projections.len());
             for proj in projections {
-                projected.push(eval_bound_expr_with_params(
+                projected.push(eval_bound_expr_with_sq(
                     &proj.expr,
                     self.row_columns,
                     &bucket.sample_row,
                     &[],
                     &bindings,
                     params,
+                    sq.as_mut().map(SubqueryEnv::reborrow),
                 )?);
             }
 
@@ -856,13 +995,14 @@ impl<'a> StreamingAggregator<'a> {
                 .collect();
 
             if let Some(having_expr) = having {
-                let cond = eval_bound_expr_with_params(
+                let cond = eval_bound_expr_with_sq(
                     having_expr,
                     self.row_columns,
                     &bucket.sample_row,
                     &aliases,
                     &bindings,
                     params,
+                    sq.as_mut().map(SubqueryEnv::reborrow),
                 )?;
                 if !is_truthy(&cond) {
                     continue;
@@ -871,13 +1011,14 @@ impl<'a> StreamingAggregator<'a> {
 
             let mut sort_keys = Vec::with_capacity(order_by.len());
             for item in order_by {
-                sort_keys.push(eval_bound_expr_with_params(
+                sort_keys.push(eval_bound_expr_with_sq(
                     &item.expr,
                     self.row_columns,
                     &bucket.sample_row,
                     &aliases,
                     &bindings,
                     params,
+                    sq.as_mut().map(SubqueryEnv::reborrow),
                 )?);
             }
             entries.push((projected, sort_keys));
@@ -896,7 +1037,7 @@ impl<'a> StreamingAggregator<'a> {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn eval_aggregate(
+pub(crate) fn eval_aggregate_with_sq(
     source_rows: &[Vec<Value>],
     row_columns: &[BoundColumn],
     group_by: &[Expr],
@@ -906,6 +1047,7 @@ pub(crate) fn eval_aggregate(
     order_by: &[OrderByItem],
     params: &[Value],
     stats: &mut ExecutionStats,
+    sq: Option<SubqueryEnv<'_, '_>>,
 ) -> Result<QueryResult, EngineError> {
     let mut agg = StreamingAggregator::new(
         row_columns,
@@ -919,7 +1061,7 @@ pub(crate) fn eval_aggregate(
         let slice = row.as_slice();
         agg.step_row(&slice, params, &mut stats.owned_values_allocated)?;
     }
-    agg.finalize(having, projections, order_by, params, stats)
+    agg.finalize_with_sq(having, projections, order_by, params, stats, sq)
 }
 
 fn init_accumulators(aggregates: &[Expr]) -> Result<Vec<Accumulator>, EngineError> {
@@ -970,7 +1112,7 @@ pub(crate) fn resolve_order_by_collations(
         .collect()
 }
 
-fn compare_sort_keys(
+pub(crate) fn compare_sort_keys(
     keys_a: &[Value],
     keys_b: &[Value],
     order_by: &[OrderByItem],

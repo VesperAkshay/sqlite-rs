@@ -182,6 +182,15 @@ pub struct CacheValidationOutcome {
     pub schema_changed: bool,
 }
 
+#[derive(Debug, Default)]
+struct StatementUndoLog {
+    undo: Vec<BatchUndoOp>,
+    ranges: Vec<UndoByteRange>,
+    arena: Vec<u8>,
+    allocated: Vec<PageId>,
+    initial_logical_count: u32,
+}
+
 /// Bounded page cache and page manager over a [`PageStore`].
 #[derive(Debug)]
 pub struct Pager<S> {
@@ -198,6 +207,7 @@ pub struct Pager<S> {
     flush_run_buf: Vec<u8>,
     wal_frame_buf: Vec<u8>,
     rightmost_table_hints: Vec<(u32, RightmostLeafHint)>,
+    statement_undo: Option<StatementUndoLog>,
 }
 
 impl<S: PageStore> Pager<S> {
@@ -223,7 +233,62 @@ impl<S: PageStore> Pager<S> {
             flush_run_buf: Vec::new(),
             wal_frame_buf: Vec::new(),
             rightmost_table_hints: Vec::new(),
+            statement_undo: None,
         })
+    }
+
+    /// Starts accumulating `BatchUndoOp` records across multiple `execute_mutations` calls
+    /// until [`Self::commit_statement_undo`] or [`Self::rollback_statement_undo`] is called.
+    pub fn begin_statement_undo(&mut self) {
+        let initial_logical_count = {
+            let guard = self
+                .cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.logical_page_count()
+        };
+        self.statement_undo = Some(StatementUndoLog {
+            undo: Vec::new(),
+            ranges: Vec::new(),
+            arena: Vec::new(),
+            allocated: Vec::new(),
+            initial_logical_count,
+        });
+    }
+
+    /// Commits and discards the active statement-level undo log, recycling retained buffers.
+    pub fn commit_statement_undo(&mut self) {
+        let Some(mut stmt_undo) = self.statement_undo.take() else {
+            return;
+        };
+        let mut guard = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for op in stmt_undo.undo.drain(..) {
+            if let BatchUndoOp::FullPage { prev_bytes, .. } = op {
+                guard.recycle_buffer(prev_bytes);
+            }
+        }
+    }
+
+    /// Rolls back all mutations accumulated since [`Self::begin_statement_undo`] in strict
+    /// LIFO order, restoring the page cache to its exact pre-statement state.
+    pub fn rollback_statement_undo(&mut self) {
+        let Some(mut stmt_undo) = self.statement_undo.take() else {
+            return;
+        };
+        let mut guard = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.rollback_batch(
+            &mut stmt_undo.undo,
+            &stmt_undo.ranges,
+            &stmt_undo.arena,
+            &stmt_undo.allocated,
+            stmt_undo.initial_logical_count,
+        );
     }
 
     /// Configures or updates the active WAL snapshot overlay for reads and commits.
@@ -1438,23 +1503,57 @@ impl<S: WritablePageStore> Pager<S> {
         let PagerBatchWorkspace {
             cache,
             mut undo,
-            undo_ranges,
+            mut undo_ranges,
             undo_arena,
+            mut allocated,
             scratch,
             rightmost_hints,
             ..
         } = ws;
-        for op in undo.drain(..) {
-            if let BatchUndoOp::FullPage {
-                page_id,
-                was_dirty,
-                prev_bytes,
-            } = op
-            {
-                if !was_dirty {
-                    on_first_dirty(page_id, &prev_bytes);
+        if let Some(stmt_undo) = self.statement_undo.as_mut() {
+            for op in &undo {
+                if let BatchUndoOp::FullPage {
+                    page_id,
+                    was_dirty: false,
+                    prev_bytes,
+                } = op
+                {
+                    on_first_dirty(*page_id, prev_bytes);
                 }
-                cache.recycle_buffer(prev_bytes);
+            }
+            let base_ranges = stmt_undo.ranges.len();
+            let base_arena = stmt_undo.arena.len();
+            stmt_undo.arena.extend_from_slice(&undo_arena);
+            for mut r in undo_ranges.drain(..) {
+                r.arena_start += base_arena;
+                stmt_undo.ranges.push(r);
+            }
+            for mut op in undo.drain(..) {
+                if let BatchUndoOp::PatchRanges {
+                    start_range_idx,
+                    end_range_idx,
+                    ..
+                } = &mut op
+                {
+                    *start_range_idx += base_ranges;
+                    *end_range_idx += base_ranges;
+                }
+                stmt_undo.undo.push(op);
+            }
+            stmt_undo.allocated.append(&mut allocated);
+        } else {
+            for op in undo.drain(..) {
+                if let BatchUndoOp::FullPage {
+                    page_id,
+                    was_dirty,
+                    prev_bytes,
+                } = op
+                {
+                    if !was_dirty {
+                        on_first_dirty(page_id, &prev_bytes);
+                    }
+                    cache.recycle_buffer(prev_bytes);
+                }
             }
         }
         #[cfg(feature = "write-profile")]

@@ -1,14 +1,36 @@
 //! Expression evaluation with SQLite three-valued logic and comparison semantics.
 
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::cmp::Ordering;
 
-use sqlite_types::{Affinity, BorrowedRecord, Value, ValueRef};
+use sqlite_types::{Affinity, BorrowedRecord, Collation, Value, ValueRef};
 
 use crate::execution::EngineError;
 use crate::schema::table::{apply_value_affinity, real_to_exact_i64};
 use crate::schema::{BoundColumn, ColumnSchema};
 use crate::sql::{BinaryOp, Expr, Literal, UnaryOp};
+
+std::thread_local! {
+    static SESSION_COUNTERS: Cell<(i64, usize)> = const { Cell::new((0, 0)) };
+}
+
+/// Sets the thread-local `(last_insert_rowid, changes)` counters for SQL scalar evaluation.
+pub(crate) fn with_session_counters<R>(
+    last_insert_rowid: i64,
+    changes: usize,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Reset((i64, usize));
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            SESSION_COUNTERS.with(|c| c.set(self.0));
+        }
+    }
+    let prev = SESSION_COUNTERS.with(|c| c.replace((last_insert_rowid, changes)));
+    let _reset = Reset(prev);
+    f()
+}
 
 /// Borrowed or owned evaluated SQL value used to avoid allocating intermediate `Value`s.
 #[derive(Debug, Clone)]
@@ -181,6 +203,49 @@ pub struct AggregateBinding<'a> {
     pub value: &'a Value,
 }
 
+/// Outer query row frame visible to correlated subqueries.
+#[derive(Clone, Copy)]
+pub(crate) struct OuterFrame<'a> {
+    /// Bound columns of the outer query scope.
+    pub columns: &'a [BoundColumn],
+    /// Materialized row values for the current outer row.
+    pub row: &'a [Value],
+}
+
+/// Callback interface implemented by the query executor to evaluate subqueries.
+pub(crate) trait SubqueryDriver {
+    fn eval_scalar(
+        &mut self,
+        query: &crate::sql::QueryExpr,
+        outer: &[OuterFrame<'_>],
+    ) -> Result<Value, EngineError>;
+    fn eval_exists(
+        &mut self,
+        query: &crate::sql::QueryExpr,
+        outer: &[OuterFrame<'_>],
+    ) -> Result<bool, EngineError>;
+    fn eval_in_subquery(
+        &mut self,
+        query: &crate::sql::QueryExpr,
+        outer: &[OuterFrame<'_>],
+    ) -> Result<(Vec<Value>, Option<Affinity>, Collation), EngineError>;
+}
+
+/// Active subquery driver and enclosing outer row frames.
+pub(crate) struct SubqueryEnv<'d, 'o> {
+    pub driver: &'d mut dyn SubqueryDriver,
+    pub outer: &'o [OuterFrame<'o>],
+}
+
+impl<'o> SubqueryEnv<'_, 'o> {
+    pub(crate) fn reborrow(&mut self) -> SubqueryEnv<'_, 'o> {
+        SubqueryEnv {
+            driver: self.driver,
+            outer: self.outer,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum ColumnScope<'a> {
     Plain(&'a [ColumnSchema]),
@@ -218,6 +283,7 @@ pub fn eval_expr_with_params(
         aliases,
         &[],
         params,
+        None,
     )
     .map(EvalVal::into_owned)
 }
@@ -259,6 +325,29 @@ pub fn eval_bound_expr_with_params(
         aliases,
         aggregates,
         params,
+        None,
+    )
+    .map(EvalVal::into_owned)
+}
+
+/// Evaluates an [`Expr`] in bound column scope with an active [`SubqueryEnv`].
+pub(crate) fn eval_bound_expr_with_sq(
+    expr: &Expr,
+    columns: &[BoundColumn],
+    row: &[Value],
+    aliases: &[(&str, &Value)],
+    aggregates: &[AggregateBinding<'_>],
+    params: &[Value],
+    sq: Option<SubqueryEnv<'_, '_>>,
+) -> Result<Value, EngineError> {
+    eval_expr_in_scope(
+        expr,
+        ColumnScope::Bound(columns),
+        &row,
+        aliases,
+        aggregates,
+        params,
+        sq,
     )
     .map(EvalVal::into_owned)
 }
@@ -280,6 +369,28 @@ pub(crate) fn eval_bound_expr_ref<'a, R: BorrowedRowAccess<'a>>(
         aliases,
         aggregates,
         params,
+        None,
+    )
+}
+
+/// Evaluates an [`Expr`] in bound column scope against any [`BorrowedRowAccess`] with an active [`SubqueryEnv`].
+pub(crate) fn eval_bound_expr_ref_with_sq<'a, R: BorrowedRowAccess<'a>>(
+    expr: &'a Expr,
+    columns: &[BoundColumn],
+    row: &R,
+    aliases: &[(&str, &'a Value)],
+    aggregates: &[AggregateBinding<'a>],
+    params: &'a [Value],
+    sq: Option<SubqueryEnv<'_, '_>>,
+) -> Result<EvalVal<'a>, EngineError> {
+    eval_expr_in_scope(
+        expr,
+        ColumnScope::Bound(columns),
+        row,
+        aliases,
+        aggregates,
+        params,
+        sq,
     )
 }
 
@@ -319,9 +430,52 @@ pub(crate) fn collect_expr_required_cols(
             }
             Ok(())
         }
-        Expr::Function { args, .. } => {
+        Expr::InSubquery { expr, .. } => {
+            collect_expr_required_cols(expr, columns, needed)?;
+            needed.fill(true);
+            Ok(())
+        }
+        Expr::Exists { .. } | Expr::ScalarSubquery(_) => {
+            needed.fill(true);
+            Ok(())
+        }
+        Expr::Function { args, filter, .. } => {
             for arg in args {
                 collect_expr_required_cols(arg, columns, needed)?;
+            }
+            if let Some(pred) = filter {
+                collect_expr_required_cols(pred, columns, needed)?;
+            }
+            Ok(())
+        }
+        Expr::Case {
+            operand,
+            when_clauses,
+            else_clause,
+        } => {
+            if let Some(op) = operand {
+                collect_expr_required_cols(op, columns, needed)?;
+            }
+            for (w, t) in when_clauses {
+                collect_expr_required_cols(w, columns, needed)?;
+                collect_expr_required_cols(t, columns, needed)?;
+            }
+            if let Some(el) = else_clause {
+                collect_expr_required_cols(el, columns, needed)?;
+            }
+            Ok(())
+        }
+        Expr::Cast { expr, .. } => collect_expr_required_cols(expr, columns, needed),
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+            ..
+        } => {
+            collect_expr_required_cols(expr, columns, needed)?;
+            collect_expr_required_cols(pattern, columns, needed)?;
+            if let Some(esc) = escape {
+                collect_expr_required_cols(esc, columns, needed)?;
             }
             Ok(())
         }
@@ -340,6 +494,7 @@ pub(crate) fn max_record_cols_needed(needed: &[bool], rowid_alias_idx: Option<us
     max_col.unwrap_or(0)
 }
 
+#[allow(clippy::too_many_lines)]
 fn eval_expr_in_scope<'a, R: BorrowedRowAccess<'a>>(
     expr: &'a Expr,
     columns: ColumnScope<'_>,
@@ -347,6 +502,7 @@ fn eval_expr_in_scope<'a, R: BorrowedRowAccess<'a>>(
     aliases: &[(&str, &'a Value)],
     aggregates: &[AggregateBinding<'a>],
     params: &'a [Value],
+    sq: Option<SubqueryEnv<'_, '_>>,
 ) -> Result<EvalVal<'a>, EngineError> {
     match expr {
         Expr::Literal(lit) => Ok(EvalVal::Borrowed(eval_literal_ref(lit))),
@@ -354,46 +510,169 @@ fn eval_expr_in_scope<'a, R: BorrowedRowAccess<'a>>(
             params.get(*index).map_or(ValueRef::Null, Value::as_ref),
         )),
         Expr::Column { table, name } => {
-            resolve_column_ref(table.as_deref(), name, columns, row, aliases)
+            resolve_column_ref(table.as_deref(), name, columns, row, aliases, sq)
         }
-        Expr::Function { .. } => {
+        Expr::Function {
+            name,
+            args,
+            wildcard,
+            filter,
+            ..
+        } => {
             for binding in aggregates {
                 if binding.expr == expr {
                     return Ok(EvalVal::Borrowed(binding.value.as_ref()));
                 }
             }
-            Err(EngineError::Execution(format!(
-                "unbound function/aggregate expression: {expr:?}"
-            )))
+            if *wildcard || filter.is_some() {
+                return Err(EngineError::Execution(format!(
+                    "unbound function/aggregate expression: {expr:?}"
+                )));
+            }
+            eval_scalar_function(name, args, columns, row, aliases, aggregates, params, sq)
         }
         Expr::Unary { op, expr } => {
-            eval_unary(*op, expr, columns, row, aliases, aggregates, params)
+            eval_unary(*op, expr, columns, row, aliases, aggregates, params, sq)
         }
         Expr::Collate { expr, collation } => {
             let _ = crate::schema::table::parse_collation_name(
                 Some(collation.as_str()),
                 sqlite_types::Collation::Binary,
             )?;
-            eval_expr_in_scope(expr, columns, row, aliases, aggregates, params)
+            eval_expr_in_scope(expr, columns, row, aliases, aggregates, params, sq)
         }
-        Expr::Binary { left, op, right } => {
-            eval_binary(left, *op, right, columns, row, aliases, aggregates, params)
-        }
+        Expr::Binary { left, op, right } => eval_binary(
+            left, *op, right, columns, row, aliases, aggregates, params, sq,
+        ),
         Expr::Between {
             expr,
             low,
             high,
             negated,
         } => eval_between(
-            expr, low, high, *negated, columns, row, aliases, aggregates, params,
+            expr, low, high, *negated, columns, row, aliases, aggregates, params, sq,
         ),
         Expr::InList {
             expr,
             list,
             negated,
         } => eval_in_list(
-            expr, list, *negated, columns, row, aliases, aggregates, params,
+            expr, list, *negated, columns, row, aliases, aggregates, params, sq,
         ),
+        Expr::InSubquery {
+            expr,
+            query,
+            negated,
+        } => eval_in_subquery(
+            expr, query, *negated, columns, row, aliases, aggregates, params, sq,
+        ),
+        Expr::Exists { query, negated } => {
+            let Some(env) = sq else {
+                return Err(EngineError::Execution(
+                    "subquery evaluation context is unavailable".to_owned(),
+                ));
+            };
+            let local_row = materialize_local_outer_row(columns, row)?;
+            let mut frames: Vec<OuterFrame<'_>> = env.outer.to_vec();
+            if let ColumnScope::Bound(cols) = columns
+                && !cols.is_empty()
+            {
+                frames.push(OuterFrame {
+                    columns: cols,
+                    row: &local_row,
+                });
+            }
+            let exists = env.driver.eval_exists(query, &frames)?;
+            Ok(EvalVal::Owned(Value::Integer(i64::from(exists ^ *negated))))
+        }
+        Expr::ScalarSubquery(query) => {
+            let Some(env) = sq else {
+                return Err(EngineError::Execution(
+                    "subquery evaluation context is unavailable".to_owned(),
+                ));
+            };
+            let local_row = materialize_local_outer_row(columns, row)?;
+            let mut frames: Vec<OuterFrame<'_>> = env.outer.to_vec();
+            if let ColumnScope::Bound(cols) = columns
+                && !cols.is_empty()
+            {
+                frames.push(OuterFrame {
+                    columns: cols,
+                    row: &local_row,
+                });
+            }
+            Ok(EvalVal::Owned(env.driver.eval_scalar(query, &frames)?))
+        }
+        Expr::Case {
+            operand,
+            when_clauses,
+            else_clause,
+        } => eval_case(
+            operand.as_deref(),
+            when_clauses,
+            else_clause.as_deref(),
+            columns,
+            row,
+            aliases,
+            aggregates,
+            params,
+            sq,
+        ),
+        Expr::Cast { expr, type_name } => {
+            let val = eval_expr_in_scope(expr, columns, row, aliases, aggregates, params, sq)?;
+            Ok(EvalVal::Owned(eval_cast_value(val.as_ref(), type_name)))
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+            negated,
+            is_glob,
+        } => eval_like_or_glob(
+            expr,
+            pattern,
+            escape.as_deref(),
+            *negated,
+            *is_glob,
+            columns,
+            row,
+            aliases,
+            aggregates,
+            params,
+            sq,
+        ),
+    }
+}
+
+fn materialize_local_outer_row<'a, R: BorrowedRowAccess<'a>>(
+    columns: ColumnScope<'_>,
+    row: &R,
+) -> Result<Vec<Value>, EngineError> {
+    let mut local_row = Vec::new();
+    if let ColumnScope::Bound(cols) = columns
+        && !cols.is_empty()
+    {
+        local_row.reserve(cols.len());
+        for i in 0..cols.len() {
+            local_row.push(EvalVal::Borrowed(row.col_ref(i)?).into_owned());
+        }
+    }
+    Ok(local_row)
+}
+
+/// Evaluates SQLite `CHECK (<expr>)` semantics: `NULL` passes, numeric `0`/`0.0` (including
+/// `'0'`, `'0.0'`, `'abc'`, `X'00'`) fails, non-zero passes.
+#[must_use]
+pub(crate) fn check_constraint_passes(value: ValueRef<'_>) -> bool {
+    match value {
+        ValueRef::Null => true,
+        ValueRef::Integer(n) => n != 0,
+        ValueRef::Real(f) => f != 0.0,
+        ValueRef::Text(s) => parse_prefix_f64(s.trim_start()).is_some_and(|(f, _)| f != 0.0),
+        ValueRef::Blob(b) => {
+            let s = String::from_utf8_lossy(b);
+            parse_prefix_f64(s.trim_start()).is_some_and(|(f, _)| f != 0.0)
+        }
     }
 }
 
@@ -424,6 +703,7 @@ fn resolve_column_ref<'a, R: BorrowedRowAccess<'a>>(
     columns: ColumnScope<'_>,
     row: &R,
     aliases: &[(&str, &'a Value)],
+    sq: Option<SubqueryEnv<'_, '_>>,
 ) -> Result<EvalVal<'a>, EngineError> {
     if table.is_none()
         && let Some((_, val)) = aliases
@@ -441,9 +721,25 @@ fn resolve_column_ref<'a, R: BorrowedRowAccess<'a>>(
                 return Ok(EvalVal::Borrowed(row.col_ref(idx)?));
             }
         }
-        ColumnScope::Bound(cols) => {
-            let idx = resolve_bound_column_index(table, name, cols)?;
-            return Ok(EvalVal::Borrowed(row.col_ref(idx)?));
+        ColumnScope::Bound(cols) => match resolve_bound_column_index(table, name, cols) {
+            Ok(idx) => return Ok(EvalVal::Borrowed(row.col_ref(idx)?)),
+            Err(err) => {
+                if let Some(env) = sq {
+                    for frame in env.outer.iter().rev() {
+                        if let Ok(idx) = resolve_bound_column_index(table, name, frame.columns) {
+                            return Ok(EvalVal::Owned(frame.row[idx].clone()));
+                        }
+                    }
+                }
+                return Err(err);
+            }
+        },
+    }
+    if let Some(env) = sq {
+        for frame in env.outer.iter().rev() {
+            if let Ok(idx) = resolve_bound_column_index(table, name, frame.columns) {
+                return Ok(EvalVal::Owned(frame.row[idx].clone()));
+            }
         }
     }
     Err(EngineError::Execution(format!(
@@ -484,6 +780,7 @@ pub(crate) fn resolve_bound_column_index(
     )))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eval_unary<'a, R: BorrowedRowAccess<'a>>(
     op: UnaryOp,
     inner: &'a Expr,
@@ -492,8 +789,9 @@ fn eval_unary<'a, R: BorrowedRowAccess<'a>>(
     aliases: &[(&str, &'a Value)],
     aggregates: &[AggregateBinding<'a>],
     params: &'a [Value],
+    sq: Option<SubqueryEnv<'_, '_>>,
 ) -> Result<EvalVal<'a>, EngineError> {
-    let val = eval_expr_in_scope(inner, columns, row, aliases, aggregates, params)?;
+    let val = eval_expr_in_scope(inner, columns, row, aliases, aggregates, params, sq)?;
     Ok(EvalVal::Borrowed(match op {
         UnaryOp::IsNull => ValueRef::Integer(i64::from(matches!(val.as_ref(), ValueRef::Null))),
         UnaryOp::IsNotNull => ValueRef::Integer(i64::from(!matches!(val.as_ref(), ValueRef::Null))),
@@ -530,16 +828,25 @@ fn eval_binary<'a, R: BorrowedRowAccess<'a>>(
     aliases: &[(&str, &'a Value)],
     aggregates: &[AggregateBinding<'a>],
     params: &'a [Value],
+    mut sq: Option<SubqueryEnv<'_, '_>>,
 ) -> Result<EvalVal<'a>, EngineError> {
     if op == BinaryOp::And {
-        return eval_and(left, right, columns, row, aliases, aggregates, params);
+        return eval_and(left, right, columns, row, aliases, aggregates, params, sq);
     }
     if op == BinaryOp::Or {
-        return eval_or(left, right, columns, row, aliases, aggregates, params);
+        return eval_or(left, right, columns, row, aliases, aggregates, params, sq);
     }
 
-    let lhs = eval_expr_in_scope(left, columns, row, aliases, aggregates, params)?;
-    let rhs = eval_expr_in_scope(right, columns, row, aliases, aggregates, params)?;
+    let lhs = eval_expr_in_scope(
+        left,
+        columns,
+        row,
+        aliases,
+        aggregates,
+        params,
+        sq.as_mut().map(SubqueryEnv::reborrow),
+    )?;
+    let rhs = eval_expr_in_scope(right, columns, row, aliases, aggregates, params, sq)?;
 
     if matches!(
         op,
@@ -606,10 +913,27 @@ fn eval_between<'a, R: BorrowedRowAccess<'a>>(
     aliases: &[(&str, &'a Value)],
     aggregates: &[AggregateBinding<'a>],
     params: &'a [Value],
+    mut sq: Option<SubqueryEnv<'_, '_>>,
 ) -> Result<EvalVal<'a>, EngineError> {
-    let val = eval_expr_in_scope(subject, columns, row, aliases, aggregates, params)?;
-    let low_val = eval_expr_in_scope(low, columns, row, aliases, aggregates, params)?;
-    let high_val = eval_expr_in_scope(high, columns, row, aliases, aggregates, params)?;
+    let val = eval_expr_in_scope(
+        subject,
+        columns,
+        row,
+        aliases,
+        aggregates,
+        params,
+        sq.as_mut().map(SubqueryEnv::reborrow),
+    )?;
+    let low_val = eval_expr_in_scope(
+        low,
+        columns,
+        row,
+        aliases,
+        aggregates,
+        params,
+        sq.as_mut().map(SubqueryEnv::reborrow),
+    )?;
+    let high_val = eval_expr_in_scope(high, columns, row, aliases, aggregates, params, sq)?;
 
     let aff_sub = expr_affinity(subject, columns);
     let aff_low = expr_affinity(low, columns);
@@ -653,8 +977,17 @@ fn eval_in_list<'a, R: BorrowedRowAccess<'a>>(
     aliases: &[(&str, &'a Value)],
     aggregates: &[AggregateBinding<'a>],
     params: &'a [Value],
+    mut sq: Option<SubqueryEnv<'_, '_>>,
 ) -> Result<EvalVal<'a>, EngineError> {
-    let sub_val = eval_expr_in_scope(subject, columns, row, aliases, aggregates, params)?;
+    let sub_val = eval_expr_in_scope(
+        subject,
+        columns,
+        row,
+        aliases,
+        aggregates,
+        params,
+        sq.as_mut().map(SubqueryEnv::reborrow),
+    )?;
     if list.is_empty() {
         return Ok(EvalVal::Borrowed(ValueRef::Integer(i64::from(negated))));
     }
@@ -665,7 +998,15 @@ fn eval_in_list<'a, R: BorrowedRowAccess<'a>>(
     let aff_sub = expr_affinity(subject, columns);
     let mut saw_null = false;
     for item_expr in list {
-        let item_val = eval_expr_in_scope(item_expr, columns, row, aliases, aggregates, params)?;
+        let item_val = eval_expr_in_scope(
+            item_expr,
+            columns,
+            row,
+            aliases,
+            aggregates,
+            params,
+            sq.as_mut().map(SubqueryEnv::reborrow),
+        )?;
         if matches!(item_val.as_ref(), ValueRef::Null) {
             saw_null = true;
             continue;
@@ -688,6 +1029,109 @@ fn eval_in_list<'a, R: BorrowedRowAccess<'a>>(
     } else {
         Ok(EvalVal::Borrowed(ValueRef::Integer(i64::from(negated))))
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_in_subquery<'a, R: BorrowedRowAccess<'a>>(
+    subject: &'a Expr,
+    query: &'a crate::sql::QueryExpr,
+    negated: bool,
+    columns: ColumnScope<'_>,
+    row: &R,
+    aliases: &[(&str, &'a Value)],
+    aggregates: &[AggregateBinding<'a>],
+    params: &'a [Value],
+    mut sq: Option<SubqueryEnv<'_, '_>>,
+) -> Result<EvalVal<'a>, EngineError> {
+    let sub_val = eval_expr_in_scope(
+        subject,
+        columns,
+        row,
+        aliases,
+        aggregates,
+        params,
+        sq.as_mut().map(SubqueryEnv::reborrow),
+    )?;
+    let Some(env) = sq else {
+        return Err(EngineError::Execution(
+            "subquery evaluation context is unavailable".to_owned(),
+        ));
+    };
+    let local_row = materialize_local_outer_row(columns, row)?;
+    let mut frames: Vec<OuterFrame<'_>> = env.outer.to_vec();
+    if let ColumnScope::Bound(cols) = columns
+        && !cols.is_empty()
+    {
+        frames.push(OuterFrame {
+            columns: cols,
+            row: &local_row,
+        });
+    }
+    let (vals, aff_rhs, coll_rhs) = env.driver.eval_in_subquery(query, &frames)?;
+    if vals.is_empty() {
+        return Ok(EvalVal::Borrowed(ValueRef::Integer(i64::from(negated))));
+    }
+    if matches!(sub_val.as_ref(), ValueRef::Null) {
+        return Ok(EvalVal::Borrowed(ValueRef::Null));
+    }
+
+    let aff_sub = expr_affinity_with_outer(subject, columns, env.outer);
+    let coll = explicit_expr_collation(subject)?
+        .or_else(|| column_expr_collation_with_outer(subject, columns, env.outer))
+        .unwrap_or(coll_rhs);
+    let mut saw_null = false;
+    for item in vals {
+        if matches!(item, Value::Null) {
+            saw_null = true;
+            continue;
+        }
+        let (lhs, rhs) = apply_comparison_affinity_ref(
+            EvalVal::Borrowed(sub_val.as_ref()),
+            aff_sub,
+            EvalVal::Owned(item),
+            aff_rhs,
+        );
+        if lhs.as_ref().sqlite_cmp_collation(rhs.as_ref(), coll) == Ordering::Equal {
+            return Ok(EvalVal::Borrowed(ValueRef::Integer(i64::from(!negated))));
+        }
+    }
+    if saw_null {
+        Ok(EvalVal::Borrowed(ValueRef::Null))
+    } else {
+        Ok(EvalVal::Borrowed(ValueRef::Integer(i64::from(negated))))
+    }
+}
+
+fn expr_affinity_with_outer(
+    expr: &Expr,
+    columns: ColumnScope<'_>,
+    outer: &[OuterFrame<'_>],
+) -> Option<Affinity> {
+    if let Some(aff) = expr_affinity(expr, columns) {
+        return Some(aff);
+    }
+    for frame in outer.iter().rev() {
+        if let Some(aff) = expr_affinity(expr, ColumnScope::Bound(frame.columns)) {
+            return Some(aff);
+        }
+    }
+    None
+}
+
+fn column_expr_collation_with_outer(
+    expr: &Expr,
+    columns: ColumnScope<'_>,
+    outer: &[OuterFrame<'_>],
+) -> Option<Collation> {
+    if let Some(coll) = column_expr_collation(expr, columns) {
+        return Some(coll);
+    }
+    for frame in outer.iter().rev() {
+        if let Some(coll) = column_expr_collation(expr, ColumnScope::Bound(frame.columns)) {
+            return Some(coll);
+        }
+    }
+    None
 }
 
 fn unwrap_collate(mut expr: &Expr) -> &Expr {
@@ -995,6 +1439,9 @@ fn binary_compare_collation(
 }
 
 fn expr_affinity(expr: &Expr, columns: ColumnScope<'_>) -> Option<Affinity> {
+    if let Expr::Cast { type_name, .. } = unwrap_collate(expr) {
+        return Some(Affinity::from_declared_type(type_name));
+    }
     let Expr::Column { table, name } = unwrap_collate(expr) else {
         return None;
     };
@@ -1080,6 +1527,7 @@ fn apply_value_affinity_ref(affinity: Affinity, value: EvalVal<'_>) -> EvalVal<'
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eval_and<'a, R: BorrowedRowAccess<'a>>(
     left: &'a Expr,
     right: &'a Expr,
@@ -1088,14 +1536,25 @@ fn eval_and<'a, R: BorrowedRowAccess<'a>>(
     aliases: &[(&str, &'a Value)],
     aggregates: &[AggregateBinding<'a>],
     params: &'a [Value],
+    mut sq: Option<SubqueryEnv<'_, '_>>,
 ) -> Result<EvalVal<'a>, EngineError> {
-    let lhs =
-        sql_bool_ref(eval_expr_in_scope(left, columns, row, aliases, aggregates, params)?.as_ref());
+    let lhs = sql_bool_ref(
+        eval_expr_in_scope(
+            left,
+            columns,
+            row,
+            aliases,
+            aggregates,
+            params,
+            sq.as_mut().map(SubqueryEnv::reborrow),
+        )?
+        .as_ref(),
+    );
     if lhs == Some(false) {
         return Ok(EvalVal::Borrowed(ValueRef::Integer(0)));
     }
     let rhs = sql_bool_ref(
-        eval_expr_in_scope(right, columns, row, aliases, aggregates, params)?.as_ref(),
+        eval_expr_in_scope(right, columns, row, aliases, aggregates, params, sq)?.as_ref(),
     );
     Ok(EvalVal::Borrowed(match (lhs, rhs) {
         (Some(false), _) | (_, Some(false)) => ValueRef::Integer(0),
@@ -1104,6 +1563,7 @@ fn eval_and<'a, R: BorrowedRowAccess<'a>>(
     }))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eval_or<'a, R: BorrowedRowAccess<'a>>(
     left: &'a Expr,
     right: &'a Expr,
@@ -1112,14 +1572,25 @@ fn eval_or<'a, R: BorrowedRowAccess<'a>>(
     aliases: &[(&str, &'a Value)],
     aggregates: &[AggregateBinding<'a>],
     params: &'a [Value],
+    mut sq: Option<SubqueryEnv<'_, '_>>,
 ) -> Result<EvalVal<'a>, EngineError> {
-    let lhs =
-        sql_bool_ref(eval_expr_in_scope(left, columns, row, aliases, aggregates, params)?.as_ref());
+    let lhs = sql_bool_ref(
+        eval_expr_in_scope(
+            left,
+            columns,
+            row,
+            aliases,
+            aggregates,
+            params,
+            sq.as_mut().map(SubqueryEnv::reborrow),
+        )?
+        .as_ref(),
+    );
     if lhs == Some(true) {
         return Ok(EvalVal::Borrowed(ValueRef::Integer(1)));
     }
     let rhs = sql_bool_ref(
-        eval_expr_in_scope(right, columns, row, aliases, aggregates, params)?.as_ref(),
+        eval_expr_in_scope(right, columns, row, aliases, aggregates, params, sq)?.as_ref(),
     );
     Ok(EvalVal::Borrowed(match (lhs, rhs) {
         (Some(true), _) | (_, Some(true)) => ValueRef::Integer(1),
@@ -1362,4 +1833,1036 @@ mod tests {
             Value::Null
         );
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_case<'a, R: BorrowedRowAccess<'a>>(
+    operand: Option<&'a Expr>,
+    when_clauses: &'a [(Expr, Expr)],
+    else_clause: Option<&'a Expr>,
+    columns: ColumnScope<'_>,
+    row: &R,
+    aliases: &[(&str, &'a Value)],
+    aggregates: &[AggregateBinding<'a>],
+    params: &'a [Value],
+    mut sq: Option<SubqueryEnv<'_, '_>>,
+) -> Result<EvalVal<'a>, EngineError> {
+    if let Some(op_expr) = operand {
+        let op_val = eval_expr_in_scope(
+            op_expr,
+            columns,
+            row,
+            aliases,
+            aggregates,
+            params,
+            sq.as_mut().map(SubqueryEnv::reborrow),
+        )?;
+        if !matches!(op_val.as_ref(), ValueRef::Null) {
+            for (when_expr, then_expr) in when_clauses {
+                let when_val = eval_expr_in_scope(
+                    when_expr,
+                    columns,
+                    row,
+                    aliases,
+                    aggregates,
+                    params,
+                    sq.as_mut().map(SubqueryEnv::reborrow),
+                )?;
+                if matches!(when_val.as_ref(), ValueRef::Null) {
+                    continue;
+                }
+                let (aff_l, aff_r) = comparison_side_affinities(
+                    expr_affinity(op_expr, columns),
+                    expr_affinity(when_expr, columns),
+                );
+                let (lhs, rhs) =
+                    apply_comparison_affinity_ref(op_val.clone(), aff_l, when_val, aff_r);
+                let coll = binary_compare_collation(op_expr, when_expr, columns)?;
+                if lhs.as_ref().sqlite_cmp_collation(rhs.as_ref(), coll) == Ordering::Equal {
+                    return eval_expr_in_scope(
+                        then_expr, columns, row, aliases, aggregates, params, sq,
+                    );
+                }
+            }
+        }
+    } else {
+        for (when_expr, then_expr) in when_clauses {
+            let cond = eval_expr_in_scope(
+                when_expr,
+                columns,
+                row,
+                aliases,
+                aggregates,
+                params,
+                sq.as_mut().map(SubqueryEnv::reborrow),
+            )?;
+            if is_truthy_ref(cond.as_ref()) {
+                return eval_expr_in_scope(
+                    then_expr, columns, row, aliases, aggregates, params, sq,
+                );
+            }
+        }
+    }
+
+    if let Some(el) = else_clause {
+        eval_expr_in_scope(el, columns, row, aliases, aggregates, params, sq)
+    } else {
+        Ok(EvalVal::Borrowed(ValueRef::Null))
+    }
+}
+
+fn eval_cast_value(val: ValueRef<'_>, type_name: &str) -> Value {
+    if matches!(val, ValueRef::Null) {
+        return Value::Null;
+    }
+    match Affinity::from_declared_type(type_name) {
+        Affinity::Integer => Value::Integer(cast_to_i64(val)),
+        Affinity::Real => Value::Real(cast_to_f64(val)),
+        Affinity::Numeric => {
+            let coerced = apply_value_affinity_ref(Affinity::Numeric, EvalVal::Borrowed(val));
+            match coerced.as_ref() {
+                ValueRef::Integer(i) => Value::Integer(i),
+                ValueRef::Real(f) => Value::Real(f),
+                _ => {
+                    let s = value_to_text_cow(val);
+                    let trimmed = s.trim_start();
+                    if let Some((num, _)) = parse_prefix_f64(trimmed) {
+                        if let Some(i) = real_to_exact_i64(num) {
+                            Value::Integer(i)
+                        } else {
+                            Value::Real(num)
+                        }
+                    } else {
+                        Value::Integer(0)
+                    }
+                }
+            }
+        }
+        Affinity::Text => Value::Text(value_to_text_cow(val).into_owned()),
+        Affinity::Blob => match val {
+            ValueRef::Blob(b) => Value::Blob(b.to_vec()),
+            other => Value::Blob(value_to_text_cow(other).into_owned().into_bytes()),
+        },
+    }
+}
+
+pub(crate) fn value_to_text_cow(val: ValueRef<'_>) -> Cow<'_, str> {
+    match val {
+        ValueRef::Null => Cow::Borrowed(""),
+        ValueRef::Integer(i) => Cow::Owned(i.to_string()),
+        ValueRef::Real(f) => Cow::Owned(format_sqlite_real(f)),
+        ValueRef::Text(s) => Cow::Borrowed(s),
+        ValueRef::Blob(b) => Cow::Owned(String::from_utf8_lossy(b).into_owned()),
+    }
+}
+
+fn format_sqlite_real(f: f64) -> String {
+    if f.is_nan() {
+        return "NaN".to_owned();
+    }
+    let s = format!("{f}");
+    if !s.contains('.') && !s.contains('e') && !s.contains('E') {
+        format!("{s}.0")
+    } else {
+        s
+    }
+}
+
+#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+fn cast_to_i64(val: ValueRef<'_>) -> i64 {
+    match val {
+        ValueRef::Null => 0,
+        ValueRef::Integer(i) => i,
+        ValueRef::Real(f) => {
+            if f.is_nan() {
+                0
+            } else if f >= i64::MAX as f64 {
+                i64::MAX
+            } else if f <= i64::MIN as f64 {
+                i64::MIN
+            } else {
+                f as i64
+            }
+        }
+        ValueRef::Text(s) => parse_prefix_i64(s),
+        ValueRef::Blob(b) => parse_prefix_i64(&String::from_utf8_lossy(b)),
+    }
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn cast_to_f64(val: ValueRef<'_>) -> f64 {
+    match val {
+        ValueRef::Null => 0.0,
+        ValueRef::Integer(i) => i as f64,
+        ValueRef::Real(f) => f,
+        ValueRef::Text(s) => parse_prefix_f64(s.trim_start()).map_or(0.0, |(v, _)| v),
+        ValueRef::Blob(b) => {
+            parse_prefix_f64(String::from_utf8_lossy(b).trim_start()).map_or(0.0, |(v, _)| v)
+        }
+    }
+}
+
+fn parse_prefix_i64(s: &str) -> i64 {
+    let trimmed = s.trim_start();
+    let bytes = trimmed.as_bytes();
+    if bytes.is_empty() {
+        return 0;
+    }
+    let mut i = 0;
+    if bytes[0] == b'+' || bytes[0] == b'-' {
+        i = 1;
+    }
+    let digit_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == digit_start {
+        return 0;
+    }
+    trimmed[..i].parse::<i64>().unwrap_or_else(
+        |_| {
+            if bytes[0] == b'-' { i64::MIN } else { i64::MAX }
+        },
+    )
+}
+
+fn parse_prefix_f64(s: &str) -> Option<(f64, usize)> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+        i += 1;
+    }
+    let mut saw_digit = false;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        saw_digit = true;
+        i += 1;
+    }
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            saw_digit = true;
+            i += 1;
+        }
+    }
+    if !saw_digit {
+        return None;
+    }
+    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+        let exp_start = i;
+        i += 1;
+        if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+            i += 1;
+        }
+        let exp_digits = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == exp_digits {
+            i = exp_start;
+        }
+    }
+    s[..i].parse::<f64>().ok().map(|v| (v, i))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_like_or_glob<'a, R: BorrowedRowAccess<'a>>(
+    expr: &'a Expr,
+    pattern: &'a Expr,
+    escape: Option<&'a Expr>,
+    negated: bool,
+    is_glob: bool,
+    columns: ColumnScope<'_>,
+    row: &R,
+    aliases: &[(&str, &'a Value)],
+    aggregates: &[AggregateBinding<'a>],
+    params: &'a [Value],
+    mut sq: Option<SubqueryEnv<'_, '_>>,
+) -> Result<EvalVal<'a>, EngineError> {
+    let val = eval_expr_in_scope(
+        expr,
+        columns,
+        row,
+        aliases,
+        aggregates,
+        params,
+        sq.as_mut().map(SubqueryEnv::reborrow),
+    )?;
+    let pat = eval_expr_in_scope(
+        pattern,
+        columns,
+        row,
+        aliases,
+        aggregates,
+        params,
+        sq.as_mut().map(SubqueryEnv::reborrow),
+    )?;
+    let esc_char = if let Some(esc_expr) = escape {
+        let esc_val = eval_expr_in_scope(esc_expr, columns, row, aliases, aggregates, params, sq)?;
+        if matches!(esc_val.as_ref(), ValueRef::Null) {
+            return Ok(EvalVal::Borrowed(ValueRef::Null));
+        }
+        let esc_str = value_to_text_cow(esc_val.as_ref());
+        let mut chars = esc_str.chars();
+        let Some(ch) = chars.next() else {
+            return Err(EngineError::Execution(
+                "ESCAPE expression must be a single character".to_owned(),
+            ));
+        };
+        if chars.next().is_some() {
+            return Err(EngineError::Execution(
+                "ESCAPE expression must be a single character".to_owned(),
+            ));
+        }
+        Some(ch)
+    } else {
+        None
+    };
+
+    if matches!(val.as_ref(), ValueRef::Null) || matches!(pat.as_ref(), ValueRef::Null) {
+        return Ok(EvalVal::Borrowed(ValueRef::Null));
+    }
+
+    let text = value_to_text_cow(val.as_ref());
+    let pat_str = value_to_text_cow(pat.as_ref());
+    let matched = if is_glob {
+        glob_match(&text, &pat_str)
+    } else {
+        like_match(&text, &pat_str, esc_char)
+    };
+    let result = if negated { !matched } else { matched };
+    Ok(EvalVal::Owned(Value::Integer(i64::from(result))))
+}
+
+#[derive(Debug, Clone, Copy)]
+enum LikeTok {
+    Any,
+    One,
+    Lit(char),
+}
+
+fn like_match(text: &str, pattern: &str, escape: Option<char>) -> bool {
+    let mut toks = Vec::with_capacity(pattern.len());
+    let mut pchars = pattern.chars();
+    while let Some(c) = pchars.next() {
+        if Some(c) == escape {
+            if let Some(next_c) = pchars.next() {
+                toks.push(LikeTok::Lit(next_c));
+            } else {
+                toks.push(LikeTok::Lit(c));
+            }
+        } else if c == '%' {
+            if !matches!(toks.last(), Some(LikeTok::Any)) {
+                toks.push(LikeTok::Any);
+            }
+        } else if c == '_' {
+            toks.push(LikeTok::One);
+        } else {
+            toks.push(LikeTok::Lit(c));
+        }
+    }
+
+    let tchars: Vec<char> = text.chars().collect();
+    let (mut ti, mut pi) = (0usize, 0usize);
+    let mut saved_pat_idx: Option<usize> = None;
+    let mut saved_text_idx = 0usize;
+
+    while ti < tchars.len() {
+        if pi < toks.len() {
+            match toks[pi] {
+                LikeTok::Any => {
+                    saved_pat_idx = Some(pi);
+                    saved_text_idx = ti;
+                    pi += 1;
+                    continue;
+                }
+                LikeTok::One => {
+                    ti += 1;
+                    pi += 1;
+                    continue;
+                }
+                LikeTok::Lit(pc) if like_char_eq(tchars[ti], pc) => {
+                    ti += 1;
+                    pi += 1;
+                    continue;
+                }
+                LikeTok::Lit(_) => {}
+            }
+        }
+        if let Some(sp) = saved_pat_idx {
+            saved_text_idx += 1;
+            ti = saved_text_idx;
+            pi = sp + 1;
+        } else {
+            return false;
+        }
+    }
+
+    while pi < toks.len() && matches!(toks[pi], LikeTok::Any) {
+        pi += 1;
+    }
+    pi == toks.len()
+}
+
+#[inline]
+fn like_char_eq(a: char, b: char) -> bool {
+    if a.is_ascii() && b.is_ascii() {
+        a.eq_ignore_ascii_case(&b)
+    } else {
+        a == b
+    }
+}
+
+#[derive(Debug, Clone)]
+enum GlobTok {
+    Star,
+    AnyOne,
+    Lit(char),
+    Class {
+        negated: bool,
+        ranges: Vec<(char, char)>,
+        singles: Vec<char>,
+    },
+}
+
+#[allow(clippy::too_many_lines)]
+fn glob_match(text: &str, pattern: &str) -> bool {
+    let pchars: Vec<char> = pattern.chars().collect();
+    let mut toks = Vec::with_capacity(pchars.len());
+    let mut i = 0;
+    while i < pchars.len() {
+        match pchars[i] {
+            '*' => {
+                if !matches!(toks.last(), Some(GlobTok::Star)) {
+                    toks.push(GlobTok::Star);
+                }
+                i += 1;
+            }
+            '?' => {
+                toks.push(GlobTok::AnyOne);
+                i += 1;
+            }
+            '[' => {
+                let start = i;
+                i += 1;
+                let negated = if i < pchars.len() && (pchars[i] == '^' || pchars[i] == '!') {
+                    i += 1;
+                    true
+                } else {
+                    false
+                };
+                let mut ranges = Vec::new();
+                let mut singles = Vec::new();
+                let mut closed = false;
+                if i < pchars.len() && pchars[i] == ']' {
+                    singles.push(']');
+                    i += 1;
+                }
+                while i < pchars.len() {
+                    if pchars[i] == ']' {
+                        closed = true;
+                        i += 1;
+                        break;
+                    }
+                    let c = pchars[i];
+                    if i + 2 < pchars.len() && pchars[i + 1] == '-' && pchars[i + 2] != ']' {
+                        ranges.push((c, pchars[i + 2]));
+                        i += 3;
+                    } else {
+                        singles.push(c);
+                        i += 1;
+                    }
+                }
+                if closed {
+                    toks.push(GlobTok::Class {
+                        negated,
+                        ranges,
+                        singles,
+                    });
+                } else {
+                    toks.push(GlobTok::Lit(pchars[start]));
+                    i = start + 1;
+                }
+            }
+            c => {
+                toks.push(GlobTok::Lit(c));
+                i += 1;
+            }
+        }
+    }
+
+    let tchars: Vec<char> = text.chars().collect();
+    let (mut ti, mut pi) = (0usize, 0usize);
+    let mut saved_pat_idx: Option<usize> = None;
+    let mut saved_text_idx = 0usize;
+
+    while ti < tchars.len() {
+        if pi < toks.len() {
+            match &toks[pi] {
+                GlobTok::Star => {
+                    saved_pat_idx = Some(pi);
+                    saved_text_idx = ti;
+                    pi += 1;
+                    continue;
+                }
+                GlobTok::AnyOne => {
+                    ti += 1;
+                    pi += 1;
+                    continue;
+                }
+                GlobTok::Lit(pc) if tchars[ti] == *pc => {
+                    ti += 1;
+                    pi += 1;
+                    continue;
+                }
+                GlobTok::Class {
+                    negated,
+                    ranges,
+                    singles,
+                } => {
+                    let ch = tchars[ti];
+                    let in_set = singles.contains(&ch)
+                        || ranges.iter().any(|&(lo, hi)| ch >= lo && ch <= hi);
+                    if in_set != *negated {
+                        ti += 1;
+                        pi += 1;
+                        continue;
+                    }
+                }
+                GlobTok::Lit(_) => {}
+            }
+        }
+        if let Some(sp) = saved_pat_idx {
+            saved_text_idx += 1;
+            ti = saved_text_idx;
+            pi = sp + 1;
+        } else {
+            return false;
+        }
+    }
+
+    while pi < toks.len() && matches!(toks[pi], GlobTok::Star) {
+        pi += 1;
+    }
+    pi == toks.len()
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn eval_scalar_function<'a, R: BorrowedRowAccess<'a>>(
+    name: &str,
+    args: &'a [Expr],
+    columns: ColumnScope<'_>,
+    row: &R,
+    aliases: &[(&str, &'a Value)],
+    aggregates: &[AggregateBinding<'a>],
+    params: &'a [Value],
+    mut sq: Option<SubqueryEnv<'_, '_>>,
+) -> Result<EvalVal<'a>, EngineError> {
+    let upper = name.to_ascii_uppercase();
+    match upper.as_str() {
+        "COALESCE" | "IFNULL" => {
+            for arg in args {
+                let v = eval_expr_in_scope(
+                    arg,
+                    columns,
+                    row,
+                    aliases,
+                    aggregates,
+                    params,
+                    sq.as_mut().map(SubqueryEnv::reborrow),
+                )?;
+                if !matches!(v.as_ref(), ValueRef::Null) {
+                    return Ok(v);
+                }
+            }
+            Ok(EvalVal::Borrowed(ValueRef::Null))
+        }
+        "IIF" => {
+            let cond = eval_expr_in_scope(
+                &args[0],
+                columns,
+                row,
+                aliases,
+                aggregates,
+                params,
+                sq.as_mut().map(SubqueryEnv::reborrow),
+            )?;
+            if is_truthy_ref(cond.as_ref()) {
+                eval_expr_in_scope(&args[1], columns, row, aliases, aggregates, params, sq)
+            } else {
+                eval_expr_in_scope(&args[2], columns, row, aliases, aggregates, params, sq)
+            }
+        }
+        "NULLIF" => {
+            let a = eval_expr_in_scope(
+                &args[0],
+                columns,
+                row,
+                aliases,
+                aggregates,
+                params,
+                sq.as_mut().map(SubqueryEnv::reborrow),
+            )?;
+            let b = eval_expr_in_scope(&args[1], columns, row, aliases, aggregates, params, sq)?;
+            if matches!(a.as_ref(), ValueRef::Null) || matches!(b.as_ref(), ValueRef::Null) {
+                return Ok(a);
+            }
+            if a.as_ref()
+                .sqlite_cmp_collation(b.as_ref(), Collation::Binary)
+                == Ordering::Equal
+            {
+                Ok(EvalVal::Borrowed(ValueRef::Null))
+            } else {
+                Ok(a)
+            }
+        }
+        "CHANGES" => {
+            let (_, changes) = SESSION_COUNTERS.with(Cell::get);
+            Ok(EvalVal::Owned(Value::Integer(
+                i64::try_from(changes).unwrap_or(i64::MAX),
+            )))
+        }
+        "LAST_INSERT_ROWID" => {
+            let (rowid, _) = SESSION_COUNTERS.with(Cell::get);
+            Ok(EvalVal::Owned(Value::Integer(rowid)))
+        }
+        "TYPEOF" => {
+            let v = eval_expr_in_scope(&args[0], columns, row, aliases, aggregates, params, sq)?;
+            let t = match v.as_ref() {
+                ValueRef::Null => "null",
+                ValueRef::Integer(_) => "integer",
+                ValueRef::Real(_) => "real",
+                ValueRef::Text(_) => "text",
+                ValueRef::Blob(_) => "blob",
+            };
+            Ok(EvalVal::Borrowed(ValueRef::Text(t)))
+        }
+        "ABS" => {
+            let v = eval_expr_in_scope(&args[0], columns, row, aliases, aggregates, params, sq)?;
+            match v.as_ref() {
+                ValueRef::Null => Ok(EvalVal::Borrowed(ValueRef::Null)),
+                ValueRef::Integer(i) => i
+                    .checked_abs()
+                    .map(|n| EvalVal::Owned(Value::Integer(n)))
+                    .ok_or_else(|| EngineError::Execution("integer overflow".to_owned())),
+                ValueRef::Real(f) => Ok(EvalVal::Owned(Value::Real(f.abs()))),
+                _ => {
+                    let f = cast_to_f64(v.as_ref()).abs();
+                    Ok(EvalVal::Owned(Value::Real(f)))
+                }
+            }
+        }
+        "ROUND" => {
+            let v = eval_expr_in_scope(
+                &args[0],
+                columns,
+                row,
+                aliases,
+                aggregates,
+                params,
+                sq.as_mut().map(SubqueryEnv::reborrow),
+            )?;
+            if matches!(v.as_ref(), ValueRef::Null) {
+                return Ok(EvalVal::Borrowed(ValueRef::Null));
+            }
+            let digits = if args.len() == 2 {
+                let d =
+                    eval_expr_in_scope(&args[1], columns, row, aliases, aggregates, params, sq)?;
+                if matches!(d.as_ref(), ValueRef::Null) {
+                    return Ok(EvalVal::Borrowed(ValueRef::Null));
+                }
+                cast_to_i64(d.as_ref()).clamp(0, 30) as i32
+            } else {
+                0
+            };
+            let f = cast_to_f64(v.as_ref());
+            let rounded = if digits == 0 {
+                f.round()
+            } else {
+                let factor = 10_f64.powi(digits);
+                (f * factor).round() / factor
+            };
+            Ok(EvalVal::Owned(Value::Real(rounded)))
+        }
+        "LENGTH" => {
+            let v = eval_expr_in_scope(&args[0], columns, row, aliases, aggregates, params, sq)?;
+            match v.as_ref() {
+                ValueRef::Null => Ok(EvalVal::Borrowed(ValueRef::Null)),
+                ValueRef::Blob(b) => Ok(EvalVal::Owned(Value::Integer(
+                    i64::try_from(b.len()).unwrap_or(i64::MAX),
+                ))),
+                other => {
+                    let s = value_to_text_cow(other);
+                    Ok(EvalVal::Owned(Value::Integer(
+                        i64::try_from(s.chars().count()).unwrap_or(i64::MAX),
+                    )))
+                }
+            }
+        }
+        "LOWER" => {
+            let v = eval_expr_in_scope(&args[0], columns, row, aliases, aggregates, params, sq)?;
+            if matches!(v.as_ref(), ValueRef::Null) {
+                return Ok(EvalVal::Borrowed(ValueRef::Null));
+            }
+            Ok(EvalVal::Owned(Value::Text(
+                value_to_text_cow(v.as_ref()).to_ascii_lowercase(),
+            )))
+        }
+        "UPPER" => {
+            let v = eval_expr_in_scope(&args[0], columns, row, aliases, aggregates, params, sq)?;
+            if matches!(v.as_ref(), ValueRef::Null) {
+                return Ok(EvalVal::Borrowed(ValueRef::Null));
+            }
+            Ok(EvalVal::Owned(Value::Text(
+                value_to_text_cow(v.as_ref()).to_ascii_uppercase(),
+            )))
+        }
+        "SUBSTR" | "SUBSTRING" => {
+            let v = eval_expr_in_scope(
+                &args[0],
+                columns,
+                row,
+                aliases,
+                aggregates,
+                params,
+                sq.as_mut().map(SubqueryEnv::reborrow),
+            )?;
+            let start_v = eval_expr_in_scope(
+                &args[1],
+                columns,
+                row,
+                aliases,
+                aggregates,
+                params,
+                sq.as_mut().map(SubqueryEnv::reborrow),
+            )?;
+            let len_v = if args.len() == 3 {
+                Some(eval_expr_in_scope(
+                    &args[2], columns, row, aliases, aggregates, params, sq,
+                )?)
+            } else {
+                None
+            };
+            if matches!(v.as_ref(), ValueRef::Null)
+                || matches!(start_v.as_ref(), ValueRef::Null)
+                || len_v
+                    .as_ref()
+                    .is_some_and(|l| matches!(l.as_ref(), ValueRef::Null))
+            {
+                return Ok(EvalVal::Borrowed(ValueRef::Null));
+            }
+            let start = cast_to_i64(start_v.as_ref());
+            let len_opt = len_v.map(|l| cast_to_i64(l.as_ref()));
+            if let ValueRef::Blob(bytes) = v.as_ref() {
+                let slice = sqlite_substr_range(bytes.len(), start, len_opt);
+                Ok(EvalVal::Owned(Value::Blob(
+                    bytes[slice.0..slice.1].to_vec(),
+                )))
+            } else {
+                let s = value_to_text_cow(v.as_ref());
+                let chars: Vec<char> = s.chars().collect();
+                let (lo, hi) = sqlite_substr_range(chars.len(), start, len_opt);
+                Ok(EvalVal::Owned(Value::Text(chars[lo..hi].iter().collect())))
+            }
+        }
+        "INSTR" => {
+            let hay = eval_expr_in_scope(
+                &args[0],
+                columns,
+                row,
+                aliases,
+                aggregates,
+                params,
+                sq.as_mut().map(SubqueryEnv::reborrow),
+            )?;
+            let ndl = eval_expr_in_scope(&args[1], columns, row, aliases, aggregates, params, sq)?;
+            if matches!(hay.as_ref(), ValueRef::Null) || matches!(ndl.as_ref(), ValueRef::Null) {
+                return Ok(EvalVal::Borrowed(ValueRef::Null));
+            }
+            if let (ValueRef::Blob(h), ValueRef::Blob(n)) = (hay.as_ref(), ndl.as_ref()) {
+                let pos = if n.is_empty() {
+                    1
+                } else {
+                    h.windows(n.len())
+                        .position(|w| w == n)
+                        .map_or(0, |p| i64::try_from(p + 1).unwrap_or(i64::MAX))
+                };
+                return Ok(EvalVal::Owned(Value::Integer(pos)));
+            }
+            let h_str = value_to_text_cow(hay.as_ref());
+            let n_str = value_to_text_cow(ndl.as_ref());
+            let pos = if n_str.is_empty() {
+                1
+            } else if let Some(byte_idx) = h_str.find(n_str.as_ref()) {
+                i64::try_from(h_str[..byte_idx].chars().count() + 1).unwrap_or(i64::MAX)
+            } else {
+                0
+            };
+            Ok(EvalVal::Owned(Value::Integer(pos)))
+        }
+        "REPLACE" => {
+            let s = eval_expr_in_scope(
+                &args[0],
+                columns,
+                row,
+                aliases,
+                aggregates,
+                params,
+                sq.as_mut().map(SubqueryEnv::reborrow),
+            )?;
+            let from = eval_expr_in_scope(
+                &args[1],
+                columns,
+                row,
+                aliases,
+                aggregates,
+                params,
+                sq.as_mut().map(SubqueryEnv::reborrow),
+            )?;
+            let to = eval_expr_in_scope(&args[2], columns, row, aliases, aggregates, params, sq)?;
+            if matches!(s.as_ref(), ValueRef::Null)
+                || matches!(from.as_ref(), ValueRef::Null)
+                || matches!(to.as_ref(), ValueRef::Null)
+            {
+                return Ok(EvalVal::Borrowed(ValueRef::Null));
+            }
+            let s_str = value_to_text_cow(s.as_ref());
+            let from_str = value_to_text_cow(from.as_ref());
+            let to_str = value_to_text_cow(to.as_ref());
+            if from_str.is_empty() {
+                Ok(EvalVal::Owned(Value::Text(s_str.into_owned())))
+            } else {
+                Ok(EvalVal::Owned(Value::Text(
+                    s_str.replace(from_str.as_ref(), to_str.as_ref()),
+                )))
+            }
+        }
+        "TRIM" | "LTRIM" | "RTRIM" => {
+            let s = eval_expr_in_scope(
+                &args[0],
+                columns,
+                row,
+                aliases,
+                aggregates,
+                params,
+                sq.as_mut().map(SubqueryEnv::reborrow),
+            )?;
+            let chars_v = if args.len() == 2 {
+                Some(eval_expr_in_scope(
+                    &args[1], columns, row, aliases, aggregates, params, sq,
+                )?)
+            } else {
+                None
+            };
+            if matches!(s.as_ref(), ValueRef::Null)
+                || chars_v
+                    .as_ref()
+                    .is_some_and(|c| matches!(c.as_ref(), ValueRef::Null))
+            {
+                return Ok(EvalVal::Borrowed(ValueRef::Null));
+            }
+            let s_str = value_to_text_cow(s.as_ref());
+            let trim_chars: Vec<char> = chars_v.map_or_else(
+                || vec![' '],
+                |c| value_to_text_cow(c.as_ref()).chars().collect(),
+            );
+            let trimmed = match upper.as_str() {
+                "TRIM" => s_str.trim_matches(trim_chars.as_slice()),
+                "LTRIM" => s_str.trim_start_matches(trim_chars.as_slice()),
+                _ => s_str.trim_end_matches(trim_chars.as_slice()),
+            };
+            Ok(EvalVal::Owned(Value::Text(trimmed.to_owned())))
+        }
+        "HEX" => {
+            let v = eval_expr_in_scope(&args[0], columns, row, aliases, aggregates, params, sq)?;
+            if matches!(v.as_ref(), ValueRef::Null) {
+                return Ok(EvalVal::Owned(Value::Text(String::new())));
+            }
+            let text_cow;
+            let bytes: &[u8] = match v.as_ref() {
+                ValueRef::Blob(b) => b,
+                other => {
+                    text_cow = value_to_text_cow(other);
+                    text_cow.as_bytes()
+                }
+            };
+            let mut out = String::with_capacity(bytes.len() * 2);
+            for b in bytes {
+                use std::fmt::Write as _;
+                let _ = write!(out, "{b:02X}");
+            }
+            Ok(EvalVal::Owned(Value::Text(out)))
+        }
+        "ZEROBLOB" => {
+            let v = eval_expr_in_scope(&args[0], columns, row, aliases, aggregates, params, sq)?;
+            let n = if matches!(v.as_ref(), ValueRef::Null) {
+                0
+            } else {
+                usize::try_from(cast_to_i64(v.as_ref()).max(0)).unwrap_or(usize::MAX)
+            };
+            if n > 100_000_000 {
+                return Err(EngineError::Execution("string or blob too big".to_owned()));
+            }
+            Ok(EvalVal::Owned(Value::Blob(vec![0u8; n])))
+        }
+        "PRINTF" => {
+            let fmt_v = eval_expr_in_scope(
+                &args[0],
+                columns,
+                row,
+                aliases,
+                aggregates,
+                params,
+                sq.as_mut().map(SubqueryEnv::reborrow),
+            )?;
+            if matches!(fmt_v.as_ref(), ValueRef::Null) {
+                return Ok(EvalVal::Borrowed(ValueRef::Null));
+            }
+            let fmt_str = value_to_text_cow(fmt_v.as_ref());
+            let mut eval_args = Vec::with_capacity(args.len().saturating_sub(1));
+            for arg in &args[1..] {
+                eval_args.push(
+                    eval_expr_in_scope(
+                        arg,
+                        columns,
+                        row,
+                        aliases,
+                        aggregates,
+                        params,
+                        sq.as_mut().map(SubqueryEnv::reborrow),
+                    )?
+                    .into_owned(),
+                );
+            }
+            Ok(EvalVal::Owned(Value::Text(eval_sqlite_printf(
+                &fmt_str, &eval_args,
+            ))))
+        }
+        _ => Err(EngineError::Execution(format!(
+            "unsupported scalar function: {name}"
+        ))),
+    }
+}
+
+fn sqlite_substr_range(total_len: usize, start_1: i64, len_opt: Option<i64>) -> (usize, usize) {
+    let total = total_len as i128;
+    let mut p0 = match start_1.cmp(&0) {
+        Ordering::Greater => i128::from(start_1) - 1,
+        Ordering::Less => total + i128::from(start_1),
+        Ordering::Equal => -1,
+    };
+    let mut len = match len_opt {
+        Some(l) => i128::from(l),
+        None => total.max(0),
+    };
+    if len < 0 {
+        len = -len;
+        p0 -= len;
+    }
+    if start_1 == 0 && len_opt.is_some() && p0 < 0 {
+        len = (len + p0).max(0);
+        p0 = 0;
+    }
+    if p0 < 0 {
+        if len_opt.is_some() {
+            len = (len + p0).max(0);
+        }
+        p0 = 0;
+    }
+    let lo = usize::try_from(p0.clamp(0, total)).unwrap_or(0);
+    let hi = usize::try_from((p0 + len).clamp(p0, total)).unwrap_or(lo);
+    (lo, hi.max(lo))
+}
+
+fn eval_sqlite_printf(fmt: &str, args: &[Value]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let bytes = fmt.as_bytes();
+    let mut i = 0;
+    let mut arg_idx = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'%' {
+            let ch = fmt[i..].chars().next().unwrap_or('\0');
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        i += 1;
+        if i < bytes.len() && bytes[i] == b'%' {
+            out.push('%');
+            i += 1;
+            continue;
+        }
+        while i < bytes.len() && matches!(bytes[i], b'-' | b'+' | b' ' | b'#' | b'0') {
+            i += 1;
+        }
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        let mut prec: Option<usize> = None;
+        if i < bytes.len() && bytes[i] == b'.' {
+            i += 1;
+            let pstart = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            prec = fmt[pstart..i].parse::<usize>().ok();
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let spec = bytes[i];
+        i += 1;
+        let val = args.get(arg_idx).unwrap_or(&Value::Null);
+        arg_idx += 1;
+        match spec {
+            b'd' | b'i' => {
+                let _ = write!(out, "{}", cast_to_i64(val.as_ref()));
+            }
+            b'u' => {
+                let _ = write!(out, "{}", cast_to_i64(val.as_ref()).cast_unsigned());
+            }
+            b'x' => {
+                let _ = write!(out, "{:x}", cast_to_i64(val.as_ref()).cast_unsigned());
+            }
+            b'X' => {
+                let _ = write!(out, "{:X}", cast_to_i64(val.as_ref()).cast_unsigned());
+            }
+            b'o' => {
+                let _ = write!(out, "{:o}", cast_to_i64(val.as_ref()).cast_unsigned());
+            }
+            b'f' | b'e' | b'g' => {
+                let f = cast_to_f64(val.as_ref());
+                if let Some(p) = prec {
+                    let _ = write!(out, "{f:.p$}");
+                } else {
+                    let _ = write!(out, "{f}");
+                }
+            }
+            b's' => {
+                if !matches!(val, Value::Null) {
+                    out.push_str(&value_to_text_cow(val.as_ref()));
+                }
+            }
+            b'q' => {
+                if matches!(val, Value::Null) {
+                    out.push_str("(NULL)");
+                } else {
+                    let s = value_to_text_cow(val.as_ref());
+                    out.push_str(&s.replace('\'', "''"));
+                }
+            }
+            b'Q' => {
+                if matches!(val, Value::Null) {
+                    out.push_str("NULL");
+                } else {
+                    let s = value_to_text_cow(val.as_ref());
+                    out.push('\'');
+                    out.push_str(&s.replace('\'', "''"));
+                    out.push('\'');
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }

@@ -6,14 +6,15 @@ use sqlite_storage::{LockableStore, PageId, PageStore, WritablePageStore};
 use sqlite_types::{TableLeafCell, Value};
 
 use crate::schema::table::{
-    rewrite_add_column_sql, rewrite_rename_column_in_index_sql, rewrite_rename_column_in_table_sql,
-    rewrite_rename_table_in_index_sql, rewrite_rename_table_in_table_sql,
+    parse_autoindex_ordinal, rewrite_add_column_sql, rewrite_rename_column_in_index_sql,
+    rewrite_rename_column_in_table_sql, rewrite_rename_table_in_index_sql,
+    rewrite_rename_table_in_table_sql,
 };
 use crate::schema::{
     ColumnSchema, DatabaseStats, IndexSchema, SQLITE_STAT1_SQL, SQLITE_STAT1_TABLE, SchemaError,
     TableSchema,
 };
-use crate::sql::{AlterTableAction, ColumnDef, IndexColumnDef, parse_statement};
+use crate::sql::{AlterTableAction, ColumnDef, IndexColumnDef, TableConstraint, parse_statement};
 use crate::transaction::{TransactionManager, WriteTransaction};
 
 const SQLITE_SCHEMA_ROOT_PAGE: u32 = 1;
@@ -35,9 +36,11 @@ impl Catalog {
     /// # Errors
     /// Returns [`SchemaError`] if a `table` or `index` row in `sqlite_schema` has invalid
     /// metadata or malformed DDL SQL.
+    #[allow(clippy::too_many_lines)]
     pub fn load_from_cells(cells: &[TableLeafCell]) -> Result<Self, SchemaError> {
         let mut tables = Vec::new();
         let mut deferred_indexes: Vec<(PageId, String, String)> = Vec::new();
+        let mut deferred_autoindexes: Vec<(PageId, String, String)> = Vec::new();
         let mut max_rowid = 0i64;
 
         for cell in cells {
@@ -61,16 +64,6 @@ impl Catalog {
                 }
             };
 
-            let sql = match &cell.values[4] {
-                Value::Text(text) => text.as_str(),
-                Value::Null => continue,
-                other => {
-                    return Err(SchemaError::InvalidCatalogRow(format!(
-                        "sqlite_schema.sql must be TEXT or NULL, found {other:?}"
-                    )));
-                }
-            };
-
             let root_page = match cell.values[3] {
                 Value::Integer(raw) if raw >= 2 => {
                     let raw_u32 = u32::try_from(raw).map_err(|_| {
@@ -80,6 +73,7 @@ impl Catalog {
                     })?;
                     PageId::new(raw_u32)?
                 }
+                Value::Null => continue,
                 ref other => {
                     return Err(SchemaError::InvalidCatalogRow(format!(
                         "invalid sqlite_schema.rootpage value: {other:?}"
@@ -87,28 +81,75 @@ impl Catalog {
                 }
             };
 
-            if obj_type.eq_ignore_ascii_case("table") {
-                tables.push(TableSchema::from_sql(root_page, sql)?);
-            } else if obj_type.eq_ignore_ascii_case("index") {
-                let tbl_name = match &cell.values[2] {
-                    Value::Text(text) => text.clone(),
-                    other => {
-                        return Err(SchemaError::InvalidCatalogRow(format!(
-                            "sqlite_schema.tbl_name must be TEXT, found {other:?}"
-                        )));
+            match &cell.values[4] {
+                Value::Text(sql) => {
+                    if obj_type.eq_ignore_ascii_case("table") {
+                        tables.push(TableSchema::from_sql(root_page, sql)?);
+                    } else if obj_type.eq_ignore_ascii_case("index") {
+                        let tbl_name = match &cell.values[2] {
+                            Value::Text(text) => text.clone(),
+                            other => {
+                                return Err(SchemaError::InvalidCatalogRow(format!(
+                                    "sqlite_schema.tbl_name must be TEXT, found {other:?}"
+                                )));
+                            }
+                        };
+                        deferred_indexes.push((root_page, tbl_name, sql.to_owned()));
                     }
-                };
-                deferred_indexes.push((root_page, tbl_name, sql.to_owned()));
+                }
+                Value::Null => {
+                    if obj_type.eq_ignore_ascii_case("index") {
+                        let obj_name = match &cell.values[1] {
+                            Value::Text(text) => text.clone(),
+                            _ => continue,
+                        };
+                        let tbl_name = match &cell.values[2] {
+                            Value::Text(text) => text.clone(),
+                            _ => continue,
+                        };
+                        deferred_autoindexes.push((root_page, obj_name, tbl_name));
+                    }
+                }
+                other => {
+                    return Err(SchemaError::InvalidCatalogRow(format!(
+                        "sqlite_schema.sql must be TEXT or NULL, found {other:?}"
+                    )));
+                }
             }
         }
 
-        let mut indexes = Vec::with_capacity(deferred_indexes.len());
+        let mut indexes = Vec::with_capacity(deferred_indexes.len() + deferred_autoindexes.len());
         for (root_page, tbl_name, sql) in deferred_indexes {
             let table = tables
                 .iter()
                 .find(|t| t.name.eq_ignore_ascii_case(&tbl_name))
                 .ok_or_else(|| SchemaError::TableNotFound(tbl_name.clone()))?;
             indexes.push(IndexSchema::from_sql(root_page, table, &sql)?);
+        }
+        for (root_page, name, tbl_name) in deferred_autoindexes {
+            let table = tables
+                .iter()
+                .find(|t| t.name.eq_ignore_ascii_case(&tbl_name))
+                .ok_or_else(|| SchemaError::TableNotFound(tbl_name.clone()))?;
+            let defs = table.autoindex_definitions()?;
+            let ord = parse_autoindex_ordinal(&name).ok_or_else(|| {
+                SchemaError::InvalidCatalogRow(format!("invalid autoindex name '{name}'"))
+            })?;
+            let cols = defs.get(ord - 1).cloned().ok_or_else(|| {
+                SchemaError::InvalidCatalogRow(format!(
+                    "autoindex '{name}' ordinal out of range for table '{}'",
+                    table.name
+                ))
+            })?;
+            indexes.push(IndexSchema {
+                name,
+                table_name: table.name.clone(),
+                root_page,
+                unique: true,
+                columns: cols,
+                raw_sql: String::new(),
+                is_autoindex: true,
+            });
         }
 
         let next_schema_rowid = max_rowid.checked_add(1).ok_or_else(|| {
@@ -222,18 +263,13 @@ impl Catalog {
         tx: &mut WriteTransaction<'_, S, J>,
         name: String,
         columns: Vec<ColumnDef>,
+        constraints: Vec<TableConstraint>,
         raw_sql: String,
     ) -> Result<&TableSchema, SchemaError> {
         if name.to_ascii_lowercase().starts_with("sqlite_") {
             return Err(SchemaError::ReservedTableName(name));
         }
-        if columns.iter().any(|c| c.unique) {
-            return Err(SchemaError::InvalidTableDefinition(
-                "column-level UNIQUE constraint in CREATE TABLE is not supported yet; use CREATE UNIQUE INDEX"
-                    .to_owned(),
-            ));
-        }
-        self.create_table_inner(tx, name, columns, raw_sql)
+        self.create_table_inner(tx, name, columns, constraints, raw_sql, true)
     }
 
     /// Creates a table inside a shadow `VACUUM` rebuild database, preserving `sqlite_*`
@@ -243,9 +279,10 @@ impl Catalog {
         tx: &mut WriteTransaction<'_, S, J>,
         name: String,
         columns: Vec<ColumnDef>,
+        constraints: Vec<TableConstraint>,
         raw_sql: String,
     ) -> Result<&TableSchema, SchemaError> {
-        self.create_table_inner(tx, name, columns, raw_sql)
+        self.create_table_inner(tx, name, columns, constraints, raw_sql, false)
     }
 
     /// Reconstructs an existing `sql IS NULL` constraint auto-index into a shadow `VACUUM`
@@ -297,7 +334,9 @@ impl Catalog {
         tx: &mut WriteTransaction<'_, S, J>,
         name: String,
         columns: Vec<ColumnDef>,
+        constraints: Vec<TableConstraint>,
         raw_sql: String,
+        materialize_autoindexes: bool,
     ) -> Result<&TableSchema, SchemaError> {
         if self.get_table(&name).is_some() {
             return Err(SchemaError::TableAlreadyExists(name));
@@ -307,9 +346,10 @@ impl Catalog {
         }
 
         let root_page = tx.allocate_table_leaf_page()?;
-        let schema = TableSchema::from_create_table(root_page, name, columns, raw_sql)?;
+        let schema =
+            TableSchema::from_create_table(root_page, name, columns, constraints, raw_sql)?;
 
-        let rowid = self.next_schema_rowid;
+        let mut rowid = self.next_schema_rowid;
         let schema_row = [
             Value::Text("table".to_owned()),
             Value::Text(schema.name.clone()),
@@ -319,10 +359,40 @@ impl Catalog {
         ];
 
         tx.insert_table_row(PageId::new(SQLITE_SCHEMA_ROOT_PAGE)?, rowid, &schema_row)?;
-        tx.mark_schema_modified();
-        self.next_schema_rowid = rowid.checked_add(1).ok_or_else(|| {
+        rowid = rowid.checked_add(1).ok_or_else(|| {
             SchemaError::InvalidCatalogRow("sqlite_schema rowid overflow".to_owned())
         })?;
+
+        if materialize_autoindexes {
+            let auto_defs = schema.autoindex_definitions()?;
+            for (i, cols) in auto_defs.into_iter().enumerate() {
+                let idx_root = tx.allocate_index_leaf_page()?;
+                let auto_name = format!("sqlite_autoindex_{}_{}", schema.name, i + 1);
+                let auto_row = [
+                    Value::Text("index".to_owned()),
+                    Value::Text(auto_name.clone()),
+                    Value::Text(schema.name.clone()),
+                    Value::Integer(i64::from(idx_root.get())),
+                    Value::Null,
+                ];
+                tx.insert_table_row(PageId::new(SQLITE_SCHEMA_ROOT_PAGE)?, rowid, &auto_row)?;
+                rowid = rowid.checked_add(1).ok_or_else(|| {
+                    SchemaError::InvalidCatalogRow("sqlite_schema rowid overflow".to_owned())
+                })?;
+                self.indexes.push(IndexSchema {
+                    name: auto_name,
+                    table_name: schema.name.clone(),
+                    root_page: idx_root,
+                    unique: true,
+                    columns: cols,
+                    raw_sql: String::new(),
+                    is_autoindex: true,
+                });
+            }
+        }
+
+        tx.mark_schema_modified();
+        self.next_schema_rowid = rowid;
         self.tables.push(schema);
         self.version = self.version.wrapping_add(1);
 
@@ -620,6 +690,7 @@ impl Catalog {
         let crate::sql::Statement::CreateTable {
             name,
             columns,
+            constraints,
             raw_sql,
         } = parse_statement(SQLITE_STAT1_SQL)?
         else {
@@ -627,7 +698,7 @@ impl Catalog {
                 "invalid internal sqlite_stat1 DDL".to_owned(),
             ));
         };
-        let created = self.create_table_inner(tx, name, columns, raw_sql)?;
+        let created = self.create_table_inner(tx, name, columns, constraints, raw_sql, false)?;
         Ok(created.root_page)
     }
 
@@ -1076,6 +1147,7 @@ impl Catalog {
         let new_table_sql = rewrite_rename_table_in_table_sql(&old_table.raw_sql, &new_name)?;
         let mut ops: Vec<BtreeMutation> = Vec::new();
         let mut rewritten_indexes: Vec<(usize, String)> = Vec::new();
+        let mut rewritten_autoindexes: Vec<(usize, String)> = Vec::new();
 
         for cell in &schema_cells {
             if cell.values.len() < 5 {
@@ -1112,7 +1184,14 @@ impl Catalog {
                 match &cell.values[4] {
                     Value::Null => {
                         let new_auto = rename_autoindex_name(obj_name, &old_table.name, &new_name);
-                        updated_row[1] = Value::Text(new_auto);
+                        updated_row[1] = Value::Text(new_auto.clone());
+                        if let Some(pos) = self
+                            .indexes
+                            .iter()
+                            .position(|i| i.name.eq_ignore_ascii_case(obj_name))
+                        {
+                            rewritten_autoindexes.push((pos, new_auto));
+                        }
                     }
                     Value::Text(idx_sql) => {
                         let rewritten_idx_sql =
@@ -1173,6 +1252,10 @@ impl Catalog {
         for (pos, idx_sql) in rewritten_indexes {
             self.indexes[pos].table_name.clone_from(&new_name);
             self.indexes[pos].raw_sql = idx_sql;
+        }
+        for (pos, new_auto) in rewritten_autoindexes {
+            self.indexes[pos].table_name.clone_from(&new_name);
+            self.indexes[pos].name = new_auto;
         }
         self.version = self.version.wrapping_add(1);
         Ok(())
@@ -1240,6 +1323,8 @@ impl Catalog {
         self.tables[tbl_pos].columns[old_idx]
             .name
             .clone_from(&new_name);
+        self.tables[tbl_pos].checks =
+            TableSchema::from_sql(self.tables[tbl_pos].root_page, &new_table_sql)?.checks;
         self.tables[tbl_pos].raw_sql = new_table_sql;
         for (pos, idx_sql) in rewritten_indexes {
             for col in &mut self.indexes[pos].columns {
@@ -1386,6 +1471,8 @@ impl Catalog {
         tx.mark_schema_modified();
 
         self.tables[tbl_pos].columns.push(col_schema);
+        self.tables[tbl_pos].checks =
+            TableSchema::from_sql(self.tables[tbl_pos].root_page, &new_table_sql)?.checks;
         self.tables[tbl_pos].raw_sql = new_table_sql;
         self.version = self.version.wrapping_add(1);
         Ok(())

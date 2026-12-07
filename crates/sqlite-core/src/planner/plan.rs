@@ -4,13 +4,15 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use sqlite_storage::PageId;
-use sqlite_types::{Affinity, IndexColumnSpec};
+use sqlite_types::{Affinity, Collation, IndexColumnSpec};
 
 use crate::planner::PlanError;
+use crate::schema::table::parse_collation_name;
 use crate::schema::{BoundColumn, Catalog, ColumnSchema, IndexSchema, TableSchema};
 use crate::sql::{
-    AlterTableAction, ColumnDef, Expr, IndexColumnDef, JoinType, OrderByItem, PragmaArg,
-    SelectItem, SelectStatement, Statement,
+    AlterTableAction, ColumnDef, CompoundOp, Expr, IndexColumnDef, InsertSource, JoinType, Literal,
+    OrderByItem, PragmaArg, QueryBody, QueryExpr, SelectItem, SelectStatement, Statement,
+    TableConstraint, TableRef, UpsertAction, UpsertClause, WithClause,
 };
 
 /// Logical plan for a single SQL statement.
@@ -22,6 +24,8 @@ pub enum LogicalPlan {
         name: String,
         /// Declared column definitions.
         columns: Vec<ColumnDef>,
+        /// Table-level constraints in declaration order.
+        constraints: Vec<TableConstraint>,
         /// Original `CREATE TABLE` SQL text.
         raw_sql: String,
     },
@@ -69,6 +73,10 @@ pub enum LogicalPlan {
     Select(Box<SelectPlan>),
     /// Evaluate a tableless `SELECT <expr>, ...` query over a single constant row.
     ConstantSelect(ConstantSelectPlan),
+    /// Compound `SELECT` (`UNION`, `UNION ALL`, `INTERSECT`, `EXCEPT`).
+    CompoundSelect(Box<CompoundSelectPlan>),
+    /// `WITH [RECURSIVE] ... <query>`.
+    WithQuery(Box<WithQueryPlan>),
     /// Start an explicit write transaction.
     Begin,
     /// Commit the active write transaction.
@@ -266,7 +274,13 @@ impl InsertPlanCache {
     ) -> Result<InsertPlan, PlanError> {
         let target = self.get_or_resolve(table, target_columns, catalog)?;
         let rows = build_insert_rows(&target, values)?;
-        Ok(InsertPlan { target, rows })
+        Ok(InsertPlan {
+            target,
+            alias: None,
+            source: PlannedInsertSource::Values(rows),
+            on_conflict: Vec::new(),
+            subqueries: Vec::new(),
+        })
     }
 }
 
@@ -294,13 +308,60 @@ pub fn validate_insert_values(
     Ok(())
 }
 
+/// Planned row source for an `INSERT` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PlannedInsertSource {
+    /// One entry per inserted row, ordered to match `target.schema.columns` (`None` = omitted / `NULL`).
+    Values(Vec<Vec<Option<Expr>>>),
+    /// Materialized `SELECT` source mapped into `target.column_mapping`.
+    Select(Box<LogicalPlan>),
+}
+
+/// Resolved conflict target for an `ON CONFLICT` clause.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpsertConflictTarget {
+    /// Matches `INTEGER PRIMARY KEY` rowid conflicts.
+    RowidAlias,
+    /// Matches `target.indexes[index_pos]` (`UNIQUE` index or `sqlite_autoindex_*`).
+    Index(usize),
+}
+
+/// Resolved `ON CONFLICT` action.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PlannedUpsertAction {
+    /// `DO NOTHING`
+    DoNothing,
+    /// `DO UPDATE SET col_idx = expr, ... [WHERE <expr>]`
+    DoUpdate {
+        /// Target column index + assigned expression pairs.
+        assignments: Vec<(usize, Expr)>,
+        /// Optional `WHERE` predicate.
+        where_clause: Option<Expr>,
+    },
+}
+
+/// Validated `ON CONFLICT` clause.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlannedUpsertClause {
+    /// Target constraint (`None` = catch any `UNIQUE` / `PRIMARY KEY` conflict).
+    pub target: Option<UpsertConflictTarget>,
+    /// Conflict resolution action.
+    pub action: PlannedUpsertAction,
+}
+
 /// Validated logical plan for an `INSERT INTO` statement.
 #[derive(Debug, Clone, PartialEq)]
 pub struct InsertPlan {
     /// Shared resolved destination table, column mapping, and index metadata.
     pub target: Arc<ResolvedInsertTarget>,
-    /// One entry per inserted row, ordered to match `target.schema.columns` (`None` = omitted / `NULL`).
-    pub rows: Vec<Vec<Option<Expr>>>,
+    /// Target table alias (used in `DO UPDATE` expressions).
+    pub alias: Option<String>,
+    /// Row source (`VALUES` or `SELECT`).
+    pub source: PlannedInsertSource,
+    /// Validated `ON CONFLICT` clauses in order.
+    pub on_conflict: Vec<PlannedUpsertClause>,
+    /// Planned subqueries appearing in `VALUES` expressions.
+    pub subqueries: Vec<LogicalSubquery>,
 }
 
 /// Validated logical plan for an `UPDATE` statement.
@@ -314,6 +375,8 @@ pub struct UpdatePlan {
     pub assignments: Vec<(usize, Expr)>,
     /// Optional `WHERE` predicate expression.
     pub filter: Option<Expr>,
+    /// Planned subqueries appearing in `SET` or `WHERE` expressions.
+    pub subqueries: Vec<LogicalSubquery>,
 }
 
 /// Validated logical plan for a `DELETE FROM` statement.
@@ -325,6 +388,34 @@ pub struct DeletePlan {
     pub indexes: Vec<IndexSchema>,
     /// Optional `WHERE` predicate expression.
     pub filter: Option<Expr>,
+    /// Planned subqueries appearing in `WHERE` expressions.
+    pub subqueries: Vec<LogicalSubquery>,
+}
+
+/// Source kind for a [`TableBinding`] or [`SelectPlan`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum TableSource {
+    /// Catalog base table (or `sqlite_schema`).
+    BaseTable,
+    /// Derived table `(SELECT ...)`.
+    Subquery(Box<LogicalPlan>),
+    /// Reference to a CTE in the enclosing `WITH` clause.
+    Cte(String),
+}
+
+/// Planned expression-level subquery (`ScalarSubquery`, `InSubquery`, or `Exists`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LogicalSubquery {
+    /// AST node used to match this subquery at execution time.
+    pub ast: QueryExpr,
+    /// Validated logical plan of the subquery.
+    pub plan: LogicalPlan,
+    /// Whether the subquery references any column from an enclosing outer scope.
+    pub is_correlated: bool,
+    /// Output column affinity of the subquery (for `IN` comparisons).
+    pub output_affinity: Affinity,
+    /// Output column collation of the subquery.
+    pub output_collation: Collation,
 }
 
 /// Output column specification in a [`SelectPlan`].
@@ -339,12 +430,14 @@ pub struct ProjectedColumn {
 /// Resolved table instance in a `FROM` or `JOIN` clause.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TableBinding {
-    /// Underlying table schema.
+    /// Underlying table schema (synthesized for derived tables and CTEs).
     pub schema: TableSchema,
     /// Available secondary indexes on the table.
     pub indexes: Vec<IndexSchema>,
     /// Active qualifier (alias if given, else base table name).
     pub qualifier: String,
+    /// Underlying source kind (`BaseTable`, `Subquery`, or `Cte`).
+    pub source: TableSource,
 }
 
 /// Resolved join clause inside a [`SelectPlan`].
@@ -361,12 +454,14 @@ pub struct LogicalJoin {
 /// Validated logical plan for a `SELECT` query.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SelectPlan {
-    /// Primary `FROM` table schema.
+    /// Primary `FROM` table schema (synthesized for derived tables and CTEs).
     pub schema: TableSchema,
     /// Available secondary indexes on the primary `FROM` table.
     pub indexes: Vec<IndexSchema>,
     /// Effective qualifier for the primary `FROM` table.
     pub from_qualifier: String,
+    /// Primary `FROM` source kind.
+    pub from_source: TableSource,
     /// Joined tables in original SQL `FROM` order.
     pub joins: Vec<LogicalJoin>,
     /// Ordered bound columns across all `FROM` and `JOIN` tables.
@@ -389,6 +484,8 @@ pub struct SelectPlan {
     pub limit: Option<Expr>,
     /// Optional `OFFSET` row skip expression.
     pub offset: Option<Expr>,
+    /// Planned expression-level subqueries referenced by this `SELECT`.
+    pub subqueries: Vec<LogicalSubquery>,
 }
 
 /// Validated logical plan for a tableless `SELECT <expr>, ...` statement.
@@ -406,6 +503,51 @@ pub struct ConstantSelectPlan {
     pub limit: Option<Expr>,
     /// Optional `OFFSET` row skip expression.
     pub offset: Option<Expr>,
+    /// Planned expression-level subqueries referenced by this `SELECT`.
+    pub subqueries: Vec<LogicalSubquery>,
+}
+
+/// Validated logical plan for a compound `SELECT` (`UNION`, `UNION ALL`, `INTERSECT`, `EXCEPT`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompoundSelectPlan {
+    /// Left arm logical plan.
+    pub left: Box<LogicalPlan>,
+    /// Compound set operator.
+    pub op: CompoundOp,
+    /// Right arm logical plan.
+    pub right: Box<LogicalPlan>,
+    /// Output columns derived from the leftmost `SELECT` arm.
+    pub output_columns: Vec<ProjectedColumn>,
+    /// Compound-level `ORDER BY` sort keys.
+    pub order_by: Vec<OrderByItem>,
+    /// Compound-level `LIMIT`.
+    pub limit: Option<Expr>,
+    /// Compound-level `OFFSET`.
+    pub offset: Option<Expr>,
+}
+
+/// Single planned CTE in a [`WithQueryPlan`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct LogicalCte {
+    /// CTE name.
+    pub name: String,
+    /// Output column schemas (with any explicit rename list applied).
+    pub columns: Vec<ColumnSchema>,
+    /// Optional materialization hint.
+    pub materialized: Option<bool>,
+    /// Whether this CTE uses `WITH RECURSIVE` working-table iteration.
+    pub recursive: bool,
+    /// Planned CTE body query.
+    pub query: Box<LogicalPlan>,
+}
+
+/// Validated logical plan for a `WITH [RECURSIVE]` query.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WithQueryPlan {
+    /// Ordered CTE definitions.
+    pub ctes: Vec<LogicalCte>,
+    /// Main query body referencing the CTEs.
+    pub body: Box<LogicalPlan>,
 }
 
 /// Converts parsed AST statements into validated [`LogicalPlan`] nodes.
@@ -422,12 +564,17 @@ impl PlanBuilder {
             Statement::CreateTable {
                 name,
                 columns,
+                constraints,
                 raw_sql,
-            } => Ok(LogicalPlan::CreateTable {
-                name,
-                columns,
-                raw_sql,
-            }),
+            } => {
+                validate_create_table_checks(&name, &columns, &constraints)?;
+                Ok(LogicalPlan::CreateTable {
+                    name,
+                    columns,
+                    constraints,
+                    raw_sql,
+                })
+            }
             Statement::CreateIndex {
                 name,
                 table,
@@ -456,10 +603,19 @@ impl PlanBuilder {
             Statement::Vacuum { schema } => Ok(LogicalPlan::Vacuum { schema }),
             Statement::Insert {
                 table,
+                alias,
                 columns,
-                values,
-            } => Self::plan_insert(&table, columns.as_deref(), values, catalog)
-                .map(LogicalPlan::Insert),
+                source,
+                on_conflict,
+            } => Self::plan_insert(
+                &table,
+                alias,
+                columns.as_deref(),
+                source,
+                on_conflict,
+                catalog,
+            )
+            .map(LogicalPlan::Insert),
             Statement::Update {
                 table,
                 assignments,
@@ -468,7 +624,10 @@ impl PlanBuilder {
             Statement::Delete { table, filter } => {
                 Self::plan_delete(&table, filter, catalog).map(LogicalPlan::Delete)
             }
-            Statement::Select(sel) => Self::plan_select(*sel, catalog),
+            Statement::Select(query) => {
+                let mut used_outer = false;
+                Self::plan_query_expr(*query, catalog, &[], &[], &mut used_outer)
+            }
             Statement::Begin => Ok(LogicalPlan::Begin),
             Statement::Commit => Ok(LogicalPlan::Commit),
             Statement::Rollback => Ok(LogicalPlan::Rollback),
@@ -481,8 +640,10 @@ impl PlanBuilder {
 
     fn plan_insert(
         table: &str,
+        alias: Option<String>,
         target_columns: Option<&[String]>,
-        values: Vec<Vec<Expr>>,
+        source: InsertSource,
+        on_conflict: Vec<UpsertClause>,
         catalog: &Catalog,
     ) -> Result<InsertPlan, PlanError> {
         let target = Arc::new(ResolvedInsertTarget::resolve(
@@ -490,8 +651,35 @@ impl PlanBuilder {
             target_columns,
             catalog,
         )?);
-        let rows = build_insert_rows(&target, values)?;
-        Ok(InsertPlan { target, rows })
+        let planned_source = match source {
+            InsertSource::Values(values) => {
+                PlannedInsertSource::Values(build_insert_rows(&target, values)?)
+            }
+            InsertSource::Select(query) => {
+                let mut used_outer = false;
+                let select_plan =
+                    Self::plan_query_expr(*query, catalog, &[], &[], &mut used_outer)?;
+                let output_cols = logical_plan_output_columns(&select_plan).len();
+                if output_cols != target.column_mapping.len() {
+                    return Err(PlanError::ColumnCountMismatch {
+                        expected: target.column_mapping.len(),
+                        actual: output_cols,
+                    });
+                }
+                PlannedInsertSource::Select(Box::new(select_plan))
+            }
+        };
+        let planned_conflict = on_conflict
+            .into_iter()
+            .map(|clause| resolve_upsert_clause(&target, alias.as_deref(), clause))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(InsertPlan {
+            target,
+            alias,
+            source: planned_source,
+            on_conflict: planned_conflict,
+            subqueries: Vec::new(),
+        })
     }
 
     fn plan_update(
@@ -510,6 +698,7 @@ impl PlanBuilder {
 
         let mut resolved_assignments = Vec::with_capacity(assignments.len());
         let mut seen_cols = Vec::with_capacity(assignments.len());
+        let mut subqueries = Vec::new();
         for (col_name, value_expr) in assignments {
             let idx = schema
                 .column_index(&col_name)
@@ -524,12 +713,12 @@ impl PlanBuilder {
                 });
             }
             seen_cols.push(idx);
-            validate_expr_columns(&value_expr, &schema, &[])?;
+            validate_expr_columns(&value_expr, &schema, &[], catalog, &mut subqueries)?;
             resolved_assignments.push((idx, value_expr));
         }
 
         if let Some(ref predicate) = filter {
-            validate_expr_columns(predicate, &schema, &[])?;
+            validate_expr_columns(predicate, &schema, &[], catalog, &mut subqueries)?;
         }
 
         Ok(UpdatePlan {
@@ -537,6 +726,7 @@ impl PlanBuilder {
             schema,
             assignments: resolved_assignments,
             filter,
+            subqueries,
         })
     }
 
@@ -553,18 +743,342 @@ impl PlanBuilder {
             .cloned()
             .ok_or_else(|| PlanError::TableNotFound(table.to_owned()))?;
 
+        let mut subqueries = Vec::new();
         if let Some(ref predicate) = filter {
-            validate_expr_columns(predicate, &schema, &[])?;
+            validate_expr_columns(predicate, &schema, &[], catalog, &mut subqueries)?;
         }
 
         Ok(DeletePlan {
             indexes: catalog.indexes_for_table(&schema.name),
             schema,
             filter,
+            subqueries,
         })
     }
 
-    fn plan_select(stmt: SelectStatement, catalog: &Catalog) -> Result<LogicalPlan, PlanError> {
+    fn plan_query_expr(
+        query: QueryExpr,
+        catalog: &Catalog,
+        parent_ctes: &[CteScopeEntry],
+        outer_scopes: &[&[BoundColumn]],
+        used_outer: &mut bool,
+    ) -> Result<LogicalPlan, PlanError> {
+        let mut cte_scope: Vec<CteScopeEntry> = parent_ctes.to_vec();
+        let mut planned_ctes = Vec::new();
+        if let Some(with) = query.with {
+            Self::plan_with_clause(with, catalog, &mut cte_scope, &mut planned_ctes)?;
+        }
+
+        let body_plan = match query.body {
+            QueryBody::Select(sel) => {
+                Self::plan_select_arm(*sel, catalog, &cte_scope, outer_scopes, used_outer)?
+            }
+            QueryBody::Compound { left, op, right } => Self::plan_compound_body(
+                *left,
+                op,
+                *right,
+                query.order_by,
+                query.limit,
+                query.offset,
+                catalog,
+                &cte_scope,
+                outer_scopes,
+                used_outer,
+            )?,
+        };
+
+        if planned_ctes.is_empty() {
+            Ok(body_plan)
+        } else {
+            Ok(LogicalPlan::WithQuery(Box::new(WithQueryPlan {
+                ctes: planned_ctes,
+                body: Box::new(body_plan),
+            })))
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn plan_with_clause(
+        with: WithClause,
+        catalog: &Catalog,
+        cte_scope: &mut Vec<CteScopeEntry>,
+        planned_ctes: &mut Vec<LogicalCte>,
+    ) -> Result<(), PlanError> {
+        for cte in with.ctes {
+            let cte_name = cte.name;
+            let rename_cols = cte.columns;
+            let materialized = cte.materialized;
+            let cte_query = *cte.query;
+            if with.recursive
+                && cte_query.with.is_none()
+                && let QueryBody::Compound {
+                    left,
+                    op: op @ (CompoundOp::Union | CompoundOp::UnionAll),
+                    right,
+                } = cte_query.body
+            {
+                let mut dummy_outer = false;
+                let anchor_plan =
+                    Self::plan_query_body(*left, catalog, cte_scope, &[], &mut dummy_outer)?;
+                let mut cte_cols = logical_plan_output_columns(&anchor_plan);
+                if let Some(ref names) = rename_cols {
+                    if names.len() != cte_cols.len() {
+                        return Err(PlanError::ColumnCountMismatch {
+                            expected: names.len(),
+                            actual: cte_cols.len(),
+                        });
+                    }
+                    for (col, new_name) in cte_cols.iter_mut().zip(names.iter()) {
+                        col.name.clone_from(new_name);
+                    }
+                }
+                let self_refs = count_table_refs_in_select(&right, &cte_name);
+                if self_refs > 1 {
+                    return Err(PlanError::InvalidQuery(format!(
+                        "recursive reference in CTE '{cte_name}' may not appear more than once"
+                    )));
+                }
+                if self_refs == 1 {
+                    if !right.group_by.is_empty() || right.having.is_some() {
+                        return Err(PlanError::InvalidQuery(
+                            "GROUP BY and HAVING are not allowed in recursive CTE term".to_owned(),
+                        ));
+                    }
+                    let mut rec_scope = cte_scope.clone();
+                    push_cte_scope_entry(
+                        &mut rec_scope,
+                        CteScopeEntry {
+                            name: cte_name.clone(),
+                            columns: cte_cols.clone(),
+                        },
+                    );
+                    let right_plan =
+                        Self::plan_select_arm(*right, catalog, &rec_scope, &[], &mut dummy_outer)?;
+                    if plan_has_aggregates(&right_plan) {
+                        return Err(PlanError::InvalidQuery(
+                            "aggregate functions are not allowed in recursive CTE term".to_owned(),
+                        ));
+                    }
+                    let right_cols = logical_plan_output_columns(&right_plan);
+                    if right_cols.len() != cte_cols.len() {
+                        return Err(PlanError::ColumnCountMismatch {
+                            expected: cte_cols.len(),
+                            actual: right_cols.len(),
+                        });
+                    }
+                    let out_projs: Vec<ProjectedColumn> = cte_cols
+                        .iter()
+                        .map(|c| ProjectedColumn {
+                            name: c.name.clone(),
+                            expr: Expr::Column {
+                                table: None,
+                                name: c.name.clone(),
+                            },
+                        })
+                        .collect();
+                    validate_compound_order_by(&cte_query.order_by, &out_projs)?;
+                    if let Some(ref lim) = cte_query.limit {
+                        ensure_no_column_refs(lim)?;
+                    }
+                    if let Some(ref off) = cte_query.offset {
+                        ensure_no_column_refs(off)?;
+                    }
+                    let compound = LogicalPlan::CompoundSelect(Box::new(CompoundSelectPlan {
+                        left: Box::new(anchor_plan),
+                        op,
+                        right: Box::new(right_plan),
+                        output_columns: out_projs,
+                        order_by: cte_query.order_by,
+                        limit: cte_query.limit,
+                        offset: cte_query.offset,
+                    }));
+                    push_cte_scope_entry(
+                        cte_scope,
+                        CteScopeEntry {
+                            name: cte_name.clone(),
+                            columns: cte_cols.clone(),
+                        },
+                    );
+                    planned_ctes.push(LogicalCte {
+                        name: cte_name,
+                        columns: cte_cols,
+                        materialized,
+                        recursive: true,
+                        query: Box::new(compound),
+                    });
+                    continue;
+                }
+                let right_plan =
+                    Self::plan_select_arm(*right, catalog, cte_scope, &[], &mut dummy_outer)?;
+                let right_cols = logical_plan_output_columns(&right_plan);
+                if right_cols.len() != cte_cols.len() {
+                    return Err(PlanError::ColumnCountMismatch {
+                        expected: cte_cols.len(),
+                        actual: right_cols.len(),
+                    });
+                }
+                let out_projs: Vec<ProjectedColumn> = cte_cols
+                    .iter()
+                    .map(|c| ProjectedColumn {
+                        name: c.name.clone(),
+                        expr: Expr::Column {
+                            table: None,
+                            name: c.name.clone(),
+                        },
+                    })
+                    .collect();
+                validate_compound_order_by(&cte_query.order_by, &out_projs)?;
+                if let Some(ref lim) = cte_query.limit {
+                    ensure_no_column_refs(lim)?;
+                }
+                if let Some(ref off) = cte_query.offset {
+                    ensure_no_column_refs(off)?;
+                }
+                let compound = LogicalPlan::CompoundSelect(Box::new(CompoundSelectPlan {
+                    left: Box::new(anchor_plan),
+                    op,
+                    right: Box::new(right_plan),
+                    output_columns: out_projs,
+                    order_by: cte_query.order_by,
+                    limit: cte_query.limit,
+                    offset: cte_query.offset,
+                }));
+                push_cte_scope_entry(
+                    cte_scope,
+                    CteScopeEntry {
+                        name: cte_name.clone(),
+                        columns: cte_cols.clone(),
+                    },
+                );
+                planned_ctes.push(LogicalCte {
+                    name: cte_name,
+                    columns: cte_cols,
+                    materialized,
+                    recursive: false,
+                    query: Box::new(compound),
+                });
+                continue;
+            }
+
+            let mut dummy_outer = false;
+            let plan = Self::plan_query_expr(cte_query, catalog, cte_scope, &[], &mut dummy_outer)?;
+            let mut cte_cols = logical_plan_output_columns(&plan);
+            if let Some(ref names) = rename_cols {
+                if names.len() != cte_cols.len() {
+                    return Err(PlanError::ColumnCountMismatch {
+                        expected: names.len(),
+                        actual: cte_cols.len(),
+                    });
+                }
+                for (col, new_name) in cte_cols.iter_mut().zip(names.iter()) {
+                    col.name.clone_from(new_name);
+                }
+            }
+            push_cte_scope_entry(
+                cte_scope,
+                CteScopeEntry {
+                    name: cte_name.clone(),
+                    columns: cte_cols.clone(),
+                },
+            );
+            planned_ctes.push(LogicalCte {
+                name: cte_name,
+                columns: cte_cols,
+                materialized,
+                recursive: false,
+                query: Box::new(plan),
+            });
+        }
+        Ok(())
+    }
+
+    fn plan_query_body(
+        body: QueryBody,
+        catalog: &Catalog,
+        cte_scope: &[CteScopeEntry],
+        outer_scopes: &[&[BoundColumn]],
+        used_outer: &mut bool,
+    ) -> Result<LogicalPlan, PlanError> {
+        match body {
+            QueryBody::Select(sel) => {
+                Self::plan_select_arm(*sel, catalog, cte_scope, outer_scopes, used_outer)
+            }
+            QueryBody::Compound { left, op, right } => Self::plan_compound_body(
+                *left,
+                op,
+                *right,
+                Vec::new(),
+                None,
+                None,
+                catalog,
+                cte_scope,
+                outer_scopes,
+                used_outer,
+            ),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn plan_compound_body(
+        left: QueryBody,
+        op: CompoundOp,
+        right: SelectStatement,
+        order_by: Vec<OrderByItem>,
+        limit: Option<Expr>,
+        offset: Option<Expr>,
+        catalog: &Catalog,
+        cte_scope: &[CteScopeEntry],
+        outer_scopes: &[&[BoundColumn]],
+        used_outer: &mut bool,
+    ) -> Result<LogicalPlan, PlanError> {
+        let left_plan = Self::plan_query_body(left, catalog, cte_scope, outer_scopes, used_outer)?;
+        let right_plan =
+            Self::plan_select_arm(right, catalog, cte_scope, outer_scopes, used_outer)?;
+        let left_cols = logical_plan_output_columns(&left_plan);
+        let right_cols = logical_plan_output_columns(&right_plan);
+        if left_cols.len() != right_cols.len() {
+            return Err(PlanError::ColumnCountMismatch {
+                expected: left_cols.len(),
+                actual: right_cols.len(),
+            });
+        }
+        let output_columns: Vec<ProjectedColumn> = left_cols
+            .iter()
+            .map(|c| ProjectedColumn {
+                name: c.name.clone(),
+                expr: Expr::Column {
+                    table: None,
+                    name: c.name.clone(),
+                },
+            })
+            .collect();
+        validate_compound_order_by(&order_by, &output_columns)?;
+        if let Some(ref lim) = limit {
+            ensure_no_column_refs(lim)?;
+        }
+        if let Some(ref off) = offset {
+            ensure_no_column_refs(off)?;
+        }
+        Ok(LogicalPlan::CompoundSelect(Box::new(CompoundSelectPlan {
+            left: Box::new(left_plan),
+            op,
+            right: Box::new(right_plan),
+            output_columns,
+            order_by,
+            limit,
+            offset,
+        })))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn plan_select_arm(
+        stmt: SelectStatement,
+        catalog: &Catalog,
+        cte_scope: &[CteScopeEntry],
+        outer_scopes: &[&[BoundColumn]],
+        used_outer: &mut bool,
+    ) -> Result<LogicalPlan, PlanError> {
+        let mut subqueries = Vec::new();
         let Some(from_ref) = stmt.from else {
             return Self::plan_constant_select(
                 stmt.distinct,
@@ -575,20 +1089,24 @@ impl PlanBuilder {
                 stmt.order_by,
                 stmt.limit,
                 stmt.offset,
+                catalog,
+                cte_scope,
+                outer_scopes,
+                used_outer,
+                subqueries,
             );
         };
-        let from_schema = resolve_readable_table(&from_ref.name, catalog)?;
-        let from_qualifier = from_ref.alias.unwrap_or_else(|| from_schema.name.clone());
-        let from_indexes = catalog.indexes_for_table(&from_schema.name);
+        let (from_schema, from_indexes, from_qualifier, from_source) =
+            resolve_table_ref(from_ref, 0, catalog, cte_scope)?;
 
         let mut seen_qualifiers = vec![from_qualifier.clone()];
         let mut output_columns = BoundColumn::from_table(&from_qualifier, &from_schema);
         let mut joins = Vec::with_capacity(stmt.joins.len());
         let mut dummy_aggs = Vec::new();
 
-        for join in stmt.joins {
-            let join_schema = resolve_readable_table(&join.table.name, catalog)?;
-            let qualifier = join.table.alias.unwrap_or_else(|| join_schema.name.clone());
+        for (join_idx, join) in stmt.joins.into_iter().enumerate() {
+            let (join_schema, join_indexes, qualifier, join_source) =
+                resolve_table_ref(join.table, join_idx + 1, catalog, cte_scope)?;
             if seen_qualifiers
                 .iter()
                 .any(|existing| existing.eq_ignore_ascii_case(&qualifier))
@@ -599,44 +1117,104 @@ impl PlanBuilder {
             output_columns.extend(BoundColumn::from_table(&qualifier, &join_schema));
 
             if let Some(ref on_expr) = join.on {
-                validate_select_expr(on_expr, &output_columns, &[], false, &mut dummy_aggs)?;
+                let mut sq_ctx = SubqueryPlanCtx {
+                    catalog,
+                    ctes: cte_scope,
+                    outer_scopes: outer_scopes.to_vec(),
+                    subqueries: &mut subqueries,
+                    used_outer,
+                };
+                validate_select_expr(
+                    on_expr,
+                    &output_columns,
+                    &[],
+                    false,
+                    &mut dummy_aggs,
+                    Some(&mut sq_ctx),
+                )?;
             }
 
             joins.push(LogicalJoin {
                 join_type: join.join_type,
                 table: TableBinding {
-                    indexes: catalog.indexes_for_table(&join_schema.name),
+                    indexes: join_indexes,
                     schema: join_schema,
                     qualifier,
+                    source: join_source,
                 },
                 on: join.on,
             });
         }
 
         let mut aggregates = Vec::new();
-        let projections = expand_select_items(
-            stmt.columns,
-            &seen_qualifiers,
-            &output_columns,
-            &mut aggregates,
-        )?;
+        let projections = {
+            let mut sq_ctx = SubqueryPlanCtx {
+                catalog,
+                ctes: cte_scope,
+                outer_scopes: outer_scopes.to_vec(),
+                subqueries: &mut subqueries,
+                used_outer,
+            };
+            expand_select_items(
+                stmt.columns,
+                &seen_qualifiers,
+                &output_columns,
+                &mut aggregates,
+                Some(&mut sq_ctx),
+            )?
+        };
 
         if let Some(ref predicate) = stmt.filter {
-            validate_select_expr(predicate, &output_columns, &[], false, &mut dummy_aggs)?;
+            let mut sq_ctx = SubqueryPlanCtx {
+                catalog,
+                ctes: cte_scope,
+                outer_scopes: outer_scopes.to_vec(),
+                subqueries: &mut subqueries,
+                used_outer,
+            };
+            validate_select_expr(
+                predicate,
+                &output_columns,
+                &[],
+                false,
+                &mut dummy_aggs,
+                Some(&mut sq_ctx),
+            )?;
         }
         let mut group_by = stmt.group_by;
         for gb in &mut group_by {
-            resolve_and_validate_group_by_expr(gb, &output_columns, &projections, &mut dummy_aggs)?;
+            let mut sq_ctx = SubqueryPlanCtx {
+                catalog,
+                ctes: cte_scope,
+                outer_scopes: outer_scopes.to_vec(),
+                subqueries: &mut subqueries,
+                used_outer,
+            };
+            resolve_and_validate_group_by_expr(
+                gb,
+                &output_columns,
+                &projections,
+                &mut dummy_aggs,
+                Some(&mut sq_ctx),
+            )?;
         }
 
         let aliases: Vec<&str> = projections.iter().map(|p| p.name.as_str()).collect();
         if let Some(ref having_expr) = stmt.having {
+            let mut sq_ctx = SubqueryPlanCtx {
+                catalog,
+                ctes: cte_scope,
+                outer_scopes: outer_scopes.to_vec(),
+                subqueries: &mut subqueries,
+                used_outer,
+            };
             validate_select_expr(
                 having_expr,
                 &output_columns,
                 &aliases,
                 true,
                 &mut aggregates,
+                Some(&mut sq_ctx),
             )?;
             if group_by.is_empty() && aggregates.is_empty() {
                 return Err(PlanError::AggregateNotAllowed(
@@ -645,7 +1223,21 @@ impl PlanBuilder {
             }
         }
         for item in &stmt.order_by {
-            validate_select_expr(&item.expr, &output_columns, &aliases, true, &mut aggregates)?;
+            let mut sq_ctx = SubqueryPlanCtx {
+                catalog,
+                ctes: cte_scope,
+                outer_scopes: outer_scopes.to_vec(),
+                subqueries: &mut subqueries,
+                used_outer,
+            };
+            validate_select_expr(
+                &item.expr,
+                &output_columns,
+                &aliases,
+                true,
+                &mut aggregates,
+                Some(&mut sq_ctx),
+            )?;
         }
         if let Some(ref lim) = stmt.limit {
             ensure_no_column_refs(lim)?;
@@ -658,6 +1250,7 @@ impl PlanBuilder {
             schema: from_schema,
             indexes: from_indexes,
             from_qualifier,
+            from_source,
             joins,
             output_columns,
             distinct: stmt.distinct,
@@ -669,6 +1262,7 @@ impl PlanBuilder {
             order_by: stmt.order_by,
             limit: stmt.limit,
             offset: stmt.offset,
+            subqueries,
         })))
     }
 
@@ -682,6 +1276,11 @@ impl PlanBuilder {
         order_by: Vec<OrderByItem>,
         limit: Option<Expr>,
         offset: Option<Expr>,
+        catalog: &Catalog,
+        cte_scope: &[CteScopeEntry],
+        outer_scopes: &[&[BoundColumn]],
+        used_outer: &mut bool,
+        mut subqueries: Vec<LogicalSubquery>,
     ) -> Result<LogicalPlan, PlanError> {
         let mut dummy_aggs = Vec::new();
         let mut projections = Vec::with_capacity(columns.len());
@@ -691,14 +1290,35 @@ impl PlanBuilder {
                     return Err(PlanError::TableNotFound("no tables specified".to_owned()));
                 }
                 SelectItem::Expr { expr, alias } => {
-                    validate_select_expr(&expr, &[], &[], false, &mut dummy_aggs)?;
+                    let mut sq_ctx = SubqueryPlanCtx {
+                        catalog,
+                        ctes: cte_scope,
+                        outer_scopes: outer_scopes.to_vec(),
+                        subqueries: &mut subqueries,
+                        used_outer,
+                    };
+                    validate_select_expr(
+                        &expr,
+                        &[],
+                        &[],
+                        false,
+                        &mut dummy_aggs,
+                        Some(&mut sq_ctx),
+                    )?;
                     let name = alias.unwrap_or_else(|| infer_projection_name(&expr));
                     projections.push(ProjectedColumn { name, expr });
                 }
             }
         }
         if let Some(ref pred) = filter {
-            validate_select_expr(pred, &[], &[], false, &mut dummy_aggs)?;
+            let mut sq_ctx = SubqueryPlanCtx {
+                catalog,
+                ctes: cte_scope,
+                outer_scopes: outer_scopes.to_vec(),
+                subqueries: &mut subqueries,
+                used_outer,
+            };
+            validate_select_expr(pred, &[], &[], false, &mut dummy_aggs, Some(&mut sq_ctx))?;
         }
         if has_group_by || has_having {
             return Err(PlanError::AggregateNotAllowed(
@@ -707,7 +1327,21 @@ impl PlanBuilder {
         }
         let aliases: Vec<&str> = projections.iter().map(|p| p.name.as_str()).collect();
         for item in &order_by {
-            validate_select_expr(&item.expr, &[], &aliases, false, &mut dummy_aggs)?;
+            let mut sq_ctx = SubqueryPlanCtx {
+                catalog,
+                ctes: cte_scope,
+                outer_scopes: outer_scopes.to_vec(),
+                subqueries: &mut subqueries,
+                used_outer,
+            };
+            validate_select_expr(
+                &item.expr,
+                &[],
+                &aliases,
+                false,
+                &mut dummy_aggs,
+                Some(&mut sq_ctx),
+            )?;
         }
         if let Some(ref lim) = limit {
             ensure_no_column_refs(lim)?;
@@ -722,7 +1356,336 @@ impl PlanBuilder {
             order_by,
             limit,
             offset,
+            subqueries,
         }))
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CteScopeEntry {
+    name: String,
+    columns: Vec<ColumnSchema>,
+}
+
+struct SubqueryPlanCtx<'a> {
+    catalog: &'a Catalog,
+    ctes: &'a [CteScopeEntry],
+    outer_scopes: Vec<&'a [BoundColumn]>,
+    subqueries: &'a mut Vec<LogicalSubquery>,
+    used_outer: &'a mut bool,
+}
+
+fn push_cte_scope_entry(scope: &mut Vec<CteScopeEntry>, entry: CteScopeEntry) {
+    scope.retain(|existing| !existing.name.eq_ignore_ascii_case(&entry.name));
+    scope.push(entry);
+}
+
+fn synthesized_table_schema(name: &str, columns: Vec<ColumnSchema>) -> TableSchema {
+    TableSchema {
+        name: name.to_owned(),
+        root_page: PageId::new(1).expect("page 1"),
+        columns,
+        checks: Vec::new(),
+        raw_sql: String::new(),
+    }
+}
+
+fn resolve_table_ref(
+    table_ref: TableRef,
+    subquery_idx: usize,
+    catalog: &Catalog,
+    cte_scope: &[CteScopeEntry],
+) -> Result<(TableSchema, Vec<IndexSchema>, String, TableSource), PlanError> {
+    match table_ref {
+        TableRef::Table { name, alias } => {
+            if let Some(cte) = cte_scope
+                .iter()
+                .rev()
+                .find(|c| c.name.eq_ignore_ascii_case(&name))
+            {
+                let qualifier = alias.unwrap_or_else(|| cte.name.clone());
+                let schema = synthesized_table_schema(&qualifier, cte.columns.clone());
+                return Ok((
+                    schema,
+                    Vec::new(),
+                    qualifier,
+                    TableSource::Cte(cte.name.clone()),
+                ));
+            }
+            let schema = resolve_readable_table(&name, catalog)?;
+            let qualifier = alias.unwrap_or_else(|| schema.name.clone());
+            let indexes = catalog.indexes_for_table(&schema.name);
+            Ok((schema, indexes, qualifier, TableSource::BaseTable))
+        }
+        TableRef::Subquery { query, alias } => {
+            let mut dummy_outer = false;
+            let plan =
+                PlanBuilder::plan_query_expr(*query, catalog, cte_scope, &[], &mut dummy_outer)?;
+            let cols = logical_plan_output_columns(&plan);
+            let qualifier = alias.unwrap_or_else(|| format!("__subquery_{subquery_idx}"));
+            let schema = synthesized_table_schema(&qualifier, cols);
+            Ok((
+                schema,
+                Vec::new(),
+                qualifier,
+                TableSource::Subquery(Box::new(plan)),
+            ))
+        }
+    }
+}
+
+fn infer_projected_column_schema(
+    proj: &ProjectedColumn,
+    bound_columns: &[BoundColumn],
+) -> ColumnSchema {
+    let affinity = infer_expr_affinity(&proj.expr, bound_columns);
+    let collation = infer_expr_collation(&proj.expr, bound_columns);
+    ColumnSchema {
+        name: proj.name.clone(),
+        data_type: String::new(),
+        affinity,
+        primary_key: false,
+        pk_ordinal: 0,
+        not_null: false,
+        unique: false,
+        is_rowid_alias: false,
+        default_value: sqlite_types::Value::Null,
+        default_sql: None,
+        collation,
+    }
+}
+
+fn infer_expr_affinity(expr: &Expr, bound_columns: &[BoundColumn]) -> Affinity {
+    match expr {
+        Expr::Column { table, name } => find_bound_column(table.as_deref(), name, bound_columns)
+            .map_or(Affinity::Blob, |c| c.column.affinity),
+        Expr::Cast { type_name, .. } => Affinity::from_declared_type(type_name),
+        Expr::Collate { expr, .. } => infer_expr_affinity(expr, bound_columns),
+        _ => Affinity::Blob,
+    }
+}
+
+fn infer_expr_collation(expr: &Expr, bound_columns: &[BoundColumn]) -> Collation {
+    match expr {
+        Expr::Collate { collation, .. } => {
+            parse_collation_name(Some(collation.as_str()), Collation::Binary)
+                .unwrap_or(Collation::Binary)
+        }
+        Expr::Column { table, name } => find_bound_column(table.as_deref(), name, bound_columns)
+            .map_or(Collation::Binary, |c| c.column.collation),
+        _ => Collation::Binary,
+    }
+}
+
+fn find_bound_column<'a>(
+    table: Option<&str>,
+    name: &str,
+    bound_columns: &'a [BoundColumn],
+) -> Option<&'a BoundColumn> {
+    if let Some(q) = table {
+        bound_columns.iter().find(|c| {
+            c.qualifier.eq_ignore_ascii_case(q) && c.column.name.eq_ignore_ascii_case(name)
+        })
+    } else {
+        bound_columns
+            .iter()
+            .find(|c| c.column.name.eq_ignore_ascii_case(name))
+    }
+}
+
+fn logical_plan_output_columns(plan: &LogicalPlan) -> Vec<ColumnSchema> {
+    match plan {
+        LogicalPlan::Select(sel) => sel
+            .projections
+            .iter()
+            .map(|p| infer_projected_column_schema(p, &sel.output_columns))
+            .collect(),
+        LogicalPlan::ConstantSelect(cs) => cs
+            .projections
+            .iter()
+            .map(|p| infer_projected_column_schema(p, &[]))
+            .collect(),
+        LogicalPlan::CompoundSelect(comp) => logical_plan_output_columns(&comp.left),
+        LogicalPlan::WithQuery(wq) => logical_plan_output_columns(&wq.body),
+        _ => Vec::new(),
+    }
+}
+
+fn validate_compound_order_by(
+    order_by: &[OrderByItem],
+    output_columns: &[ProjectedColumn],
+) -> Result<(), PlanError> {
+    for item in order_by {
+        let mut inner = &item.expr;
+        while let Expr::Collate { expr, .. } = inner {
+            inner = expr;
+        }
+        match inner {
+            Expr::Literal(Literal::Integer(pos)) => {
+                if *pos < 1
+                    || usize::try_from(*pos)
+                        .ok()
+                        .is_none_or(|p| p > output_columns.len())
+                {
+                    return Err(PlanError::InvalidQuery(format!(
+                        "1st ORDER BY term out of range - should be between 1 and {}",
+                        output_columns.len()
+                    )));
+                }
+            }
+            Expr::Column { table: None, name } => {
+                if !output_columns
+                    .iter()
+                    .any(|c| c.name.eq_ignore_ascii_case(name))
+                {
+                    return Err(PlanError::UnknownColumn {
+                        table: String::new(),
+                        column: name.clone(),
+                    });
+                }
+            }
+            Expr::Column {
+                table: Some(q),
+                name,
+            } => {
+                return Err(PlanError::UnknownColumn {
+                    table: q.clone(),
+                    column: name.clone(),
+                });
+            }
+            _ => {
+                return Err(PlanError::InvalidQuery(
+                    "compound ORDER BY terms must be column names or 1-based column positions"
+                        .to_owned(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn count_table_refs_in_select(stmt: &SelectStatement, target: &str) -> usize {
+    let mut count = 0;
+    if let Some(ref from_ref) = stmt.from {
+        count += count_table_refs_in_table_ref(from_ref, target);
+    }
+    for j in &stmt.joins {
+        count += count_table_refs_in_table_ref(&j.table, target);
+        if let Some(ref on) = j.on {
+            count += count_table_refs_in_expr(on, target);
+        }
+    }
+    for col in &stmt.columns {
+        if let SelectItem::Expr { expr, .. } = col {
+            count += count_table_refs_in_expr(expr, target);
+        }
+    }
+    if let Some(ref f) = stmt.filter {
+        count += count_table_refs_in_expr(f, target);
+    }
+    count
+}
+
+fn count_table_refs_in_table_ref(table_ref: &TableRef, target: &str) -> usize {
+    match table_ref {
+        TableRef::Table { name, .. } => usize::from(name.eq_ignore_ascii_case(target)),
+        TableRef::Subquery { query, .. } => count_table_refs_in_query(query, target),
+    }
+}
+
+fn count_table_refs_in_query(query: &QueryExpr, target: &str) -> usize {
+    let mut count = 0;
+    if let Some(ref w) = query.with {
+        for cte in &w.ctes {
+            count += count_table_refs_in_query(&cte.query, target);
+        }
+    }
+    count + count_table_refs_in_body(&query.body, target)
+}
+
+fn count_table_refs_in_body(body: &QueryBody, target: &str) -> usize {
+    match body {
+        QueryBody::Select(s) => count_table_refs_in_select(s, target),
+        QueryBody::Compound { left, right, .. } => {
+            count_table_refs_in_body(left, target) + count_table_refs_in_select(right, target)
+        }
+    }
+}
+
+fn count_table_refs_in_expr(expr: &Expr, target: &str) -> usize {
+    match expr {
+        Expr::Literal(_) | Expr::Parameter { .. } | Expr::Column { .. } => 0,
+        Expr::Function { args, filter, .. } => {
+            args.iter()
+                .map(|a| count_table_refs_in_expr(a, target))
+                .sum::<usize>()
+                + filter
+                    .as_deref()
+                    .map_or(0, |f| count_table_refs_in_expr(f, target))
+        }
+        Expr::Unary { expr, .. } | Expr::Collate { expr, .. } | Expr::Cast { expr, .. } => {
+            count_table_refs_in_expr(expr, target)
+        }
+        Expr::Binary { left, right, .. } => {
+            count_table_refs_in_expr(left, target) + count_table_refs_in_expr(right, target)
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            count_table_refs_in_expr(expr, target)
+                + count_table_refs_in_expr(low, target)
+                + count_table_refs_in_expr(high, target)
+        }
+        Expr::InList { expr, list, .. } => {
+            count_table_refs_in_expr(expr, target)
+                + list
+                    .iter()
+                    .map(|i| count_table_refs_in_expr(i, target))
+                    .sum::<usize>()
+        }
+        Expr::InSubquery { expr, query, .. } => {
+            count_table_refs_in_expr(expr, target) + count_table_refs_in_query(query, target)
+        }
+        Expr::Exists { query, .. } | Expr::ScalarSubquery(query) => {
+            count_table_refs_in_query(query, target)
+        }
+        Expr::Case {
+            operand,
+            when_clauses,
+            else_clause,
+        } => {
+            operand
+                .as_deref()
+                .map_or(0, |o| count_table_refs_in_expr(o, target))
+                + when_clauses
+                    .iter()
+                    .map(|(w, t)| {
+                        count_table_refs_in_expr(w, target) + count_table_refs_in_expr(t, target)
+                    })
+                    .sum::<usize>()
+                + else_clause
+                    .as_deref()
+                    .map_or(0, |e| count_table_refs_in_expr(e, target))
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+            ..
+        } => {
+            count_table_refs_in_expr(expr, target)
+                + count_table_refs_in_expr(pattern, target)
+                + escape
+                    .as_deref()
+                    .map_or(0, |e| count_table_refs_in_expr(e, target))
+        }
+    }
+}
+
+fn plan_has_aggregates(plan: &LogicalPlan) -> bool {
+    match plan {
+        LogicalPlan::Select(s) => !s.aggregates.is_empty(),
+        _ => false,
     }
 }
 
@@ -731,6 +1694,7 @@ fn resolve_and_validate_group_by_expr(
     output_columns: &[BoundColumn],
     projections: &[ProjectedColumn],
     dummy_aggs: &mut Vec<Expr>,
+    mut sq_ctx: Option<&mut SubqueryPlanCtx<'_>>,
 ) -> Result<(), PlanError> {
     if let Expr::Column { table: None, name } = gb {
         let in_tables = output_columns
@@ -741,12 +1705,19 @@ fn resolve_and_validate_group_by_expr(
                 .iter()
                 .find(|p| p.name.eq_ignore_ascii_case(name))
         {
-            validate_select_expr(&proj.expr, output_columns, &[], false, dummy_aggs)?;
+            validate_select_expr(
+                &proj.expr,
+                output_columns,
+                &[],
+                false,
+                dummy_aggs,
+                sq_ctx.as_deref_mut(),
+            )?;
             *gb = proj.expr.clone();
             return Ok(());
         }
     }
-    validate_select_expr(gb, output_columns, &[], false, dummy_aggs)
+    validate_select_expr(gb, output_columns, &[], false, dummy_aggs, sq_ctx)
 }
 
 fn expand_select_items(
@@ -754,6 +1725,7 @@ fn expand_select_items(
     seen_qualifiers: &[String],
     output_columns: &[BoundColumn],
     aggregates: &mut Vec<Expr>,
+    mut sq_ctx: Option<&mut SubqueryPlanCtx<'_>>,
 ) -> Result<Vec<ProjectedColumn>, PlanError> {
     let mut projections = Vec::new();
     for item in items {
@@ -783,7 +1755,14 @@ fn expand_select_items(
                 }
             }
             SelectItem::Expr { expr, alias } => {
-                validate_select_expr(&expr, output_columns, &[], true, aggregates)?;
+                validate_select_expr(
+                    &expr,
+                    output_columns,
+                    &[],
+                    true,
+                    aggregates,
+                    sq_ctx.as_deref_mut(),
+                )?;
                 let name = alias.unwrap_or_else(|| infer_projection_name(&expr));
                 projections.push(ProjectedColumn { name, expr });
             }
@@ -830,6 +1809,7 @@ fn sqlite_schema_virtual_table() -> TableSchema {
             col("rootpage", "INTEGER", Affinity::Integer),
             col("sql", "TEXT", Affinity::Text),
         ],
+        checks: Vec::new(),
         raw_sql: "CREATE TABLE sqlite_schema(type text,name text,tbl_name text,rootpage integer,sql text)"
             .to_owned(),
     }
@@ -898,21 +1878,25 @@ fn ensure_no_column_refs(expr: &Expr) -> Result<(), PlanError> {
             };
             Err(PlanError::ColumnNotAllowedInValues(full))
         }
-        Expr::Function { name, args, .. } => {
+        Expr::Function {
+            name, args, filter, ..
+        } => {
             for arg in args {
                 ensure_no_column_refs(arg)?;
             }
-            if matches!(
-                name.to_ascii_uppercase().as_str(),
-                "COUNT" | "SUM" | "AVG" | "MIN" | "MAX"
-            ) {
+            if let Some(pred) = filter {
+                ensure_no_column_refs(pred)?;
+            }
+            if is_aggregate_function_name(name) {
                 return Err(PlanError::AggregateNotAllowed(format!(
                     "aggregate function {name} is not allowed here"
                 )));
             }
             Ok(())
         }
-        Expr::Unary { expr, .. } | Expr::Collate { expr, .. } => ensure_no_column_refs(expr),
+        Expr::Unary { expr, .. } | Expr::Collate { expr, .. } | Expr::Cast { expr, .. } => {
+            ensure_no_column_refs(expr)
+        }
         Expr::Binary { left, right, .. } => {
             ensure_no_column_refs(left)?;
             ensure_no_column_refs(right)
@@ -931,6 +1915,39 @@ fn ensure_no_column_refs(expr: &Expr) -> Result<(), PlanError> {
             }
             Ok(())
         }
+        Expr::InSubquery { .. } | Expr::Exists { .. } | Expr::ScalarSubquery(_) => Err(
+            PlanError::InvalidQuery("subqueries are not allowed in this clause".to_owned()),
+        ),
+        Expr::Case {
+            operand,
+            when_clauses,
+            else_clause,
+        } => {
+            if let Some(op) = operand {
+                ensure_no_column_refs(op)?;
+            }
+            for (w, t) in when_clauses {
+                ensure_no_column_refs(w)?;
+                ensure_no_column_refs(t)?;
+            }
+            if let Some(el) = else_clause {
+                ensure_no_column_refs(el)?;
+            }
+            Ok(())
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+            ..
+        } => {
+            ensure_no_column_refs(expr)?;
+            ensure_no_column_refs(pattern)?;
+            if let Some(esc) = escape {
+                ensure_no_column_refs(esc)?;
+            }
+            Ok(())
+        }
     }
 }
 
@@ -938,23 +1955,54 @@ fn validate_expr_columns(
     expr: &Expr,
     schema: &TableSchema,
     projection_aliases: &[&str],
+    catalog: &Catalog,
+    subqueries: &mut Vec<LogicalSubquery>,
 ) -> Result<(), PlanError> {
     let cols = BoundColumn::from_table(&schema.name, schema);
     let mut aggs = Vec::new();
-    validate_select_expr(expr, &cols, projection_aliases, false, &mut aggs)
+    let mut dummy_outer = false;
+    let mut sq_ctx = SubqueryPlanCtx {
+        catalog,
+        ctes: &[],
+        outer_scopes: Vec::new(),
+        subqueries,
+        used_outer: &mut dummy_outer,
+    };
+    validate_select_expr(
+        expr,
+        &cols,
+        projection_aliases,
+        false,
+        &mut aggs,
+        Some(&mut sq_ctx),
+    )
 }
 
+#[allow(clippy::too_many_lines)]
 fn validate_select_expr(
     expr: &Expr,
     columns: &[BoundColumn],
     projection_aliases: &[&str],
     allow_aggregates: bool,
     aggregates: &mut Vec<Expr>,
+    mut sq_ctx: Option<&mut SubqueryPlanCtx<'_>>,
 ) -> Result<(), PlanError> {
     match expr {
         Expr::Literal(_) | Expr::Parameter { .. } => Ok(()),
         Expr::Column { table, name } => {
-            validate_column_ref(table.as_deref(), name, columns, projection_aliases)
+            let (outer_scopes, used_outer): (&[&[BoundColumn]], Option<&mut bool>) =
+                match &mut sq_ctx {
+                    Some(ctx) => (&ctx.outer_scopes, Some(ctx.used_outer)),
+                    None => (&[], None),
+                };
+            validate_column_ref(
+                table.as_deref(),
+                name,
+                columns,
+                projection_aliases,
+                outer_scopes,
+                used_outer,
+            )
         }
         Expr::Function {
             name,
@@ -969,14 +2017,18 @@ fn validate_select_expr(
             columns,
             allow_aggregates,
             aggregates,
+            sq_ctx,
         ),
-        Expr::Unary { expr, .. } | Expr::Collate { expr, .. } => validate_select_expr(
-            expr,
-            columns,
-            projection_aliases,
-            allow_aggregates,
-            aggregates,
-        ),
+        Expr::Unary { expr, .. } | Expr::Collate { expr, .. } | Expr::Cast { expr, .. } => {
+            validate_select_expr(
+                expr,
+                columns,
+                projection_aliases,
+                allow_aggregates,
+                aggregates,
+                sq_ctx,
+            )
+        }
         Expr::Binary { left, right, .. } => {
             validate_select_expr(
                 left,
@@ -984,6 +2036,7 @@ fn validate_select_expr(
                 projection_aliases,
                 allow_aggregates,
                 aggregates,
+                sq_ctx.as_deref_mut(),
             )?;
             validate_select_expr(
                 right,
@@ -991,6 +2044,7 @@ fn validate_select_expr(
                 projection_aliases,
                 allow_aggregates,
                 aggregates,
+                sq_ctx,
             )
         }
         Expr::Between {
@@ -1002,6 +2056,7 @@ fn validate_select_expr(
                 projection_aliases,
                 allow_aggregates,
                 aggregates,
+                sq_ctx.as_deref_mut(),
             )?;
             validate_select_expr(
                 low,
@@ -1009,6 +2064,7 @@ fn validate_select_expr(
                 projection_aliases,
                 allow_aggregates,
                 aggregates,
+                sq_ctx.as_deref_mut(),
             )?;
             validate_select_expr(
                 high,
@@ -1016,6 +2072,7 @@ fn validate_select_expr(
                 projection_aliases,
                 allow_aggregates,
                 aggregates,
+                sq_ctx,
             )
         }
         Expr::InList { expr, list, .. } => {
@@ -1025,6 +2082,7 @@ fn validate_select_expr(
                 projection_aliases,
                 allow_aggregates,
                 aggregates,
+                sq_ctx.as_deref_mut(),
             )?;
             for item in list {
                 validate_select_expr(
@@ -1033,6 +2091,118 @@ fn validate_select_expr(
                     projection_aliases,
                     allow_aggregates,
                     aggregates,
+                    sq_ctx.as_deref_mut(),
+                )?;
+            }
+            Ok(())
+        }
+        Expr::InSubquery { expr, query, .. } => {
+            validate_select_expr(
+                expr,
+                columns,
+                projection_aliases,
+                allow_aggregates,
+                aggregates,
+                sq_ctx.as_deref_mut(),
+            )?;
+            let Some(ctx) = sq_ctx else {
+                return Err(PlanError::InvalidConstraint(
+                    "subqueries are not allowed in CHECK constraints".to_owned(),
+                ));
+            };
+            plan_expression_subquery(query, columns, true, ctx)
+        }
+        Expr::Exists { query, .. } => {
+            let Some(ctx) = sq_ctx else {
+                return Err(PlanError::InvalidConstraint(
+                    "subqueries are not allowed in CHECK constraints".to_owned(),
+                ));
+            };
+            plan_expression_subquery(query, columns, false, ctx)
+        }
+        Expr::ScalarSubquery(query) => {
+            let Some(ctx) = sq_ctx else {
+                return Err(PlanError::InvalidConstraint(
+                    "subqueries are not allowed in CHECK constraints".to_owned(),
+                ));
+            };
+            plan_expression_subquery(query, columns, true, ctx)
+        }
+        Expr::Case {
+            operand,
+            when_clauses,
+            else_clause,
+        } => {
+            if let Some(op) = operand {
+                validate_select_expr(
+                    op,
+                    columns,
+                    projection_aliases,
+                    allow_aggregates,
+                    aggregates,
+                    sq_ctx.as_deref_mut(),
+                )?;
+            }
+            for (w, t) in when_clauses {
+                validate_select_expr(
+                    w,
+                    columns,
+                    projection_aliases,
+                    allow_aggregates,
+                    aggregates,
+                    sq_ctx.as_deref_mut(),
+                )?;
+                validate_select_expr(
+                    t,
+                    columns,
+                    projection_aliases,
+                    allow_aggregates,
+                    aggregates,
+                    sq_ctx.as_deref_mut(),
+                )?;
+            }
+            if let Some(el) = else_clause {
+                validate_select_expr(
+                    el,
+                    columns,
+                    projection_aliases,
+                    allow_aggregates,
+                    aggregates,
+                    sq_ctx,
+                )?;
+            }
+            Ok(())
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+            ..
+        } => {
+            validate_select_expr(
+                expr,
+                columns,
+                projection_aliases,
+                allow_aggregates,
+                aggregates,
+                sq_ctx.as_deref_mut(),
+            )?;
+            validate_select_expr(
+                pattern,
+                columns,
+                projection_aliases,
+                allow_aggregates,
+                aggregates,
+                sq_ctx.as_deref_mut(),
+            )?;
+            if let Some(esc) = escape {
+                validate_select_expr(
+                    esc,
+                    columns,
+                    projection_aliases,
+                    allow_aggregates,
+                    aggregates,
+                    sq_ctx,
                 )?;
             }
             Ok(())
@@ -1040,34 +2210,105 @@ fn validate_select_expr(
     }
 }
 
+fn plan_expression_subquery(
+    query: &QueryExpr,
+    current_columns: &[BoundColumn],
+    require_single_column: bool,
+    ctx: &mut SubqueryPlanCtx<'_>,
+) -> Result<(), PlanError> {
+    let mut child_outer = ctx.outer_scopes.clone();
+    if !current_columns.is_empty() {
+        child_outer.push(current_columns);
+    }
+    let mut child_used_outer = false;
+    let plan = PlanBuilder::plan_query_expr(
+        query.clone(),
+        ctx.catalog,
+        ctx.ctes,
+        &child_outer,
+        &mut child_used_outer,
+    )?;
+    if child_used_outer {
+        // Propagate correlation if this subquery used an outer scope above `current_columns`.
+        // (Actually, `child_used_outer` means it referenced *some* outer scope; even if it only
+        // referenced `current_columns`, from this subquery's perspective it IS correlated!)
+    }
+    let out_cols = logical_plan_output_columns(&plan);
+    if require_single_column && out_cols.len() != 1 {
+        return Err(PlanError::InvalidQuery(format!(
+            "subquery must return 1 column, returned {}",
+            out_cols.len()
+        )));
+    }
+    let (output_affinity, output_collation) = out_cols
+        .first()
+        .map_or((Affinity::Blob, Collation::Binary), |c| {
+            (c.affinity, c.collation)
+        });
+    if !ctx.subqueries.iter().any(|s| &s.ast == query) {
+        ctx.subqueries.push(LogicalSubquery {
+            ast: query.clone(),
+            plan,
+            is_correlated: child_used_outer,
+            output_affinity,
+            output_collation,
+        });
+    }
+    Ok(())
+}
+
 fn validate_column_ref(
     table: Option<&str>,
     name: &str,
     columns: &[BoundColumn],
     projection_aliases: &[&str],
+    outer_scopes: &[&[BoundColumn]],
+    used_outer: Option<&mut bool>,
 ) -> Result<(), PlanError> {
     if let Some(qualifier) = table {
         let qual_exists = columns
             .iter()
             .any(|c| c.qualifier.eq_ignore_ascii_case(qualifier));
-        if !qual_exists {
-            let expected: Vec<&str> = columns.iter().map(|c| c.qualifier.as_str()).collect();
-            return Err(PlanError::UnknownTableQualifier {
-                qualifier: qualifier.to_owned(),
-                expected: expected.join(", "),
+        if qual_exists {
+            let has_col = columns.iter().any(|c| {
+                c.qualifier.eq_ignore_ascii_case(qualifier)
+                    && c.column.name.eq_ignore_ascii_case(name)
             });
+            return if has_col {
+                Ok(())
+            } else {
+                Err(PlanError::UnknownColumn {
+                    table: qualifier.to_owned(),
+                    column: name.to_owned(),
+                })
+            };
         }
-        let has_col = columns.iter().any(|c| {
-            c.qualifier.eq_ignore_ascii_case(qualifier) && c.column.name.eq_ignore_ascii_case(name)
-        });
-        if has_col {
-            Ok(())
-        } else {
-            Err(PlanError::UnknownColumn {
-                table: qualifier.to_owned(),
-                column: name.to_owned(),
-            })
+        for scope in outer_scopes.iter().rev() {
+            if scope
+                .iter()
+                .any(|c| c.qualifier.eq_ignore_ascii_case(qualifier))
+            {
+                let has_col = scope.iter().any(|c| {
+                    c.qualifier.eq_ignore_ascii_case(qualifier)
+                        && c.column.name.eq_ignore_ascii_case(name)
+                });
+                if has_col {
+                    if let Some(flag) = used_outer {
+                        *flag = true;
+                    }
+                    return Ok(());
+                }
+                return Err(PlanError::UnknownColumn {
+                    table: qualifier.to_owned(),
+                    column: name.to_owned(),
+                });
+            }
         }
+        let expected: Vec<&str> = columns.iter().map(|c| c.qualifier.as_str()).collect();
+        Err(PlanError::UnknownTableQualifier {
+            qualifier: qualifier.to_owned(),
+            expected: expected.join(", "),
+        })
     } else {
         let in_aliases = projection_aliases
             .iter()
@@ -1080,19 +2321,41 @@ fn validate_column_ref(
             return Err(PlanError::AmbiguousColumn(name.to_owned()));
         }
         if matches_count == 1 || in_aliases {
-            Ok(())
-        } else {
-            let table_hint = columns
-                .first()
-                .map_or_else(String::new, |c| c.qualifier.clone());
-            Err(PlanError::UnknownColumn {
-                table: table_hint,
-                column: name.to_owned(),
-            })
+            return Ok(());
         }
+        for scope in outer_scopes.iter().rev() {
+            let outer_matches = scope
+                .iter()
+                .filter(|c| c.column.name.eq_ignore_ascii_case(name))
+                .count();
+            if outer_matches > 1 {
+                return Err(PlanError::AmbiguousColumn(name.to_owned()));
+            }
+            if outer_matches == 1 {
+                if let Some(flag) = used_outer {
+                    *flag = true;
+                }
+                return Ok(());
+            }
+        }
+        let table_hint = columns
+            .first()
+            .map_or_else(String::new, |c| c.qualifier.clone());
+        Err(PlanError::UnknownColumn {
+            table: table_hint,
+            column: name.to_owned(),
+        })
     }
 }
 
+pub(crate) fn is_aggregate_function_name(name: &str) -> bool {
+    matches!(
+        name.to_ascii_uppercase().as_str(),
+        "COUNT" | "SUM" | "TOTAL" | "AVG" | "MIN" | "MAX" | "GROUP_CONCAT"
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn validate_function_expr(
     full_expr: &Expr,
     name: &str,
@@ -1101,36 +2364,434 @@ fn validate_function_expr(
     columns: &[BoundColumn],
     allow_aggregates: bool,
     aggregates: &mut Vec<Expr>,
+    mut sq_ctx: Option<&mut SubqueryPlanCtx<'_>>,
 ) -> Result<(), PlanError> {
     let upper = name.to_ascii_uppercase();
-    if !matches!(upper.as_str(), "COUNT" | "SUM" | "AVG" | "MIN" | "MAX") {
-        return Err(PlanError::UnsupportedFunction(name.to_owned()));
-    }
-    if !allow_aggregates {
-        return Err(PlanError::AggregateNotAllowed(format!(
-            "{upper} is not allowed in this clause or nested inside an aggregate"
-        )));
-    }
-    if wildcard {
-        if upper != "COUNT" {
+    let filter = match full_expr {
+        Expr::Function { filter, .. } => filter.as_deref(),
+        _ => None,
+    };
+    let distinct = matches!(full_expr, Expr::Function { distinct: true, .. });
+
+    if is_aggregate_function_name(&upper) {
+        if !allow_aggregates {
+            return Err(PlanError::AggregateNotAllowed(format!(
+                "{upper} is not allowed in this clause or nested inside an aggregate"
+            )));
+        }
+        if wildcard {
+            if upper != "COUNT" {
+                return Err(PlanError::InvalidFunctionArgs {
+                    name: name.to_owned(),
+                    message: "'*' is only valid with COUNT(*)".to_owned(),
+                });
+            }
+        } else if upper == "GROUP_CONCAT" {
+            if !(1..=2).contains(&args.len()) {
+                return Err(PlanError::InvalidFunctionArgs {
+                    name: name.to_owned(),
+                    message: format!("expected 1 or 2 arguments, found {}", args.len()),
+                });
+            }
+            if distinct && args.len() != 1 {
+                return Err(PlanError::InvalidFunctionArgs {
+                    name: name.to_owned(),
+                    message: "DISTINCT aggregates must have exactly 1 argument".to_owned(),
+                });
+            }
+        } else if args.len() != 1 {
             return Err(PlanError::InvalidFunctionArgs {
                 name: name.to_owned(),
-                message: "'*' is only valid with COUNT(*)".to_owned(),
+                message: format!("expected 1 argument, found {}", args.len()),
             });
         }
-    } else if args.len() != 1 {
+        for arg in args {
+            validate_select_expr(arg, columns, &[], false, aggregates, sq_ctx.as_deref_mut())?;
+        }
+        if let Some(pred) = filter {
+            validate_select_expr(pred, columns, &[], false, aggregates, sq_ctx)?;
+        }
+        if !aggregates.contains(full_expr) {
+            aggregates.push(full_expr.clone());
+        }
+        return Ok(());
+    }
+
+    if wildcard {
         return Err(PlanError::InvalidFunctionArgs {
             name: name.to_owned(),
-            message: format!("expected 1 argument, found {}", args.len()),
+            message: "'*' is only valid with COUNT(*)".to_owned(),
+        });
+    }
+    if distinct {
+        return Err(PlanError::InvalidFunctionArgs {
+            name: name.to_owned(),
+            message: "DISTINCT is only supported on aggregate functions".to_owned(),
+        });
+    }
+    if filter.is_some() {
+        return Err(PlanError::InvalidFunctionArgs {
+            name: name.to_owned(),
+            message: "FILTER clause is only supported on aggregate functions".to_owned(),
+        });
+    }
+
+    let valid_arity = match upper.as_str() {
+        "COALESCE" | "PRINTF" => !args.is_empty(),
+        "IFNULL" | "NULLIF" | "INSTR" => args.len() == 2,
+        "IIF" | "REPLACE" => args.len() == 3,
+        "ABS" | "TYPEOF" | "LENGTH" | "LOWER" | "UPPER" | "HEX" | "ZEROBLOB" => args.len() == 1,
+        "ROUND" | "TRIM" | "LTRIM" | "RTRIM" => (1..=2).contains(&args.len()),
+        "SUBSTR" | "SUBSTRING" => (2..=3).contains(&args.len()),
+        "CHANGES" | "LAST_INSERT_ROWID" => args.is_empty(),
+        _ => return Err(PlanError::UnsupportedFunction(name.to_owned())),
+    };
+    if !valid_arity {
+        return Err(PlanError::InvalidFunctionArgs {
+            name: name.to_owned(),
+            message: format!("wrong number of arguments ({}) to {name}", args.len()),
         });
     }
     for arg in args {
-        validate_select_expr(arg, columns, &[], false, aggregates)?;
-    }
-    if !aggregates.contains(full_expr) {
-        aggregates.push(full_expr.clone());
+        validate_select_expr(
+            arg,
+            columns,
+            projection_aliases_empty(),
+            allow_aggregates,
+            aggregates,
+            sq_ctx.as_deref_mut(),
+        )?;
     }
     Ok(())
+}
+
+fn projection_aliases_empty<'a>() -> &'a [&'a str] {
+    &[]
+}
+
+fn validate_create_table_checks(
+    table_name: &str,
+    columns: &[ColumnDef],
+    constraints: &[TableConstraint],
+) -> Result<(), PlanError> {
+    let mut check_cols = Vec::with_capacity(columns.len());
+    for col in columns {
+        let _ = parse_collation_name(col.collation.as_deref(), Collation::Binary)
+            .map_err(|e| PlanError::InvalidConstraint(e.to_string()))?;
+        check_cols.push(BoundColumn {
+            qualifier: table_name.to_owned(),
+            column: ColumnSchema::from_def(col.clone()),
+        });
+    }
+    let mut aggs = Vec::new();
+    for col in columns {
+        for expr in &col.checks {
+            validate_check_expr(expr, &check_cols, &mut aggs)?;
+        }
+    }
+    for constraint in constraints {
+        if let TableConstraint::Check { expr, .. } = constraint {
+            validate_check_expr(expr, &check_cols, &mut aggs)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_check_expr(
+    expr: &Expr,
+    columns: &[BoundColumn],
+    aggs: &mut Vec<Expr>,
+) -> Result<(), PlanError> {
+    if contains_parameter(expr) {
+        return Err(PlanError::InvalidConstraint(
+            "parameters are not allowed in CHECK constraints".to_owned(),
+        ));
+    }
+    validate_select_expr(expr, columns, &[], false, aggs, None)
+}
+
+fn contains_parameter(expr: &Expr) -> bool {
+    match expr {
+        Expr::Parameter { .. } => true,
+        Expr::Literal(_)
+        | Expr::Column { .. }
+        | Expr::InSubquery { .. }
+        | Expr::Exists { .. }
+        | Expr::ScalarSubquery(_) => false,
+        Expr::Function { args, filter, .. } => {
+            args.iter().any(contains_parameter) || filter.as_deref().is_some_and(contains_parameter)
+        }
+        Expr::Unary { expr, .. } | Expr::Collate { expr, .. } | Expr::Cast { expr, .. } => {
+            contains_parameter(expr)
+        }
+        Expr::Binary { left, right, .. } => contains_parameter(left) || contains_parameter(right),
+        Expr::Between {
+            expr, low, high, ..
+        } => contains_parameter(expr) || contains_parameter(low) || contains_parameter(high),
+        Expr::InList { expr, list, .. } => {
+            contains_parameter(expr) || list.iter().any(contains_parameter)
+        }
+        Expr::Case {
+            operand,
+            when_clauses,
+            else_clause,
+        } => {
+            operand.as_deref().is_some_and(contains_parameter)
+                || when_clauses
+                    .iter()
+                    .any(|(w, t)| contains_parameter(w) || contains_parameter(t))
+                || else_clause.as_deref().is_some_and(contains_parameter)
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+            ..
+        } => {
+            contains_parameter(expr)
+                || contains_parameter(pattern)
+                || escape.as_deref().is_some_and(contains_parameter)
+        }
+    }
+}
+
+fn resolve_upsert_clause(
+    target: &ResolvedInsertTarget,
+    alias: Option<&str>,
+    clause: UpsertClause,
+) -> Result<PlannedUpsertClause, PlanError> {
+    let conflict_target = match clause.target {
+        None => None,
+        Some(t) => {
+            if t.where_clause.is_some() {
+                return Err(PlanError::InvalidUpsert(
+                    "partial-index WHERE in ON CONFLICT target is not supported".to_owned(),
+                ));
+            }
+            if t.columns.is_empty() {
+                return Err(PlanError::InvalidUpsert(
+                    "ON CONFLICT target requires at least one column".to_owned(),
+                ));
+            }
+            let mut resolved_cols = Vec::with_capacity(t.columns.len());
+            for tc in t.columns {
+                let col_idx = target.schema.column_index(&tc.name).ok_or_else(|| {
+                    PlanError::UnknownColumn {
+                        table: target.schema.name.clone(),
+                        column: tc.name.clone(),
+                    }
+                })?;
+                let explicit_coll = tc
+                    .collation
+                    .as_deref()
+                    .map(|c| {
+                        parse_collation_name(Some(c), Collation::Binary)
+                            .map_err(|e| PlanError::InvalidUpsert(e.to_string()))
+                    })
+                    .transpose()?;
+                resolved_cols.push((col_idx, explicit_coll));
+            }
+            if resolved_cols.len() == 1
+                && Some(resolved_cols[0].0) == target.rowid_alias_idx
+                && resolved_cols[0]
+                    .1
+                    .is_none_or(|c| c == target.schema.columns[resolved_cols[0].0].collation)
+            {
+                Some(UpsertConflictTarget::RowidAlias)
+            } else if let Some((idx_pos, _)) = target.indexes.iter().enumerate().find(|(_, idx)| {
+                idx.schema.unique
+                    && idx.schema.columns.len() == resolved_cols.len()
+                    && resolved_cols.iter().all(|(col_idx, explicit_coll)| {
+                        idx.schema.columns.iter().any(|ic| {
+                            ic.column_index == *col_idx
+                                && explicit_coll.is_none_or(|c| c == ic.collation)
+                        })
+                    })
+            }) {
+                Some(UpsertConflictTarget::Index(idx_pos))
+            } else {
+                return Err(PlanError::InvalidUpsert(
+                    "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint"
+                        .to_owned(),
+                ));
+            }
+        }
+    };
+
+    let action = match clause.action {
+        UpsertAction::DoNothing => PlannedUpsertAction::DoNothing,
+        UpsertAction::DoUpdate {
+            assignments,
+            where_clause,
+        } => {
+            let target_qual = alias.unwrap_or(&target.schema.name);
+            let mut resolved_assignments = Vec::with_capacity(assignments.len());
+            for (col_name, expr) in assignments {
+                let col_idx = target.schema.column_index(&col_name).ok_or_else(|| {
+                    PlanError::UnknownColumn {
+                        table: target.schema.name.clone(),
+                        column: col_name,
+                    }
+                })?;
+                validate_upsert_expr(&expr, &target.schema, target_qual)?;
+                resolved_assignments.push((col_idx, expr));
+            }
+            if let Some(ref pred) = where_clause {
+                validate_upsert_expr(pred, &target.schema, target_qual)?;
+            }
+            PlannedUpsertAction::DoUpdate {
+                assignments: resolved_assignments,
+                where_clause,
+            }
+        }
+    };
+
+    Ok(PlannedUpsertClause {
+        target: conflict_target,
+        action,
+    })
+}
+
+fn validate_upsert_expr(
+    expr: &Expr,
+    schema: &TableSchema,
+    target_qual: &str,
+) -> Result<(), PlanError> {
+    let mut cols = BoundColumn::from_table(target_qual, schema);
+    cols.extend(BoundColumn::from_table("excluded", schema));
+    // Note: unqualified column references in DO UPDATE resolve to target table,
+    // while `excluded.col` resolves to `excluded`. Temporarily validate by
+    // qualifying unqualified refs to `target_qual` or checking both.
+    validate_upsert_expr_inner(expr, schema, target_qual, &cols)
+}
+
+#[allow(clippy::too_many_lines)]
+fn validate_upsert_expr_inner(
+    expr: &Expr,
+    schema: &TableSchema,
+    target_qual: &str,
+    all_cols: &[BoundColumn],
+) -> Result<(), PlanError> {
+    match expr {
+        Expr::Literal(_) | Expr::Parameter { .. } => Ok(()),
+        Expr::Column { table, name } => match table.as_deref() {
+            Some(q)
+                if q.eq_ignore_ascii_case("excluded") || q.eq_ignore_ascii_case(target_qual) =>
+            {
+                if schema.column_index(name).is_some() {
+                    Ok(())
+                } else {
+                    Err(PlanError::UnknownColumn {
+                        table: q.to_owned(),
+                        column: name.clone(),
+                    })
+                }
+            }
+            Some(q) => Err(PlanError::UnknownTableQualifier {
+                qualifier: q.to_owned(),
+                expected: format!("{target_qual} or excluded"),
+            }),
+            None => {
+                if schema.column_index(name).is_some() {
+                    Ok(())
+                } else {
+                    Err(PlanError::UnknownColumn {
+                        table: schema.name.clone(),
+                        column: name.clone(),
+                    })
+                }
+            }
+        },
+        Expr::Function {
+            name,
+            args,
+            wildcard,
+            distinct,
+            filter,
+        } => {
+            if filter.is_some() {
+                return Err(PlanError::AggregateNotAllowed(
+                    "aggregate FILTER is not allowed in DO UPDATE".to_owned(),
+                ));
+            }
+            if is_aggregate_function_name(name) {
+                return Err(PlanError::AggregateNotAllowed(format!(
+                    "aggregate function {name} is not allowed in DO UPDATE"
+                )));
+            }
+            for arg in args {
+                validate_upsert_expr_inner(arg, schema, target_qual, all_cols)?;
+            }
+            let target_only = BoundColumn::from_table(target_qual, schema);
+            let mut aggs = Vec::new();
+            let _ = (wildcard, distinct, all_cols);
+            validate_function_expr(
+                expr,
+                name,
+                args,
+                *wildcard,
+                &target_only,
+                false,
+                &mut aggs,
+                None,
+            )?;
+            Ok(())
+        }
+        Expr::Unary { expr, .. } | Expr::Collate { expr, .. } | Expr::Cast { expr, .. } => {
+            validate_upsert_expr_inner(expr, schema, target_qual, all_cols)
+        }
+        Expr::Binary { left, right, .. } => {
+            validate_upsert_expr_inner(left, schema, target_qual, all_cols)?;
+            validate_upsert_expr_inner(right, schema, target_qual, all_cols)
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            validate_upsert_expr_inner(expr, schema, target_qual, all_cols)?;
+            validate_upsert_expr_inner(low, schema, target_qual, all_cols)?;
+            validate_upsert_expr_inner(high, schema, target_qual, all_cols)
+        }
+        Expr::InList { expr, list, .. } => {
+            validate_upsert_expr_inner(expr, schema, target_qual, all_cols)?;
+            for item in list {
+                validate_upsert_expr_inner(item, schema, target_qual, all_cols)?;
+            }
+            Ok(())
+        }
+        Expr::Case {
+            operand,
+            when_clauses,
+            else_clause,
+        } => {
+            if let Some(op) = operand {
+                validate_upsert_expr_inner(op, schema, target_qual, all_cols)?;
+            }
+            for (w, t) in when_clauses {
+                validate_upsert_expr_inner(w, schema, target_qual, all_cols)?;
+                validate_upsert_expr_inner(t, schema, target_qual, all_cols)?;
+            }
+            if let Some(el) = else_clause {
+                validate_upsert_expr_inner(el, schema, target_qual, all_cols)?;
+            }
+            Ok(())
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+            ..
+        } => {
+            validate_upsert_expr_inner(expr, schema, target_qual, all_cols)?;
+            validate_upsert_expr_inner(pattern, schema, target_qual, all_cols)?;
+            if let Some(esc) = escape {
+                validate_upsert_expr_inner(esc, schema, target_qual, all_cols)?;
+            }
+            Ok(())
+        }
+        Expr::InSubquery { .. } | Expr::Exists { .. } | Expr::ScalarSubquery(_) => Err(
+            PlanError::InvalidUpsert("subqueries are not allowed in DO UPDATE".to_owned()),
+        ),
+    }
 }
 
 fn infer_projection_name(expr: &Expr) -> String {
@@ -1151,7 +2812,13 @@ fn infer_projection_name(expr: &Expr) -> String {
         | Expr::Collate { .. }
         | Expr::Binary { .. }
         | Expr::Between { .. }
-        | Expr::InList { .. } => "expr".to_owned(),
+        | Expr::InList { .. }
+        | Expr::Case { .. }
+        | Expr::Cast { .. }
+        | Expr::Like { .. }
+        | Expr::InSubquery { .. }
+        | Expr::Exists { .. }
+        | Expr::ScalarSubquery(_) => "expr".to_owned(),
     }
 }
 
@@ -1174,6 +2841,7 @@ mod tests {
             let crate::sql::Statement::CreateTable {
                 name,
                 columns,
+                constraints,
                 raw_sql,
             } = crate::sql::parse_statement(
                 "CREATE TABLE Items (id INTEGER PRIMARY KEY, code TEXT NOT NULL);",
@@ -1182,8 +2850,9 @@ mod tests {
             else {
                 unreachable!();
             };
+            let _ = constraints;
             catalog
-                .create_table(&mut tx, name, columns, raw_sql)
+                .create_table(&mut tx, name, columns, constraints, raw_sql)
                 .unwrap();
             tx.commit().unwrap();
         }

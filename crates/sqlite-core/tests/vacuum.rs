@@ -319,9 +319,18 @@ fn vacuum_preserves_sqlite_autoindexes_and_rejects_unresolvable_safely() {
     std::fs::write(&bad_path, &raw).unwrap();
     let bytes_before = std::fs::read(&bad_path).unwrap();
     {
-        let mut db = Database::open(&bad_path).unwrap();
-        let err = db.execute("VACUUM;").unwrap_err();
-        assert!(err.to_string().contains("key specification"), "err: {err}");
+        match Database::open(&bad_path) {
+            Err(err) => {
+                assert!(
+                    err.to_string().contains("ordinal out of range"),
+                    "err: {err}"
+                );
+            }
+            Ok(mut db) => {
+                let err = db.execute("VACUUM;").unwrap_err();
+                assert!(err.to_string().contains("key specification"), "err: {err}");
+            }
+        }
     }
     assert_eq!(std::fs::read(&bad_path).unwrap(), bytes_before);
     cleanup(&bad_path);
