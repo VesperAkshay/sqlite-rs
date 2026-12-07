@@ -85,6 +85,36 @@ pub enum ErrorCode {
     NotImplemented = 23,
 }
 
+impl std::fmt::Display for ErrorCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let name = match self {
+            Self::Ok => "SQLITE_OK",
+            Self::Error => "SQLITE_ERROR",
+            Self::Internal => "SQLITE_INTERNAL",
+            Self::Permission => "SQLITE_PERM",
+            Self::Abort => "SQLITE_ABORT",
+            Self::Busy => "SQLITE_BUSY",
+            Self::Locked => "SQLITE_LOCKED",
+            Self::NoMem => "SQLITE_NOMEM",
+            Self::ReadOnly => "SQLITE_READONLY",
+            Self::Interrupt => "SQLITE_INTERRUPT",
+            Self::IoErr => "SQLITE_IOERR",
+            Self::Corrupt => "SQLITE_CORRUPT",
+            Self::Full => "SQLITE_FULL",
+            Self::CantOpen => "SQLITE_CANTOPEN",
+            Self::Schema => "SQLITE_SCHEMA",
+            Self::TooBig => "SQLITE_TOOBIG",
+            Self::Constraint => "SQLITE_CONSTRAINT",
+            Self::Mismatch => "SQLITE_MISMATCH",
+            Self::Misuse => "SQLITE_MISUSE",
+            Self::NotImplemented => "SQLITE_NOTADB",
+        };
+        write!(f, "{name} ({})", *self as i32)
+    }
+}
+
+impl std::error::Error for ErrorCode {}
+
 #[cfg(test)]
 mod tests {
     use super::*;

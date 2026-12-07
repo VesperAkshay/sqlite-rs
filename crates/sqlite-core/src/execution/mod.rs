@@ -11,16 +11,20 @@ pub mod vacuum;
 
 use std::fmt;
 
+use sqlite_journal::{JournalError, WalError};
+use sqlite_pager::PagerError;
 use sqlite_storage::StorageError;
-use sqlite_types::Value;
+use sqlite_types::{BtreeError, ErrorCode, Value};
 
 use crate::planner::PlanError;
 use crate::schema::SchemaError;
 use crate::sql::SqlError;
 use crate::transaction::TransactionError;
 
-pub use executor::{Database, DeferredSession, TransactionSession};
-pub use prepared::{PreparedStatement, ToSql};
+pub use executor::{
+    Database, DeferredSession, MappedRows, OpenOptions, ReadSession, Rows, TransactionSession,
+};
+pub use prepared::{FromSql, Params, PreparedStatement, Row, ToSql};
 
 /// Execution counters collected while running a query plan.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -69,6 +73,30 @@ pub enum ExecutionResult {
     Ok,
 }
 
+/// Kind of SQL constraint violated during DML execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConstraintKind {
+    /// `UNIQUE` index or column/table constraint.
+    Unique,
+    /// `PRIMARY KEY` uniqueness constraint.
+    PrimaryKey,
+    /// `NOT NULL` column constraint.
+    NotNull,
+    /// `CHECK (...)` expression constraint.
+    Check,
+}
+
+impl fmt::Display for ConstraintKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unique => f.write_str("UNIQUE"),
+            Self::PrimaryKey => f.write_str("PRIMARY KEY"),
+            Self::NotNull => f.write_str("NOT NULL"),
+            Self::Check => f.write_str("CHECK"),
+        }
+    }
+}
+
 /// Unified errors returned by the SQL engine across parsing, planning, schema, and storage.
 #[derive(Debug)]
 pub enum EngineError {
@@ -82,8 +110,160 @@ pub enum EngineError {
     Transaction(TransactionError),
     /// Storage backend error.
     Storage(StorageError),
-    /// Runtime execution error (e.g. transaction misuse or type constraint violation).
+    /// Runtime constraint violation (`UNIQUE`, `PRIMARY KEY`, `NOT NULL`, `CHECK`).
+    Constraint {
+        /// Specific constraint kind that failed.
+        kind: ConstraintKind,
+        /// Human-readable constraint error message.
+        message: String,
+    },
+    /// `query_row` expected 1 row, but the query returned 0 rows.
+    QueryReturnedNoRows,
+    /// `query_row` or `query_optional` expected at most 1 row, but the query returned more than 1.
+    QueryReturnedMoreThanOneRow,
+    /// Typed column extraction (`FromSql`) failed due to an incompatible SQL type or numeric overflow.
+    TypeMismatch {
+        /// Expected Rust type name.
+        expected: &'static str,
+        /// Actual SQLite storage class or value description.
+        actual: &'static str,
+        /// Detailed mismatch or overflow reason.
+        message: String,
+    },
+    /// Column index passed to `Row::get` is out of bounds.
+    ColumnOutOfBounds {
+        /// Requested zero-based column index.
+        index: usize,
+        /// Total number of columns in the row.
+        len: usize,
+    },
+    /// Column name passed to `Row::get_by_name` was not found in the result header.
+    ColumnNotFound(String),
+    /// Runtime execution error (e.g. transaction misuse or unsupported runtime operation).
     Execution(String),
+}
+
+impl EngineError {
+    /// Maps this error to the closest SQLite [`ErrorCode`].
+    #[must_use]
+    pub fn code(&self) -> ErrorCode {
+        if self.is_busy() {
+            return ErrorCode::Busy;
+        }
+        if self.is_read_only() {
+            return ErrorCode::ReadOnly;
+        }
+        if self.is_constraint() {
+            return ErrorCode::Constraint;
+        }
+        if self.is_corruption() {
+            return ErrorCode::Corrupt;
+        }
+        match self {
+            Self::TypeMismatch { .. } => ErrorCode::Mismatch,
+            Self::ColumnOutOfBounds { .. }
+            | Self::ColumnNotFound(_)
+            | Self::QueryReturnedNoRows
+            | Self::QueryReturnedMoreThanOneRow
+            | Self::Transaction(TransactionError::NotActive(_)) => ErrorCode::Misuse,
+            Self::Storage(StorageError::Io(_))
+            | Self::Transaction(
+                TransactionError::Storage(StorageError::Io(_))
+                | TransactionError::Journal(JournalError::Io(_))
+                | TransactionError::Wal(WalError::Io(_)),
+            ) => ErrorCode::IoErr,
+            _ => ErrorCode::Error,
+        }
+    }
+
+    /// Returns `true` if this error indicates lock contention (`SQLITE_BUSY`) or a WAL snapshot conflict.
+    #[must_use]
+    pub fn is_busy(&self) -> bool {
+        matches!(
+            self,
+            Self::Storage(StorageError::Busy)
+                | Self::Transaction(
+                    TransactionError::BusySnapshot
+                        | TransactionError::Storage(StorageError::Busy)
+                        | TransactionError::Pager(
+                            PagerError::Storage(StorageError::Busy) | PagerError::PageBusy(_),
+                        )
+                        | TransactionError::Journal(JournalError::Storage(StorageError::Busy))
+                        | TransactionError::Wal(WalError::Storage(StorageError::Busy)),
+                )
+        )
+    }
+
+    /// Returns `true` specifically for WAL snapshot serialization conflicts (`SQLITE_BUSY_SNAPSHOT`).
+    #[must_use]
+    pub fn is_busy_snapshot(&self) -> bool {
+        matches!(self, Self::Transaction(TransactionError::BusySnapshot))
+    }
+
+    /// Returns `true` if this error represents a `UNIQUE`, `PRIMARY KEY`, `NOT NULL`, or `CHECK` violation.
+    #[must_use]
+    pub fn is_constraint(&self) -> bool {
+        matches!(
+            self,
+            Self::Constraint { .. }
+                | Self::Schema(SchemaError::NotNullViolation { .. })
+                | Self::Transaction(TransactionError::Pager(PagerError::Btree(
+                    BtreeError::UniqueConstraintFailed | BtreeError::DuplicateRowid(_)
+                )))
+        )
+    }
+
+    /// Returns `true` if this error indicates on-disk/in-memory database, B-tree, journal, or WAL corruption.
+    #[must_use]
+    pub fn is_corruption(&self) -> bool {
+        matches!(
+            self,
+            Self::Storage(StorageError::InvalidDatabase(_))
+                | Self::Transaction(
+                    TransactionError::Storage(StorageError::InvalidDatabase(_))
+                        | TransactionError::Pager(
+                            PagerError::Btree(
+                                BtreeError::Record(_)
+                                    | BtreeError::PayloadLengthOverflow
+                                    | BtreeError::InvalidPageType(_)
+                                    | BtreeError::InvalidPageHeader
+                                    | BtreeError::InvalidCellPointer(_)
+                                    | BtreeError::InvalidFreeblock(_)
+                                    | BtreeError::UnexpectedPageType(_)
+                                    | BtreeError::InvalidPageReference(_)
+                            ) | PagerError::Database(_)
+                                | PagerError::Storage(StorageError::InvalidDatabase(_))
+                        )
+                        | TransactionError::Journal(
+                            JournalError::InvalidHeader
+                                | JournalError::InvalidMagic
+                                | JournalError::PageSizeMismatch { .. }
+                                | JournalError::CorruptRecord
+                        )
+                        | TransactionError::Wal(
+                            WalError::InvalidHeader
+                                | WalError::UnsupportedFormatVersion(_)
+                                | WalError::PageSizeMismatch { .. }
+                                | WalError::InvalidFrame
+                        )
+                )
+        )
+    }
+
+    /// Returns `true` if a write operation was attempted on a read-only database handle.
+    #[must_use]
+    pub fn is_read_only(&self) -> bool {
+        matches!(
+            self,
+            Self::Storage(StorageError::ReadOnly)
+                | Self::Transaction(
+                    TransactionError::Storage(StorageError::ReadOnly)
+                        | TransactionError::Pager(PagerError::Storage(StorageError::ReadOnly))
+                        | TransactionError::Journal(JournalError::Storage(StorageError::ReadOnly))
+                        | TransactionError::Wal(WalError::Storage(StorageError::ReadOnly))
+                )
+        )
+    }
 }
 
 impl fmt::Display for EngineError {
@@ -94,6 +274,17 @@ impl fmt::Display for EngineError {
             Self::Plan(err) => write!(f, "{err}"),
             Self::Transaction(err) => write!(f, "{err}"),
             Self::Storage(err) => write!(f, "{err}"),
+            Self::Constraint { message, .. } => write!(f, "{message}"),
+            Self::QueryReturnedNoRows => write!(f, "query returned no rows"),
+            Self::QueryReturnedMoreThanOneRow => write!(f, "query returned more than one row"),
+            Self::TypeMismatch { message, .. } => write!(f, "type mismatch: {message}"),
+            Self::ColumnOutOfBounds { index, len } => {
+                write!(
+                    f,
+                    "column index {index} out of bounds for row of length {len}"
+                )
+            }
+            Self::ColumnNotFound(name) => write!(f, "column '{name}' not found"),
             Self::Execution(msg) => write!(f, "execution error: {msg}"),
         }
     }
@@ -107,7 +298,13 @@ impl std::error::Error for EngineError {
             Self::Plan(err) => Some(err),
             Self::Transaction(err) => Some(err),
             Self::Storage(err) => Some(err),
-            Self::Execution(_) => None,
+            Self::Constraint { .. }
+            | Self::QueryReturnedNoRows
+            | Self::QueryReturnedMoreThanOneRow
+            | Self::TypeMismatch { .. }
+            | Self::ColumnOutOfBounds { .. }
+            | Self::ColumnNotFound(_)
+            | Self::Execution(_) => None,
         }
     }
 }

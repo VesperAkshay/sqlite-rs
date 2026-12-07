@@ -48,6 +48,13 @@ impl ToSql for i8 {
     }
 }
 
+impl ToSql for isize {
+    fn to_sql(&self) -> Value {
+        #[allow(clippy::cast_possible_truncation)]
+        Value::Integer(*self as i64)
+    }
+}
+
 impl ToSql for u32 {
     fn to_sql(&self) -> Value {
         Value::Integer(i64::from(*self))
@@ -303,6 +310,319 @@ impl PreparedStatement {
     #[must_use]
     pub fn bound_values(&self) -> &[Value] {
         &self.params
+    }
+}
+
+/// Binds a parameter collection into a [`PreparedStatement`].
+pub trait Params {
+    /// Clears existing bindings and binds `self` into `stmt`.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] if parameter count or index binding fails.
+    fn bind_to(self, stmt: &mut PreparedStatement) -> Result<(), EngineError>;
+}
+
+impl Params for () {
+    fn bind_to(self, stmt: &mut PreparedStatement) -> Result<(), EngineError> {
+        stmt.clear_bindings();
+        if stmt.parameter_count() != 0 {
+            return Err(EngineError::Execution(format!(
+                "expected {} bound parameters, got 0",
+                stmt.parameter_count()
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl Params for &[Value] {
+    fn bind_to(self, stmt: &mut PreparedStatement) -> Result<(), EngineError> {
+        stmt.clear_bindings();
+        stmt.bind_values(self)?;
+        Ok(())
+    }
+}
+
+impl Params for Vec<Value> {
+    fn bind_to(self, stmt: &mut PreparedStatement) -> Result<(), EngineError> {
+        stmt.clear_bindings();
+        stmt.bind_values(&self)?;
+        Ok(())
+    }
+}
+
+impl Params for &[&dyn ToSql] {
+    fn bind_to(self, stmt: &mut PreparedStatement) -> Result<(), EngineError> {
+        stmt.clear_bindings();
+        stmt.bind_all(self)?;
+        Ok(())
+    }
+}
+
+impl<const N: usize> Params for [&dyn ToSql; N] {
+    fn bind_to(self, stmt: &mut PreparedStatement) -> Result<(), EngineError> {
+        self.as_slice().bind_to(stmt)
+    }
+}
+
+macro_rules! impl_params_tuple {
+    ($($name:ident : $idx:tt),+) => {
+        impl<$($name: ToSql),+> Params for ($($name,)+) {
+            fn bind_to(self, stmt: &mut PreparedStatement) -> Result<(), EngineError> {
+                let slice: &[&dyn ToSql] = &[$(&self.$idx as &dyn ToSql),+];
+                slice.bind_to(stmt)
+            }
+        }
+    };
+}
+
+impl_params_tuple!(T0: 0);
+impl_params_tuple!(T0: 0, T1: 1);
+impl_params_tuple!(T0: 0, T1: 1, T2: 2);
+impl_params_tuple!(T0: 0, T1: 1, T2: 2, T3: 3);
+impl_params_tuple!(T0: 0, T1: 1, T2: 2, T3: 3, T4: 4);
+impl_params_tuple!(T0: 0, T1: 1, T2: 2, T3: 3, T4: 4, T5: 5);
+impl_params_tuple!(T0: 0, T1: 1, T2: 2, T3: 3, T4: 4, T5: 5, T6: 6);
+impl_params_tuple!(T0: 0, T1: 1, T2: 2, T3: 3, T4: 4, T5: 5, T6: 6, T7: 7);
+impl_params_tuple!(T0: 0, T1: 1, T2: 2, T3: 3, T4: 4, T5: 5, T6: 6, T7: 7, T8: 8);
+impl_params_tuple!(T0: 0, T1: 1, T2: 2, T3: 3, T4: 4, T5: 5, T6: 6, T7: 7, T8: 8, T9: 9);
+impl_params_tuple!(T0: 0, T1: 1, T2: 2, T3: 3, T4: 4, T5: 5, T6: 6, T7: 7, T8: 8, T9: 9, T10: 10);
+impl_params_tuple!(T0: 0, T1: 1, T2: 2, T3: 3, T4: 4, T5: 5, T6: 6, T7: 7, T8: 8, T9: 9, T10: 10, T11: 11);
+
+/// Convenience macro for constructing heterogeneous [`Params`] slices.
+///
+/// # Examples
+/// ```
+/// use sqlite_core::{Database, PageSize, params};
+///
+/// let mut db = Database::open_in_memory().unwrap();
+/// db.execute("CREATE TABLE t(id INTEGER, name TEXT);").unwrap();
+/// db.execute_params("INSERT INTO t VALUES (?1, ?2);", params![1_i64, "alice"]).unwrap();
+/// ```
+#[macro_export]
+macro_rules! params {
+    () => {
+        ()
+    };
+    ($($param:expr),+ $(,)?) => {
+        &[$(&$param as &dyn $crate::ToSql),+] as &[&dyn $crate::ToSql]
+    };
+}
+
+/// Extracts a typed Rust value from a SQLite [`Value`].
+pub trait FromSql: Sized {
+    /// Converts `value` into `Self`, returning [`EngineError::TypeMismatch`] on incompatible
+    /// types or numeric overflow.
+    ///
+    /// # Errors
+    /// Returns [`EngineError::TypeMismatch`] if `value` cannot be represented as `Self`.
+    fn from_sql(value: &Value) -> Result<Self, EngineError>;
+}
+
+fn type_mismatch(expected: &'static str, value: &Value, message: String) -> EngineError {
+    EngineError::TypeMismatch {
+        expected,
+        actual: value.storage_class(),
+        message,
+    }
+}
+
+macro_rules! impl_from_sql_int {
+    ($($ty:ty),+ $(,)?) => {
+        $(
+            impl FromSql for $ty {
+                fn from_sql(value: &Value) -> Result<Self, EngineError> {
+                    match value {
+                        Value::Integer(n) => <$ty>::try_from(*n).map_err(|_| {
+                            type_mismatch(
+                                stringify!($ty),
+                                value,
+                                format!("integer {n} out of range for {}", stringify!($ty)),
+                            )
+                        }),
+                        _ => Err(type_mismatch(
+                            stringify!($ty),
+                            value,
+                            format!("expected integer for {}, got {}", stringify!($ty), value.storage_class()),
+                        )),
+                    }
+                }
+            }
+        )+
+    };
+}
+
+impl FromSql for i64 {
+    fn from_sql(value: &Value) -> Result<Self, EngineError> {
+        match value {
+            Value::Integer(n) => Ok(*n),
+            _ => Err(type_mismatch(
+                "i64",
+                value,
+                format!("expected integer for i64, got {}", value.storage_class()),
+            )),
+        }
+    }
+}
+
+impl_from_sql_int!(i32, i16, i8, isize, u32, u16, u8);
+
+impl FromSql for f64 {
+    fn from_sql(value: &Value) -> Result<Self, EngineError> {
+        match value {
+            Value::Real(f) => Ok(*f),
+            #[allow(clippy::cast_precision_loss)]
+            Value::Integer(i) => Ok(*i as f64),
+            _ => Err(type_mismatch(
+                "f64",
+                value,
+                format!(
+                    "expected real or integer for f64, got {}",
+                    value.storage_class()
+                ),
+            )),
+        }
+    }
+}
+
+impl FromSql for f32 {
+    fn from_sql(value: &Value) -> Result<Self, EngineError> {
+        match value {
+            #[allow(clippy::cast_possible_truncation)]
+            Value::Real(f) => Ok(*f as f32),
+            #[allow(clippy::cast_precision_loss)]
+            Value::Integer(i) => Ok(*i as f32),
+            _ => Err(type_mismatch(
+                "f32",
+                value,
+                format!(
+                    "expected real or integer for f32, got {}",
+                    value.storage_class()
+                ),
+            )),
+        }
+    }
+}
+
+impl FromSql for bool {
+    fn from_sql(value: &Value) -> Result<Self, EngineError> {
+        match value {
+            Value::Integer(n) => Ok(*n != 0),
+            _ => Err(type_mismatch(
+                "bool",
+                value,
+                format!("expected integer for bool, got {}", value.storage_class()),
+            )),
+        }
+    }
+}
+
+impl FromSql for String {
+    fn from_sql(value: &Value) -> Result<Self, EngineError> {
+        match value {
+            Value::Text(s) => Ok(s.clone()),
+            _ => Err(type_mismatch(
+                "String",
+                value,
+                format!("expected text for String, got {}", value.storage_class()),
+            )),
+        }
+    }
+}
+
+impl FromSql for Vec<u8> {
+    fn from_sql(value: &Value) -> Result<Self, EngineError> {
+        match value {
+            Value::Blob(b) => Ok(b.clone()),
+            _ => Err(type_mismatch(
+                "Vec<u8>",
+                value,
+                format!("expected blob for Vec<u8>, got {}", value.storage_class()),
+            )),
+        }
+    }
+}
+
+impl<T: FromSql> FromSql for Option<T> {
+    fn from_sql(value: &Value) -> Result<Self, EngineError> {
+        match value {
+            Value::Null => Ok(None),
+            other => T::from_sql(other).map(Some),
+        }
+    }
+}
+
+impl FromSql for Value {
+    fn from_sql(value: &Value) -> Result<Self, EngineError> {
+        Ok(value.clone())
+    }
+}
+
+/// Borrowed view over a single result row with typed column accessors.
+#[derive(Debug, Clone, Copy)]
+pub struct Row<'a> {
+    columns: &'a [String],
+    values: &'a [Value],
+}
+
+impl<'a> Row<'a> {
+    pub(crate) const fn new(columns: &'a [String], values: &'a [Value]) -> Self {
+        Self { columns, values }
+    }
+
+    /// Extracts column `idx` as `T`, returning [`EngineError::ColumnOutOfBounds`] or
+    /// [`EngineError::TypeMismatch`] on failure.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] if `idx >= self.len()` or [`FromSql`] fails.
+    pub fn get<T: FromSql>(&self, idx: usize) -> Result<T, EngineError> {
+        let Some(val) = self.values.get(idx) else {
+            return Err(EngineError::ColumnOutOfBounds {
+                index: idx,
+                len: self.values.len(),
+            });
+        };
+        T::from_sql(val)
+    }
+
+    /// Extracts the first column matching `name` (ASCII case-insensitive) as `T`.
+    ///
+    /// # Errors
+    /// Returns [`EngineError::ColumnNotFound`] if `name` does not match any column header,
+    /// or [`EngineError::TypeMismatch`] if [`FromSql`] fails.
+    pub fn get_by_name<T: FromSql>(&self, name: &str) -> Result<T, EngineError> {
+        let Some(idx) = self
+            .columns
+            .iter()
+            .position(|c| c.eq_ignore_ascii_case(name))
+        else {
+            return Err(EngineError::ColumnNotFound(name.to_owned()));
+        };
+        self.get(idx)
+    }
+
+    /// Returns the result column headers.
+    #[must_use]
+    pub const fn column_names(&self) -> &[String] {
+        self.columns
+    }
+
+    /// Returns the number of columns in this row.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    /// Returns `true` if the row has zero columns.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+
+    /// Returns the underlying slice of [`Value`]s.
+    #[must_use]
+    pub const fn as_slice(&self) -> &[Value] {
+        self.values
     }
 }
 

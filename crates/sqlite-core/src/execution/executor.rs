@@ -4,6 +4,7 @@ use std::cell::Cell;
 use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use sqlite_journal::{FileJournalStore, JournalStore, MemoryJournalStore};
 use sqlite_pager::{BtreeMutation, BtreeScanMetrics, CacheStats, Pager, PagerStreamError};
@@ -34,7 +35,8 @@ use crate::execution::pragma::{
     validate_pragma_schema, wal_autocheckpoint_query_result, wal_checkpoint_query_result,
 };
 use crate::execution::prepared::{
-    CompiledPreparedPlan, PlanSchemaStamp, PreparedStatement, validate_preparable_statement,
+    CompiledPreparedPlan, Params, PlanSchemaStamp, PreparedStatement, Row,
+    validate_preparable_statement,
 };
 use crate::execution::scan::{materialize_row, materialize_row_owned};
 use crate::execution::vacuum::build_vacuum_shadow_pages;
@@ -187,6 +189,23 @@ impl Database<DatabaseFile, FileJournalStore> {
 }
 
 impl Database<MemoryPageStore, MemoryJournalStore> {
+    /// Creates an empty in-memory SQLite database with the default 4096-byte page size.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] if initialization fails.
+    ///
+    /// # Examples
+    /// ```
+    /// use sqlite_core::Database;
+    ///
+    /// let mut db = Database::open_in_memory().unwrap();
+    /// db.execute("CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT);").unwrap();
+    /// ```
+    pub fn open_in_memory() -> Result<Self, EngineError> {
+        let page_size = PageSize::new(4096)?;
+        Self::open_memory(page_size)
+    }
+
     /// Creates an empty in-memory SQLite database.
     ///
     /// # Errors
@@ -195,6 +214,114 @@ impl Database<MemoryPageStore, MemoryJournalStore> {
         let store = MemoryPageStore::new_empty(page_size)?;
         let journal = MemoryJournalStore::new();
         Self::from_parts(store, journal, DEFAULT_CACHE_CAPACITY)
+    }
+}
+
+/// Builder for configuring and opening a disk-backed [`Database`].
+///
+/// # Examples
+/// ```
+/// use std::time::Duration;
+/// use sqlite_core::{OpenOptions, PageSize};
+///
+/// let opts = OpenOptions::new()
+///     .read_only(false)
+///     .create(true)
+///     .page_size(PageSize::new(4096).unwrap())
+///     .cache_capacity(256)
+///     .busy_timeout(Duration::from_millis(500));
+/// let _ = opts;
+/// ```
+#[derive(Debug, Clone)]
+pub struct OpenOptions {
+    read_only: bool,
+    create_if_missing: bool,
+    page_size: Option<PageSize>,
+    cache_capacity: usize,
+    busy_timeout: Duration,
+}
+
+impl Default for OpenOptions {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl OpenOptions {
+    /// Creates a new [`OpenOptions`] with read-write, create-if-missing, 4096-byte pages,
+    /// default cache capacity, and zero busy timeout.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            read_only: false,
+            create_if_missing: true,
+            page_size: None,
+            cache_capacity: DEFAULT_CACHE_CAPACITY,
+            busy_timeout: Duration::ZERO,
+        }
+    }
+
+    /// Opens the database in read-only mode when `read_only` is `true`.
+    #[must_use]
+    pub const fn read_only(mut self, read_only: bool) -> Self {
+        self.read_only = read_only;
+        self
+    }
+
+    /// Controls whether a missing database file is created when opening in read-write mode.
+    #[must_use]
+    pub const fn create(mut self, create: bool) -> Self {
+        self.create_if_missing = create;
+        self
+    }
+
+    /// Sets the page size used when creating a new database file.
+    #[must_use]
+    pub const fn page_size(mut self, page_size: PageSize) -> Self {
+        self.page_size = Some(page_size);
+        self
+    }
+
+    /// Sets the in-memory page cache capacity (number of cached pages).
+    #[must_use]
+    pub const fn cache_capacity(mut self, capacity: usize) -> Self {
+        self.cache_capacity = capacity;
+        self
+    }
+
+    /// Sets the lock acquisition busy timeout.
+    #[must_use]
+    pub const fn busy_timeout(mut self, timeout: Duration) -> Self {
+        self.busy_timeout = timeout;
+        self
+    }
+
+    /// Opens or creates the database at `path` using the configured options.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] if opening, creating, or loading `sqlite_schema` fails.
+    pub fn open<P: AsRef<Path>>(
+        self,
+        path: P,
+    ) -> Result<Database<DatabaseFile, FileJournalStore>, EngineError> {
+        let path_ref = path.as_ref();
+        let store = if self.read_only {
+            DatabaseFile::open(path_ref)?
+        } else if path_ref.exists() || !self.create_if_missing {
+            DatabaseFile::open_read_write(path_ref)?
+        } else {
+            let page_size = match self.page_size {
+                Some(ps) => ps,
+                None => PageSize::new(4096)?,
+            };
+            DatabaseFile::create(path_ref, page_size)?
+        };
+        let journal = FileJournalStore::for_database(path_ref);
+        let mut db = Database::from_parts(store, journal, self.cache_capacity)?;
+        if !self.busy_timeout.is_zero() {
+            db.set_busy_timeout(self.busy_timeout);
+        }
+        Ok(db)
     }
 }
 
@@ -1121,6 +1248,298 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
         }
         result
     }
+
+    /// Executes a single SQL statement with typed parameters, returning the affected row count.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] if parsing, parameter binding, planning, or execution fails.
+    ///
+    /// # Examples
+    /// ```
+    /// use sqlite_core::{Database, params};
+    ///
+    /// let mut db = Database::open_in_memory().unwrap();
+    /// db.execute("CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT);").unwrap();
+    /// let n = db.execute_params("INSERT INTO users VALUES (?1, ?2);", params![1_i64, "alice"]).unwrap();
+    /// assert_eq!(n, 1);
+    /// ```
+    pub fn execute_params<P: Params>(
+        &mut self,
+        sql: &str,
+        params: P,
+    ) -> Result<usize, EngineError> {
+        let mut stmt = self.prepare(sql)?;
+        self.execute_prepared_params(&mut stmt, params)
+    }
+
+    /// Binds `params` into `stmt` and executes it, returning the affected row count.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] if parameter binding or execution fails.
+    pub fn execute_prepared_params<P: Params>(
+        &mut self,
+        stmt: &mut PreparedStatement,
+        params: P,
+    ) -> Result<usize, EngineError> {
+        params.bind_to(stmt)?;
+        match self.execute_prepared(stmt)? {
+            ExecutionResult::RowsAffected(n) => Ok(n),
+            ExecutionResult::Query(q) => Ok(q.rows.len()),
+            ExecutionResult::Ok => Ok(0),
+        }
+    }
+
+    /// Executes a `SELECT` / `EXPLAIN QUERY PLAN` / read `PRAGMA` with typed parameters and returns
+    /// a streaming [`Rows`] cursor holding a read snapshot until dropped.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] if parsing, parameter binding, planning, or lock acquisition fails.
+    pub fn query_rows<P: Params>(
+        &mut self,
+        sql: &str,
+        params: P,
+    ) -> Result<Rows<'_, S, J>, EngineError> {
+        let mut stmt = self.prepare(sql)?;
+        self.query_rows_with_hint(&mut stmt, params, 64)
+    }
+
+    /// Binds `params` into `stmt` and returns a streaming [`Rows`] cursor.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] if parameter binding, validation, or lock acquisition fails.
+    pub fn query_rows_prepared<P: Params>(
+        &mut self,
+        stmt: &mut PreparedStatement,
+        params: P,
+    ) -> Result<Rows<'_, S, J>, EngineError> {
+        self.query_rows_with_hint(stmt, params, 64)
+    }
+
+    fn query_rows_with_hint<P: Params>(
+        &mut self,
+        stmt: &mut PreparedStatement,
+        params: P,
+        batch_hint: usize,
+    ) -> Result<Rows<'_, S, J>, EngineError> {
+        if stmt.db_id != self.db_id {
+            return Err(EngineError::Execution(
+                "prepared statement belongs to a different Database instance".to_owned(),
+            ));
+        }
+        validate_query_statement(&stmt.statement)?;
+        params.bind_to(stmt)?;
+        let rtx = self.tx_manager.begin_read()?;
+        let pager = rtx.pager();
+        let cookie = rtx.current_schema_cookie();
+        self.schema.refresh_from_pager(pager, cookie)?;
+        ensure_compiled_plan(stmt, &self.schema, None)?;
+        let plan = stmt
+            .cached
+            .as_ref()
+            .expect("ensure_compiled_plan populates cached")
+            .physical
+            .clone();
+        let bound_params = stmt.bound_values().to_vec();
+        open_rows_from_plan(
+            RowsReader::OwnedRead(rtx),
+            &self.schema.catalog,
+            &plan,
+            bound_params,
+            batch_hint,
+            Some(&mut self.last_execution_stats),
+        )
+    }
+
+    /// Executes a query expecting **exactly 1 row**, pulling at most 2 rows from the stream.
+    ///
+    /// Returns [`EngineError::QueryReturnedNoRows`] on 0 rows or
+    /// [`EngineError::QueryReturnedMoreThanOneRow`] on 2 or more rows.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] on query failure, cardinality mismatch, or row extraction failure.
+    pub fn query_row<T, P: Params, F>(
+        &mut self,
+        sql: &str,
+        params: P,
+        f: F,
+    ) -> Result<T, EngineError>
+    where
+        F: FnOnce(&Row<'_>) -> Result<T, EngineError>,
+    {
+        let mut stmt = self.prepare(sql)?;
+        self.query_row_prepared(&mut stmt, params, f)
+    }
+
+    /// Executes a prepared query expecting **exactly 1 row**, pulling at most 2 rows.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] on query failure, cardinality mismatch, or row extraction failure.
+    pub fn query_row_prepared<T, P: Params, F>(
+        &mut self,
+        stmt: &mut PreparedStatement,
+        params: P,
+        f: F,
+    ) -> Result<T, EngineError>
+    where
+        F: FnOnce(&Row<'_>) -> Result<T, EngineError>,
+    {
+        let mut rows = self.query_rows_with_hint(stmt, params, 2)?;
+        collect_exactly_one_row(&mut rows, f)
+    }
+
+    /// Executes a query expecting **0 or 1 row**, pulling at most 2 rows from the stream.
+    ///
+    /// Returns `Ok(None)` on 0 rows or [`EngineError::QueryReturnedMoreThanOneRow`] on 2+ rows.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] on query failure, cardinality mismatch, or row extraction failure.
+    pub fn query_optional<T, P: Params, F>(
+        &mut self,
+        sql: &str,
+        params: P,
+        f: F,
+    ) -> Result<Option<T>, EngineError>
+    where
+        F: FnOnce(&Row<'_>) -> Result<T, EngineError>,
+    {
+        let mut stmt = self.prepare(sql)?;
+        self.query_optional_prepared(&mut stmt, params, f)
+    }
+
+    /// Executes a prepared query expecting **0 or 1 row**, pulling at most 2 rows.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] on query failure, cardinality mismatch, or row extraction failure.
+    pub fn query_optional_prepared<T, P: Params, F>(
+        &mut self,
+        stmt: &mut PreparedStatement,
+        params: P,
+        f: F,
+    ) -> Result<Option<T>, EngineError>
+    where
+        F: FnOnce(&Row<'_>) -> Result<T, EngineError>,
+    {
+        let mut rows = self.query_rows_with_hint(stmt, params, 2)?;
+        collect_optional_row(&mut rows, f)
+    }
+
+    /// Executes a query and maps every returned row into `Vec<T>`.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] if query execution or row mapping fails.
+    pub fn query_map<T, P: Params, F>(
+        &mut self,
+        sql: &str,
+        params: P,
+        f: F,
+    ) -> Result<Vec<T>, EngineError>
+    where
+        F: FnMut(&Row<'_>) -> Result<T, EngineError>,
+    {
+        let mut stmt = self.prepare(sql)?;
+        self.query_map_prepared(&mut stmt, params, f)
+    }
+
+    /// Executes a prepared query and maps every returned row into `Vec<T>`.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] if query execution or row mapping fails.
+    pub fn query_map_prepared<T, P: Params, F>(
+        &mut self,
+        stmt: &mut PreparedStatement,
+        params: P,
+        f: F,
+    ) -> Result<Vec<T>, EngineError>
+    where
+        F: FnMut(&Row<'_>) -> Result<T, EngineError>,
+    {
+        self.query_rows_prepared(stmt, params)?.mapped(f).collect()
+    }
+
+    /// Runs a closure inside an explicit write transaction, committing on `Ok` and rolling back
+    /// automatically on `Err` or panic unwind.
+    ///
+    /// # Errors
+    /// Propagates any error returned by `f` or by starting/committing the transaction.
+    pub fn transaction<T, E, F>(&mut self, f: F) -> Result<T, E>
+    where
+        E: From<EngineError>,
+        F: FnOnce(&mut TransactionSession<'_, S, J>) -> Result<T, E>,
+    {
+        let db_id = self.db_id;
+        let tx = self.tx_manager.begin().map_err(EngineError::from)?;
+        if let Err(err) = self.schema.refresh_in_tx(&tx) {
+            let _ = tx.rollback();
+            return Err(err.into());
+        }
+        let (outcome, needs_reload) = {
+            let mut session = TransactionSession {
+                db_id,
+                tx: Some(tx),
+                schema: &mut self.schema,
+                last_execution_stats: &mut self.last_execution_stats,
+                session_counters: &mut self.session_counters,
+                insert_cache: InsertPlanCache::new(),
+                insert_ops: Vec::new(),
+                rolled_back: false,
+            };
+            match f(&mut session) {
+                Ok(val) => {
+                    let mut reload = session.rolled_back;
+                    let res = if let Some(active) = session.tx.take() {
+                        match active.commit() {
+                            Ok(_) => Ok(val),
+                            Err(err) => {
+                                reload = true;
+                                Err(EngineError::from(err).into())
+                            }
+                        }
+                    } else {
+                        Ok(val)
+                    };
+                    (res, reload)
+                }
+                Err(err) => {
+                    if let Some(active) = session.tx.take() {
+                        let _ = active.rollback();
+                    }
+                    (Err(err), true)
+                }
+            }
+        };
+        if needs_reload {
+            let _ = self.schema.reload(&mut self.tx_manager);
+        } else if outcome.is_ok() {
+            self.schema.loaded_schema_cookie = self.tx_manager.pager().current_schema_cookie();
+        }
+        outcome
+    }
+
+    /// Runs a closure inside a pinned read-only snapshot transaction (`ReadSession`), releasing
+    /// the shared lock and WAL snapshot pin on return or panic.
+    ///
+    /// # Errors
+    /// Propagates any error returned by `f` or by starting the read transaction.
+    pub fn read_transaction<T, E, F>(&mut self, f: F) -> Result<T, E>
+    where
+        E: From<EngineError>,
+        F: FnOnce(&mut ReadSession<'_, S, J>) -> Result<T, E>,
+    {
+        let db_id = self.db_id;
+        let rtx = self.tx_manager.begin_read().map_err(EngineError::from)?;
+        {
+            let pager = rtx.pager();
+            let cookie = rtx.current_schema_cookie();
+            self.schema.refresh_from_pager(pager, cookie)?;
+        }
+        let mut session = ReadSession {
+            db_id,
+            tx: rtx,
+            schema: &self.schema,
+            last_execution_stats: &mut self.last_execution_stats,
+        };
+        f(&mut session)
+    }
 }
 
 enum ActiveDeferredTx<'tx, S: LockableStore + WritablePageStore, J: JournalStore> {
@@ -1707,6 +2126,778 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> TransactionSession<'
         }
         Ok(results)
     }
+
+    /// Executes a single SQL statement with typed parameters, returning the affected row count.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] if the transaction is closed, parsing/binding fails, or execution fails.
+    pub fn execute_params<P: Params>(
+        &mut self,
+        sql: &str,
+        params: P,
+    ) -> Result<usize, EngineError> {
+        let mut stmt = self.prepare(sql)?;
+        self.execute_prepared_params(&mut stmt, params)
+    }
+
+    /// Binds `params` into `stmt` and executes it inside this transaction, returning affected rows.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] if parameter binding or execution fails.
+    pub fn execute_prepared_params<P: Params>(
+        &mut self,
+        stmt: &mut PreparedStatement,
+        params: P,
+    ) -> Result<usize, EngineError> {
+        params.bind_to(stmt)?;
+        match self.execute_prepared(stmt)? {
+            ExecutionResult::RowsAffected(n) => Ok(n),
+            ExecutionResult::Query(q) => Ok(q.rows.len()),
+            ExecutionResult::Ok => Ok(0),
+        }
+    }
+
+    /// Executes a query with typed parameters inside this transaction, returning a streaming [`Rows`] cursor.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] if the transaction is closed, parsing/binding fails, or planning fails.
+    pub fn query_rows<P: Params>(
+        &mut self,
+        sql: &str,
+        params: P,
+    ) -> Result<Rows<'_, S, J>, EngineError> {
+        let mut stmt = self.prepare(sql)?;
+        self.query_rows_with_hint(&mut stmt, params, 64)
+    }
+
+    /// Binds `params` into `stmt` and returns a streaming [`Rows`] cursor inside this transaction.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] if the transaction is closed, binding fails, or planning fails.
+    pub fn query_rows_prepared<P: Params>(
+        &mut self,
+        stmt: &mut PreparedStatement,
+        params: P,
+    ) -> Result<Rows<'_, S, J>, EngineError> {
+        self.query_rows_with_hint(stmt, params, 64)
+    }
+
+    fn query_rows_with_hint<P: Params>(
+        &mut self,
+        stmt: &mut PreparedStatement,
+        params: P,
+        batch_hint: usize,
+    ) -> Result<Rows<'_, S, J>, EngineError> {
+        if stmt.db_id != self.db_id {
+            return Err(EngineError::Execution(
+                "prepared statement belongs to a different Database instance".to_owned(),
+            ));
+        }
+        validate_query_statement(&stmt.statement)?;
+        params.bind_to(stmt)?;
+        let tx = self
+            .tx
+            .as_ref()
+            .ok_or_else(|| EngineError::Execution("transaction already closed".to_owned()))?;
+        let plan = ensure_compiled_plan(stmt, self.schema, Some(&mut self.insert_cache))?.clone();
+        let bound_params = stmt.bound_values().to_vec();
+        open_rows_from_plan(
+            RowsReader::BorrowedWrite(tx),
+            &self.schema.catalog,
+            &plan,
+            bound_params,
+            batch_hint,
+            Some(self.last_execution_stats),
+        )
+    }
+
+    /// Executes a query expecting **exactly 1 row**, pulling at most 2 rows.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] on query failure, cardinality mismatch, or row extraction failure.
+    pub fn query_row<T, P: Params, F>(
+        &mut self,
+        sql: &str,
+        params: P,
+        f: F,
+    ) -> Result<T, EngineError>
+    where
+        F: FnOnce(&Row<'_>) -> Result<T, EngineError>,
+    {
+        let mut stmt = self.prepare(sql)?;
+        self.query_row_prepared(&mut stmt, params, f)
+    }
+
+    /// Executes a prepared query expecting **exactly 1 row**, pulling at most 2 rows.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] on query failure, cardinality mismatch, or row extraction failure.
+    pub fn query_row_prepared<T, P: Params, F>(
+        &mut self,
+        stmt: &mut PreparedStatement,
+        params: P,
+        f: F,
+    ) -> Result<T, EngineError>
+    where
+        F: FnOnce(&Row<'_>) -> Result<T, EngineError>,
+    {
+        let mut rows = self.query_rows_with_hint(stmt, params, 2)?;
+        collect_exactly_one_row(&mut rows, f)
+    }
+
+    /// Executes a query expecting **0 or 1 row**, pulling at most 2 rows.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] on query failure, cardinality mismatch, or row extraction failure.
+    pub fn query_optional<T, P: Params, F>(
+        &mut self,
+        sql: &str,
+        params: P,
+        f: F,
+    ) -> Result<Option<T>, EngineError>
+    where
+        F: FnOnce(&Row<'_>) -> Result<T, EngineError>,
+    {
+        let mut stmt = self.prepare(sql)?;
+        self.query_optional_prepared(&mut stmt, params, f)
+    }
+
+    /// Executes a prepared query expecting **0 or 1 row**, pulling at most 2 rows.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] on query failure, cardinality mismatch, or row extraction failure.
+    pub fn query_optional_prepared<T, P: Params, F>(
+        &mut self,
+        stmt: &mut PreparedStatement,
+        params: P,
+        f: F,
+    ) -> Result<Option<T>, EngineError>
+    where
+        F: FnOnce(&Row<'_>) -> Result<T, EngineError>,
+    {
+        let mut rows = self.query_rows_with_hint(stmt, params, 2)?;
+        collect_optional_row(&mut rows, f)
+    }
+
+    /// Executes a query and maps every returned row into `Vec<T>`.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] if query execution or row mapping fails.
+    pub fn query_map<T, P: Params, F>(
+        &mut self,
+        sql: &str,
+        params: P,
+        f: F,
+    ) -> Result<Vec<T>, EngineError>
+    where
+        F: FnMut(&Row<'_>) -> Result<T, EngineError>,
+    {
+        let mut stmt = self.prepare(sql)?;
+        self.query_map_prepared(&mut stmt, params, f)
+    }
+
+    /// Executes a prepared query and maps every returned row into `Vec<T>`.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] if query execution or row mapping fails.
+    pub fn query_map_prepared<T, P: Params, F>(
+        &mut self,
+        stmt: &mut PreparedStatement,
+        params: P,
+        f: F,
+    ) -> Result<Vec<T>, EngineError>
+    where
+        F: FnMut(&Row<'_>) -> Result<T, EngineError>,
+    {
+        self.query_rows_prepared(stmt, params)?.mapped(f).collect()
+    }
+}
+
+/// Interactive read-only snapshot session passed to [`Database::read_transaction`].
+pub struct ReadSession<'tx, S: LockableStore + WritablePageStore, J: JournalStore> {
+    db_id: u64,
+    tx: ReadTransaction<'tx, S, J>,
+    schema: &'tx SchemaState,
+    last_execution_stats: &'tx mut ExecutionStats,
+}
+
+impl<S: LockableStore + WritablePageStore, J: JournalStore> ReadSession<'_, S, J> {
+    /// Compiles a single read-only SQL statement against this snapshot's schema.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] if parsing fails, the statement is not a query, or planning fails.
+    pub fn prepare(&self, sql: &str) -> Result<PreparedStatement, EngineError> {
+        let parsed = parse_statement_for_prepare(sql)?;
+        validate_preparable_statement(&parsed.statement)?;
+        validate_query_statement(&parsed.statement)?;
+        let mut stmt = PreparedStatement::new(
+            self.db_id,
+            parsed.statement,
+            parsed.parameter_count,
+            parsed.named_slots,
+            None,
+        );
+        ensure_compiled_plan(&mut stmt, self.schema, None)?;
+        Ok(stmt)
+    }
+
+    /// Executes a single `SELECT`, `EXPLAIN QUERY PLAN`, or read `PRAGMA` inside this snapshot.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] if parsing, planning, or execution fails.
+    pub fn query(&mut self, sql: &str) -> Result<QueryResult, EngineError> {
+        let mut rows = self.query_rows(sql, ())?;
+        let columns = rows.column_names().to_vec();
+        let mut out = Vec::new();
+        while let Some(row) = rows.next_row()? {
+            out.push(row.as_slice().to_vec());
+        }
+        Ok(QueryResult { columns, rows: out })
+    }
+
+    /// Executes a query with typed parameters inside this snapshot, returning a streaming [`Rows`] cursor.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] if parsing, parameter binding, or planning fails.
+    pub fn query_rows<P: Params>(
+        &mut self,
+        sql: &str,
+        params: P,
+    ) -> Result<Rows<'_, S, J>, EngineError> {
+        let mut stmt = self.prepare(sql)?;
+        self.query_rows_with_hint(&mut stmt, params, 64)
+    }
+
+    /// Binds `params` into `stmt` and returns a streaming [`Rows`] cursor inside this snapshot.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] if parameter binding or planning fails.
+    pub fn query_rows_prepared<P: Params>(
+        &mut self,
+        stmt: &mut PreparedStatement,
+        params: P,
+    ) -> Result<Rows<'_, S, J>, EngineError> {
+        self.query_rows_with_hint(stmt, params, 64)
+    }
+
+    fn query_rows_with_hint<P: Params>(
+        &mut self,
+        stmt: &mut PreparedStatement,
+        params: P,
+        batch_hint: usize,
+    ) -> Result<Rows<'_, S, J>, EngineError> {
+        if stmt.db_id != self.db_id {
+            return Err(EngineError::Execution(
+                "prepared statement belongs to a different Database instance".to_owned(),
+            ));
+        }
+        validate_query_statement(&stmt.statement)?;
+        params.bind_to(stmt)?;
+        let plan = ensure_compiled_plan(stmt, self.schema, None)?.clone();
+        let bound_params = stmt.bound_values().to_vec();
+        open_rows_from_plan(
+            RowsReader::BorrowedRead(&self.tx),
+            &self.schema.catalog,
+            &plan,
+            bound_params,
+            batch_hint,
+            Some(self.last_execution_stats),
+        )
+    }
+
+    /// Executes a query expecting **exactly 1 row**, pulling at most 2 rows.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] on query failure, cardinality mismatch, or row extraction failure.
+    pub fn query_row<T, P: Params, F>(
+        &mut self,
+        sql: &str,
+        params: P,
+        f: F,
+    ) -> Result<T, EngineError>
+    where
+        F: FnOnce(&Row<'_>) -> Result<T, EngineError>,
+    {
+        let mut stmt = self.prepare(sql)?;
+        self.query_row_prepared(&mut stmt, params, f)
+    }
+
+    /// Executes a prepared query expecting **exactly 1 row**, pulling at most 2 rows.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] on query failure, cardinality mismatch, or row extraction failure.
+    pub fn query_row_prepared<T, P: Params, F>(
+        &mut self,
+        stmt: &mut PreparedStatement,
+        params: P,
+        f: F,
+    ) -> Result<T, EngineError>
+    where
+        F: FnOnce(&Row<'_>) -> Result<T, EngineError>,
+    {
+        let mut rows = self.query_rows_with_hint(stmt, params, 2)?;
+        collect_exactly_one_row(&mut rows, f)
+    }
+
+    /// Executes a query expecting **0 or 1 row**, pulling at most 2 rows.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] on query failure, cardinality mismatch, or row extraction failure.
+    pub fn query_optional<T, P: Params, F>(
+        &mut self,
+        sql: &str,
+        params: P,
+        f: F,
+    ) -> Result<Option<T>, EngineError>
+    where
+        F: FnOnce(&Row<'_>) -> Result<T, EngineError>,
+    {
+        let mut stmt = self.prepare(sql)?;
+        self.query_optional_prepared(&mut stmt, params, f)
+    }
+
+    /// Executes a prepared query expecting **0 or 1 row**, pulling at most 2 rows.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] on query failure, cardinality mismatch, or row extraction failure.
+    pub fn query_optional_prepared<T, P: Params, F>(
+        &mut self,
+        stmt: &mut PreparedStatement,
+        params: P,
+        f: F,
+    ) -> Result<Option<T>, EngineError>
+    where
+        F: FnOnce(&Row<'_>) -> Result<T, EngineError>,
+    {
+        let mut rows = self.query_rows_with_hint(stmt, params, 2)?;
+        collect_optional_row(&mut rows, f)
+    }
+
+    /// Executes a query and maps every returned row into `Vec<T>`.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] if query execution or row mapping fails.
+    pub fn query_map<T, P: Params, F>(
+        &mut self,
+        sql: &str,
+        params: P,
+        f: F,
+    ) -> Result<Vec<T>, EngineError>
+    where
+        F: FnMut(&Row<'_>) -> Result<T, EngineError>,
+    {
+        let mut stmt = self.prepare(sql)?;
+        self.query_map_prepared(&mut stmt, params, f)
+    }
+
+    /// Executes a prepared query and maps every returned row into `Vec<T>`.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] if query execution or row mapping fails.
+    pub fn query_map_prepared<T, P: Params, F>(
+        &mut self,
+        stmt: &mut PreparedStatement,
+        params: P,
+        f: F,
+    ) -> Result<Vec<T>, EngineError>
+    where
+        F: FnMut(&Row<'_>) -> Result<T, EngineError>,
+    {
+        self.query_rows_prepared(stmt, params)?.mapped(f).collect()
+    }
+}
+
+enum RowsReader<'tx, S: LockableStore + WritablePageStore, J: JournalStore> {
+    OwnedRead(ReadTransaction<'tx, S, J>),
+    BorrowedRead(&'tx ReadTransaction<'tx, S, J>),
+    BorrowedWrite(&'tx WriteTransaction<'tx, S, J>),
+}
+
+macro_rules! dispatch_rows_reader {
+    ($self:expr, $method:ident $(, $arg:expr)*) => {
+        match $self {
+            Self::OwnedRead(r) => QueryReader::$method(&mut (&*r) $(, $arg)*),
+            Self::BorrowedRead(r) => QueryReader::$method(&mut (*r) $(, $arg)*),
+            Self::BorrowedWrite(w) => QueryReader::$method(&mut (*w) $(, $arg)*),
+        }
+    };
+}
+
+impl<S: LockableStore + WritablePageStore, J: JournalStore> QueryReader for RowsReader<'_, S, J> {
+    fn cache_stats(&self) -> CacheStats {
+        match self {
+            Self::OwnedRead(r) => r.cache_stats(),
+            Self::BorrowedRead(r) => (*r).cache_stats(),
+            Self::BorrowedWrite(w) => (*w).cache_stats(),
+        }
+    }
+
+    fn read_table_with_metrics(
+        &mut self,
+        root_page: PageId,
+        stats: &mut ExecutionStats,
+    ) -> Result<Vec<TableLeafCell>, EngineError> {
+        dispatch_rows_reader!(self, read_table_with_metrics, root_page, stats)
+    }
+
+    fn count_table_rows_with_metrics(
+        &mut self,
+        root_page: PageId,
+        stats: &mut ExecutionStats,
+    ) -> Result<u64, EngineError> {
+        dispatch_rows_reader!(self, count_table_rows_with_metrics, root_page, stats)
+    }
+
+    fn visit_table_stream_with_metrics(
+        &mut self,
+        root_page: PageId,
+        stats: &mut ExecutionStats,
+        on_row: StreamRowVisitor<'_>,
+    ) -> Result<(), EngineError> {
+        dispatch_rows_reader!(
+            self,
+            visit_table_stream_with_metrics,
+            root_page,
+            stats,
+            on_row
+        )
+    }
+
+    fn visit_table_range_stream_with_metrics(
+        &mut self,
+        root_page: PageId,
+        lower_inclusive: Option<i64>,
+        upper_inclusive: Option<i64>,
+        reverse: bool,
+        stats: &mut ExecutionStats,
+        on_row: StreamRowVisitor<'_>,
+    ) -> Result<(), EngineError> {
+        dispatch_rows_reader!(
+            self,
+            visit_table_range_stream_with_metrics,
+            root_page,
+            lower_inclusive,
+            upper_inclusive,
+            reverse,
+            stats,
+            on_row
+        )
+    }
+
+    fn lookup_table_row_with_metrics(
+        &mut self,
+        root_page: PageId,
+        rowid: i64,
+        stats: &mut ExecutionStats,
+    ) -> Result<Option<TableLeafCell>, EngineError> {
+        dispatch_rows_reader!(self, lookup_table_row_with_metrics, root_page, rowid, stats)
+    }
+
+    fn seek_index_range_with_metrics(
+        &mut self,
+        req: IndexSeekRequest<'_>,
+        stats: &mut ExecutionStats,
+    ) -> Result<Vec<Vec<Value>>, EngineError> {
+        dispatch_rows_reader!(self, seek_index_range_with_metrics, req, stats)
+    }
+
+    fn visit_index_range_stream_with_metrics(
+        &mut self,
+        req: IndexSeekRequest<'_>,
+        stats: &mut ExecutionStats,
+        on_entry: StreamIndexVisitor<'_>,
+    ) -> Result<(), EngineError> {
+        dispatch_rows_reader!(
+            self,
+            visit_index_range_stream_with_metrics,
+            req,
+            stats,
+            on_entry
+        )
+    }
+
+    fn visit_index_range_stream_resumable_with_metrics(
+        &mut self,
+        req: IndexSeekRequest<'_>,
+        resume_after: Option<&[Value]>,
+        stats: &mut ExecutionStats,
+        on_entry: StreamIndexVisitor<'_>,
+    ) -> Result<(), EngineError> {
+        dispatch_rows_reader!(
+            self,
+            visit_index_range_stream_resumable_with_metrics,
+            req,
+            resume_after,
+            stats,
+            on_entry
+        )
+    }
+}
+
+/// Streaming cursor over query result rows.
+///
+/// Holds a read snapshot / shared lock (when created from [`Database`]) and releases it
+/// immediately when dropped, including on early `break` or `?`.
+pub struct Rows<'tx, S: LockableStore + WritablePageStore, J: JournalStore> {
+    reader: RowsReader<'tx, S, J>,
+    params: Vec<Value>,
+    stats: ExecutionStats,
+    subqueries: Vec<PhysicalSubquery>,
+    cache: Vec<Option<QueryResult>>,
+    ctes: Vec<(String, Vec<Vec<Value>>)>,
+    stream: Box<dyn super::stream::RowStream<RowsReader<'tx, S, J>> + 'tx>,
+    columns: Vec<String>,
+    current_row: Vec<Value>,
+    finished: bool,
+    last_execution_stats: Option<&'tx mut ExecutionStats>,
+    before_cache_stats: CacheStats,
+}
+
+impl<'tx, S: LockableStore + WritablePageStore, J: JournalStore> Rows<'tx, S, J> {
+    /// Returns the result column headers.
+    #[must_use]
+    pub fn column_names(&self) -> &[String] {
+        &self.columns
+    }
+
+    /// Advances the stream by one row, returning `Ok(None)` when exhausted.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] if reading pages, decoding records, or evaluating expressions fails.
+    pub fn next_row(&mut self) -> Result<Option<Row<'_>>, EngineError> {
+        if self.finished {
+            return Ok(None);
+        }
+        let mut ctx = ExecutorSubqueryContext {
+            reader: &mut self.reader,
+            params: &self.params,
+            stats: &mut self.stats,
+            subqueries: std::mem::take(&mut self.subqueries),
+            cache: std::mem::take(&mut self.cache),
+            ctes: std::mem::take(&mut self.ctes),
+        };
+        let res = self.stream.next_row(&mut ctx);
+        self.subqueries = ctx.subqueries;
+        self.cache = ctx.cache;
+        self.ctes = ctx.ctes;
+        match res {
+            Ok(Some(row)) => {
+                self.stats.rows_returned = self.stats.rows_returned.saturating_add(1);
+                self.current_row = row;
+                Ok(Some(Row::new(&self.columns, &self.current_row)))
+            }
+            Ok(None) => {
+                self.finished = true;
+                Ok(None)
+            }
+            Err(err) => {
+                self.finished = true;
+                Err(err)
+            }
+        }
+    }
+
+    /// Converts this [`Rows`] cursor into a [`std::iter::Iterator`] applying `f` to each [`Row`].
+    pub fn mapped<T, F>(self, f: F) -> MappedRows<'tx, S, J, F>
+    where
+        F: FnMut(&Row<'_>) -> Result<T, EngineError>,
+    {
+        MappedRows {
+            rows: self,
+            mapper: f,
+        }
+    }
+}
+
+impl<S: LockableStore + WritablePageStore, J: JournalStore> Drop for Rows<'_, S, J> {
+    fn drop(&mut self) {
+        if let Some(last) = self.last_execution_stats.take() {
+            let after = self.reader.cache_stats();
+            self.stats.cache_hits = after.hits.saturating_sub(self.before_cache_stats.hits);
+            self.stats.cache_misses = after.misses.saturating_sub(self.before_cache_stats.misses);
+            *last = self.stats;
+        }
+    }
+}
+
+/// Streaming [`Iterator`] adapter over [`Rows`] produced by [`Rows::mapped`].
+pub struct MappedRows<'tx, S: LockableStore + WritablePageStore, J: JournalStore, F> {
+    rows: Rows<'tx, S, J>,
+    mapper: F,
+}
+
+impl<T, S: LockableStore + WritablePageStore, J: JournalStore, F> Iterator
+    for MappedRows<'_, S, J, F>
+where
+    F: FnMut(&Row<'_>) -> Result<T, EngineError>,
+{
+    type Item = Result<T, EngineError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self.rows.next_row() {
+            Ok(Some(row)) => Some((self.mapper)(&row)),
+            Ok(None) => None,
+            Err(err) => Some(Err(err)),
+        }
+    }
+}
+
+fn validate_query_statement(stmt: &Statement) -> Result<(), EngineError> {
+    let is_query_stmt = matches!(stmt, Statement::Select(_) | Statement::ExplainQueryPlan(_))
+        || matches!(
+            stmt,
+            Statement::Pragma { name, arg, .. } if !is_mutating_pragma(name, arg.as_ref())
+        );
+    if !is_query_stmt {
+        return Err(EngineError::Execution(
+            "query_rows() requires a SELECT, EXPLAIN QUERY PLAN, or read PRAGMA statement"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn open_rows_from_plan<'tx, S: LockableStore + WritablePageStore + 'tx, J: JournalStore + 'tx>(
+    mut reader: RowsReader<'tx, S, J>,
+    catalog: &Catalog,
+    plan: &PhysicalPlan,
+    params: Vec<Value>,
+    batch_hint: usize,
+    last_execution_stats: Option<&'tx mut ExecutionStats>,
+) -> Result<Rows<'tx, S, J>, EngineError> {
+    let before_cache_stats = reader.cache_stats();
+    let mut stats = ExecutionStats::default();
+    let mut subqueries = Vec::new();
+    let mut cache = Vec::new();
+    let mut ctes = Vec::new();
+
+    let (columns, stream) = match plan {
+        PhysicalPlan::Query(op) => {
+            let columns = operator_output_columns(op).unwrap_or_default();
+            let inner_op = match op {
+                PhysicalOperator::SubqueryScope {
+                    input,
+                    subqueries: sqs,
+                } => {
+                    subqueries.clone_from(sqs);
+                    cache = vec![None; subqueries.len()];
+                    input.as_ref()
+                }
+                _ => op,
+            };
+            let mut ctx = ExecutorSubqueryContext {
+                reader: &mut reader,
+                params: &params,
+                stats: &mut stats,
+                subqueries: std::mem::take(&mut subqueries),
+                cache: std::mem::take(&mut cache),
+                ctes: std::mem::take(&mut ctes),
+            };
+            let stream = super::stream::build_owned_row_stream(inner_op, &mut ctx, batch_hint)?;
+            subqueries = ctx.subqueries;
+            cache = ctx.cache;
+            ctes = ctx.ctes;
+            (columns, stream)
+        }
+        PhysicalPlan::ExplainQueryPlan(inner) => (
+            vec!["detail".to_owned()],
+            super::stream::build_slice_row_stream(explain_physical_plan(inner)),
+        ),
+        PhysicalPlan::Pragma { schema, name, arg } => {
+            let qr = match &reader {
+                RowsReader::OwnedRead(r) => {
+                    execute_read_pragma_in_rtx(r, catalog, schema.as_deref(), name, arg.as_ref())?
+                }
+                RowsReader::BorrowedRead(r) => {
+                    execute_read_pragma_in_rtx(r, catalog, schema.as_deref(), name, arg.as_ref())?
+                }
+                RowsReader::BorrowedWrite(_) => {
+                    return Err(EngineError::Execution(
+                        "PRAGMA via query_rows inside write transaction is not supported; use execute()"
+                            .to_owned(),
+                    ));
+                }
+            };
+            (qr.columns, super::stream::build_slice_row_stream(qr.rows))
+        }
+        _ => {
+            return Err(EngineError::Execution(
+                "query_rows() requires a SELECT, EXPLAIN QUERY PLAN, or read PRAGMA statement"
+                    .to_owned(),
+            ));
+        }
+    };
+
+    Ok(Rows {
+        reader,
+        params,
+        stats,
+        subqueries,
+        cache,
+        ctes,
+        stream,
+        columns,
+        current_row: Vec::new(),
+        finished: false,
+        last_execution_stats,
+        before_cache_stats,
+    })
+}
+
+fn execute_read_pragma_in_rtx<S: LockableStore + WritablePageStore, J: JournalStore>(
+    rtx: &ReadTransaction<'_, S, J>,
+    catalog: &Catalog,
+    schema: Option<&str>,
+    name: &str,
+    arg: Option<&crate::sql::PragmaArg>,
+) -> Result<QueryResult, EngineError> {
+    validate_pragma_schema(schema)?;
+    let res = if name.eq_ignore_ascii_case("journal_mode") {
+        let mode = if rtx.is_wal_mode() { "wal" } else { "delete" };
+        journal_mode_query_result(mode)
+    } else if name.eq_ignore_ascii_case("busy_timeout") {
+        busy_timeout_query_result(Duration::ZERO)
+    } else {
+        execute_read_pragma(rtx, catalog, schema, name, arg, rtx.sync_mode())?
+    };
+    match res {
+        ExecutionResult::Query(qr) => Ok(qr),
+        _ => Ok(QueryResult::default()),
+    }
+}
+
+fn collect_exactly_one_row<T, S: LockableStore + WritablePageStore, J: JournalStore, F>(
+    rows: &mut Rows<'_, S, J>,
+    f: F,
+) -> Result<T, EngineError>
+where
+    F: FnOnce(&Row<'_>) -> Result<T, EngineError>,
+{
+    let Some(first) = rows.next_row()? else {
+        return Err(EngineError::QueryReturnedNoRows);
+    };
+    let val = f(&first)?;
+    if rows.next_row()?.is_some() {
+        return Err(EngineError::QueryReturnedMoreThanOneRow);
+    }
+    Ok(val)
+}
+
+fn collect_optional_row<T, S: LockableStore + WritablePageStore, J: JournalStore, F>(
+    rows: &mut Rows<'_, S, J>,
+    f: F,
+) -> Result<Option<T>, EngineError>
+where
+    F: FnOnce(&Row<'_>) -> Result<T, EngineError>,
+{
+    let Some(first) = rows.next_row()? else {
+        return Ok(None);
+    };
+    let val = f(&first)?;
+    if rows.next_row()?.is_some() {
+        return Err(EngineError::QueryReturnedMoreThanOneRow);
+    }
+    Ok(Some(val))
 }
 
 fn ensure_compiled_plan<'a>(
@@ -2099,9 +3290,10 @@ where
         if let Some(ref mut seen) = batch_rowids
             && !seen.insert(rowid)
         {
-            return Err(EngineError::Execution(format!(
-                "UNIQUE constraint failed: duplicate primary key rowid {rowid}"
-            )));
+            return Err(EngineError::Constraint {
+                kind: super::ConstraintKind::PrimaryKey,
+                message: format!("UNIQUE constraint failed: duplicate primary key rowid {rowid}"),
+            });
         }
         if !checked_non_duplicate
             && highest_existing.is_some_and(|m| rowid <= m)
@@ -2109,9 +3301,10 @@ where
                 .lookup_table_row(target.schema.root_page, rowid)?
                 .is_some()
         {
-            return Err(EngineError::Execution(format!(
-                "UNIQUE constraint failed: duplicate primary key rowid {rowid}"
-            )));
+            return Err(EngineError::Constraint {
+                kind: super::ConstraintKind::PrimaryKey,
+                message: format!("UNIQUE constraint failed: duplicate primary key rowid {rowid}"),
+            });
         }
 
         validate_not_null(&target.schema, target.rowid_alias_idx, &coerced)?;
@@ -2153,7 +3346,10 @@ fn validate_check_constraints(
     for expr in &schema.checks {
         let val = eval_expr_with_params(expr, &schema.columns, eval_slice, &[], &[])?;
         if !check_constraint_passes(val.as_ref()) {
-            return Err(EngineError::Execution("CHECK constraint failed".to_owned()));
+            return Err(EngineError::Constraint {
+                kind: super::ConstraintKind::Check,
+                message: "CHECK constraint failed".to_owned(),
+            });
         }
     }
     Ok(())
@@ -2276,9 +3472,10 @@ fn execute_upsert_rows<S: LockableStore + WritablePageStore, J: JournalStore>(
                         .map(|(_, rid)| (c, *rid))
                 });
                 let Some((clause, existing_rid)) = matched else {
-                    return Err(EngineError::Execution(
-                        "UNIQUE constraint failed".to_owned(),
-                    ));
+                    return Err(EngineError::Constraint {
+                        kind: super::ConstraintKind::Unique,
+                        message: "UNIQUE constraint failed".to_owned(),
+                    });
                 };
                 match &clause.action {
                     PlannedUpsertAction::DoNothing => {}
@@ -2350,10 +3547,13 @@ fn execute_upsert_rows<S: LockableStore + WritablePageStore, J: JournalStore>(
                             match updated[alias_idx] {
                                 Value::Integer(rid) => rid,
                                 Value::Null => {
-                                    return Err(EngineError::Execution(format!(
-                                        "NOT NULL constraint failed: {}.{}",
-                                        schema.name, schema.columns[alias_idx].name
-                                    )));
+                                    return Err(EngineError::Constraint {
+                                        kind: super::ConstraintKind::NotNull,
+                                        message: format!(
+                                            "NOT NULL constraint failed: {}.{}",
+                                            schema.name, schema.columns[alias_idx].name
+                                        ),
+                                    });
                                 }
                                 _ => {
                                     return Err(EngineError::Execution(format!(
@@ -2368,9 +3568,12 @@ fn execute_upsert_rows<S: LockableStore + WritablePageStore, J: JournalStore>(
                         if new_rowid != existing_rid
                             && tx.lookup_table_row(schema.root_page, new_rowid)?.is_some()
                         {
-                            return Err(EngineError::Execution(format!(
-                                "UNIQUE constraint failed: duplicate primary key rowid {new_rowid}"
-                            )));
+                            return Err(EngineError::Constraint {
+                                kind: super::ConstraintKind::PrimaryKey,
+                                message: format!(
+                                    "UNIQUE constraint failed: duplicate primary key rowid {new_rowid}"
+                                ),
+                            });
                         }
 
                         validate_not_null(schema, target.rowid_alias_idx, &updated)?;
@@ -2692,10 +3895,13 @@ fn execute_update<S: LockableStore + WritablePageStore, J: JournalStore>(
                         .lookup_table_row(plan.schema.root_page, item.new_rowid)?
                         .is_some())
             {
-                return Err(EngineError::Execution(format!(
-                    "UNIQUE constraint failed: duplicate primary key rowid {}",
-                    item.new_rowid
-                )));
+                return Err(EngineError::Constraint {
+                    kind: super::ConstraintKind::PrimaryKey,
+                    message: format!(
+                        "UNIQUE constraint failed: duplicate primary key rowid {}",
+                        item.new_rowid
+                    ),
+                });
             }
         }
     }

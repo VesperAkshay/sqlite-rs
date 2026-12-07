@@ -9,8 +9,9 @@ pub mod transaction;
 mod wal_coord;
 
 pub use execution::{
-    Database, DeferredSession, EngineError, ExecutionResult, ExecutionStats, PreparedStatement,
-    QueryResult, ToSql, TransactionSession,
+    ConstraintKind, Database, DeferredSession, EngineError, ExecutionResult, ExecutionStats,
+    FromSql, MappedRows, OpenOptions, Params, PreparedStatement, QueryResult, ReadSession, Row,
+    Rows, ToSql, TransactionSession,
 };
 pub use planner::PlanError;
 pub use schema::{DatabaseStats, IndexStats, SchemaError, TableStats};
