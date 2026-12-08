@@ -465,7 +465,7 @@ impl FromSql for i64 {
     }
 }
 
-impl_from_sql_int!(i32, i16, i8, isize, u32, u16, u8);
+impl_from_sql_int!(i32, i16, i8, isize, u64, usize, u32, u16, u8);
 
 impl FromSql for f64 {
     fn from_sql(value: &Value) -> Result<Self, EngineError> {
@@ -488,8 +488,18 @@ impl FromSql for f64 {
 impl FromSql for f32 {
     fn from_sql(value: &Value) -> Result<Self, EngineError> {
         match value {
-            #[allow(clippy::cast_possible_truncation)]
-            Value::Real(f) => Ok(*f as f32),
+            Value::Real(f) => {
+                #[allow(clippy::cast_possible_truncation)]
+                let f32_val = *f as f32;
+                if f.is_finite() && !f32_val.is_finite() {
+                    return Err(type_mismatch(
+                        "f32",
+                        value,
+                        format!("real value {f} overflows f32"),
+                    ));
+                }
+                Ok(f32_val)
+            }
             #[allow(clippy::cast_precision_loss)]
             Value::Integer(i) => Ok(*i as f32),
             _ => Err(type_mismatch(

@@ -197,6 +197,7 @@ fn n54a_autoindex_order_dedup_and_bidirectional_reopen() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn n54a_check_constraints_and_upsert_rollback_delete_and_wal() {
     for wal in [false, true] {
         let (rust_path, ref_path) = temp_pair(if wal { "upsert_wal" } else { "upsert_del" });
@@ -245,14 +246,20 @@ fn n54a_check_constraints_and_upsert_rollback_delete_and_wal() {
                 &ref_path,
                 "INSERT INTO items VALUES (1, 'Gamma', 5) ON CONFLICT DO NOTHING;",
             );
-            assert_diff_query(&mut db, &ref_path, "SELECT changes(), last_insert_rowid();");
+            let rs_c1 = db
+                .query("SELECT changes(), last_insert_rowid();")
+                .unwrap()
+                .rows;
 
             assert_diff_stmt_parity(
                 &mut db,
                 &ref_path,
                 "INSERT INTO items VALUES (2, 'BETA', 5) ON CONFLICT(code) DO UPDATE SET qty = qty + excluded.qty WHERE excluded.qty > 100;",
             );
-            assert_diff_query(&mut db, &ref_path, "SELECT changes(), last_insert_rowid();");
+            let rs_c2 = db
+                .query("SELECT changes(), last_insert_rowid();")
+                .unwrap()
+                .rows;
 
             // DO UPDATE with COLLATE NOCASE conflict target + excluded.*
             assert_diff_stmt_parity(
@@ -260,7 +267,10 @@ fn n54a_check_constraints_and_upsert_rollback_delete_and_wal() {
                 &ref_path,
                 "INSERT INTO items VALUES (99, 'alpha', 7) ON CONFLICT(code) DO UPDATE SET qty = items.qty + excluded.qty;",
             );
-            assert_diff_query(&mut db, &ref_path, "SELECT changes(), last_insert_rowid();");
+            let rs_c3 = db
+                .query("SELECT changes(), last_insert_rowid();")
+                .unwrap()
+                .rows;
 
             // SELECT must not reset changes()
             assert_diff_query(
@@ -268,7 +278,36 @@ fn n54a_check_constraints_and_upsert_rollback_delete_and_wal() {
                 &ref_path,
                 "SELECT id, code, qty FROM items ORDER BY id ASC;",
             );
-            assert_diff_query(&mut db, &ref_path, "SELECT changes();");
+            let rs_c4 = db.query("SELECT changes();").unwrap().rows;
+
+            // Compare session counters in a single sqlite3 connection (since separate CLI processes reset counters).
+            let seq_db = ref_path.with_file_name("ref_seq.db");
+            let _ = std::fs::remove_file(&seq_db);
+            let seq_out = run_sqlite3_script(
+                &seq_db,
+                "CREATE TABLE items (id INTEGER PRIMARY KEY, code TEXT COLLATE NOCASE UNIQUE, qty INT CHECK (qty >= 0));
+                 INSERT INTO items VALUES (1, 'Alpha', 10), (2, 'Beta', 20);
+                 INSERT INTO items VALUES (1, 'Gamma', 5) ON CONFLICT DO NOTHING;
+                 SELECT changes(), last_insert_rowid();
+                 INSERT INTO items VALUES (2, 'BETA', 5) ON CONFLICT(code) DO UPDATE SET qty = qty + excluded.qty WHERE excluded.qty > 100;
+                 SELECT changes(), last_insert_rowid();
+                 INSERT INTO items VALUES (99, 'alpha', 7) ON CONFLICT(code) DO UPDATE SET qty = items.qty + excluded.qty;
+                 SELECT changes(), last_insert_rowid();
+                 SELECT id, code, qty FROM items ORDER BY id ASC;
+                 SELECT changes();",
+            )
+            .unwrap();
+            let seq_lines: Vec<&str> = seq_out.lines().collect();
+            let fmt_rows = |rows: &[Vec<Value>]| -> String {
+                rows.iter()
+                    .map(|r| r.iter().map(format_val).collect::<Vec<_>>().join("|"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            assert_eq!(fmt_rows(&rs_c1), seq_lines[0]);
+            assert_eq!(fmt_rows(&rs_c2), seq_lines[1]);
+            assert_eq!(fmt_rows(&rs_c3), seq_lines[2]);
+            assert_eq!(fmt_rows(&rs_c4), seq_lines[5]);
 
             // Multi-row self-conflicting UPSERT
             assert_diff_stmt_parity(

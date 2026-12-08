@@ -229,15 +229,22 @@ impl TableSchema {
             resolved.push(ColumnSchema::from_def(def));
         }
 
+        let mut table_pk_count = 0_usize;
         for constraint in constraints {
-            if let TableConstraint::Check { expr, .. } = constraint {
-                checks.push(expr);
+            match constraint {
+                TableConstraint::Check { expr, .. } => {
+                    checks.push(expr);
+                }
+                TableConstraint::PrimaryKey { .. } => {
+                    table_pk_count += 1;
+                }
+                TableConstraint::Unique { .. } => {}
             }
         }
 
-        if pk_count > 1 {
+        if pk_count > 1 || table_pk_count > 1 {
             return Err(SchemaError::InvalidTableDefinition(format!(
-                "table '{name}' has multiple column-level PRIMARY KEY declarations"
+                "table '{name}' has multiple PRIMARY KEY declarations"
             )));
         }
 
@@ -589,13 +596,51 @@ pub(crate) fn rewrite_rename_table_in_table_sql(
             "cannot rewrite table name in malformed CREATE TABLE SQL: {raw_sql}"
         )));
     };
-    if token_ident_name(raw_sql, target).is_none() {
-        return Err(SchemaError::InvalidAlterTable(format!(
+    let old_table = token_ident_name(raw_sql, target).ok_or_else(|| {
+        SchemaError::InvalidAlterTable(format!(
             "expected table identifier in CREATE TABLE SQL: {raw_sql}"
-        )));
-    }
+        ))
+    })?;
     let formatted = format_sql_ident(new_table);
-    let rewritten = apply_span_edits(raw_sql, vec![(target.start, target.end)], &formatted);
+    let mut edits = vec![(target.start, target.end)];
+
+    // Also rewrite `old_table.col` qualified references inside `CHECK (...)` expressions.
+    let mut i = 0;
+    while i < tokens.len() {
+        if matches!(tokens[i].kind, TokenKind::Keyword(Keyword::Check))
+            && i + 1 < tokens.len()
+            && tokens[i + 1].kind == TokenKind::LParen
+        {
+            let mut depth = 0_usize;
+            let mut j = i + 1;
+            while j < tokens.len() {
+                match tokens[j].kind {
+                    TokenKind::LParen => depth += 1,
+                    TokenKind::RParen => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                if j + 2 < tokens.len()
+                    && tokens[j + 1].kind == TokenKind::Dot
+                    && token_ident_name(raw_sql, &tokens[j])
+                        .is_some_and(|q| q.eq_ignore_ascii_case(old_table))
+                    && token_ident_name(raw_sql, &tokens[j + 2]).is_some()
+                {
+                    edits.push((tokens[j].start, tokens[j].end));
+                }
+                j += 1;
+            }
+            i = j + 1;
+        } else {
+            i += 1;
+        }
+    }
+    edits.sort_by_key(|a| std::cmp::Reverse(a.0));
+    let rewritten = apply_span_edits(raw_sql, edits, &formatted);
     validate_rewritten_table_ddl(&rewritten)?;
     Ok(rewritten)
 }

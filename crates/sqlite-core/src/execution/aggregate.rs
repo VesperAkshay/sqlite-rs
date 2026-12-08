@@ -2,6 +2,7 @@
 
 use std::cell::Cell;
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeSet, BinaryHeap};
 use std::hash::{Hash, Hasher};
@@ -147,18 +148,19 @@ enum Accumulator {
     CountAll(u64),
     CountExpr {
         count: u64,
-        distinct_seen: Option<Vec<Value>>,
+        distinct_seen: Option<DistinctSet>,
     },
     SumOrAvg {
         is_avg: bool,
         is_total: bool,
         has_value: bool,
-        int_sum: i64,
+        int_sum: i128,
         int_overflowed: bool,
         float_sum: f64,
+        float_err: f64,
         float_mode: bool,
         count: u64,
-        distinct_seen: Option<Vec<Value>>,
+        distinct_seen: Option<DistinctSet>,
     },
     MinMax {
         is_max: bool,
@@ -166,8 +168,14 @@ enum Accumulator {
     },
     GroupConcat {
         buf: Option<String>,
-        distinct_seen: Option<Vec<Value>>,
+        distinct_seen: Option<DistinctSet>,
     },
+}
+
+#[derive(Default)]
+struct DistinctSet {
+    values: Vec<Value>,
+    buckets: HashMap<u64, Vec<usize>>,
 }
 
 impl Accumulator {
@@ -183,7 +191,11 @@ impl Accumulator {
                 "expected aggregate function, found {expr:?}"
             )));
         };
-        let distinct_seen = if *distinct { Some(Vec::new()) } else { None };
+        let distinct_seen = if *distinct {
+            Some(DistinctSet::default())
+        } else {
+            None
+        };
         match name.to_ascii_uppercase().as_str() {
             "COUNT" if *wildcard => Ok(Self::CountAll(0)),
             "COUNT" => Ok(Self::CountExpr {
@@ -197,6 +209,7 @@ impl Accumulator {
                 int_sum: 0,
                 int_overflowed: false,
                 float_sum: 0.0,
+                float_err: 0.0,
                 float_mode: false,
                 count: 0,
                 distinct_seen,
@@ -208,6 +221,7 @@ impl Accumulator {
                 int_sum: 0,
                 int_overflowed: false,
                 float_sum: 0.0,
+                float_err: 0.0,
                 float_mode: true,
                 count: 0,
                 distinct_seen,
@@ -219,6 +233,7 @@ impl Accumulator {
                 int_sum: 0,
                 int_overflowed: false,
                 float_sum: 0.0,
+                float_err: 0.0,
                 float_mode: false,
                 count: 0,
                 distinct_seen,
@@ -328,6 +343,7 @@ impl Accumulator {
                 int_sum,
                 int_overflowed,
                 float_sum,
+                float_err,
                 float_mode,
                 count,
                 distinct_seen,
@@ -355,18 +371,22 @@ impl Accumulator {
                 };
                 match agg_num {
                     Numeric::Int(i) => {
-                        *float_sum += int_to_f64(i);
-                        if !*float_mode && !*int_overflowed {
-                            if let Some(next) = int_sum.checked_add(i) {
-                                *int_sum = next;
-                            } else {
-                                *int_overflowed = true;
-                            }
+                        if let Some(next) = int_sum.checked_add(i128::from(i)) {
+                            *int_sum = next;
+                        } else {
+                            #[allow(clippy::cast_precision_loss)]
+                            let int_sum_f64 = *int_sum as f64;
+                            neumaier_add(float_sum, float_err, int_sum_f64);
+                            neumaier_add(float_sum, float_err, int_to_f64(i));
+                            *int_sum = 0;
+                        }
+                        if i64::try_from(*int_sum).is_err() {
+                            *int_overflowed = true;
                         }
                     }
                     Numeric::Float(f) => {
                         *float_mode = true;
-                        *float_sum += f;
+                        neumaier_add(float_sum, float_err, f);
                     }
                 }
             }
@@ -409,12 +429,27 @@ impl Accumulator {
                 int_sum,
                 int_overflowed,
                 float_sum,
+                float_err,
                 float_mode,
                 count,
                 ..
             } => {
+                #[allow(clippy::cast_precision_loss)]
+                let int_f64 = int_sum as f64;
+                let effective_float_sum = if float_mode {
+                    let mut s = float_sum;
+                    let mut e = float_err;
+                    neumaier_add(&mut s, &mut e, int_f64);
+                    s + e
+                } else {
+                    int_f64
+                };
                 if is_total {
-                    return Ok(Value::Real(if has_value { float_sum } else { 0.0 }));
+                    return Ok(Value::Real(if has_value {
+                        effective_float_sum
+                    } else {
+                        0.0
+                    }));
                 }
                 if !has_value {
                     return Ok(Value::Null);
@@ -422,13 +457,15 @@ impl Accumulator {
                 if is_avg {
                     #[allow(clippy::cast_precision_loss)]
                     let denom = count as f64;
-                    Ok(Value::Real(float_sum / denom))
+                    Ok(Value::Real(effective_float_sum / denom))
                 } else if float_mode {
-                    Ok(Value::Real(float_sum))
+                    Ok(Value::Real(effective_float_sum))
                 } else if int_overflowed {
                     Err(EngineError::Execution("integer overflow".to_owned()))
                 } else {
-                    Ok(Value::Integer(int_sum))
+                    Ok(Value::Integer(i64::try_from(int_sum).map_err(|_| {
+                        EngineError::Execution("integer overflow".to_owned())
+                    })?))
                 }
             }
             Self::MinMax { best, .. } => Ok(best.unwrap_or(Value::Null)),
@@ -437,26 +474,43 @@ impl Accumulator {
     }
 }
 
+fn neumaier_add(sum: &mut f64, err: &mut f64, x: f64) {
+    let t = *sum + x;
+    if sum.abs() >= x.abs() {
+        *err += (*sum - t) + x;
+    } else {
+        *err += (x - t) + *sum;
+    }
+    *sum = t;
+}
+
 fn is_seen_distinct(
-    seen: Option<&mut Vec<Value>>,
+    seen: Option<&mut DistinctSet>,
     val: ValueRef<'_>,
     owned_allocs: &mut u64,
 ) -> bool {
-    let Some(list) = seen else {
+    let Some(set) = seen else {
         return false;
     };
-    if list.iter().any(|existing| {
-        existing
-            .as_ref()
-            .sqlite_cmp_collation(val, sqlite_types::Collation::Binary)
-            == Ordering::Equal
-    }) {
+    let mut hasher = DefaultHasher::new();
+    hash_value_ref(val, &mut hasher);
+    let hash = hasher.finish();
+    if let Some(indices) = set.buckets.get(&hash)
+        && indices.iter().any(|&idx| {
+            set.values[idx]
+                .as_ref()
+                .sqlite_cmp_collation(val, sqlite_types::Collation::Binary)
+                == Ordering::Equal
+        })
+    {
         return true;
     }
     if matches!(val, ValueRef::Text(_) | ValueRef::Blob(_)) {
         *owned_allocs = owned_allocs.saturating_add(1);
     }
-    list.push(val.to_owned());
+    let idx = set.values.len();
+    set.values.push(val.to_owned());
+    set.buckets.entry(hash).or_default().push(idx);
     false
 }
 

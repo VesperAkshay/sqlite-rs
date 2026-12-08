@@ -654,8 +654,7 @@ impl PhysicalPlanner {
             && !select.distinct
             && matches!(select.from_source, TableSource::BaseTable)
         {
-            let subqueries = std::mem::take(&mut select.subqueries);
-            let op = Self::plan_simple_single_table(select, stats);
+            let (op, subqueries) = Self::plan_simple_single_table(select, stats);
             if !subqueries.is_empty() {
                 return PhysicalOperator::SubqueryScope {
                     input: Box::new(op),
@@ -665,7 +664,6 @@ impl PhysicalPlanner {
             return op;
         }
 
-        let subqueries = std::mem::take(&mut select.subqueries);
         let (source_op, row_columns, join_order_satisfied) = if select.joins.is_empty() {
             let mut conjuncts = Vec::new();
             if let Some(ref filter) = select.filter {
@@ -682,6 +680,7 @@ impl PhysicalPlanner {
         } else {
             plan_join_pipeline(&select, stats)
         };
+        let subqueries = std::mem::take(&mut select.subqueries);
 
         let mut op = if is_aggregate {
             PhysicalOperator::Aggregate {
@@ -730,7 +729,10 @@ impl PhysicalPlanner {
         op
     }
 
-    fn plan_simple_single_table(select: SelectPlan, stats: &DatabaseStats) -> PhysicalOperator {
+    fn plan_simple_single_table(
+        mut select: SelectPlan,
+        stats: &DatabaseStats,
+    ) -> (PhysicalOperator, Vec<LogicalSubquery>) {
         let mut conjuncts = Vec::new();
         if let Some(ref filter) = select.filter {
             flatten_and(filter, &mut conjuncts);
@@ -738,6 +740,7 @@ impl PhysicalPlanner {
 
         let rowid_cand = select_rowid_candidate(&select, &conjuncts);
         let chosen = select_best_index(&select, &conjuncts, stats);
+        let subqueries = std::mem::take(&mut select.subqueries);
         let prefer_rowid = match (&rowid_cand, &chosen) {
             (Some(rc), Some(idx)) => {
                 if rc.eq_expr.is_some() {
@@ -825,7 +828,7 @@ impl PhysicalPlanner {
                 offset: select.offset,
             };
         }
-        op
+        (op, subqueries)
     }
 }
 
@@ -1289,13 +1292,25 @@ pub(crate) fn plan_table_source_costed(
             Vec::new()
         },
         filter: combine_conjuncts(conjuncts),
-        group_by: Vec::new(),
-        having: None,
+        group_by: if full_select.joins.is_empty() {
+            full_select.group_by.clone()
+        } else {
+            Vec::new()
+        },
+        having: if full_select.joins.is_empty() {
+            full_select.having.clone()
+        } else {
+            None
+        },
         aggregates: Vec::new(),
         order_by: order_by_for_table,
         limit: None,
         offset: None,
-        subqueries: Vec::new(),
+        subqueries: if full_select.joins.is_empty() {
+            full_select.subqueries.clone()
+        } else {
+            Vec::new()
+        },
     };
     let seq_cost = CostModel::estimate_table_scan_cost(&single_select, stats, conjuncts.len());
     let rowid_cand = if single_select.order_by.is_empty() {
@@ -1894,13 +1909,171 @@ fn is_covering_index(
     for expr in residual {
         collect_expr_col_indices(expr, schema, &mut needed_cols);
     }
+    for gb in &select.group_by {
+        collect_expr_col_indices(gb, schema, &mut needed_cols);
+    }
+    if let Some(ref having) = select.having {
+        collect_expr_col_indices(having, schema, &mut needed_cols);
+    }
     for item in &select.order_by {
         collect_expr_col_indices(&item.expr, schema, &mut needed_cols);
+    }
+    for sq in &select.subqueries {
+        if sq.is_correlated {
+            collect_logical_plan_col_indices(
+                &sq.plan,
+                schema,
+                Some(select.from_qualifier.as_str()),
+                &mut needed_cols,
+            );
+        }
     }
 
     needed_cols.into_iter().all(|col_idx| {
         Some(col_idx) == rowid_alias || index.columns.iter().any(|ic| ic.column_index == col_idx)
     })
+}
+
+fn collect_logical_plan_col_indices(
+    plan: &LogicalPlan,
+    schema: &TableSchema,
+    qualifier: Option<&str>,
+    out: &mut Vec<usize>,
+) {
+    match plan {
+        LogicalPlan::Select(sel) => {
+            for proj in &sel.projections {
+                collect_subquery_expr_col_indices(&proj.expr, schema, qualifier, out);
+            }
+            if let Some(ref f) = sel.filter {
+                collect_subquery_expr_col_indices(f, schema, qualifier, out);
+            }
+            for join in &sel.joins {
+                if let Some(ref on) = join.on {
+                    collect_subquery_expr_col_indices(on, schema, qualifier, out);
+                }
+            }
+            for gb in &sel.group_by {
+                collect_subquery_expr_col_indices(gb, schema, qualifier, out);
+            }
+            if let Some(ref h) = sel.having {
+                collect_subquery_expr_col_indices(h, schema, qualifier, out);
+            }
+            for item in &sel.order_by {
+                collect_subquery_expr_col_indices(&item.expr, schema, qualifier, out);
+            }
+            for sq in &sel.subqueries {
+                collect_logical_plan_col_indices(&sq.plan, schema, qualifier, out);
+            }
+        }
+        LogicalPlan::ConstantSelect(sel) => {
+            for proj in &sel.projections {
+                collect_subquery_expr_col_indices(&proj.expr, schema, qualifier, out);
+            }
+            for sq in &sel.subqueries {
+                collect_logical_plan_col_indices(&sq.plan, schema, qualifier, out);
+            }
+        }
+        LogicalPlan::CompoundSelect(comp) => {
+            collect_logical_plan_col_indices(&comp.left, schema, qualifier, out);
+            collect_logical_plan_col_indices(&comp.right, schema, qualifier, out);
+            for item in &comp.order_by {
+                collect_subquery_expr_col_indices(&item.expr, schema, qualifier, out);
+            }
+        }
+        LogicalPlan::WithQuery(wq) => {
+            for cte in &wq.ctes {
+                collect_logical_plan_col_indices(&cte.query, schema, qualifier, out);
+            }
+            collect_logical_plan_col_indices(&wq.body, schema, qualifier, out);
+        }
+        _ => {}
+    }
+}
+
+fn collect_subquery_expr_col_indices(
+    expr: &Expr,
+    schema: &TableSchema,
+    qualifier: Option<&str>,
+    out: &mut Vec<usize>,
+) {
+    match expr {
+        Expr::Literal(_)
+        | Expr::Parameter { .. }
+        | Expr::Exists { .. }
+        | Expr::ScalarSubquery(_) => {}
+        Expr::Column { table, name } => {
+            let matches_table = match table.as_deref() {
+                Some(q) => {
+                    qualifier.is_some_and(|qual| q.eq_ignore_ascii_case(qual))
+                        || q.eq_ignore_ascii_case(&schema.name)
+                }
+                None => true,
+            };
+            if matches_table
+                && let Some(idx) = schema.column_index(name)
+                && !out.contains(&idx)
+            {
+                out.push(idx);
+            }
+        }
+        Expr::Function { args, .. } => {
+            for arg in args {
+                collect_subquery_expr_col_indices(arg, schema, qualifier, out);
+            }
+        }
+        Expr::Unary { expr, .. }
+        | Expr::Collate { expr, .. }
+        | Expr::Cast { expr, .. }
+        | Expr::InSubquery { expr, .. } => {
+            collect_subquery_expr_col_indices(expr, schema, qualifier, out);
+        }
+        Expr::Binary { left, right, .. } => {
+            collect_subquery_expr_col_indices(left, schema, qualifier, out);
+            collect_subquery_expr_col_indices(right, schema, qualifier, out);
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            collect_subquery_expr_col_indices(expr, schema, qualifier, out);
+            collect_subquery_expr_col_indices(low, schema, qualifier, out);
+            collect_subquery_expr_col_indices(high, schema, qualifier, out);
+        }
+        Expr::InList { expr, list, .. } => {
+            collect_subquery_expr_col_indices(expr, schema, qualifier, out);
+            for item in list {
+                collect_subquery_expr_col_indices(item, schema, qualifier, out);
+            }
+        }
+        Expr::Case {
+            operand,
+            when_clauses,
+            else_clause,
+        } => {
+            if let Some(op) = operand {
+                collect_subquery_expr_col_indices(op, schema, qualifier, out);
+            }
+            for (w, t) in when_clauses {
+                collect_subquery_expr_col_indices(w, schema, qualifier, out);
+                collect_subquery_expr_col_indices(t, schema, qualifier, out);
+            }
+            if let Some(el) = else_clause {
+                collect_subquery_expr_col_indices(el, schema, qualifier, out);
+            }
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+            ..
+        } => {
+            collect_subquery_expr_col_indices(expr, schema, qualifier, out);
+            collect_subquery_expr_col_indices(pattern, schema, qualifier, out);
+            if let Some(esc) = escape {
+                collect_subquery_expr_col_indices(esc, schema, qualifier, out);
+            }
+        }
+    }
 }
 
 fn collect_expr_col_indices(expr: &Expr, schema: &TableSchema, out: &mut Vec<usize>) {

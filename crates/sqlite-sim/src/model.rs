@@ -82,6 +82,8 @@ pub struct ShadowState {
     pub application_id: i32,
     /// Monotonic identifier counter for generating fresh object names.
     pub next_ident_id: u64,
+    /// Whether `ReopenMainHandle` has been emitted (resets `last_insert_rowid`/`changes` on Rust only).
+    pub reopened_once: bool,
     checkpoint: Option<ShadowSnapshot>,
 }
 
@@ -104,6 +106,7 @@ impl ShadowState {
             user_version: 0,
             application_id: 0,
             next_ident_id: 1,
+            reopened_once: false,
             checkpoint: None,
         }
     }

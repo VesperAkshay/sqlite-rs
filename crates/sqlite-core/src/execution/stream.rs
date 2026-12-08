@@ -19,8 +19,7 @@ use super::executor::{
 };
 use super::expression::{
     OuterFrame, SubqueryEnv, apply_optional_value_affinity, comparison_side_affinities,
-    eval_bound_expr_ref_with_sq, eval_bound_expr_with_params, eval_bound_expr_with_sq, is_truthy,
-    is_truthy_ref,
+    eval_bound_expr_ref_with_sq, eval_bound_expr_with_sq, is_truthy, is_truthy_ref,
 };
 use super::scan::{materialize_row, materialize_row_owned};
 
@@ -276,6 +275,7 @@ macro_rules! build_stream_body {
                     lookup_keys: wrap_cow_slice!($owned, lookup_keys),
                     covering: *covering,
                     residual_on: residual_on.as_ref().map(|e| wrap_cow!($owned, e)),
+                    outer: outer_slice!($owned, $outer),
                     buf: VecDeque::new(),
                     exhausted: false,
                 }))
@@ -315,6 +315,7 @@ macro_rules! build_stream_body {
                     hash_keys: wrap_cow_slice!($owned, hash_keys),
                     side_affs,
                     residual_on: residual_on.as_ref().map(|e| wrap_cow!($owned, e)),
+                    outer: outer_slice!($owned, $outer),
                     build_rows: Vec::new(),
                     heads: HashMap::new(),
                     entries: Vec::new(),
@@ -924,6 +925,7 @@ struct IndexNestedLoopJoinStream<'op, R: QueryReader> {
     lookup_keys: Cow<'op, [(Expr, usize)]>,
     covering: bool,
     residual_on: Option<Cow<'op, Expr>>,
+    outer: &'op [OuterFrame<'op>],
     buf: VecDeque<Vec<Value>>,
     exhausted: bool,
 }
@@ -958,9 +960,8 @@ impl<R: QueryReader> RowStream<R> for IndexNestedLoopJoinStream<'_, R> {
                 &self.lookup_keys,
                 self.covering,
                 self.residual_on.as_deref(),
-                ctx.params,
-                ctx.reader,
-                ctx.stats,
+                ctx,
+                self.outer,
                 &mut |combined| {
                     buf.push_back(combined.to_vec());
                     Ok(())
@@ -985,6 +986,7 @@ struct HashJoinStream<'op, R: QueryReader> {
         Option<sqlite_types::Affinity>,
     )>,
     residual_on: Option<Cow<'op, Expr>>,
+    outer: &'op [OuterFrame<'op>],
     build_rows: Vec<Vec<Value>>,
     heads: HashMap<u64, usize>,
     entries: Vec<HashBuildEntry>,
@@ -1021,8 +1023,16 @@ impl<R: QueryReader> HashJoinStream<'_, R> {
                 } else {
                     (&hk.right_expr, self.side_affs[k].1)
                 };
-                let raw =
-                    eval_bound_expr_with_params(expr, build_cols, &brow, &[], &[], ctx.params)?;
+                let params = ctx.params;
+                let sq = if ctx.has_active_scope(self.outer) {
+                    Some(SubqueryEnv {
+                        driver: ctx,
+                        outer: self.outer,
+                    })
+                } else {
+                    None
+                };
+                let raw = eval_bound_expr_with_sq(expr, build_cols, &brow, &[], &[], params, sq)?;
                 let val = apply_optional_value_affinity(aff, raw);
                 if matches!(val, Value::Null) {
                     has_null = true;
@@ -1049,6 +1059,7 @@ impl<R: QueryReader> HashJoinStream<'_, R> {
 }
 
 impl<R: QueryReader> RowStream<R> for HashJoinStream<'_, R> {
+    #[allow(clippy::too_many_lines)]
     fn next_row(
         &mut self,
         ctx: &mut ExecutorSubqueryContext<'_, R>,
@@ -1074,8 +1085,17 @@ impl<R: QueryReader> RowStream<R> for HashJoinStream<'_, R> {
                     } else {
                         (&hk.left_expr, self.side_affs[k].0)
                     };
+                    let params = ctx.params;
+                    let sq = if ctx.has_active_scope(self.outer) {
+                        Some(SubqueryEnv {
+                            driver: ctx,
+                            outer: self.outer,
+                        })
+                    } else {
+                        None
+                    };
                     let raw =
-                        eval_bound_expr_with_params(expr, probe_cols, &prow, &[], &[], ctx.params)?;
+                        eval_bound_expr_with_sq(expr, probe_cols, &prow, &[], &[], params, sq)?;
                     let val = apply_optional_value_affinity(aff, raw);
                     if matches!(val, Value::Null) {
                         has_null = true;
@@ -1114,14 +1134,26 @@ impl<R: QueryReader> RowStream<R> for HashJoinStream<'_, R> {
                     combined.extend_from_slice(lrow);
                     combined.extend_from_slice(rrow);
                     let ok = match self.residual_on.as_deref() {
-                        Some(pred) => is_truthy(&eval_bound_expr_with_params(
-                            pred,
-                            &self.joined_cols,
-                            &combined,
-                            &[],
-                            &[],
-                            ctx.params,
-                        )?),
+                        Some(pred) => {
+                            let params = ctx.params;
+                            let sq = if ctx.has_active_scope(self.outer) {
+                                Some(SubqueryEnv {
+                                    driver: ctx,
+                                    outer: self.outer,
+                                })
+                            } else {
+                                None
+                            };
+                            is_truthy(&eval_bound_expr_with_sq(
+                                pred,
+                                &self.joined_cols,
+                                &combined,
+                                &[],
+                                &[],
+                                params,
+                                sq,
+                            )?)
+                        }
                         None => true,
                     };
                     if ok {

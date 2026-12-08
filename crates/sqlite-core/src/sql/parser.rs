@@ -428,16 +428,24 @@ impl Parser<'_> {
                     self.expect_keyword(Keyword::Key)?;
                     let target_cols = self.parse_parenthesized_index_col_list()?;
                     let single_col_pk = target_cols.len() == 1;
+                    let mut dup_pk = false;
                     for (ord, col_ref) in target_cols.iter().enumerate() {
                         if let Some(col) = columns
                             .iter_mut()
                             .find(|c| c.name.eq_ignore_ascii_case(&col_ref.column))
                         {
+                            if col.primary_key || col.pk_ordinal > 0 {
+                                dup_pk = true;
+                                break;
+                            }
                             col.pk_ordinal = u16::try_from(ord + 1).unwrap_or(u16::MAX);
                             if single_col_pk {
                                 col.primary_key = true;
                             }
                         }
+                    }
+                    if dup_pk {
+                        return Err(self.error_here("table has multiple PRIMARY KEY declarations"));
                     }
                     constraints.push(TableConstraint::PrimaryKey {
                         name: constraint_name,
@@ -575,6 +583,10 @@ impl Parser<'_> {
                 }
                 TokenKind::Identifier(part) => {
                     type_parts.push(part.clone());
+                    self.advance();
+                }
+                TokenKind::Keyword(Keyword::Plan | Keyword::Query) => {
+                    type_parts.push(self.sql[tok.start..tok.end].to_owned());
                     self.advance();
                 }
                 TokenKind::LParen => {
@@ -1149,18 +1161,38 @@ impl Parser<'_> {
                     ..
                 }),
             )
+        ) || matches!(
+            (
+                self.tokens.get(self.pos),
+                self.tokens.get(self.pos + 1),
+                self.tokens.get(self.pos + 2)
+            ),
+            (
+                Some(Token {
+                    kind: TokenKind::Keyword(kw),
+                    ..
+                }),
+                Some(Token {
+                    kind: TokenKind::Dot,
+                    ..
+                }),
+                Some(Token {
+                    kind: TokenKind::Star,
+                    ..
+                }),
+            ) if kw.is_non_reserved_ident()
         );
         if !is_match {
             return None;
         }
-        let Some(Token {
-            kind: TokenKind::Identifier(table),
-            ..
-        }) = self.tokens.get(self.pos)
-        else {
-            return None;
+        let tok = self.tokens.get(self.pos)?;
+        let table = match &tok.kind {
+            TokenKind::Identifier(name) => name.clone(),
+            TokenKind::Keyword(kw) if kw.is_non_reserved_ident() => {
+                self.sql[tok.start..tok.end].to_owned()
+            }
+            _ => return None,
         };
-        let table = table.clone();
         self.pos += 3;
         Some(table)
     }
@@ -1171,6 +1203,13 @@ impl Parser<'_> {
                 self.peek(),
                 Some(Token {
                     kind: TokenKind::Identifier(_),
+                    ..
+                })
+            )
+            || matches!(
+                self.peek(),
+                Some(Token {
+                    kind: TokenKind::Keyword(Keyword::Key | Keyword::Plan | Keyword::Query),
                     ..
                 })
             )
@@ -1485,7 +1524,9 @@ impl Parser<'_> {
             Some(TokenKind::Keyword(kw)) if kw.is_non_reserved_ident() => {
                 let ident_tok = &self.tokens[self.pos - 1];
                 let first = self.sql[ident_tok.start..ident_tok.end].to_owned();
-                if self.consume_kind(&TokenKind::Dot) {
+                if self.consume_kind(&TokenKind::LParen) {
+                    self.parse_function_call(first)
+                } else if self.consume_kind(&TokenKind::Dot) {
                     let col = self.expect_identifier()?;
                     Ok(Expr::Column {
                         table: Some(first),
@@ -1509,39 +1550,7 @@ impl Parser<'_> {
                         type_name,
                     })
                 } else if self.consume_kind(&TokenKind::LParen) {
-                    let (args, wildcard, distinct) = if self.consume_kind(&TokenKind::Star) {
-                        self.expect_kind(&TokenKind::RParen)?;
-                        (Vec::new(), true, false)
-                    } else {
-                        let distinct = self.consume_keyword(Keyword::Distinct);
-                        let mut args = Vec::new();
-                        if !self.consume_kind(&TokenKind::RParen) {
-                            loop {
-                                args.push(self.parse_expr()?);
-                                if !self.consume_kind(&TokenKind::Comma) {
-                                    break;
-                                }
-                            }
-                            self.expect_kind(&TokenKind::RParen)?;
-                        }
-                        (args, false, distinct)
-                    };
-                    let filter = if self.consume_ident_eq("FILTER") {
-                        self.expect_kind(&TokenKind::LParen)?;
-                        self.expect_keyword(Keyword::Where)?;
-                        let pred = self.parse_expr()?;
-                        self.expect_kind(&TokenKind::RParen)?;
-                        Some(Box::new(pred))
-                    } else {
-                        None
-                    };
-                    Ok(Expr::Function {
-                        name: first,
-                        args,
-                        wildcard,
-                        distinct,
-                        filter,
-                    })
+                    self.parse_function_call(first)
                 } else if self.consume_kind(&TokenKind::Dot) {
                     let col = self.expect_identifier()?;
                     Ok(Expr::Column {
@@ -1615,12 +1624,52 @@ impl Parser<'_> {
         })
     }
 
+    fn parse_function_call(&mut self, name: String) -> Result<Expr, SqlError> {
+        let (args, wildcard, distinct) = if self.consume_kind(&TokenKind::Star) {
+            self.expect_kind(&TokenKind::RParen)?;
+            (Vec::new(), true, false)
+        } else {
+            let distinct = self.consume_keyword(Keyword::Distinct);
+            let mut args = Vec::new();
+            if !self.consume_kind(&TokenKind::RParen) {
+                loop {
+                    args.push(self.parse_expr()?);
+                    if !self.consume_kind(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                self.expect_kind(&TokenKind::RParen)?;
+            }
+            (args, false, distinct)
+        };
+        let filter = if self.consume_ident_eq("FILTER") {
+            self.expect_kind(&TokenKind::LParen)?;
+            self.expect_keyword(Keyword::Where)?;
+            let pred = self.parse_expr()?;
+            self.expect_kind(&TokenKind::RParen)?;
+            Some(Box::new(pred))
+        } else {
+            None
+        };
+        Ok(Expr::Function {
+            name,
+            args,
+            wildcard,
+            distinct,
+            filter,
+        })
+    }
+
     fn parse_cast_type_name(&mut self) -> Result<String, SqlError> {
         let mut parts = Vec::new();
         while let Some(tok) = self.peek() {
             match &tok.kind {
                 TokenKind::Identifier(part) => {
                     parts.push(part.clone());
+                    self.advance();
+                }
+                TokenKind::Keyword(kw) if kw.is_non_reserved_ident() => {
+                    parts.push(self.sql[tok.start..tok.end].to_owned());
                     self.advance();
                 }
                 TokenKind::LParen => {

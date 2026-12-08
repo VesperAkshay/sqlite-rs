@@ -218,19 +218,41 @@ fn gen_insert(rng: &mut SimRng, state: &mut ShadowState) -> SimOp {
         };
     };
 
-    if negative_probe && !tbl.sample_rowids.is_empty() && rng.chance_pct(55) {
+    if negative_probe && !tbl.sample_rowids.is_empty() && rng.chance_pct(65) {
         let dup_id = tbl.sample_rowids[rng.gen_usize(tbl.sample_rowids.len())];
-        let sql = match rng.gen_usize(3) {
+        let sql = match rng.gen_usize(5) {
             0 => format!(
                 "INSERT INTO {} (id, code) VALUES ({dup_id}, 99) ON CONFLICT(id) DO NOTHING;",
                 tbl.name
             ),
             1 => format!(
-                "INSERT INTO {} (id, code) VALUES ({dup_id}, 77) ON CONFLICT(id) DO UPDATE SET code = COALESCE(code, 0) + excluded.code;",
+                "INSERT INTO {} (id, code, label) VALUES ({dup_id}, 77, 'upd') ON CONFLICT(id) DO UPDATE SET label = UPPER(excluded.label), code = COALESCE(code, 0) + excluded.code WHERE excluded.code IS NOT NULL;",
                 tbl.name
             ),
+            2 => format!(
+                "INSERT INTO {} (id, code) VALUES ({dup_id}, 99) ON CONFLICT DO NOTHING;",
+                tbl.name
+            ),
+            3 => {
+                let rid = pick_next_rowid(rng, tbl);
+                format!(
+                    "INSERT INTO {} (id, code) VALUES ({rid}, -2000000);",
+                    tbl.name,
+                )
+            }
             _ => format!("INSERT INTO {} (id, code) VALUES ({dup_id}, 99);", tbl.name),
         };
+        return SimOp::ExecSql {
+            sql,
+            policy: ParityPolicy::Strict,
+        };
+    }
+
+    if rng.chance_pct(10) && !tbl.sample_rowids.is_empty() {
+        let sql = format!(
+            "INSERT INTO {} (id, code, label) SELECT id + 100000, code, UPPER(COALESCE(label, '')) FROM {} WHERE id < 50000 ORDER BY id ASC LIMIT 2 ON CONFLICT DO NOTHING;",
+            tbl.name, tbl.name
+        );
         return SimOp::ExecSql {
             sql,
             policy: ParityPolicy::Strict,
@@ -318,7 +340,11 @@ fn gen_update(rng: &mut SimRng, state: &ShadowState) -> SimOp {
         return gen_select(rng, state);
     }
     let target_col = &tbl.columns[1 + rng.gen_usize(tbl.columns.len() - 1)];
-    let new_val = rng.gen_value_for_type(&target_col.col_type, !target_col.not_null, false);
+    let new_val = if target_col.name == "code" && rng.chance_pct(15) {
+        Value::Integer(-2_000_000)
+    } else {
+        rng.gen_value_for_type(&target_col.col_type, !target_col.not_null, false)
+    };
     let where_clause = if let Some(&rid) = rng.choose(&tbl.sample_rowids) {
         format!("WHERE id = {}", format_sql_literal(&Value::Integer(rid)))
     } else {
@@ -367,7 +393,7 @@ fn gen_select(rng: &mut SimRng, state: &ShadowState) -> SimOp {
     let col_list = proj.join(", ");
     let c1 = tbl.columns.get(1).map_or("id", |c| c.name.as_str());
 
-    match rng.gen_usize(11) {
+    match rng.gen_usize(18) {
         0 => {
             let limit = 1 + rng.gen_usize(8);
             let offset = rng.gen_usize(3);
@@ -463,6 +489,66 @@ fn gen_select(rng: &mut SimRng, state: &ShadowState) -> SimOp {
             ),
             policy: ParityPolicy::Strict,
         },
+        10 => SimOp::ExecSql {
+            sql: "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 5) SELECT x FROM cnt ORDER BY x ASC;".to_owned(),
+            policy: ParityPolicy::Strict,
+        },
+        11 => SimOp::ExecSql {
+            sql: format!(
+                "WITH a AS (SELECT id, {c1} AS v FROM {} WHERE id <= 25), b AS (SELECT id, v FROM a WHERE v IS NOT NULL) SELECT id, v FROM b ORDER BY id ASC LIMIT 8;",
+                tbl.name
+            ),
+            policy: ParityPolicy::Strict,
+        },
+        12 => {
+            let not_kw = if rng.chance_pct(50) { "NOT " } else { "" };
+            SimOp::ExecSql {
+                sql: format!(
+                    "SELECT id, (SELECT MAX(s.{c1}) FROM {} AS s WHERE s.id <= t.id) FROM {} AS t WHERE t.{c1} {not_kw}IN (SELECT u.{c1} FROM {} AS u WHERE u.id >= t.id OR u.{c1} IS NULL) ORDER BY id ASC LIMIT 10;",
+                    tbl.name, tbl.name, tbl.name
+                ),
+                policy: ParityPolicy::Strict,
+            }
+        }
+        13 if state.tables.len() >= 2 => {
+            let keys: Vec<&String> = state.tables.keys().collect();
+            let k2 = keys[rng.gen_usize(keys.len())];
+            let k3 = keys[rng.gen_usize(keys.len())];
+            let tbl2 = &state.tables[k2];
+            let tbl3 = &state.tables[k3];
+            SimOp::ExecSql {
+                sql: format!(
+                    "SELECT a.id, b.id, c.id FROM {} AS a LEFT JOIN {} AS b ON a.id = b.id LEFT JOIN {} AS c ON b.id = c.id ORDER BY a.id ASC, b.id ASC, c.id ASC LIMIT 12;",
+                    tbl.name, tbl2.name, tbl3.name
+                ),
+                policy: ParityPolicy::Strict,
+            }
+        }
+        14 => SimOp::ExecSql {
+            sql: format!(
+                "SELECT DISTINCT {c1} FROM {} ORDER BY {c1} ASC LIMIT 10;",
+                tbl.name
+            ),
+            policy: ParityPolicy::Strict,
+        },
+        15 => SimOp::ExecSql {
+            sql: format!(
+                "SELECT TOTAL({c1}), COUNT(DISTINCT {c1}), AVG(DISTINCT {c1}) FROM {};",
+                tbl.name
+            ),
+            policy: ParityPolicy::Strict,
+        },
+        16 => SimOp::ExecSql {
+            sql: format!(
+                "SELECT id FROM {} WHERE COALESCE(label, '') GLOB '*i*' OR COALESCE(label, '') LIKE '%!_%' ESCAPE '!' ORDER BY id ASC LIMIT 10;",
+                tbl.name
+            ),
+            policy: ParityPolicy::Strict,
+        },
+        17 if !state.reopened_once => SimOp::ExecSql {
+            sql: "SELECT last_insert_rowid(), changes();".to_owned(),
+            policy: ParityPolicy::Strict,
+        },
         _ => SimOp::ExecSql {
             sql: format!(
                 "WITH cte AS (SELECT id, {c1} AS v FROM {} WHERE id <= 20) SELECT id, v FROM cte WHERE id IN (SELECT id FROM cte) ORDER BY id ASC;",
@@ -492,10 +578,25 @@ fn gen_ddl_create_drop(rng: &mut SimRng, state: &mut ShadowState) -> SimOp {
                 ""
             };
             let uniq_kw = if unique { "UNIQUE " } else { "" };
-            let sql = format!(
-                "CREATE {uniq_kw}INDEX {idx_name} ON {}({}{collate} {dir});",
-                tbl.name, col.name
-            );
+            let sql = if tbl.columns.len() >= 3 && rng.chance_pct(35) {
+                let col2 = &tbl.columns[1 + rng.gen_usize(tbl.columns.len() - 1)];
+                if col2.name == col.name {
+                    format!(
+                        "CREATE {uniq_kw}INDEX {idx_name} ON {}({}{collate} {dir});",
+                        tbl.name, col.name
+                    )
+                } else {
+                    format!(
+                        "CREATE {uniq_kw}INDEX {idx_name} ON {}({}{collate} {dir}, {} DESC);",
+                        tbl.name, col.name, col2.name
+                    )
+                }
+            } else {
+                format!(
+                    "CREATE {uniq_kw}INDEX {idx_name} ON {}({}{collate} {dir});",
+                    tbl.name, col.name
+                )
+            };
             state.create_index(ShadowIndex {
                 name: idx_name,
                 table: tbl.name,
@@ -826,7 +927,7 @@ fn gen_pragma(rng: &mut SimRng, state: &mut ShadowState, mode: StoreMode) -> Sim
 }
 
 fn gen_wal_pragma(rng: &mut SimRng) -> SimOp {
-    match rng.gen_usize(11) {
+    match rng.gen_usize(18) {
         0 => SimOp::ExecSql {
             sql: "PRAGMA wal_checkpoint(PASSIVE);".to_owned(),
             policy: ParityPolicy::OkOnly,
@@ -918,6 +1019,7 @@ fn gen_tx_control(rng: &mut SimRng, state: &mut ShadowState) -> SimOp {
 
 fn gen_lifecycle(rng: &mut SimRng, state: &mut ShadowState, _mode: StoreMode) -> SimOp {
     if rng.chance_pct(50) {
+        state.reopened_once = true;
         SimOp::ReopenMainHandle
     } else {
         let tbl = pick_table(rng, state);

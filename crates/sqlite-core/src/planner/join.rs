@@ -867,11 +867,156 @@ fn is_covering_for_join(
     for expr in external_exprs {
         collect_table_col_indices(expr, right, &select.output_columns, &mut needed_cols);
     }
+    for sq in &select.subqueries {
+        if sq.is_correlated {
+            collect_subquery_plan_table_col_indices(&sq.plan, right, &mut needed_cols);
+        }
+    }
 
     let rowid_alias = right.schema.rowid_alias_index();
     needed_cols.into_iter().all(|col_idx| {
         Some(col_idx) == rowid_alias || index.columns.iter().any(|ic| ic.column_index == col_idx)
     })
+}
+
+fn collect_subquery_plan_table_col_indices(
+    plan: &crate::planner::LogicalPlan,
+    table: &TableBinding,
+    out: &mut Vec<usize>,
+) {
+    match plan {
+        crate::planner::LogicalPlan::Select(sel) => {
+            for proj in &sel.projections {
+                collect_subquery_expr_table_col_indices(&proj.expr, table, out);
+            }
+            if let Some(ref f) = sel.filter {
+                collect_subquery_expr_table_col_indices(f, table, out);
+            }
+            for join in &sel.joins {
+                if let Some(ref on) = join.on {
+                    collect_subquery_expr_table_col_indices(on, table, out);
+                }
+            }
+            for gb in &sel.group_by {
+                collect_subquery_expr_table_col_indices(gb, table, out);
+            }
+            if let Some(ref h) = sel.having {
+                collect_subquery_expr_table_col_indices(h, table, out);
+            }
+            for item in &sel.order_by {
+                collect_subquery_expr_table_col_indices(&item.expr, table, out);
+            }
+            for sq in &sel.subqueries {
+                collect_subquery_plan_table_col_indices(&sq.plan, table, out);
+            }
+        }
+        crate::planner::LogicalPlan::ConstantSelect(sel) => {
+            for proj in &sel.projections {
+                collect_subquery_expr_table_col_indices(&proj.expr, table, out);
+            }
+            for sq in &sel.subqueries {
+                collect_subquery_plan_table_col_indices(&sq.plan, table, out);
+            }
+        }
+        crate::planner::LogicalPlan::CompoundSelect(comp) => {
+            collect_subquery_plan_table_col_indices(&comp.left, table, out);
+            collect_subquery_plan_table_col_indices(&comp.right, table, out);
+            for item in &comp.order_by {
+                collect_subquery_expr_table_col_indices(&item.expr, table, out);
+            }
+        }
+        crate::planner::LogicalPlan::WithQuery(wq) => {
+            for cte in &wq.ctes {
+                collect_subquery_plan_table_col_indices(&cte.query, table, out);
+            }
+            collect_subquery_plan_table_col_indices(&wq.body, table, out);
+        }
+        _ => {}
+    }
+}
+
+fn collect_subquery_expr_table_col_indices(
+    expr: &Expr,
+    table: &TableBinding,
+    out: &mut Vec<usize>,
+) {
+    match expr {
+        Expr::Literal(_)
+        | Expr::Parameter { .. }
+        | Expr::Exists { .. }
+        | Expr::ScalarSubquery(_) => {}
+        Expr::Column { table: qual, name } => {
+            let belongs = match qual.as_deref() {
+                Some(q) => {
+                    q.eq_ignore_ascii_case(&table.qualifier)
+                        || q.eq_ignore_ascii_case(&table.schema.name)
+                }
+                None => true,
+            };
+            if belongs
+                && let Some(idx) = table.schema.column_index(name)
+                && !out.contains(&idx)
+            {
+                out.push(idx);
+            }
+        }
+        Expr::Function { args, .. } => {
+            for arg in args {
+                collect_subquery_expr_table_col_indices(arg, table, out);
+            }
+        }
+        Expr::Unary { expr, .. }
+        | Expr::Collate { expr, .. }
+        | Expr::Cast { expr, .. }
+        | Expr::InSubquery { expr, .. } => {
+            collect_subquery_expr_table_col_indices(expr, table, out);
+        }
+        Expr::Binary { left, right, .. } => {
+            collect_subquery_expr_table_col_indices(left, table, out);
+            collect_subquery_expr_table_col_indices(right, table, out);
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            collect_subquery_expr_table_col_indices(expr, table, out);
+            collect_subquery_expr_table_col_indices(low, table, out);
+            collect_subquery_expr_table_col_indices(high, table, out);
+        }
+        Expr::InList { expr, list, .. } => {
+            collect_subquery_expr_table_col_indices(expr, table, out);
+            for item in list {
+                collect_subquery_expr_table_col_indices(item, table, out);
+            }
+        }
+        Expr::Case {
+            operand,
+            when_clauses,
+            else_clause,
+        } => {
+            if let Some(op) = operand {
+                collect_subquery_expr_table_col_indices(op, table, out);
+            }
+            for (w, t) in when_clauses {
+                collect_subquery_expr_table_col_indices(w, table, out);
+                collect_subquery_expr_table_col_indices(t, table, out);
+            }
+            if let Some(el) = else_clause {
+                collect_subquery_expr_table_col_indices(el, table, out);
+            }
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+            ..
+        } => {
+            collect_subquery_expr_table_col_indices(expr, table, out);
+            collect_subquery_expr_table_col_indices(pattern, table, out);
+            if let Some(esc) = escape {
+                collect_subquery_expr_table_col_indices(esc, table, out);
+            }
+        }
+    }
 }
 
 fn collect_table_col_indices(

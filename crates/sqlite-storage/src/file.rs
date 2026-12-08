@@ -691,15 +691,19 @@ impl LockableStore for DatabaseFile {
         self.lock_level = new_level;
         if target >= LockLevel::Shared {
             if let Err(err) = self.refresh_header() {
-                let hot_journal_present = match &self.lock_key {
+                let recovery_or_wal_active = match &self.lock_key {
                     LockKey::File(db_path) => {
-                        let mut os = db_path.as_os_str().to_os_string();
-                        os.push("-journal");
-                        std::path::PathBuf::from(os).exists()
+                        let mut j_os = db_path.as_os_str().to_os_string();
+                        j_os.push("-journal");
+                        let mut w_os = db_path.as_os_str().to_os_string();
+                        w_os.push("-wal");
+                        std::path::PathBuf::from(j_os).exists()
+                            || (matches!(err, StorageError::InvalidDatabase(_))
+                                && std::path::PathBuf::from(w_os).exists())
                     }
                     LockKey::Memory(_) => false,
                 };
-                if !hot_journal_present {
+                if !recovery_or_wal_active {
                     self.cached_version_window = None;
                     if let Ok(rolled_back) = transition_lock(
                         &self.lock_key,

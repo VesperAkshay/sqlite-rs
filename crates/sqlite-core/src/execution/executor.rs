@@ -968,6 +968,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
         } else {
             let _ = self.schema.reload(&mut self.tx_manager);
         }
+        self.session_counters = counters;
         outcome
     }
 
@@ -1030,6 +1031,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
                             continue;
                         }
                         Err(err) => {
+                            counters.1 = 0;
                             end = BlockEnd::Failed(err);
                             break;
                         }
@@ -1346,6 +1348,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
             &plan,
             bound_params,
             batch_hint,
+            self.session_counters,
             Some(&mut self.last_execution_stats),
         )
     }
@@ -1536,6 +1539,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
             db_id,
             tx: rtx,
             schema: &self.schema,
+            session_counters: self.session_counters,
             last_execution_stats: &mut self.last_execution_stats,
         };
         f(&mut session)
@@ -1738,7 +1742,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> DeferredSession<'_, 
                 && on_conflict.is_empty()
             {
                 let tx = upgrade_deferred_to_write(&mut self.tx, self.schema)?;
-                let (inserted, last_rid) = try_execute_cached_insert(
+                match try_execute_cached_insert(
                     tx,
                     &self.schema.catalog,
                     &mut self.insert_cache,
@@ -1746,12 +1750,19 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> DeferredSession<'_, 
                     table,
                     columns.as_deref(),
                     values,
-                )?;
-                self.session_counters.1 = inserted;
-                if let Some(rid) = last_rid {
-                    self.session_counters.0 = rid;
+                ) {
+                    Ok((inserted, last_rid)) => {
+                        self.session_counters.1 = inserted;
+                        if let Some(rid) = last_rid {
+                            self.session_counters.0 = rid;
+                        }
+                        results.push(ExecutionResult::RowsAffected(inserted));
+                    }
+                    Err(err) => {
+                        self.session_counters.1 = 0;
+                        return Err(err);
+                    }
                 }
-                results.push(ExecutionResult::RowsAffected(inserted));
                 continue;
             }
 
@@ -2025,6 +2036,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> TransactionSession<'
     /// # Errors
     /// Returns [`EngineError`] on parse, plan, schema, or storage errors, or if the transaction
     /// was already committed or rolled back.
+    #[allow(clippy::too_many_lines)]
     pub fn execute(&mut self, sql: &str) -> Result<Vec<ExecutionResult>, EngineError> {
         #[cfg(feature = "write-profile")]
         let parse_started = std::time::Instant::now();
@@ -2051,7 +2063,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> TransactionSession<'
                 let tx = self.tx.as_mut().ok_or_else(|| {
                     EngineError::Execution("transaction already closed".to_owned())
                 })?;
-                let (inserted, last_rid) = try_execute_cached_insert(
+                match try_execute_cached_insert(
                     tx,
                     &self.schema.catalog,
                     &mut self.insert_cache,
@@ -2059,12 +2071,19 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> TransactionSession<'
                     table,
                     columns.as_deref(),
                     values,
-                )?;
-                self.session_counters.1 = inserted;
-                if let Some(rid) = last_rid {
-                    self.session_counters.0 = rid;
+                ) {
+                    Ok((inserted, last_rid)) => {
+                        self.session_counters.1 = inserted;
+                        if let Some(rid) = last_rid {
+                            self.session_counters.0 = rid;
+                        }
+                        results.push(ExecutionResult::RowsAffected(inserted));
+                    }
+                    Err(err) => {
+                        self.session_counters.1 = 0;
+                        return Err(err);
+                    }
                 }
-                results.push(ExecutionResult::RowsAffected(inserted));
                 continue;
             }
 
@@ -2207,6 +2226,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> TransactionSession<'
             &plan,
             bound_params,
             batch_hint,
+            *self.session_counters,
             Some(self.last_execution_stats),
         )
     }
@@ -2318,6 +2338,7 @@ pub struct ReadSession<'tx, S: LockableStore + WritablePageStore, J: JournalStor
     db_id: u64,
     tx: ReadTransaction<'tx, S, J>,
     schema: &'tx SchemaState,
+    session_counters: (i64, usize),
     last_execution_stats: &'tx mut ExecutionStats,
 }
 
@@ -2401,6 +2422,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> ReadSession<'_, S, J
             &plan,
             bound_params,
             batch_hint,
+            self.session_counters,
             Some(self.last_execution_stats),
         )
     }
@@ -2649,6 +2671,7 @@ pub struct Rows<'tx, S: LockableStore + WritablePageStore, J: JournalStore> {
     columns: Vec<String>,
     current_row: Vec<Value>,
     finished: bool,
+    session_counters: (i64, usize),
     last_execution_stats: Option<&'tx mut ExecutionStats>,
     before_cache_stats: CacheStats,
 }
@@ -2676,7 +2699,9 @@ impl<'tx, S: LockableStore + WritablePageStore, J: JournalStore> Rows<'tx, S, J>
             cache: std::mem::take(&mut self.cache),
             ctes: std::mem::take(&mut self.ctes),
         };
-        let res = self.stream.next_row(&mut ctx);
+        let res = with_session_counters(self.session_counters.0, self.session_counters.1, || {
+            self.stream.next_row(&mut ctx)
+        });
         self.subqueries = ctx.subqueries;
         self.cache = ctx.cache;
         self.ctes = ctx.ctes;
@@ -2763,6 +2788,7 @@ fn open_rows_from_plan<'tx, S: LockableStore + WritablePageStore + 'tx, J: Journ
     plan: &PhysicalPlan,
     params: Vec<Value>,
     batch_hint: usize,
+    session_counters: (i64, usize),
     last_execution_stats: Option<&'tx mut ExecutionStats>,
 ) -> Result<Rows<'tx, S, J>, EngineError> {
     let before_cache_stats = reader.cache_stats();
@@ -2793,7 +2819,9 @@ fn open_rows_from_plan<'tx, S: LockableStore + WritablePageStore + 'tx, J: Journ
                 cache: std::mem::take(&mut cache),
                 ctes: std::mem::take(&mut ctes),
             };
-            let stream = super::stream::build_owned_row_stream(inner_op, &mut ctx, batch_hint)?;
+            let stream = with_session_counters(session_counters.0, session_counters.1, || {
+                super::stream::build_owned_row_stream(inner_op, &mut ctx, batch_hint)
+            })?;
             subqueries = ctx.subqueries;
             cache = ctx.cache;
             ctes = ctx.ctes;
@@ -2839,6 +2867,7 @@ fn open_rows_from_plan<'tx, S: LockableStore + WritablePageStore + 'tx, J: Journ
         columns,
         current_row: Vec::new(),
         finished: false,
+        session_counters,
         last_execution_stats,
         before_cache_stats,
     })
@@ -3017,29 +3046,52 @@ fn execute_in_tx_ref<S: LockableStore + WritablePageStore, J: JournalStore>(
             Ok(ExecutionResult::Ok)
         }
         PhysicalPlan::TableInsert(insert) => {
-            let (changed, last_rid) =
-                with_session_counters(session_counters.0, session_counters.1, || {
-                    execute_insert_with_ops(tx, insert, insert_ops, params)
-                })?;
-            session_counters.1 = changed;
-            if let Some(rid) = last_rid {
-                session_counters.0 = rid;
+            let res = with_session_counters(session_counters.0, session_counters.1, || {
+                execute_insert_with_ops(tx, insert, insert_ops, params)
+            });
+            match res {
+                Ok((changed, last_rid)) => {
+                    session_counters.1 = changed;
+                    if let Some(rid) = last_rid {
+                        session_counters.0 = rid;
+                    }
+                    Ok(ExecutionResult::RowsAffected(changed))
+                }
+                Err(err) => {
+                    session_counters.1 = 0;
+                    Err(err)
+                }
             }
-            Ok(ExecutionResult::RowsAffected(changed))
         }
         PhysicalPlan::TableUpdate { plan, access } => {
-            let updated = with_session_counters(session_counters.0, session_counters.1, || {
+            let res = with_session_counters(session_counters.0, session_counters.1, || {
                 execute_update(tx, plan, access, params)
-            })?;
-            session_counters.1 = updated;
-            Ok(ExecutionResult::RowsAffected(updated))
+            });
+            match res {
+                Ok(updated) => {
+                    session_counters.1 = updated;
+                    Ok(ExecutionResult::RowsAffected(updated))
+                }
+                Err(err) => {
+                    session_counters.1 = 0;
+                    Err(err)
+                }
+            }
         }
         PhysicalPlan::TableDelete { plan, access } => {
-            let deleted = with_session_counters(session_counters.0, session_counters.1, || {
+            let res = with_session_counters(session_counters.0, session_counters.1, || {
                 execute_delete(tx, plan, access, params)
-            })?;
-            session_counters.1 = deleted;
-            Ok(ExecutionResult::RowsAffected(deleted))
+            });
+            match res {
+                Ok(deleted) => {
+                    session_counters.1 = deleted;
+                    Ok(ExecutionResult::RowsAffected(deleted))
+                }
+                Err(err) => {
+                    session_counters.1 = 0;
+                    Err(err)
+                }
+            }
         }
         PhysicalPlan::Query(op) => {
             let mut reader = &*tx;
@@ -3076,6 +3128,42 @@ fn execute_in_tx_ref<S: LockableStore + WritablePageStore, J: JournalStore>(
             Ok(ExecutionResult::Ok)
         }
         PhysicalPlan::AlterTable { table, action } => {
+            if let crate::sql::AlterTableAction::AddColumn { column, .. } = action
+                && !column.checks.is_empty()
+                && let Some(tbl) = schema
+                    .catalog
+                    .tables()
+                    .iter()
+                    .find(|t| t.name.eq_ignore_ascii_case(table))
+                && !column.primary_key
+                && !column.unique
+                && tbl.column_index(&column.name).is_none()
+            {
+                let new_col = crate::schema::ColumnSchema::from_def(column.clone());
+                if !(new_col.not_null && matches!(new_col.default_value, Value::Null)) {
+                    let mut cols = tbl.columns.clone();
+                    cols.push(new_col.clone());
+                    let rowid_alias_idx = tbl.rowid_alias_index();
+                    let cells = tx.read_table(tbl.root_page)?;
+                    for cell in &cells {
+                        let mut row_vals = materialize_row(tbl, cell);
+                        if let Some(alias_idx) = rowid_alias_idx {
+                            row_vals[alias_idx] = Value::Integer(cell.rowid);
+                        }
+                        row_vals.push(new_col.default_value.clone());
+                        for check_expr in &column.checks {
+                            let val =
+                                eval_expr_with_params(check_expr, &cols, &row_vals, &[], &[])?;
+                            if !check_constraint_passes(val.as_ref()) {
+                                return Err(EngineError::Constraint {
+                                    kind: super::ConstraintKind::Check,
+                                    message: "CHECK constraint failed".to_owned(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
             schema.catalog.alter_table(tx, table, action.clone())?;
             schema.stats = schema.catalog.load_stats_in_tx(tx)?;
             schema.bump_generation();
@@ -7990,9 +8078,8 @@ pub(super) fn probe_index_nested_loop_row<R: QueryReader, F>(
     lookup_keys: &[(Expr, usize)],
     covering: bool,
     residual_on: Option<&Expr>,
-    params: &[Value],
-    reader: &mut R,
-    stats: &mut ExecutionStats,
+    ctx: &mut ExecutorSubqueryContext<'_, R>,
+    outer: &[OuterFrame<'_>],
     on_match: &mut F,
 ) -> Result<(), EngineError>
 where
@@ -8001,7 +8088,13 @@ where
     let mut probe_vals = Vec::with_capacity(lookup_keys.len());
     let mut has_null = false;
     for (outer_expr, right_col_idx) in lookup_keys {
-        let raw = eval_bound_expr_with_params(outer_expr, left_columns, lrow, &[], &[], params)?;
+        let params = ctx.params;
+        let sq = if ctx.has_active_scope(outer) {
+            Some(SubqueryEnv { driver: ctx, outer })
+        } else {
+            None
+        };
+        let raw = eval_bound_expr_with_sq(outer_expr, left_columns, lrow, &[], &[], params, sq)?;
         if matches!(raw, Value::Null) {
             has_null = true;
             break;
@@ -8020,59 +8113,129 @@ where
         match (right_index, specs) {
             (Some(index), Some(specs)) if covering => {
                 let rowid_pos = index.columns.len();
-                let mut on_entry = |payload: &[u8]| -> Result<ScanControl, EngineError> {
-                    let rec = index_scratch.parse(payload, None).map_err(|e| {
-                        EngineError::Execution(format!("corrupt index record: {e}"))
-                    })?;
-                    rrow_buf.clear();
-                    rrow_buf.resize(right_schema.columns.len(), Value::Null);
-                    for (pos, idx_col) in index.columns.iter().enumerate() {
-                        if let Some(vr) = rec.get_column(pos).map_err(|e| {
-                            EngineError::Execution(format!("corrupt index column: {e}"))
-                        })? {
-                            rrow_buf[idx_col.column_index] = vr.to_owned();
+                let need_sq_defer = residual_on.is_some() && ctx.has_active_scope(outer);
+                if need_sq_defer {
+                    let mut collected_rrows: Vec<Vec<Value>> = Vec::new();
+                    let mut on_entry = |payload: &[u8]| -> Result<ScanControl, EngineError> {
+                        let rec = index_scratch.parse(payload, None).map_err(|e| {
+                            EngineError::Execution(format!("corrupt index record: {e}"))
+                        })?;
+                        let mut rrow = vec![Value::Null; right_schema.columns.len()];
+                        for (pos, idx_col) in index.columns.iter().enumerate() {
+                            if let Some(vr) = rec.get_column(pos).map_err(|e| {
+                                EngineError::Execution(format!("corrupt index column: {e}"))
+                            })? {
+                                rrow[idx_col.column_index] = vr.to_owned();
+                            }
+                        }
+                        if let Some(alias_idx) = rowid_alias
+                            && let Some(sqlite_types::ValueRef::Integer(rowid)) =
+                                rec.get_column(rowid_pos).map_err(|e| {
+                                    EngineError::Execution(format!("corrupt index rowid: {e}"))
+                                })?
+                        {
+                            rrow[alias_idx] = Value::Integer(rowid);
+                        }
+                        collected_rrows.push(rrow);
+                        Ok(ScanControl::Continue)
+                    };
+                    ctx.reader.visit_index_range_stream_with_metrics(
+                        IndexSeekRequest {
+                            root_page: index.root_page,
+                            specs,
+                            eq_prefix: &probe_vals,
+                            range_lower: None,
+                            range_upper: None,
+                            reverse: false,
+                        },
+                        ctx.stats,
+                        &mut on_entry,
+                    )?;
+                    for rrow in &collected_rrows {
+                        combined_buf.clear();
+                        combined_buf.extend_from_slice(lrow);
+                        combined_buf.extend_from_slice(rrow);
+                        let ok = match residual_on {
+                            Some(pred) => {
+                                let params = ctx.params;
+                                let sq = if ctx.has_active_scope(outer) {
+                                    Some(SubqueryEnv { driver: ctx, outer })
+                                } else {
+                                    None
+                                };
+                                is_truthy(&eval_bound_expr_with_sq(
+                                    pred,
+                                    joined_cols,
+                                    &combined_buf,
+                                    &[],
+                                    &[],
+                                    params,
+                                    sq,
+                                )?)
+                            }
+                            None => true,
+                        };
+                        if ok {
+                            matched = true;
+                            on_match(&combined_buf)?;
                         }
                     }
-                    if let Some(alias_idx) = rowid_alias
-                        && let Some(sqlite_types::ValueRef::Integer(rowid)) =
-                            rec.get_column(rowid_pos).map_err(|e| {
-                                EngineError::Execution(format!("corrupt index rowid: {e}"))
-                            })?
-                    {
-                        rrow_buf[alias_idx] = Value::Integer(rowid);
-                    }
-                    combined_buf.clear();
-                    combined_buf.extend_from_slice(lrow);
-                    combined_buf.extend_from_slice(&rrow_buf);
-                    let ok = match residual_on {
-                        Some(pred) => is_truthy(&eval_bound_expr_with_params(
-                            pred,
-                            joined_cols,
-                            &combined_buf,
-                            &[],
-                            &[],
-                            params,
-                        )?),
-                        None => true,
+                } else {
+                    let params = ctx.params;
+                    let mut on_entry = |payload: &[u8]| -> Result<ScanControl, EngineError> {
+                        let rec = index_scratch.parse(payload, None).map_err(|e| {
+                            EngineError::Execution(format!("corrupt index record: {e}"))
+                        })?;
+                        rrow_buf.clear();
+                        rrow_buf.resize(right_schema.columns.len(), Value::Null);
+                        for (pos, idx_col) in index.columns.iter().enumerate() {
+                            if let Some(vr) = rec.get_column(pos).map_err(|e| {
+                                EngineError::Execution(format!("corrupt index column: {e}"))
+                            })? {
+                                rrow_buf[idx_col.column_index] = vr.to_owned();
+                            }
+                        }
+                        if let Some(alias_idx) = rowid_alias
+                            && let Some(sqlite_types::ValueRef::Integer(rowid)) =
+                                rec.get_column(rowid_pos).map_err(|e| {
+                                    EngineError::Execution(format!("corrupt index rowid: {e}"))
+                                })?
+                        {
+                            rrow_buf[alias_idx] = Value::Integer(rowid);
+                        }
+                        combined_buf.clear();
+                        combined_buf.extend_from_slice(lrow);
+                        combined_buf.extend_from_slice(&rrow_buf);
+                        let ok = match residual_on {
+                            Some(pred) => is_truthy(&eval_bound_expr_with_params(
+                                pred,
+                                joined_cols,
+                                &combined_buf,
+                                &[],
+                                &[],
+                                params,
+                            )?),
+                            None => true,
+                        };
+                        if ok {
+                            matched = true;
+                            on_match(&combined_buf)?;
+                        }
+                        Ok(ScanControl::Continue)
                     };
-                    if ok {
-                        matched = true;
-                        on_match(&combined_buf)?;
-                    }
-                    Ok(ScanControl::Continue)
-                };
-                reader.visit_index_range_stream_with_metrics(
-                    IndexSeekRequest {
-                        root_page: index.root_page,
-                        specs,
-                        eq_prefix: &probe_vals,
-                        range_lower: None,
-                        range_upper: None,
-                        reverse: false,
-                    },
-                    stats,
-                    &mut on_entry,
-                )?;
+                    ctx.reader.visit_index_range_stream_with_metrics(
+                        IndexSeekRequest {
+                            root_page: index.root_page,
+                            specs,
+                            eq_prefix: &probe_vals,
+                            range_lower: None,
+                            range_upper: None,
+                            reverse: false,
+                        },
+                        ctx.stats,
+                        &mut on_entry,
+                    )?;
+                }
             }
             (Some(index), Some(specs)) => {
                 let mut matched_rowids = Vec::new();
@@ -8089,7 +8252,7 @@ where
                     }
                     Ok(ScanControl::Continue)
                 };
-                reader.visit_index_range_stream_with_metrics(
+                ctx.reader.visit_index_range_stream_with_metrics(
                     IndexSeekRequest {
                         root_page: index.root_page,
                         specs,
@@ -8098,28 +8261,37 @@ where
                         range_upper: None,
                         reverse: false,
                     },
-                    stats,
+                    ctx.stats,
                     &mut on_entry,
                 )?;
                 for &rowid in &matched_rowids {
-                    if let Some(cell) = reader.lookup_table_row_with_metrics(
+                    if let Some(cell) = ctx.reader.lookup_table_row_with_metrics(
                         right_schema.root_page,
                         rowid,
-                        stats,
+                        ctx.stats,
                     )? {
                         let rrow = materialize_row(right_schema, &cell);
                         combined_buf.clear();
                         combined_buf.extend_from_slice(lrow);
                         combined_buf.extend_from_slice(&rrow);
                         let ok = match residual_on {
-                            Some(pred) => is_truthy(&eval_bound_expr_with_params(
-                                pred,
-                                joined_cols,
-                                &combined_buf,
-                                &[],
-                                &[],
-                                params,
-                            )?),
+                            Some(pred) => {
+                                let params = ctx.params;
+                                let sq = if ctx.has_active_scope(outer) {
+                                    Some(SubqueryEnv { driver: ctx, outer })
+                                } else {
+                                    None
+                                };
+                                is_truthy(&eval_bound_expr_with_sq(
+                                    pred,
+                                    joined_cols,
+                                    &combined_buf,
+                                    &[],
+                                    &[],
+                                    params,
+                                    sq,
+                                )?)
+                            }
                             None => true,
                         };
                         if ok {
@@ -8131,10 +8303,10 @@ where
             }
             _ => {
                 if let Some(Value::Integer(rowid)) = probe_vals.first()
-                    && let Some(cell) = reader.lookup_table_row_with_metrics(
+                    && let Some(cell) = ctx.reader.lookup_table_row_with_metrics(
                         right_schema.root_page,
                         *rowid,
-                        stats,
+                        ctx.stats,
                     )?
                 {
                     let rrow = materialize_row(right_schema, &cell);
@@ -8142,14 +8314,23 @@ where
                     combined_buf.extend_from_slice(lrow);
                     combined_buf.extend_from_slice(&rrow);
                     let ok = match residual_on {
-                        Some(pred) => is_truthy(&eval_bound_expr_with_params(
-                            pred,
-                            joined_cols,
-                            &combined_buf,
-                            &[],
-                            &[],
-                            params,
-                        )?),
+                        Some(pred) => {
+                            let params = ctx.params;
+                            let sq = if ctx.has_active_scope(outer) {
+                                Some(SubqueryEnv { driver: ctx, outer })
+                            } else {
+                                None
+                            };
+                            is_truthy(&eval_bound_expr_with_sq(
+                                pred,
+                                joined_cols,
+                                &combined_buf,
+                                &[],
+                                &[],
+                                params,
+                                sq,
+                            )?)
+                        }
                         None => true,
                     };
                     if ok {
@@ -8195,6 +8376,14 @@ where
     joined_cols.extend(right_columns.iter().cloned());
 
     let specs = right_index.map(crate::schema::IndexSchema::specs);
+    let mut ctx = ExecutorSubqueryContext {
+        reader,
+        params,
+        stats,
+        subqueries: Vec::new(),
+        cache: Vec::new(),
+        ctes: Vec::new(),
+    };
     for lrow in &left_rows {
         probe_index_nested_loop_row(
             lrow,
@@ -8208,9 +8397,8 @@ where
             lookup_keys,
             covering,
             residual_on,
-            params,
-            reader,
-            stats,
+            &mut ctx,
+            &[],
             on_match,
         )?;
     }

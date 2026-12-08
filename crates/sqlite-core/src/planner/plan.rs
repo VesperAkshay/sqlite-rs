@@ -595,6 +595,9 @@ impl PlanBuilder {
                 Ok(LogicalPlan::DropIndex { name, if_exists })
             }
             Statement::AlterTable { table, action } => {
+                if let AlterTableAction::AddColumn { column, .. } = &action {
+                    validate_add_column_checks(&table, column, catalog)?;
+                }
                 Ok(LogicalPlan::AlterTable { table, action })
             }
             Statement::Pragma { schema, name, arg } => {
@@ -1223,6 +1226,13 @@ impl PlanBuilder {
             }
         }
         for item in &stmt.order_by {
+            if matches!(
+                &item.expr,
+                Expr::Column { table: None, name }
+                    if aliases.iter().any(|alias| alias.eq_ignore_ascii_case(name))
+            ) {
+                continue;
+            }
             let mut sq_ctx = SubqueryPlanCtx {
                 catalog,
                 ctes: cte_scope,
@@ -2229,9 +2239,7 @@ fn plan_expression_subquery(
         &mut child_used_outer,
     )?;
     if child_used_outer {
-        // Propagate correlation if this subquery used an outer scope above `current_columns`.
-        // (Actually, `child_used_outer` means it referenced *some* outer scope; even if it only
-        // referenced `current_columns`, from this subquery's perspective it IS correlated!)
+        *ctx.used_outer = true;
     }
     let out_cols = logical_plan_output_columns(&plan);
     if require_single_column && out_cols.len() != 1 {
@@ -2317,7 +2325,7 @@ fn validate_column_ref(
             .iter()
             .filter(|c| c.column.name.eq_ignore_ascii_case(name))
             .count();
-        if matches_count > 1 && !in_aliases {
+        if matches_count > 1 {
             return Err(PlanError::AmbiguousColumn(name.to_owned()));
         }
         if matches_count == 1 || in_aliases {
@@ -2417,6 +2425,28 @@ fn validate_function_expr(
         return Ok(());
     }
 
+    validate_scalar_function_signature(name, &upper, args.len(), wildcard, distinct, filter)?;
+    for arg in args {
+        validate_select_expr(
+            arg,
+            columns,
+            projection_aliases_empty(),
+            allow_aggregates,
+            aggregates,
+            sq_ctx.as_deref_mut(),
+        )?;
+    }
+    Ok(())
+}
+
+fn validate_scalar_function_signature(
+    name: &str,
+    upper: &str,
+    arg_count: usize,
+    wildcard: bool,
+    distinct: bool,
+    filter: Option<&Expr>,
+) -> Result<(), PlanError> {
     if wildcard {
         return Err(PlanError::InvalidFunctionArgs {
             name: name.to_owned(),
@@ -2436,31 +2466,58 @@ fn validate_function_expr(
         });
     }
 
-    let valid_arity = match upper.as_str() {
-        "COALESCE" | "PRINTF" => !args.is_empty(),
-        "IFNULL" | "NULLIF" | "INSTR" => args.len() == 2,
-        "IIF" | "REPLACE" => args.len() == 3,
-        "ABS" | "TYPEOF" | "LENGTH" | "LOWER" | "UPPER" | "HEX" | "ZEROBLOB" => args.len() == 1,
-        "ROUND" | "TRIM" | "LTRIM" | "RTRIM" => (1..=2).contains(&args.len()),
-        "SUBSTR" | "SUBSTRING" => (2..=3).contains(&args.len()),
-        "CHANGES" | "LAST_INSERT_ROWID" => args.is_empty(),
+    let valid_arity = match upper {
+        "COALESCE" | "PRINTF" => arg_count > 0,
+        "IFNULL" | "NULLIF" | "INSTR" => arg_count == 2,
+        "IIF" | "REPLACE" => arg_count == 3,
+        "ABS" | "TYPEOF" | "LENGTH" | "LOWER" | "UPPER" | "HEX" | "ZEROBLOB" => arg_count == 1,
+        "ROUND" | "TRIM" | "LTRIM" | "RTRIM" => (1..=2).contains(&arg_count),
+        "SUBSTR" | "SUBSTRING" => (2..=3).contains(&arg_count),
+        "CHANGES" | "LAST_INSERT_ROWID" => arg_count == 0,
         _ => return Err(PlanError::UnsupportedFunction(name.to_owned())),
     };
     if !valid_arity {
         return Err(PlanError::InvalidFunctionArgs {
             name: name.to_owned(),
-            message: format!("wrong number of arguments ({}) to {name}", args.len()),
+            message: format!("wrong number of arguments ({arg_count}) to {name}"),
         });
     }
-    for arg in args {
-        validate_select_expr(
-            arg,
-            columns,
-            projection_aliases_empty(),
-            allow_aggregates,
-            aggregates,
-            sq_ctx.as_deref_mut(),
-        )?;
+    Ok(())
+}
+
+fn validate_add_column_checks(
+    table: &str,
+    column: &ColumnDef,
+    catalog: &Catalog,
+) -> Result<(), PlanError> {
+    if column.checks.is_empty() {
+        return Ok(());
+    }
+    let Some(tbl) = catalog
+        .tables()
+        .iter()
+        .find(|t| t.name.eq_ignore_ascii_case(table))
+    else {
+        return Ok(());
+    };
+    let mut check_cols: Vec<BoundColumn> = tbl
+        .columns
+        .iter()
+        .cloned()
+        .map(|col| BoundColumn {
+            qualifier: tbl.name.clone(),
+            column: col,
+        })
+        .collect();
+    let _ = parse_collation_name(column.collation.as_deref(), Collation::Binary)
+        .map_err(|e| PlanError::InvalidConstraint(e.to_string()))?;
+    check_cols.push(BoundColumn {
+        qualifier: tbl.name.clone(),
+        column: ColumnSchema::from_def(column.clone()),
+    });
+    let mut aggs = Vec::new();
+    for expr in &column.checks {
+        validate_check_expr(expr, &check_cols, &mut aggs)?;
     }
     Ok(())
 }
@@ -2591,6 +2648,15 @@ fn resolve_upsert_clause(
                     .transpose()?;
                 resolved_cols.push((col_idx, explicit_coll));
             }
+            let has_dup_target = (0..resolved_cols.len()).any(|i| {
+                ((i + 1)..resolved_cols.len()).any(|j| resolved_cols[i].0 == resolved_cols[j].0)
+            });
+            if has_dup_target {
+                return Err(PlanError::InvalidUpsert(
+                    "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint"
+                        .to_owned(),
+                ));
+            }
             if resolved_cols.len() == 1
                 && Some(resolved_cols[0].0) == target.rowid_alias_idx
                 && resolved_cols[0]
@@ -2657,12 +2723,7 @@ fn validate_upsert_expr(
     schema: &TableSchema,
     target_qual: &str,
 ) -> Result<(), PlanError> {
-    let mut cols = BoundColumn::from_table(target_qual, schema);
-    cols.extend(BoundColumn::from_table("excluded", schema));
-    // Note: unqualified column references in DO UPDATE resolve to target table,
-    // while `excluded.col` resolves to `excluded`. Temporarily validate by
-    // qualifying unqualified refs to `target_qual` or checking both.
-    validate_upsert_expr_inner(expr, schema, target_qual, &cols)
+    validate_upsert_expr_inner(expr, schema, target_qual)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -2670,7 +2731,6 @@ fn validate_upsert_expr_inner(
     expr: &Expr,
     schema: &TableSchema,
     target_qual: &str,
-    all_cols: &[BoundColumn],
 ) -> Result<(), PlanError> {
     match expr {
         Expr::Literal(_) | Expr::Parameter { .. } => Ok(()),
@@ -2720,41 +2780,37 @@ fn validate_upsert_expr_inner(
                 )));
             }
             for arg in args {
-                validate_upsert_expr_inner(arg, schema, target_qual, all_cols)?;
+                validate_upsert_expr_inner(arg, schema, target_qual)?;
             }
-            let target_only = BoundColumn::from_table(target_qual, schema);
-            let mut aggs = Vec::new();
-            let _ = (wildcard, distinct, all_cols);
-            validate_function_expr(
-                expr,
+            let upper = name.to_ascii_uppercase();
+            validate_scalar_function_signature(
                 name,
-                args,
+                &upper,
+                args.len(),
                 *wildcard,
-                &target_only,
-                false,
-                &mut aggs,
-                None,
+                *distinct,
+                filter.as_deref(),
             )?;
             Ok(())
         }
         Expr::Unary { expr, .. } | Expr::Collate { expr, .. } | Expr::Cast { expr, .. } => {
-            validate_upsert_expr_inner(expr, schema, target_qual, all_cols)
+            validate_upsert_expr_inner(expr, schema, target_qual)
         }
         Expr::Binary { left, right, .. } => {
-            validate_upsert_expr_inner(left, schema, target_qual, all_cols)?;
-            validate_upsert_expr_inner(right, schema, target_qual, all_cols)
+            validate_upsert_expr_inner(left, schema, target_qual)?;
+            validate_upsert_expr_inner(right, schema, target_qual)
         }
         Expr::Between {
             expr, low, high, ..
         } => {
-            validate_upsert_expr_inner(expr, schema, target_qual, all_cols)?;
-            validate_upsert_expr_inner(low, schema, target_qual, all_cols)?;
-            validate_upsert_expr_inner(high, schema, target_qual, all_cols)
+            validate_upsert_expr_inner(expr, schema, target_qual)?;
+            validate_upsert_expr_inner(low, schema, target_qual)?;
+            validate_upsert_expr_inner(high, schema, target_qual)
         }
         Expr::InList { expr, list, .. } => {
-            validate_upsert_expr_inner(expr, schema, target_qual, all_cols)?;
+            validate_upsert_expr_inner(expr, schema, target_qual)?;
             for item in list {
-                validate_upsert_expr_inner(item, schema, target_qual, all_cols)?;
+                validate_upsert_expr_inner(item, schema, target_qual)?;
             }
             Ok(())
         }
@@ -2764,14 +2820,14 @@ fn validate_upsert_expr_inner(
             else_clause,
         } => {
             if let Some(op) = operand {
-                validate_upsert_expr_inner(op, schema, target_qual, all_cols)?;
+                validate_upsert_expr_inner(op, schema, target_qual)?;
             }
             for (w, t) in when_clauses {
-                validate_upsert_expr_inner(w, schema, target_qual, all_cols)?;
-                validate_upsert_expr_inner(t, schema, target_qual, all_cols)?;
+                validate_upsert_expr_inner(w, schema, target_qual)?;
+                validate_upsert_expr_inner(t, schema, target_qual)?;
             }
             if let Some(el) = else_clause {
-                validate_upsert_expr_inner(el, schema, target_qual, all_cols)?;
+                validate_upsert_expr_inner(el, schema, target_qual)?;
             }
             Ok(())
         }
@@ -2781,10 +2837,10 @@ fn validate_upsert_expr_inner(
             escape,
             ..
         } => {
-            validate_upsert_expr_inner(expr, schema, target_qual, all_cols)?;
-            validate_upsert_expr_inner(pattern, schema, target_qual, all_cols)?;
+            validate_upsert_expr_inner(expr, schema, target_qual)?;
+            validate_upsert_expr_inner(pattern, schema, target_qual)?;
             if let Some(esc) = escape {
-                validate_upsert_expr_inner(esc, schema, target_qual, all_cols)?;
+                validate_upsert_expr_inner(esc, schema, target_qual)?;
             }
             Ok(())
         }
