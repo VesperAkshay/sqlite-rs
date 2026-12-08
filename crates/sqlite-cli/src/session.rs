@@ -478,6 +478,9 @@ fn run_tx_loop<
                         }
                     }
                 }
+                if tx_sess.is_active() {
+                    let _ = tx_sess.execute("ROLLBACK;");
+                }
                 break;
             }
 

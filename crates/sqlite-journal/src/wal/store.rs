@@ -5,7 +5,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use sqlite_storage::PageSize;
+use sqlite_storage::{PageSize, StorageError};
 
 use crate::WalError;
 use crate::wal::{WAL_FRAME_HEADER_SIZE, WAL_HEADER_SIZE, wal_frame_byte_offset};
@@ -259,6 +259,19 @@ struct CachedWalFile {
     ino: u64,
 }
 
+fn map_wal_io_err(path: &Path, err: std::io::Error) -> WalError {
+    #[cfg(windows)]
+    if err.kind() == std::io::ErrorKind::PermissionDenied
+        && std::fs::metadata(path)
+            .err()
+            .is_some_and(|meta_err| meta_err.kind() == std::io::ErrorKind::PermissionDenied)
+    {
+        return WalError::Storage(StorageError::Busy);
+    }
+    let _ = path;
+    WalError::Io(err)
+}
+
 impl CachedWalFile {
     fn open_for_read(path: &Path) -> Result<Option<Self>, WalError> {
         wp_wal_open();
@@ -270,7 +283,7 @@ impl CachedWalFile {
                 match File::open(path) {
                     Ok(file) => Self::wrap(file, false).map(Some),
                     Err(e2) if e2.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                    Err(e2) => Err(WalError::Io(e2)),
+                    Err(e2) => Err(map_wal_io_err(path, e2)),
                 }
             }
             Err(err) => Err(WalError::Io(err)),
@@ -283,7 +296,8 @@ impl CachedWalFile {
             .create(create)
             .read(true)
             .write(true)
-            .open(path)?;
+            .open(path)
+            .map_err(|err| map_wal_io_err(path, err))?;
         Self::wrap(file, true)
     }
 
@@ -339,11 +353,42 @@ impl FileWalStore {
         &self.path
     }
 
+    #[allow(clippy::unnecessary_wraps)]
+    fn revalidate_cached_locked(
+        path: &Path,
+        guard: &mut Option<CachedWalFile>,
+    ) -> Result<(), WalError> {
+        #[cfg(unix)]
+        if let Some(cached) = guard.as_ref() {
+            wp_wal_stat();
+            match std::fs::metadata(path) {
+                Ok(meta) => {
+                    if !Self::path_matches_cached(&meta, cached) {
+                        *guard = None;
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    *guard = None;
+                }
+                Err(err) => {
+                    if err.kind() == std::io::ErrorKind::PermissionDenied {
+                        *guard = None;
+                    }
+                    return Err(map_wal_io_err(path, err));
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = (path, guard);
+        Ok(())
+    }
+
     fn ensure_writable_locked<'a>(
         path: &Path,
         guard: &'a mut Option<CachedWalFile>,
         create: bool,
     ) -> Result<&'a mut File, WalError> {
+        Self::revalidate_cached_locked(path, guard)?;
         if let Some(cached) = guard.as_ref()
             && !cached.writable
         {
@@ -359,6 +404,7 @@ impl FileWalStore {
         path: &Path,
         guard: &'a mut Option<CachedWalFile>,
     ) -> Result<Option<&'a mut File>, WalError> {
+        Self::revalidate_cached_locked(path, guard)?;
         if guard.is_none() {
             let Some(opened) = CachedWalFile::open_for_read(path)? else {
                 return Ok(None);
@@ -387,15 +433,16 @@ impl WalStore for FileWalStore {
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
                 Ok(false)
             }
-            Err(err) => Err(WalError::Io(err)),
+            Err(err) => Err(map_wal_io_err(&self.path, err)),
         }
     }
 
     fn file_len(&self) -> Result<u64, WalError> {
-        let guard = self
+        let mut guard = self
             .file
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self::revalidate_cached_locked(&self.path, &mut guard)?;
         if let Some(cached) = guard.as_ref() {
             wp_wal_stat();
             return Ok(cached.file.metadata()?.len());
@@ -404,7 +451,7 @@ impl WalStore for FileWalStore {
         match std::fs::metadata(&self.path) {
             Ok(meta) => Ok(meta.len()),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(0),
-            Err(err) => Err(WalError::Io(err)),
+            Err(err) => Err(map_wal_io_err(&self.path, err)),
         }
     }
 
@@ -440,7 +487,7 @@ impl WalStore for FileWalStore {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
                 }
-                return Err(WalError::Io(err));
+                return Err(map_wal_io_err(&self.path, err));
             }
         };
 
@@ -862,5 +909,95 @@ impl WalStore for MemoryWalStore {
         }
         buf[start..end].copy_from_slice(bytes);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wal::{ChecksumEndian, WalHeader};
+
+    #[test]
+    fn file_wal_store_reopens_after_unlink_and_replace_across_all_methods() {
+        let dir = std::env::temp_dir().join(format!(
+            "sqlite_rs_wal_store_reopen_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let wal_path = dir.join("test.db-wal");
+
+        let page_size = PageSize::new(4096).unwrap();
+        let hdr1 = WalHeader {
+            checksum_endian: ChecksumEndian::Little,
+            format_version: 3_007_000,
+            page_size,
+            checkpoint_seq: 1,
+            salt1: 0x1111_2222,
+            salt2: 0x3333_4444,
+            checksum: (0, 0),
+        }
+        .encode();
+        let hdr2 = WalHeader {
+            checksum_endian: ChecksumEndian::Little,
+            format_version: 3_007_000,
+            page_size,
+            checkpoint_seq: 2,
+            salt1: 0x5555_6666,
+            salt2: 0x7777_8888,
+            checksum: (0, 0),
+        }
+        .encode();
+
+        let store = FileWalStore::new(&wal_path);
+        std::fs::write(&wal_path, hdr1).unwrap();
+
+        // Populate cached file handle via read_range & file_len.
+        let mut buf = [0_u8; WAL_HEADER_SIZE];
+        assert_eq!(store.read_range(0, &mut buf).unwrap(), WAL_HEADER_SIZE);
+        assert_eq!(buf, hdr1);
+        assert_eq!(store.file_len().unwrap(), WAL_HEADER_SIZE as u64);
+
+        // Replace the file on disk (unlink + recreate on Unix; remove via drop/replace on Windows).
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(&wal_path).unwrap();
+            let mut f = File::create(&wal_path).unwrap();
+            f.write_all(&hdr2).unwrap();
+            f.write_all(&[0xAB_u8; 64]).unwrap();
+        }
+        #[cfg(not(unix))]
+        {
+            // On Windows, close via a second store's remove or simulate missing/recreated file
+            // after `exists()` clears cache when absent.
+            let mut tmp = FileWalStore::new(&wal_path);
+            let _ = tmp.remove();
+            // Even if `store` still has a cached handle when `remove_file` is not possible,
+            // calling `exists()` after `remove_file` clears it; here we write a new file after
+            // dropping the handle via `remove()` on `store`? No, test `exists()` + `read_range()`!
+            drop(tmp);
+            // If `wal_path` was removed before `store` cached it or after `inspect_header` saw NotFound:
+            let mut writer = FileWalStore::new(&wal_path);
+            writer.write_header(&hdr2).unwrap();
+            writer
+                .write_raw_at(WAL_HEADER_SIZE as u64, &[0xAB_u8; 64])
+                .unwrap();
+        }
+
+        #[cfg(unix)]
+        {
+            assert_eq!(store.file_len().unwrap(), (WAL_HEADER_SIZE + 64) as u64);
+            let mut got = [0_u8; WAL_HEADER_SIZE];
+            assert_eq!(store.read_range(0, &mut got).unwrap(), WAL_HEADER_SIZE);
+            assert_eq!(got, hdr2);
+        }
+        #[cfg(not(unix))]
+        {
+            // On Windows, `FileWalStore` re-opens if not cached or after `NotFound`.
+            assert_eq!(store.read_range(0, &mut buf).unwrap(), WAL_HEADER_SIZE);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

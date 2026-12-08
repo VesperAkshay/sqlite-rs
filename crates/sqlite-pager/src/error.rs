@@ -33,6 +33,9 @@ pub enum PagerError {
 
     /// Page is currently pinned or locked for writing and cannot be acquired mutably.
     PageBusy(PageId),
+
+    /// A statement-level undo log is already active on this pager.
+    StatementUndoAlreadyActive,
 }
 
 impl std::fmt::Display for PagerError {
@@ -49,6 +52,9 @@ impl std::fmt::Display for PagerError {
             Self::Database(err) => write!(f, "database error: {err}"),
             Self::PageOutOfRange(id) => write!(f, "page {id} is out of range"),
             Self::PageBusy(id) => write!(f, "page {id} is currently pinned or write-locked"),
+            Self::StatementUndoAlreadyActive => {
+                f.write_str("statement-level undo log is already active")
+            }
         }
     }
 }

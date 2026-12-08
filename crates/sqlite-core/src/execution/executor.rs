@@ -3370,7 +3370,7 @@ fn execute_upsert_rows<S: LockableStore + WritablePageStore, J: JournalStore>(
     upsert_cols.extend(BoundColumn::from_table("excluded", schema));
     let target_only_cols = BoundColumn::from_table(target_qual, schema);
 
-    tx.begin_statement_undo();
+    tx.begin_statement_undo()?;
     let res = (|| -> Result<(usize, Option<i64>), EngineError> {
         let mut changed = 0usize;
         let mut last_inserted_rowid = None;

@@ -277,3 +277,56 @@ fn noop_wal_commit_releases_l1_lock_for_peer_writer_and_truncate() {
     drop(db_a);
     cleanup(&db_path);
 }
+
+#[test]
+fn wal_vacuum_acquires_l1_and_releases_on_completion_and_contention() {
+    let db_path = temp_db_path("wal_vacuum_l1");
+    cleanup(&db_path);
+
+    let mut db_a = Database::create(&db_path, PageSize::new(4096).unwrap()).unwrap();
+    db_a.execute("PRAGMA journal_mode = WAL;").unwrap();
+    db_a.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, pad TEXT);")
+        .unwrap();
+    for i in 1..=20 {
+        db_a.execute(&format!("INSERT INTO t VALUES ({i}, 'payload_{i}');"))
+            .unwrap();
+    }
+    db_a.execute("DELETE FROM t WHERE id > 5;").unwrap();
+
+    // Another handle holds L1 via an active WAL write transaction.
+    let mut db_b = Database::open(&db_path).unwrap();
+    let mut tx_b = db_b.begin_deferred().unwrap();
+    tx_b.execute("INSERT INTO t VALUES (100, 'active');")
+        .unwrap();
+
+    // `db_a` VACUUM must fail with Busy instead of bypassing L1.
+    let err = db_a.execute("VACUUM;").unwrap_err();
+    assert!(
+        matches!(
+            err,
+            sqlite_core::EngineError::Transaction(sqlite_core::TransactionError::Storage(
+                sqlite_core::StorageError::Busy
+            ))
+        ),
+        "expected Busy when peer holds L1 during WAL VACUUM, got {err}"
+    );
+
+    tx_b.commit().unwrap();
+
+    // Now `db_a` VACUUM succeeds and releases L1 cleanly.
+    db_a.execute("VACUUM;").unwrap();
+
+    // `db_b` can immediately write and checkpoint TRUNCATE.
+    db_b.execute("INSERT INTO t VALUES (101, 'after_vacuum');")
+        .unwrap();
+    let ckpt = db_b.query("PRAGMA wal_checkpoint(TRUNCATE);").unwrap().rows;
+    assert_eq!(ckpt[0][0], Value::Integer(0));
+    assert_eq!(
+        db_b.query("PRAGMA integrity_check;").unwrap().rows,
+        vec![vec![Value::Text("ok".to_owned())]]
+    );
+
+    drop(db_b);
+    drop(db_a);
+    cleanup(&db_path);
+}

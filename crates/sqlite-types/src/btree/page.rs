@@ -146,9 +146,7 @@ impl<'a> BtreePageView<'a> {
             usize::from(cell_content_start)
         };
 
-        if effective_content_start > usable_size
-            || (cell_count > 0 && effective_content_start < pointer_end)
-        {
+        if effective_content_start > usable_size || effective_content_start < pointer_end {
             return Err(BtreeError::InvalidPageHeader);
         }
 
@@ -629,6 +627,13 @@ mod tests {
         assert_eq!(
             BtreePageView::parse_with_usable(&cyclic, 2, 480).unwrap_err(),
             BtreeError::InvalidFreeblock(410)
+        );
+
+        // 6. Empty page (cell_count == 0) with cell_content_start < pointer_end fails cleanly.
+        let bad_empty = make_leaf_page(4, 0, 0);
+        assert_eq!(
+            BtreePageView::parse_with_usable(&bad_empty, 2, 480).unwrap_err(),
+            BtreeError::InvalidPageHeader
         );
     }
 }

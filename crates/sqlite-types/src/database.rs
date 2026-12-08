@@ -4,7 +4,7 @@
 //! and do not replay rollback journals or WAL snapshots.
 
 use crate::{
-    BtreeError, BtreePageType, TableLeafCell, decode_btree_page, decode_table_leaf_cell,
+    BtreeError, BtreePageType, BtreePageView, TableLeafCell, decode_table_leaf_cell,
     scan_table_btree,
 };
 
@@ -353,18 +353,19 @@ pub fn read_table_leaf_page(
     page_number: u32,
 ) -> Result<Vec<TableLeafCell>, DatabaseError> {
     let header = decode_database_header(database)?;
-    let (page_size, _) = validate_database_layout(database, &header)?;
+    let (page_size, usable_size) = validate_database_layout(database, &header)?;
     let page = page_slice(database, page_size, header.page_count, page_number)?;
 
-    let decoded_page = decode_btree_page(page, page_number)?;
+    let view = BtreePageView::parse_with_usable(page, page_number, usable_size)?;
 
-    if decoded_page.page_type != BtreePageType::LeafTable {
+    if view.page_type() != BtreePageType::LeafTable {
         return Err(DatabaseError::NotTableLeafPage);
     }
 
-    let mut cells = Vec::with_capacity(decoded_page.cell_pointers.len());
+    let mut cells = Vec::with_capacity(view.cell_count());
 
-    for pointer in decoded_page.cell_pointers {
+    for idx in 0..view.cell_count() {
+        let pointer = view.cell_pointer(idx)?;
         let offset = usize::from(pointer);
 
         let cell_bytes =
@@ -893,5 +894,40 @@ mod tests {
                 Value::Blob(vec![0; 650]),
             ]
         );
+    }
+
+    #[test]
+    fn read_table_leaf_page_and_visit_index_page_respect_usable_size() {
+        let mut db = vec![0_u8; 1024];
+        db[..16].copy_from_slice(DATABASE_MAGIC);
+        db[16..18].copy_from_slice(&512_u16.to_be_bytes());
+        db[18] = 1;
+        db[19] = 1;
+        db[20] = 32; // reserved_space = 32 -> usable_size = 480
+        db[21] = 64;
+        db[22] = 32;
+        db[23] = 32;
+        db[28..32].copy_from_slice(&2_u32.to_be_bytes());
+        db[44..48].copy_from_slice(&4_u32.to_be_bytes());
+        db[56..60].copy_from_slice(&1_u32.to_be_bytes());
+        db[100] = 0x0D;
+        db[105..107].copy_from_slice(&480_u16.to_be_bytes());
+
+        // Page 2 has cell_content_start = 500 > usable_size (480).
+        db[512] = 0x0D;
+        db[517..519].copy_from_slice(&500_u16.to_be_bytes());
+        assert_eq!(
+            read_table_leaf_page(&db, 2),
+            Err(DatabaseError::Btree(BtreeError::InvalidPageHeader))
+        );
+
+        // Same check for visit_index_page (scan_index_btree) with usable_size = 480.
+        db[512] = 0x0A; // LeafIndex
+        let err = crate::scan_index_btree(2, 480, |p| {
+            let start = usize::try_from(p - 1).unwrap() * 512;
+            Ok(db[start..start + 512].to_vec())
+        })
+        .unwrap_err();
+        assert_eq!(err, BtreeError::InvalidPageHeader);
     }
 }

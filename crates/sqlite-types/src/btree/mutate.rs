@@ -1220,10 +1220,13 @@ fn free_overflow_chain_from(
     let mut visited = HashSet::new();
     let mut current = first_overflow;
     while current != 0 {
-        if !visited.insert(current) {
+        if current < 2 || !visited.insert(current) {
             return Err(BtreeError::InvalidPageReference(current));
         }
         let page = staged.current_page(current)?;
+        if page.len() < 4 {
+            return Err(BtreeError::InvalidPageReference(current));
+        }
         let next = u32::from_be_bytes([page[0], page[1], page[2], page[3]]);
         staged.mark_freed(current);
         current = next;
@@ -1564,10 +1567,13 @@ fn free_cell_overflow(
     let mut current = raw.first_overflow_page.unwrap_or(0);
 
     while current != 0 {
-        if !visited.insert(current) {
+        if current < 2 || !visited.insert(current) {
             return Err(BtreeError::InvalidPageReference(current));
         }
         let page = staged.current_page(current)?;
+        if page.len() < 4 {
+            return Err(BtreeError::InvalidPageReference(current));
+        }
         let next = u32::from_be_bytes([page[0], page[1], page[2], page[3]]);
         staged.mark_freed(current);
         current = next;

@@ -142,6 +142,14 @@ fn replay_segment<S: WritablePageStore>(
         });
     }
 
+    if state.initial_db_pages.is_none() {
+        state.initial_db_pages = Some(header.initial_db_pages);
+        if header.initial_db_pages > store.page_count() {
+            store.allocate_pages(header.initial_db_pages - store.page_count())?;
+        }
+    }
+    state.headers_replayed += 1;
+
     if header.record_count == 0 {
         return Ok(false);
     }
@@ -150,14 +158,6 @@ fn replay_segment<S: WritablePageStore>(
         usize::try_from(header.sector_size).map_err(|_| JournalError::InvalidHeader)?;
     let page_len = usize::try_from(header.page_size).map_err(|_| JournalError::InvalidHeader)?;
     let record_stride = 8 + page_len;
-
-    if state.initial_db_pages.is_none() {
-        state.initial_db_pages = Some(header.initial_db_pages);
-        if header.initial_db_pages > store.page_count() {
-            store.allocate_pages(header.initial_db_pages - store.page_count())?;
-        }
-    }
-    state.headers_replayed += 1;
     state.cursor += sector_len;
 
     let max_records = if header.record_count == u32::MAX {
@@ -352,5 +352,39 @@ mod tests {
         assert_eq!(restored_p1, orig_p1);
         assert_eq!(restored_p2, orig_p2);
         assert_eq!(restored_p3, orig_p3);
+    }
+
+    #[test]
+    fn hot_journal_with_zero_records_still_truncates_newly_grown_pages() {
+        let mut raw = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/record-oracle.db"
+        ))
+        .unwrap();
+        let initial_pages = 2_u32;
+        // Set header database_size_in_pages = 0 (legacy/unupdated size) and append 2 zeroed pages
+        // to simulate DB growth before Page 1 was updated and before any journal records were written.
+        raw[28..32].copy_from_slice(&0_u32.to_be_bytes());
+        raw.resize(4 * 512, 0);
+        let mut store = MemoryPageStore::from_bytes(raw).unwrap();
+        assert_eq!(store.page_count(), 4);
+
+        let jrnl_bytes = encode_journal_header(&JournalHeader {
+            record_count: 0,
+            nonce: 0x1234_5678,
+            initial_db_pages: initial_pages,
+            sector_size: DEFAULT_SECTOR_SIZE,
+            page_size: 512,
+        })
+        .unwrap();
+
+        let mut jrnl = MemoryJournalStore::new();
+        jrnl.create_with_header(&jrnl_bytes).unwrap();
+
+        let report = recover_hot_journal(&mut store, &mut jrnl).unwrap();
+        assert!(report.database_truncated);
+        assert_eq!(report.headers_replayed, 1);
+        assert_eq!(report.pages_restored, 0);
+        assert_eq!(store.page_count(), initial_pages);
     }
 }

@@ -19,6 +19,13 @@ pub enum RecordError {
     InvalidUtf8,
     /// Record contains bytes beyond its declared values.
     TrailingBytes,
+    /// Seek or column index exceeds the configured column specification length.
+    ColumnOutOfBounds {
+        /// Zero-based column index requested.
+        column: usize,
+        /// Number of configured columns.
+        column_count: usize,
+    },
 }
 
 impl std::fmt::Display for RecordError {
@@ -32,6 +39,13 @@ impl std::fmt::Display for RecordError {
             Self::LengthOverflow => f.write_str("record length or size overflow"),
             Self::InvalidUtf8 => f.write_str("invalid UTF-8 in record text payload"),
             Self::TrailingBytes => f.write_str("unexpected trailing bytes in record payload"),
+            Self::ColumnOutOfBounds {
+                column,
+                column_count,
+            } => write!(
+                f,
+                "record column index {column} out of bounds for {column_count} columns"
+            ),
         }
     }
 }
@@ -574,6 +588,13 @@ impl<'a> IndexSeekComparator<'a> {
             return Ok(IndexSeekPos::InRange);
         }
 
+        let Some(&range_spec) = self.specs.get(eq_len) else {
+            return Err(RecordError::ColumnOutOfBounds {
+                column: eq_len,
+                column_count: self.specs.len(),
+            });
+        };
+
         let rec = if eq_len == 0 {
             scratch.parse(record_bytes, Some(1))?
         } else {
@@ -583,7 +604,6 @@ impl<'a> IndexSeekComparator<'a> {
             return Ok(IndexSeekPos::Before);
         };
 
-        let range_spec = self.specs[eq_len];
         if matches!(col_val, ValueRef::Null) {
             // SQL range comparisons (<, <=, >, >=) never match NULL.
             return Ok(if range_spec.descending {
@@ -698,8 +718,13 @@ fn compare_record_columns(
     let mut header_cursor = header_varint_size;
     let mut payload_cursor = header_size;
     let mut col = 0_usize;
+    let cmp_len = if prefix_only {
+        target.len().min(specs.len())
+    } else {
+        target.len()
+    };
 
-    while header_cursor < header_size && col < target.len() {
+    while header_cursor < header_size && col < cmp_len {
         let (serial, consumed) = decode_varint(&record_bytes[header_cursor..header_size])?;
         header_cursor += consumed;
 
@@ -717,7 +742,7 @@ fn compare_record_columns(
         col += 1;
     }
 
-    if col < target.len() {
+    if col < cmp_len {
         if payload_cursor != record_bytes.len() {
             return Err(RecordError::TrailingBytes);
         }
@@ -979,8 +1004,12 @@ pub fn decode_value_ref<'a>(
         7 => {
             let bytes = take(input, cursor, 8)?;
             let array: [u8; 8] = bytes.try_into().map_err(|_| RecordError::UnexpectedEof)?;
-
-            Ok(ValueRef::Real(f64::from_be_bytes(array)))
+            let val = f64::from_be_bytes(array);
+            if val.is_nan() {
+                Ok(ValueRef::Null)
+            } else {
+                Ok(ValueRef::Real(val))
+            }
         }
 
         8 => Ok(ValueRef::Integer(0)),
@@ -1419,6 +1448,52 @@ mod tests {
             encode_record(&[Value::Text("k".into()), Value::Null, Value::Integer(1)]).unwrap();
         assert!(record_has_null_prefix(&with_null, 2, &mut lhs_scratch).unwrap());
         assert!(!record_has_null_prefix(&r_a, 2, &mut lhs_scratch).unwrap());
+    }
+
+    #[test]
+    fn nan_serial_type_7_decodes_to_null_and_seek_comparator_bounds_are_checked() {
+        // Serial type 7 with IEEE-754 quiet NaN must decode as NULL.
+        let mut nan_record = vec![2_u8, 7_u8];
+        nan_record.extend_from_slice(&f64::NAN.to_be_bytes());
+        assert_eq!(decode_record(&nan_record).unwrap(), vec![Value::Null]);
+
+        let mut scratch = RecordScratch::new();
+        let borrowed = scratch.parse(&nan_record, Some(1)).unwrap();
+        assert_eq!(borrowed.get_column(0).unwrap(), Some(ValueRef::Null));
+
+        // IndexSeekComparator::classify_base_range must return ColumnOutOfBounds when eq_prefix >= specs.len().
+        let specs = [IndexColumnSpec::default()];
+        let eq_refs = [ValueRef::Integer(1)];
+        let low = ValueRef::Integer(0);
+        let cmp = IndexSeekComparator {
+            specs: &specs,
+            eq_refs: eq_refs.to_vec(),
+            range_low: Some((low, true)),
+            range_high: None,
+            resume_after: None,
+        };
+        let rec = encode_record(&[Value::Integer(1), Value::Integer(2)]).unwrap();
+        assert_eq!(
+            cmp.classify_record(&rec, &mut scratch),
+            Err(RecordError::ColumnOutOfBounds {
+                column: 1,
+                column_count: 1,
+            })
+        );
+
+        // compare_index_values_to_record_prefix and compare_index_valuerefs_to_record_prefix
+        // must both stop at specs.len() when target.len() > specs.len().
+        let target_vals = [Value::Integer(1), Value::Integer(999)];
+        let target_refs = [ValueRef::Integer(1), ValueRef::Integer(999)];
+        assert_eq!(
+            compare_index_values_to_record_prefix(&target_vals, &rec, &specs).unwrap(),
+            Ordering::Equal
+        );
+        assert_eq!(
+            compare_index_valuerefs_to_record_prefix(&target_refs, &rec, &specs, &mut scratch)
+                .unwrap(),
+            Ordering::Equal
+        );
     }
 }
 

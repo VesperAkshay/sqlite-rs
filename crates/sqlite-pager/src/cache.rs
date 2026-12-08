@@ -465,6 +465,12 @@ impl PageCache {
                     was_dirty,
                     prev_bytes,
                 } => {
+                    if allocated.contains(&page_id) {
+                        // Newly allocated pages were already removed from `self.dirty` above;
+                        // never re-insert them when unwinding a subsequent batch's undo op.
+                        self.recycle_buffer(prev_bytes);
+                        continue;
+                    }
                     if was_dirty {
                         let tick = self.next_tick();
                         if let Some(frame) = self.dirty.get_mut(&page_id) {
@@ -1003,5 +1009,36 @@ impl PageCache {
             dirty_pages,
             capacity: self.capacity,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rollback_batch_does_not_reinsert_newly_allocated_page_into_dirty() {
+        let mut cache = PageCache::new(16, 1).unwrap();
+        let p_new = PageId::new(2).unwrap();
+        cache.set_logical_page_count(2);
+        cache
+            .insert_allocated_dirty_frame(p_new, vec![0xAA_u8; 4096])
+            .unwrap();
+        assert!(cache.dirty_page_ids().contains(&p_new));
+
+        // Simulate a second batch in the same statement recording FullPage { was_dirty: true }
+        // for `p_new` before rolling back the statement.
+        let mut undo = vec![BatchUndoOp::FullPage {
+            page_id: p_new,
+            was_dirty: true,
+            prev_bytes: vec![0xBB_u8; 4096],
+        }];
+        cache.rollback_batch(&mut undo, &[], &[], &[p_new], 1);
+
+        assert_eq!(cache.logical_page_count(), 1);
+        assert!(
+            !cache.dirty_page_ids().contains(&p_new),
+            "newly allocated page must not be re-inserted into dirty on rollback"
+        );
     }
 }

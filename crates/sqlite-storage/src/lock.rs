@@ -220,35 +220,58 @@ fn reconcile_os_lock(
             Ok(())
         }
         (Some(LockLevel::Shared), Some(LockLevel::Exclusive)) => {
-            let Some(old_holder) = state.os_holder.take() else {
-                return Ok(());
-            };
-            old_holder.unlock()?;
-            if let Some(file) = caller_file {
-                let new_holder = file.try_clone()?;
-                if let Err(err) = map_try_lock(new_holder.try_lock()) {
-                    let _ = old_holder.try_lock_shared();
+            if let Some(old_holder) = state.os_holder.take() {
+                old_holder.unlock()?;
+                if let Some(file) = caller_file {
+                    let new_holder = file.try_clone()?;
+                    if let Err(err) = map_try_lock(new_holder.try_lock()) {
+                        let _ = old_holder.try_lock_shared();
+                        state.os_holder = Some(old_holder);
+                        return Err(err);
+                    }
+                    state.os_holder = Some(new_holder);
+                    Ok(())
+                } else {
+                    if let Err(err) = map_try_lock(old_holder.try_lock()) {
+                        let _ = old_holder.try_lock_shared();
+                        state.os_holder = Some(old_holder);
+                        return Err(err);
+                    }
                     state.os_holder = Some(old_holder);
+                    Ok(())
+                }
+            } else if let Some(file) = caller_file {
+                // `os_holder` may be `None` while checkpoint OS lock suspension is active;
+                // still acquire the OS `Exclusive` lock before advancing `state.os_lock`.
+                let new_holder = file.try_clone()?;
+                map_try_lock(new_holder.try_lock())?;
+                state.os_holder = Some(new_holder);
+                Ok(())
+            } else {
+                Ok(())
+            }
+        }
+        (Some(LockLevel::Exclusive), Some(LockLevel::Shared)) => {
+            if let Some(holder) = state.os_holder.as_ref() {
+                holder.unlock()?;
+                if let Err(err) = map_try_lock(holder.try_lock_shared()) {
+                    // `holder.unlock()` already succeeded, so no OS lock is held anymore.
+                    state.os_holder = None;
+                    state.os_lock = None;
+                    return Err(err);
+                }
+                Ok(())
+            } else if let Some(file) = caller_file {
+                let new_holder = file.try_clone()?;
+                if let Err(err) = map_try_lock(new_holder.try_lock_shared()) {
+                    state.os_lock = None;
                     return Err(err);
                 }
                 state.os_holder = Some(new_holder);
                 Ok(())
             } else {
-                if let Err(err) = map_try_lock(old_holder.try_lock()) {
-                    let _ = old_holder.try_lock_shared();
-                    state.os_holder = Some(old_holder);
-                    return Err(err);
-                }
-                state.os_holder = Some(old_holder);
                 Ok(())
             }
-        }
-        (Some(LockLevel::Exclusive), Some(LockLevel::Shared)) => {
-            let Some(holder) = state.os_holder.as_ref() else {
-                return Ok(());
-            };
-            holder.unlock()?;
-            map_try_lock(holder.try_lock_shared())
         }
         (Some(_), None) => {
             if let Some(holder) = state.os_holder.take() {
@@ -345,7 +368,8 @@ pub(crate) fn acquire_wal_writer_lock(
                     .write(true)
                     .create(true)
                     .truncate(false)
-                    .open(&lck_path)?;
+                    .open(&lck_path)
+                    .map_err(|err| map_lck_io_err(&lck_path, err))?;
                 *slot = Some(opened);
             }
             let f = slot.as_ref().expect("opened above");
@@ -371,15 +395,32 @@ pub(crate) fn release_wal_writer_lock(
         return Ok(());
     };
     if state.wal_writer_owner == Some(handle_id) {
-        if let Some(f) = lck_file {
-            f.unlock()?;
-        }
         state.wal_writer_owner = None;
-    }
-    if state.handles.is_empty() && state.os_lock.is_none() && state.wal_writer_owner.is_none() {
+        let unlock_res = lck_file.map_or(Ok(()), std::fs::File::unlock);
+        if state.handles.is_empty() && state.os_lock.is_none() && state.wal_writer_owner.is_none() {
+            reg.remove(key);
+        }
+        unlock_res?;
+    } else if state.handles.is_empty()
+        && state.os_lock.is_none()
+        && state.wal_writer_owner.is_none()
+    {
         reg.remove(key);
     }
     Ok(())
+}
+
+fn map_lck_io_err(path: &Path, err: std::io::Error) -> StorageError {
+    #[cfg(windows)]
+    if err.kind() == std::io::ErrorKind::PermissionDenied
+        && std::fs::metadata(path)
+            .err()
+            .is_some_and(|meta_err| meta_err.kind() == std::io::ErrorKind::PermissionDenied)
+    {
+        return StorageError::Busy;
+    }
+    let _ = path;
+    StorageError::Io(err)
 }
 
 /// Reads the 8-byte monotonic WAL checkpoint/reset epoch from `<db>-wal-lck` (or in-memory state).
@@ -405,7 +446,7 @@ pub(crate) fn read_wal_checkpoint_epoch(
                         tmp_file.as_ref().expect("just set")
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-                    Err(err) => return Err(StorageError::Io(err)),
+                    Err(err) => return Err(map_lck_io_err(&lck_path, err)),
                 },
             };
             let mut buf = [0_u8; 8];
@@ -449,7 +490,8 @@ pub(crate) fn bump_wal_checkpoint_epoch(
                     .write(true)
                     .create(true)
                     .truncate(false)
-                    .open(&lck_path)?;
+                    .open(&lck_path)
+                    .map_err(|err| map_lck_io_err(&lck_path, err))?;
                 *slot = Some(opened);
             }
             let f = slot.as_mut().expect("opened above");
@@ -491,7 +533,17 @@ pub(crate) fn has_external_shared_readers(
         Some(LockLevel::Exclusive) => Ok(false),
         Some(LockLevel::Shared | LockLevel::Reserved | LockLevel::Pending) => {
             let Some(holder) = state.os_holder.take() else {
-                return Ok(false);
+                let Some(file) = caller_file else {
+                    return Ok(false);
+                };
+                return match file.try_lock() {
+                    Ok(()) => {
+                        let _ = file.unlock();
+                        Ok(false)
+                    }
+                    Err(std::fs::TryLockError::WouldBlock) => Ok(true),
+                    Err(std::fs::TryLockError::Error(err)) => Err(StorageError::Io(err)),
+                };
             };
             holder.unlock()?;
             let external = match holder.try_lock() {
@@ -575,10 +627,79 @@ where
         match op() {
             Ok(val) => return Ok(val),
             Err(StorageError::Busy) if start.elapsed() < timeout => {
-                std::thread::sleep(backoff);
+                let remaining = timeout.saturating_sub(start.elapsed());
+                if remaining.is_zero() {
+                    return Err(StorageError::Busy);
+                }
+                std::thread::sleep(backoff.min(remaining));
                 backoff = (backoff * 2).min(Duration::from_millis(10));
             }
             Err(err) => return Err(err),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reconcile_os_lock_during_checkpoint_suspension_acquires_exclusive_os_lock() {
+        let dir = std::env::temp_dir().join(format!(
+            "sqlite_rs_lock_suspend_test_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("test.db");
+        std::fs::write(&db_path, vec![0_u8; 4096]).unwrap();
+
+        let key = LockKey::File(db_path.clone());
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&db_path)
+            .unwrap();
+        let external = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&db_path)
+            .unwrap();
+
+        assert_eq!(
+            transition_lock(&key, 1, LockLevel::Shared, Some(&file)).unwrap(),
+            LockLevel::Shared
+        );
+        set_wal_checkpoint_os_lock_suspended(&key, Some(&file), true).unwrap();
+
+        // While OS lock is suspended, escalating to Exclusive must still acquire a real OS lock.
+        assert_eq!(
+            transition_lock(&key, 1, LockLevel::Exclusive, Some(&file)).unwrap(),
+            LockLevel::Exclusive
+        );
+        assert!(matches!(
+            external.try_lock_shared(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+
+        transition_lock(&key, 1, LockLevel::Unlocked, Some(&file)).unwrap();
+        drop(external);
+        drop(file);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn retry_on_busy_caps_sleep_at_remaining_timeout() {
+        let timeout = Duration::from_millis(15);
+        let start = Instant::now();
+        let err = retry_on_busy::<(), _>(timeout, || Err(StorageError::Busy)).unwrap_err();
+        let elapsed = start.elapsed();
+        assert!(matches!(err, StorageError::Busy));
+        assert!(elapsed >= timeout);
+        assert!(
+            elapsed < Duration::from_millis(80),
+            "retry_on_busy overslept: {elapsed:?}"
+        );
     }
 }

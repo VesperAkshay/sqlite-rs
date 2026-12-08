@@ -462,7 +462,7 @@ fn assemble_overflow_tail(
     let mut visited = HashSet::new();
     let mut curr = first_ov;
     while full.len() < total_payload_size {
-        if curr == 0 || !visited.insert(curr) {
+        if curr < 2 || !visited.insert(curr) {
             return Err(BtreeError::InvalidPageReference(curr));
         }
         let page = staged.current_page(curr)?;
@@ -475,6 +475,9 @@ fn assemble_overflow_tail(
         let take = remaining.min(chunk_cap).min(limit - 4);
         full.extend_from_slice(&page[4..4 + take]);
         curr = next;
+    }
+    if curr != 0 {
+        return Err(BtreeError::InvalidPageReference(curr));
     }
     Ok(())
 }
@@ -1678,10 +1681,13 @@ fn free_index_cell_overflow(
     let mut visited = HashSet::new();
     let mut curr = raw.first_overflow_page.unwrap_or(0);
     while curr != 0 {
-        if !visited.insert(curr) {
+        if curr < 2 || !visited.insert(curr) {
             return Err(BtreeError::InvalidPageReference(curr));
         }
         let page = staged.current_page(curr)?;
+        if page.len() < 4 {
+            return Err(BtreeError::InvalidPageReference(curr));
+        }
         let next = u32::from_be_bytes([page[0], page[1], page[2], page[3]]);
         staged.mark_freed(curr);
         curr = next;
@@ -2355,5 +2361,50 @@ mod tests {
         assert_eq!(root.first_freeblock, 0);
         assert_eq!(root.fragmented_free_bytes, 0);
         assert_eq!(root.cell_content_start, 512);
+    }
+
+    #[test]
+    fn assemble_overflow_tail_rejects_nonzero_final_pointer_and_page_one() {
+        struct MockWs(Vec<Vec<u8>>);
+        impl BtreeWorkspace for MockWs {
+            fn usable_size(&self) -> usize {
+                512
+            }
+            fn current_page(&mut self, page_number: u32) -> Result<&[u8], BtreeError> {
+                self.0
+                    .get(usize::try_from(page_number).unwrap() - 1)
+                    .map(Vec::as_slice)
+                    .ok_or(BtreeError::InvalidPageReference(page_number))
+            }
+            fn take_page_buf(&mut self, _: u32) -> Result<Vec<u8>, BtreeError> {
+                unreachable!()
+            }
+            fn put_modified(&mut self, _: u32, _: Vec<u8>) {}
+            fn allocate_blank(&mut self) -> Result<u32, BtreeError> {
+                unreachable!()
+            }
+            fn allocated_mut(&mut self, _: u32) -> Result<&mut [u8], BtreeError> {
+                unreachable!()
+            }
+            fn take_scratch(&mut self) -> Vec<u8> {
+                Vec::new()
+            }
+            fn return_scratch(&mut self, _: Vec<u8>) {}
+            fn mark_freed(&mut self, _: u32) {}
+        }
+
+        let mut ov_page = vec![0xAA_u8; 512];
+        ov_page[0..4].copy_from_slice(&99_u32.to_be_bytes()); // non-zero trailing pointer!
+        let mut ws = MockWs(vec![vec![0_u8; 512], ov_page]);
+        let mut out = Vec::new();
+        assert_eq!(
+            assemble_overflow_tail(&mut ws, 2, 100, &mut out),
+            Err(BtreeError::InvalidPageReference(99))
+        );
+        out.clear();
+        assert_eq!(
+            assemble_overflow_tail(&mut ws, 1, 100, &mut out),
+            Err(BtreeError::InvalidPageReference(1))
+        );
     }
 }

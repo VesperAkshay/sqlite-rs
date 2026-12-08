@@ -189,6 +189,7 @@ struct StatementUndoLog {
     arena: Vec<u8>,
     allocated: Vec<PageId>,
     initial_logical_count: u32,
+    initial_change_counter_updated: bool,
 }
 
 /// Bounded page cache and page manager over a [`PageStore`].
@@ -239,7 +240,14 @@ impl<S: PageStore> Pager<S> {
 
     /// Starts accumulating `BatchUndoOp` records across multiple `execute_mutations` calls
     /// until [`Self::commit_statement_undo`] or [`Self::rollback_statement_undo`] is called.
-    pub fn begin_statement_undo(&mut self) {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PagerError::StatementUndoAlreadyActive`] if a statement undo log is already active.
+    pub fn begin_statement_undo(&mut self) -> Result<(), PagerError> {
+        if self.statement_undo.is_some() {
+            return Err(PagerError::StatementUndoAlreadyActive);
+        }
         let initial_logical_count = {
             let guard = self
                 .cache
@@ -253,7 +261,9 @@ impl<S: PageStore> Pager<S> {
             arena: Vec::new(),
             allocated: Vec::new(),
             initial_logical_count,
+            initial_change_counter_updated: self.change_counter_updated,
         });
+        Ok(())
     }
 
     /// Commits and discards the active statement-level undo log, recycling retained buffers.
@@ -278,6 +288,8 @@ impl<S: PageStore> Pager<S> {
         let Some(mut stmt_undo) = self.statement_undo.take() else {
             return;
         };
+        self.change_counter_updated = stmt_undo.initial_change_counter_updated;
+        self.rightmost_table_hints.clear();
         let mut guard = self
             .cache
             .lock()
@@ -4646,5 +4658,36 @@ mod tests {
         assert_ne!(h2.salt2, 0);
         assert_ne!(h2.salt1, h2.salt2);
         assert_eq!(h2.checkpoint_seq, 8);
+    }
+
+    #[test]
+    fn statement_undo_rejects_nesting_and_restores_hints_and_change_counter() {
+        let page_size = PageSize::new(4096).unwrap();
+        let store = MemoryPageStore::new_empty(page_size).unwrap();
+        let mut pager = Pager::open(store, 16).unwrap();
+
+        assert!(!pager.change_counter_updated);
+        pager.begin_statement_undo().unwrap();
+        assert!(matches!(
+            pager.begin_statement_undo(),
+            Err(PagerError::StatementUndoAlreadyActive)
+        ));
+
+        pager.change_counter_updated = true;
+        pager.rightmost_table_hints.push((
+            2,
+            RightmostLeafHint {
+                leaf_page: 2,
+                max_rowid: 10,
+            },
+        ));
+
+        pager.rollback_statement_undo();
+        assert!(!pager.change_counter_updated);
+        assert_eq!(pager.rightmost_table_hints.len(), 0);
+
+        // Can start a new statement undo after rollback.
+        pager.begin_statement_undo().unwrap();
+        pager.commit_statement_undo();
     }
 }

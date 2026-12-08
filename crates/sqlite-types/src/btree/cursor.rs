@@ -8,7 +8,7 @@ use super::cell::{
     TableLeafCell, decode_raw_index_cell, decode_raw_table_leaf_cell, decode_table_interior_cell,
 };
 use super::mutate::search_table_interior_child;
-use super::page::{BtreePageType, BtreePageView, decode_btree_page, read_u32_be};
+use super::page::{BtreePageType, BtreePageView, read_u32_be};
 use crate::{
     IndexColumnSpec, IndexSeekComparator, IndexSeekPos, RecordScratch, Value, decode_record,
 };
@@ -2023,12 +2023,13 @@ where
     let page = read_page(page_number)?;
     metrics.index_pages_visited += 1;
     let page_bytes = page.as_ref();
-    let decoded = decode_btree_page(page_bytes, page_number)?;
+    let view = BtreePageView::parse_with_usable(page_bytes, page_number, usable_size)?;
 
-    match decoded.page_type {
+    match view.page_type() {
         BtreePageType::LeafIndex => {
-            let mut raw_entries = Vec::with_capacity(decoded.cell_pointers.len());
-            for pointer in decoded.cell_pointers {
+            let mut raw_entries = Vec::with_capacity(view.cell_count());
+            for idx in 0..view.cell_count() {
+                let pointer = view.cell_pointer(idx)?;
                 let offset = usize::from(pointer);
                 let cell_bytes = page_bytes
                     .get(offset..)
@@ -2056,8 +2057,9 @@ where
             Ok(())
         }
         BtreePageType::InteriorIndex => {
-            let mut children_and_cells = Vec::with_capacity(decoded.cell_pointers.len());
-            for pointer in decoded.cell_pointers {
+            let mut children_and_cells = Vec::with_capacity(view.cell_count());
+            for idx in 0..view.cell_count() {
+                let pointer = view.cell_pointer(idx)?;
                 let offset = usize::from(pointer);
                 let cell_bytes = page_bytes
                     .get(offset..)
@@ -2071,8 +2073,8 @@ where
                     raw.first_overflow_page,
                 ));
             }
-            let rightmost = decoded
-                .rightmost_child
+            let rightmost = view
+                .rightmost_child()
                 .ok_or(BtreeError::InvalidPageHeader)?;
             drop(page);
 
@@ -2255,7 +2257,7 @@ where
     let mut current_page = first_overflow_page;
 
     while payload.len() < total_size {
-        if current_page == 0 || !visited_overflow.insert(current_page) {
+        if current_page < 2 || !visited_overflow.insert(current_page) {
             return Err(BtreeError::InvalidPageReference(current_page));
         }
 
@@ -2285,6 +2287,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::decode_btree_page;
 
     #[test]
     fn rejects_cyclic_interior_btree() {

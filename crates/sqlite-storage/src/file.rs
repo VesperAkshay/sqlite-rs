@@ -681,6 +681,7 @@ impl LockableStore for DatabaseFile {
     }
 
     fn acquire_lock(&mut self, target: LockLevel) -> Result<(), StorageError> {
+        let prev_level = self.lock_level;
         let new_level = transition_lock(
             &self.lock_key,
             self.lock_handle_id,
@@ -689,7 +690,28 @@ impl LockableStore for DatabaseFile {
         )?;
         self.lock_level = new_level;
         if target >= LockLevel::Shared {
-            let _ = self.refresh_header();
+            if let Err(err) = self.refresh_header() {
+                let hot_journal_present = match &self.lock_key {
+                    LockKey::File(db_path) => {
+                        let mut os = db_path.as_os_str().to_os_string();
+                        os.push("-journal");
+                        std::path::PathBuf::from(os).exists()
+                    }
+                    LockKey::Memory(_) => false,
+                };
+                if !hot_journal_present {
+                    self.cached_version_window = None;
+                    if let Ok(rolled_back) = transition_lock(
+                        &self.lock_key,
+                        self.lock_handle_id,
+                        prev_level,
+                        Some(&self.lock_file),
+                    ) {
+                        self.lock_level = rolled_back;
+                    }
+                    return Err(err);
+                }
+            }
         } else if target == LockLevel::Unlocked {
             self.cached_version_window = None;
         }

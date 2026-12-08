@@ -611,3 +611,32 @@ fn pragma_cli_smoke_and_readonly() {
         "readonly PRAGMA user_version = N must fail"
     );
 }
+
+#[test]
+fn unclosed_begin_rolls_back_on_eof() {
+    let dir = TempDir::new("eof_rollback");
+    let db_path = dir.child("eof.db");
+    let db_str = db_path.to_str().expect("utf-8 path");
+
+    // Seed table and one committed row, then start BEGIN + INSERT and hit EOF without COMMIT.
+    let input = "\
+CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT);
+INSERT INTO t VALUES (1, 'committed');
+BEGIN;
+INSERT INTO t VALUES (2, 'uncommitted');
+";
+    let (_, err) = run_in_process(&[db_str], input, false).expect("run piped session");
+    assert_eq!(err, "");
+
+    let (verify_out, _) = run_in_process(
+        &["--mode", "list", db_str, "SELECT id, v FROM t ORDER BY id;"],
+        "",
+        false,
+    )
+    .expect("verify eof rollback");
+    assert_eq!(
+        normalize_newlines(&verify_out),
+        "id|v\n1|committed\n",
+        "unclosed BEGIN must be rolled back on EOF"
+    );
+}
