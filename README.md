@@ -1,6 +1,6 @@
 # sqlite-rs
 
-**A Rust-native, SQLite-compatible embedded relational database engine (`v0.5.0`).**
+**A Rust-native, SQLite-compatible embedded relational database engine (`v0.5.1`).**
 
 `sqlite-rs` reads and writes standard SQLite version 3 database files, rollback journals (`DELETE` mode), and write-ahead logs (`WAL` mode) using `#![forbid(unsafe_code)]` across the entire Rust workspace, verified against SQLite 3.55.0 through `120,000` simulated differential steps (`50,000` `DELETE` disk + `50,000` `WAL` disk + `20,000` `DELETE` memory), `5,172` CLI crash/I/O fault-injection boundary cases (`DELETE` + `WAL`), bidirectional interoperability, multi-process concurrency, cache-coherence, and compaction suites.
 
@@ -122,6 +122,7 @@ cargo run --locked --release -p sqlite-core --example scorecard_v040 -- --journa
 
 ## Roadmap
 
+- **`v0.5.1` (shipped):** Deep-audit correctness patch release across WAL locking, `FileWalStore` inode revalidation, pager statement undo, Format 3 bounds checks, planner/executor/API fixes (`SESSION_COUNTERS`, correlated joins, covering indexes, `UPSERT`, `ALTER TABLE CHECK`), `O(1)` `DistinctSet`, and expanded `sqlite-sim` differential fuzzing.
 - **`v0.5.0` (shipped):** Persistent WAL handle & validation optimization (`WOpen = 0`), deadlock-free 3-tier multi-process WAL concurrency, streaming query engine (`RowStream`, `HashJoin`, covering scans, Top-N `LIMIT`), `UNIQUE`/`CHECK`/`UPSERT`/CTEs/subqueries/compound `SELECT`, and ergonomic Rust API (`OpenOptions`, `Params`, `FromSql`, `Rows`, closure transactions, structured errors).
 - **`v0.6.0` (next):** Foreign keys (`ON DELETE`/`ON UPDATE`), views, triggers, window functions, `VACUUM INTO`, and further WAL read-path optimization.
 

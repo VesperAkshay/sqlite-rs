@@ -2,6 +2,27 @@
 
 All notable changes to `sqlite-rs` are documented in this file.
 
+## [0.5.1] - 2026-12-08
+
+### Fixed
+- **Storage, WAL, Locking & Pager (`v0.5.1-A`):**
+  - Released L1 (`<db>-wal-lck`) on `DELETE -> WAL` `upgrade_to_write()` `BusySnapshot` errors, and acquired/released L1 in strict `L1 -> L2` order during WAL `VACUUM`.
+  - Unified Unix `(dev, ino)` revalidation across all `FileWalStore` operations, and mapped Windows delete-pending `PermissionDenied` cleanly to `Busy`.
+  - Fixed `lock.rs` `Exclusive -> Shared` downgrade failure and checkpoint-suspension escalation desyncs, cleared L1 owner on unlock error, capped `retry_on_busy` sleep, and propagated `acquire_lock` `refresh_header` (tolerating transient `<db>-journal`/`<db>-wal` pre-recovery states).
+  - Fixed `rollback_statement_undo` re-inserting newly allocated pages into `PageCache::dirty`, guarded nested `begin_statement_undo`, restored hint/change-counter state, and fixed `recover_hot_journal` truncation when `record_count == 0`.
+  - Guarded `IndexSeekComparator::classify_base_range` bounds, `assemble_overflow_tail` final pointer `== 0`, overflow page `< 2` / length checks, `usable_size` in `read_table_leaf_page`/`visit_index_page`, and serial-type 7 `NaN -> NULL` normalization.
+  - Rolled back unclosed `BEGIN` transactions on EOF in `sqlite-cli`.
+- **SQL, Planner, Executor, API & Fuzzing (`v0.5.1-B`):**
+  - Wired `SESSION_COUNTERS` into streaming `Rows`/`MappedRows` so `last_insert_rowid()`/`changes()` work in `query_row`/`query_rows` (and reset `changes()` on failed DML).
+  - Propagated correlated `OuterFrame` through `HashJoinStream` and `IndexNestedLoopJoinStream`.
+  - Included `GROUP BY`, `HAVING`, and correlated subquery columns in covering-index detection, and propagated multi-level `is_correlated` upward across nested subqueries.
+  - Allowed `excluded.*` inside scalar functions/expressions in `UPSERT DO UPDATE`, and rejected duplicate `ON CONFLICT` target columns and duplicate `PRIMARY KEY` table constraints.
+  - Validated `CHECK` on `ALTER TABLE ADD COLUMN` (including existing rows) and rewrote table-qualified `CHECK` on `ALTER TABLE RENAME`.
+  - Matched SQLite `3.55.0` on `ORDER BY`/`HAVING` ambiguity, `WITH RECURSIVE` > 2 `UNION ALL` arms, and contextual keywords.
+  - Rejected finite `f64 -> f32` overflow in `FromSql` and added `u64`/`usize` `FromSql` implementations.
+  - Replaced `O(N^2)` `DISTINCT` scan with `O(1)` amortized `DistinctSet` + compensated float summation (`i128` + Neumaier error tracking).
+  - Expanded `sqlite-sim` differential fuzzing across `v0.5.0` SQL features (`50,000` dual-mode steps passing with `0` failures).
+
 ## [0.5.0] - 2026-12-08
 
 ### Added
