@@ -16,6 +16,9 @@ pub struct ShadowTable {
     pub next_rowid: i64,
     /// Known inserted primary keys (for point-lookup/update/delete targeting).
     pub sample_rowids: Vec<i64>,
+    /// Set once a rowid `>= i64::MAX - 1024` has been assigned so differential traces avoid
+    /// `NULL`/auto-rowid inserts that trigger SQLite's nondeterministic `sqlite3_randomness()`.
+    pub near_max_rowid: bool,
 }
 
 /// Shadow metadata for an explicit secondary index.
@@ -52,7 +55,6 @@ pub struct ShadowPrepared {
 struct ShadowSnapshot {
     tables: BTreeMap<String, ShadowTable>,
     indexes: BTreeMap<String, ShadowIndex>,
-    prepared: BTreeMap<usize, ShadowPrepared>,
     analyzed: bool,
     user_version: i32,
     application_id: i32,
@@ -118,7 +120,6 @@ impl ShadowState {
         self.checkpoint = Some(ShadowSnapshot {
             tables: self.tables.clone(),
             indexes: self.indexes.clone(),
-            prepared: self.prepared.clone(),
             analyzed: self.analyzed,
             user_version: self.user_version,
             application_id: self.application_id,
@@ -137,7 +138,6 @@ impl ShadowState {
         if let Some(snap) = self.checkpoint.take() {
             self.tables = snap.tables;
             self.indexes = snap.indexes;
-            self.prepared = snap.prepared;
             self.analyzed = snap.analyzed;
             self.user_version = snap.user_version;
             self.application_id = snap.application_id;

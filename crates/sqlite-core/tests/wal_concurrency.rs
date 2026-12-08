@@ -232,3 +232,48 @@ fn checkpoints_respect_in_process_pinned_readers() {
     drop(db_w);
     cleanup(&db_path);
 }
+
+#[test]
+fn noop_wal_commit_releases_l1_lock_for_peer_writer_and_truncate() {
+    let db_path = temp_db_path("noop_wal_commit_l1_release");
+    cleanup(&db_path);
+
+    let mut db_a = Database::create(&db_path, PageSize::new(4096).unwrap()).unwrap();
+    db_a.execute("PRAGMA journal_mode = WAL;").unwrap();
+    db_a.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER);")
+        .unwrap();
+    db_a.execute("INSERT INTO t VALUES (1, 10);").unwrap();
+
+    // 0-row UPDATE hits the no-op commit path (`dirty.is_empty() && !grew`) in WAL mode.
+    db_a.execute("UPDATE t SET v = 99 WHERE id = 999;").unwrap();
+
+    // Also test an explicit transaction -> 0-row UPDATE -> commit cycle.
+    let mut tx_a = db_a.begin_deferred().unwrap();
+    tx_a.execute("UPDATE t SET v = 88 WHERE id = 999;").unwrap();
+    tx_a.commit().unwrap();
+
+    // A second handle on the same WAL database must be able to write and TRUNCATE immediately.
+    let mut db_b = Database::open(&db_path).unwrap();
+    db_b.execute("INSERT INTO t VALUES (2, 20);").unwrap();
+    let ckpt = db_b.query("PRAGMA wal_checkpoint(TRUNCATE);").unwrap().rows;
+    assert_eq!(
+        ckpt,
+        vec![vec![
+            Value::Integer(0),
+            Value::Integer(0),
+            Value::Integer(0)
+        ]]
+    );
+    assert_eq!(
+        db_b.query("SELECT COUNT(*) FROM t;").unwrap().rows,
+        vec![vec![Value::Integer(2)]]
+    );
+    assert_eq!(
+        db_b.query("PRAGMA integrity_check;").unwrap().rows,
+        vec![vec![Value::Text("ok".to_owned())]]
+    );
+
+    drop(db_b);
+    drop(db_a);
+    cleanup(&db_path);
+}

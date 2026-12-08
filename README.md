@@ -1,10 +1,10 @@
 # sqlite-rs
 
-**A Rust-native, SQLite-compatible embedded relational database engine (`v0.4.0`).**
+**A Rust-native, SQLite-compatible embedded relational database engine (`v0.5.0`).**
 
-`sqlite-rs` reads and writes standard SQLite version 3 database files, rollback journals (`DELETE` mode), and write-ahead logs (`WAL` mode) using `#![forbid(unsafe_code)]` across the entire Rust workspace, verified against SQLite 3.55.0 through `120,000` simulated differential steps (`50,000` `DELETE` disk + `50,000` `WAL` disk + `20,000` `DELETE` memory), `6,808` CLI crash/I/O fault-injection boundary checks (`4,300` `DELETE` + `2,508` `WAL`), bidirectional interoperability, cache-coherence, and compaction suites.
+`sqlite-rs` reads and writes standard SQLite version 3 database files, rollback journals (`DELETE` mode), and write-ahead logs (`WAL` mode) using `#![forbid(unsafe_code)]` across the entire Rust workspace, verified against SQLite 3.55.0 through `120,000` simulated differential steps (`50,000` `DELETE` disk + `50,000` `WAL` disk + `20,000` `DELETE` memory), `5,172` CLI crash/I/O fault-injection boundary cases (`DELETE` + `WAL`), bidirectional interoperability, multi-process concurrency, cache-coherence, and compaction suites.
 
-> **Scope note**: Compatibility with SQLite's on-disk file format, rollback-journal, and `-wal` protocol does not make `sqlite-rs` a drop-in replacement for upstream `libsqlite3`. It implements an independent Rust SQL and embedding subset (`PreparedStatement` + `ToSql`, `CREATE`/`DROP`/`ALTER TABLE`, `CREATE`/`DROP INDEX`, `INSERT`, `UPDATE`, `DELETE`, `SELECT`, `[NOT] IN (...)`, `JOIN`, `GROUP BY`/`HAVING`, `ANALYZE`, `EXPLAIN QUERY PLAN`, diagnostic & WAL `PRAGMA`s including `journal_mode = WAL`, `wal_checkpoint`, `wal_autocheckpoint`, `VACUUM`, explicit transactions) and uses a safe in-process MVCC `WalIndex` without `unsafe` `mmap`-backed `-shm` shared memory (so concurrent multi-process simultaneous WAL access sharing `-shm` is out of scope, while clean cross-process `-wal` handoff with `sqlite3` is supported). Under `#![forbid(unsafe_code)]` (`std`-only whole-file locks), live concurrent multi-process access is guaranteed for `sqlite-rs <-> sqlite-rs`, while `sqlite-rs <-> upstream sqlite3` interoperability is quiescent/serialized (Unix `flock` and SQLite's POSIX `fcntl` byte-range locks live in separate lock tables and do not interlock). Foreign keys, triggers, views, `CHECK` constraints, CTEs (`WITH`), subqueries, window functions, `VACUUM INTO`, and SQLite's C API are not yet implemented. See [SQLite compatibility matrix](docs/compatibility-matrix.md).
+> **Scope note**: Compatibility with SQLite's on-disk file format, rollback-journal, and `-wal` protocol does not make `sqlite-rs` a drop-in replacement for upstream `libsqlite3`. It implements an independent Rust SQL and embedding subset (`OpenOptions`, `PreparedStatement`, `Params`/`params![]`, `Rows`/`MappedRows`, `FromSql`, closure transactions, `CREATE`/`DROP`/`ALTER TABLE` with `UNIQUE`/`PRIMARY KEY`/`CHECK`, `CREATE`/`DROP INDEX`, `INSERT`/`UPSERT`, `UPDATE`, `DELETE`, `SELECT`, `WITH [RECURSIVE]` CTEs, subqueries, compound `SELECT`, `[NOT] IN (...)`, `JOIN`, `GROUP BY`/`HAVING`, `ANALYZE`, `EXPLAIN QUERY PLAN`, diagnostic & WAL `PRAGMA`s, `VACUUM`) and uses a safe in-process MVCC `WalIndex` without `unsafe` `mmap`-backed `-shm` shared memory. Under `#![forbid(unsafe_code)]` (`std`-only whole-file locks + `<db>-wal-lck`), live concurrent multi-process access is supported for `sqlite-rs <-> sqlite-rs` in both `DELETE` and `WAL` modes, while `sqlite-rs <-> upstream sqlite3` interoperability is quiescent/serialized (Unix `flock` and SQLite's POSIX `fcntl` byte-range locks live in separate lock tables and do not interlock). Foreign keys, triggers, views, window functions, `VACUUM INTO`, and SQLite's C API are not yet implemented. See [SQLite compatibility matrix](docs/compatibility-matrix.md).
 
 ## Project principles
 
@@ -51,30 +51,35 @@ sqlite-rs app.db "VACUUM;"
 
 ### Rust library usage
 
-See [crates/sqlite-core/examples/basic_usage.rs](crates/sqlite-core/examples/basic_usage.rs):
+See [crates/sqlite-core/examples/api_quickstart.rs](crates/sqlite-core/examples/api_quickstart.rs) (and [crates/sqlite-core/examples/basic_usage.rs](crates/sqlite-core/examples/basic_usage.rs)):
 
 ```rust
-use sqlite_core::{Database, PageSize};
+use sqlite_core::{OpenOptions, PageSize, params};
 
-let mut db = Database::open_memory(PageSize::new(4096)?)?;
-db.execute("CREATE TABLE tasks (id INTEGER PRIMARY KEY, title TEXT, priority INTEGER);")?;
+let mut db = OpenOptions::new()
+    .page_size(PageSize::new(4096)?)
+    .open_in_memory()?;
+db.execute("CREATE TABLE tasks (id INTEGER PRIMARY KEY, title TEXT NOT NULL, priority INTEGER CHECK (priority >= 1));")?;
 
-let mut insert = db.prepare("INSERT INTO tasks VALUES (?, :title, :priority);")?;
-db.with_transaction(|tx| {
-    insert.bind(1, 1_i64)?.bind_named(":title", "audit v0.3.0")?.bind_named(":priority", 1_i64)?;
-    tx.execute_prepared(&mut insert)?;
+db.transaction(|tx| {
+    tx.execute_params(
+        "INSERT INTO tasks VALUES (?, ?, ?);",
+        params![1_i64, "release v0.5.0", 1_i64],
+    )?;
     Ok(())
 })?;
 
-let mut select = db.prepare("SELECT id, title FROM tasks WHERE priority = :p;")?;
-select.bind_named(":p", 1_i64)?;
-let (result, stats) = db.query_prepared_with_stats(&mut select)?;
+let (id, title): (i64, String) = db.query_row(
+    "SELECT id, title FROM tasks WHERE priority = ?;",
+    params![1_i64],
+    |row| Ok((row.get(0)?, row.get(1)?)),
+)?;
 ```
 
-Run the example:
+Run the quickstart example:
 
 ```sh
-cargo run --locked -p sqlite-core --example basic_usage
+cargo run --locked -p sqlite-core --example api_quickstart
 ```
 
 ## Build, test, and benchmark
@@ -91,31 +96,34 @@ cargo run --locked --release -p sqlite-core --example scorecard_v040 -- --journa
 
 ## Performance highlights
 
-> Windows x86_64 · `4096`-byte pages · `warmup = 3`, `measured = 11` runs (see [`benchmarks/baseline-v0.4.0.md`](benchmarks/baseline-v0.4.0.md))
+> Windows x86_64 · `4096`-byte pages · `warmup = 3`, `measured = 11` runs vs. SQLite `3.55.0` C API (see [`benchmarks/baseline-v0.5.0.md`](benchmarks/baseline-v0.5.0.md))
 
 ### Suite A: `PRAGMA journal_mode = DELETE; PRAGMA synchronous = FULL`
 
 | Workload | `sqlite-rs` Median | SQLite 3.55.0 C Median | Ratio |
 |---|---:|---:|---:|
-| `prepared_insert_2000_0idx` | 2.108 ms | 1.626 ms | **1.30×** |
-| `prepared_insert_2000_1idx` | 5.051 ms | 2.238 ms | **2.26×** |
-| `prepared_insert_2000_2idx` | 8.170 ms | 2.961 ms | **2.76×** |
-| `prepared_indexed_point_x200` (autocommit) | 5.029 ms | 6.054 ms | **`0.83×`** ✓ faster |
-| `prepared_point_x1000_in_tx` | 1.684 ms | 0.337 ms | **5.00×** (down from `86.52×` in `v0.3.0`) |
-| `inner_join_indexed` | 0.048 ms | 0.029 ms | **1.66×** |
-| `aggregate_group_by` | 0.216 ms | 0.321 ms | **`0.67×`** ✓ faster |
-| `create_index_2000` | 4.330 ms | 1.300 ms | **3.33×** |
-| `vacuum_after_50pct_delete` | 5.291 ms | 1.473 ms | **3.59×** |
+| `prepared_insert_2000_0idx` | 2.575 ms | 1.668 ms | **1.54×** |
+| `prepared_insert_2000_1idx` | 5.877 ms | 2.324 ms | **2.53×** |
+| `prepared_insert_2000_2idx` | 9.130 ms | 3.259 ms | **2.80×** |
+| `prepared_indexed_point_x200` (autocommit) | 4.104 ms | 6.908 ms | **`0.59×`** ✓ faster |
+| `prepared_point_x1000_in_tx` | 1.645 ms | 0.328 ms | **5.02×** |
+| `table_scan_count` | 0.086 ms | 0.075 ms | **1.15×** |
+| `indexed_range_between` | 0.091 ms | 0.070 ms | **1.30×** |
+| `inner_join_indexed` | 0.023 ms | 0.035 ms | **`0.66×`** ✓ faster |
+| `aggregate_group_by` | 0.181 ms | 0.304 ms | **`0.60×`** ✓ faster |
+| `create_index_2000` | 5.297 ms | 1.313 ms | **4.03×** |
+| `vacuum_after_50pct_delete` | 5.215 ms | 1.508 ms | **3.46×** |
 
 ### Suite B/C: `PRAGMA journal_mode = WAL` (`NORMAL` / `FULL`, `wal_autocheckpoint = 1000`)
 
-- **In-tx point lookups & aggregations:** `prepared_point_x1000_in_tx` `1.856 ms` (`6.01×`, NORMAL) / `1.630 ms` (`5.29×`, FULL); `aggregate_group_by` `0.272 ms` (`0.99×`, NORMAL) / `0.277 ms` (`0.98×`, FULL).
-- **Initial WAL v1 latency note:** `v0.4.0`'s initial `#![forbid(unsafe_code)]` WAL implementation prioritizes Format 3 byte-compatibility, in-process MVCC snapshot isolation (without `unsafe` `mmap`-backed `-shm`), and crash safety over peak WAL throughput. Without `-shm` or persistent `-wal` handle reuse, WAL autocommit reads (`prepared_indexed_point_x200`: `18.239 ms` vs. C `0.360 ms`) and WAL writes/checkpoints (`wal_checkpoint_truncate`: `8.338 ms` vs. C `0.740 ms`) currently carry higher per-transaction file validation/handle overhead than `DELETE` mode; targeted for `v0.5.0`.
+- **WAL write & checkpoint gains vs. `v0.4.0`:** `prepared_insert_2000_0idx` (`WAL + NORMAL`) improved `3.25×` (`6.081 → 1.871 ms`, `2.74×` vs. C), `wal_checkpoint_truncate` improved `4.95×` in `WAL + NORMAL` (`8.338 → 1.685 ms`, `2.39×` vs. C) and `8.23×` in `WAL + FULL` (`8.440 → 1.026 ms`, `1.58×` vs. C), with persistent `FileWalStore` handle reuse (`WOpen = 0`).
+- **Aggregations:** `aggregate_group_by` beats SQLite `3.55.0` at `0.335 ms` (**`0.82×`**, NORMAL) and `0.269 ms` (**`0.95×`**, FULL).
+- **Streaming query engine (`n5_3_query_bench`):** `2_covering_index_scan` `0.028 ms`, `3a_order_by_index_asc` `0.036 ms`, `5_hash_join_2000x2000_inner` `1.291 ms`, `6b_left_join_hash_2000` `1.350 ms`.
 
 ## Roadmap
 
-- **`v0.4.0` (shipped):** In-place borrowed binary-search index cursor (`prepared_point_x1000_in_tx` `21.0×` faster), SQLite Format 3 WAL mode (`journal_mode=WAL`), MVCC snapshot transactions, `PASSIVE`/`FULL`/`RESTART`/`TRUNCATE` checkpointing, `wal_autocheckpoint`, and table-column `COLLATE` inheritance.
-- **`v0.5.0` (next):** Persistent WAL handle/validation latency optimization and expanded SQL surface (foreign keys, `WITH` / CTEs, subqueries, `CHECK` constraints).
+- **`v0.5.0` (shipped):** Persistent WAL handle & validation optimization (`WOpen = 0`), deadlock-free 3-tier multi-process WAL concurrency, streaming query engine (`RowStream`, `HashJoin`, covering scans, Top-N `LIMIT`), `UNIQUE`/`CHECK`/`UPSERT`/CTEs/subqueries/compound `SELECT`, and ergonomic Rust API (`OpenOptions`, `Params`, `FromSql`, `Rows`, closure transactions, structured errors).
+- **`v0.6.0` (next):** Foreign keys (`ON DELETE`/`ON UPDATE`), views, triggers, window functions, `VACUUM INTO`, and further WAL read-path optimization.
 
 ## Documentation
 

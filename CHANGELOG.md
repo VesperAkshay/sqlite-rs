@@ -2,6 +2,31 @@
 
 All notable changes to `sqlite-rs` are documented in this file.
 
+## [0.5.0] - 2026-12-08
+
+### Added
+- **WAL Concurrency & Multi-Process Coordination (`crates/sqlite-storage`, `crates/sqlite-core`, Milestone N5.2)**:
+  - Implemented deadlock-free 3-tier `L1 (<db>-wal-lck) -> L2 (<db>) -> L3` locking, Unix `(dev, ino)` unlink-race checks, `PRAGMA busy_timeout`, RAII `WalCheckpointLockGuard`, same-tick checkpoint epoch detection, and multi-process + `Child::kill()` recovery tests.
+  - Documented the explicit `#![forbid(unsafe_code)]` concurrency boundary: `sqlite-rs <-> sqlite-rs` live multi-process concurrency in both `DELETE` and `WAL` modes vs. quiescent/serialized `sqlite-rs <-> sqlite3` Format 3 `.db` + `-wal` interoperability (no `unsafe` `-shm` mmap or POSIX `fcntl` claim).
+- **SQL Compatibility Expansion (Milestones N5.4 + N5.4-H)**:
+  - Added `CREATE TABLE` `UNIQUE` and composite `PRIMARY KEY` `sqlite_autoindex_*` enforcement, `CHECK` constraints, statement-atomic `UPSERT` (`ON CONFLICT ... DO NOTHING | DO UPDATE` via `BatchUndoOp`), Halloween-safe `INSERT ... SELECT`, `CASE`/`CAST`/linear `LIKE`/`GLOB`, Tier-1 scalar functions, `TOTAL`/`GROUP_CONCAT`/`FILTER`, compound `SELECT` (`UNION`/`UNION ALL`/`INTERSECT`/`EXCEPT`), subqueries (`FROM`, 3-valued `IN`/`NOT IN`, `EXISTS`, scalar, correlated), and `WITH` / `WITH RECURSIVE` CTEs.
+- **Ergonomic & Safe Rust API (`crates/sqlite-core`, Milestone N5.5-B)**:
+  - Added `OpenOptions`, `Database::open_in_memory`, `Params` / `params![]`, strict `FromSql` (`try_from` bounds checks rejecting integer truncation), `Row`, lending `Rows<'tx, S, J>` + `MappedRows` iterators with `Drop`-safe lock/snapshot release, `ReadSession`, closure `transaction()` / `read_transaction()` with `catch_unwind` rollback, structured `EngineError` / `ConstraintKind` / `ErrorCode` with `Error::source()`, and [`examples/api_quickstart.rs`](crates/sqlite-core/examples/api_quickstart.rs).
+- **Release Validation & Benchmark Baseline (`benchmarks/baseline-v0.5.0.md`, Milestone N5.6)**:
+  - Verified `120,000` dual-mode differential steps (`50,000` `DELETE` disk + `50,000` `WAL` disk + `20,000` `DELETE` memory), `5,172` CLI `--fault-sweep` boundary cases (`DELETE` + `WAL`), `15/15` `sim_ci` tests, `6/6` exhaustive fault-sweep tests (`live_unusable = 0`), and full `v0.5.0` scorecard vs. SQLite `3.55.0`.
+
+### Changed
+- **WAL Performance Optimization (`crates/sqlite-journal`, `crates/sqlite-core`, Milestone N5.1)**:
+  - Added persistent `FileWalStore` handle reuse (`WOpen = 0`), unified `inspect_header`, base-header consolidation, zero-copy WAL snapshot validation, and backfill buffer reuse (`WAL + NORMAL` `prepared_insert_2000_0idx` improved `3.25x` from `6.081` to `1.871 ms`, `wal_checkpoint_truncate` improved `4.95x` from `8.338` to `1.685 ms` in `WAL + NORMAL` and `8.23x` from `8.440` to `1.026 ms` in `WAL + FULL`).
+- **Query Engine & Pull-Based Streaming Execution (Milestones N5.3 + N5.5-A)**:
+  - Added streaming covering-index & rowid scans, `IS NULL` / `IN (...)` index seeks, collation-aware sorting, bounded Top-N `LIMIT`, streaming `HashJoin` (SQLite affinity, `< 2^63` float canonicalization, collation hashing, `LEFT JOIN` residual `ON`), streaming join aggregates, single-column borrowed `table_scan_count`, expanded `EXPLAIN QUERY PLAN`, pull-based `RowStream` with `LIMIT`/`EXISTS`/scalar early stop, and resumable chunked leaf scans (`IndexSeekComparator::with_resume_after`).
+  - Improved `table_scan_count` (`0.254 -> 0.086 ms`, `1.15x` vs. C), `indexed_range_between` (`0.157 -> 0.091 ms`, `1.30x` vs. C), `inner_join_indexed` (`0.048 -> 0.023 ms`, `0.66x` of C), `aggregate_group_by` (`0.60x` of C in `DELETE`, `0.82x` in `WAL + NORMAL`, `0.95x` in `WAL + FULL`), and `prepared_indexed_point_x200` (`0.59x` of C in `DELETE`).
+
+### Fixed
+- **Static-Audit & Differential Hardening (Milestones N5.4-H + N5.6)**:
+  - Enforced `usable_size` across all `validate_freeblocks` boundary checks, added 3-state `QualifierRefs` to prevent predicate pushdown from hiding ambiguous unqualified columns, added `CommitPhase::Committed` so post-commit snapshot bookkeeping failures never roll back a durable commit, and added explicit `WalDiskState` classification matching `wal.c:1422–1652` with 8-scenario `recover_wal` vs. `recover_wal_incremental` equivalence.
+  - Released `<db>-wal-lck` (L1) on no-op WAL commits (`dirty.is_empty() && !grew`) so peer handles can immediately write and `PRAGMA wal_checkpoint(TRUNCATE)` (`seed=0x25`), and gated `NULL`-rowid fallback generation after `i64::MAX - 1024` in `sqlite-sim` (`seed=0x22`).
+
 ## [0.4.0] - 2026-12-03
 
 ### Added

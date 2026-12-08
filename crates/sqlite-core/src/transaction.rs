@@ -3264,6 +3264,7 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> WriteTransaction<'_,
 
         if dirty.is_empty() && !grew {
             let _ = self.manager.pager.store_mut().release_lock();
+            let _ = self.manager.pager.store_mut().release_wal_writer_lock();
             self.commit_phase = CommitPhase::Committed;
             self.state = TransactionState::Committed;
             let threshold = self.manager.wal_autocheckpoint;

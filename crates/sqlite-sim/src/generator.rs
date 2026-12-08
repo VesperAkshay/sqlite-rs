@@ -190,6 +190,7 @@ fn gen_create_table(rng: &mut SimRng, state: &mut ShadowState) -> SimOp {
         columns: cols,
         next_rowid: 1,
         sample_rowids: Vec::new(),
+        near_max_rowid: false,
     });
     SimOp::ExecSql {
         sql,
@@ -294,7 +295,7 @@ fn gen_insert(rng: &mut SimRng, state: &mut ShadowState) -> SimOp {
 
 fn pick_next_rowid(rng: &mut SimRng, tbl: &mut ShadowTable) -> i64 {
     let rid = match rng.gen_usize(16) {
-        0 if !tbl.sample_rowids.contains(&i64::MAX) => i64::MAX,
+        0 if !tbl.near_max_rowid && !tbl.sample_rowids.contains(&i64::MAX) => i64::MAX,
         1 => -1000 - tbl.next_rowid,
         _ => {
             let id = tbl.next_rowid;
@@ -302,6 +303,9 @@ fn pick_next_rowid(rng: &mut SimRng, tbl: &mut ShadowTable) -> i64 {
             id
         }
     };
+    if rid >= i64::MAX - 1024 {
+        tbl.near_max_rowid = true;
+    }
     if tbl.sample_rowids.len() < 32 {
         tbl.sample_rowids.push(rid);
     }
@@ -680,6 +684,10 @@ fn gen_bind_and_exec(rng: &mut SimRng, state: &mut ShadowState) -> SimOp {
     let slots: Vec<usize> = state.prepared.keys().copied().collect();
     let slot = slots[rng.gen_usize(slots.len())];
     let prep = state.prepared[&slot].clone();
+
+    if prep.sql.starts_with("INSERT") && state.tables.values().any(|t| t.near_max_rowid) {
+        return gen_insert(rng, state);
+    }
 
     let mut bindings = Vec::new();
     let clear_before = rng.chance_pct(35);
