@@ -5,7 +5,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use sqlite_storage::{PageSize, StorageError};
+use sqlite_storage::PageSize;
 
 use crate::WalError;
 use crate::wal::{WAL_FRAME_HEADER_SIZE, WAL_HEADER_SIZE, wal_frame_byte_offset};
@@ -266,7 +266,7 @@ fn map_wal_io_err(path: &Path, err: std::io::Error) -> WalError {
             .err()
             .is_some_and(|meta_err| meta_err.kind() == std::io::ErrorKind::PermissionDenied)
     {
-        return WalError::Storage(StorageError::Busy);
+        return WalError::Storage(sqlite_storage::StorageError::Busy);
     }
     let _ = path;
     WalError::Io(err)
