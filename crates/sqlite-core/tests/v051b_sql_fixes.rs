@@ -31,6 +31,37 @@ fn run_sqlite3(db_path: &std::path::Path, script: &str) -> Result<String, String
     }
 }
 
+fn sqlite3_version_at_least(req_major: u64, req_minor: u64, req_patch: u64) -> bool {
+    let bin = common::resolve_sqlite3_bin();
+    let Ok(out) = Command::new(&bin)
+        .arg(":memory:")
+        .arg("-batch")
+        .arg("-noheader")
+        .arg("SELECT sqlite_version();")
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let ver = String::from_utf8_lossy(&out.stdout);
+    let mut parts = ver.trim().split('.');
+    let major = parts
+        .next()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    let minor = parts
+        .next()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    let patch = parts
+        .next()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    (major, minor, patch) >= (req_major, req_minor, req_patch)
+}
+
 fn format_rows(rows: &[Vec<Value>]) -> String {
     rows.iter()
         .map(|row| {
@@ -257,18 +288,27 @@ fn bug12_alter_add_column_validates_check_and_existing_rows() {
 #[test]
 fn medium_sql_fixes_differential_parity() {
     // 1. ALTER TABLE RENAME TO with qualified CHECK.
-    assert_differential(
-        &[
-            "CREATE TABLE t1 (a INT, CHECK (t1.a > 0));",
-            "INSERT INTO t1 VALUES (1);",
-            "ALTER TABLE t1 RENAME TO t2;",
-        ],
-        "SELECT a FROM t2;",
-    );
+    // Older system `sqlite3` (e.g. macOS 3.43) rejects table-qualified CHECK on RENAME;
+    // SQLite 3.45+ / 3.55.0 rewrites `t1.a` to `"t2".a` and succeeds.
+    if sqlite3_version_at_least(3, 45, 0) {
+        assert_differential(
+            &[
+                "CREATE TABLE t1 (a INT, CHECK (t1.a > 0));",
+                "INSERT INTO t1 VALUES (1);",
+                "ALTER TABLE t1 RENAME TO t2;",
+            ],
+            "SELECT a FROM t2;",
+        );
+    }
     let mut db = Database::open_in_memory().unwrap();
     db.execute("CREATE TABLE t1 (a INT, CHECK (t1.a > 0));")
         .unwrap();
+    db.execute("INSERT INTO t1 VALUES (1);").unwrap();
     db.execute("ALTER TABLE t1 RENAME TO t2;").unwrap();
+    assert_eq!(
+        db.query("SELECT a FROM t2;").unwrap().rows,
+        vec![vec![Value::Integer(1)]]
+    );
     assert!(db.execute("INSERT INTO t2 VALUES (-1);").is_err());
 
     // 2. Duplicate PRIMARY KEY constraints rejected.
