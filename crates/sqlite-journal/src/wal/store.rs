@@ -253,6 +253,7 @@ fn wp_wal_sync() {}
 struct CachedWalFile {
     file: File,
     writable: bool,
+    cached_len: Option<u64>,
     #[cfg(unix)]
     dev: u64,
     #[cfg(unix)]
@@ -309,6 +310,7 @@ impl CachedWalFile {
         Ok(Self {
             file,
             writable,
+            cached_len: Some(meta.len()),
             dev: meta.dev(),
             ino: meta.ino(),
         })
@@ -317,7 +319,11 @@ impl CachedWalFile {
     #[cfg(not(unix))]
     #[allow(clippy::unnecessary_wraps)]
     fn wrap(file: File, writable: bool) -> Result<Self, WalError> {
-        Ok(Self { file, writable })
+        Ok(Self {
+            file,
+            writable,
+            cached_len: None,
+        })
     }
 }
 
@@ -359,11 +365,13 @@ impl FileWalStore {
         guard: &mut Option<CachedWalFile>,
     ) -> Result<(), WalError> {
         #[cfg(unix)]
-        if let Some(cached) = guard.as_ref() {
+        if let Some(cached) = guard.as_mut() {
             wp_wal_stat();
             match std::fs::metadata(path) {
                 Ok(meta) => {
-                    if !Self::path_matches_cached(&meta, cached) {
+                    if Self::path_matches_cached(&meta, cached) {
+                        cached.cached_len = Some(meta.len());
+                    } else {
                         *guard = None;
                     }
                 }
@@ -387,7 +395,7 @@ impl FileWalStore {
         path: &Path,
         guard: &'a mut Option<CachedWalFile>,
         create: bool,
-    ) -> Result<&'a mut File, WalError> {
+    ) -> Result<&'a mut CachedWalFile, WalError> {
         Self::revalidate_cached_locked(path, guard)?;
         if let Some(cached) = guard.as_ref()
             && !cached.writable
@@ -397,13 +405,13 @@ impl FileWalStore {
         if guard.is_none() {
             *guard = Some(CachedWalFile::open_for_write(path, create)?);
         }
-        Ok(&mut guard.as_mut().ok_or(WalError::InvalidHeader)?.file)
+        guard.as_mut().ok_or(WalError::InvalidHeader)
     }
 
     fn ensure_readable_locked<'a>(
         path: &Path,
         guard: &'a mut Option<CachedWalFile>,
-    ) -> Result<Option<&'a mut File>, WalError> {
+    ) -> Result<Option<&'a mut CachedWalFile>, WalError> {
         Self::revalidate_cached_locked(path, guard)?;
         if guard.is_none() {
             let Some(opened) = CachedWalFile::open_for_read(path)? else {
@@ -411,7 +419,7 @@ impl FileWalStore {
             };
             *guard = Some(opened);
         }
-        Ok(guard.as_mut().map(|c| &mut c.file))
+        Ok(guard.as_mut())
     }
 
     #[cfg(unix)]
@@ -443,9 +451,11 @@ impl WalStore for FileWalStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         Self::revalidate_cached_locked(&self.path, &mut guard)?;
-        if let Some(cached) = guard.as_ref() {
+        if let Some(cached) = guard.as_mut() {
             wp_wal_stat();
-            return Ok(cached.file.metadata()?.len());
+            let len = cached.file.metadata()?.len();
+            cached.cached_len = Some(len);
+            return Ok(len);
         }
         wp_wal_stat();
         match std::fs::metadata(&self.path) {
@@ -513,7 +523,7 @@ impl WalStore for FileWalStore {
             });
         }
 
-        let Some(f) = Self::ensure_readable_locked(&self.path, &mut guard)? else {
+        let Some(cached) = Self::ensure_readable_locked(&self.path, &mut guard)? else {
             return Ok(WalHeaderProbe {
                 exists: false,
                 file_len: 0,
@@ -522,11 +532,11 @@ impl WalStore for FileWalStore {
         };
 
         let mut buf = [0_u8; WAL_HEADER_SIZE];
-        f.seek(SeekFrom::Start(0))?;
+        cached.file.seek(SeekFrom::Start(0))?;
         wp_wal_read();
         let mut total = 0;
         while total < buf.len() {
-            match f.read(&mut buf[total..]) {
+            match cached.file.read(&mut buf[total..]) {
                 Ok(0) => break,
                 Ok(n) => total += n,
                 Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
@@ -568,7 +578,7 @@ impl WalStore for FileWalStore {
             .file
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(f) = Self::ensure_readable_locked(&self.path, &mut guard)? else {
+        let Some(cached) = Self::ensure_readable_locked(&self.path, &mut guard)? else {
             return Err(WalError::FrameOutOfRange {
                 frame_index,
                 available_len: 0,
@@ -579,11 +589,12 @@ impl WalStore for FileWalStore {
         let payload_offset = u64::try_from(WAL_HEADER_SIZE).unwrap_or(32)
             + u64::from(frame_index - 1) * frame_stride
             + u64::try_from(WAL_FRAME_HEADER_SIZE).unwrap_or(24);
-        f.seek(SeekFrom::Start(payload_offset))?;
+        cached.file.seek(SeekFrom::Start(payload_offset))?;
         wp_wal_read();
-        if let Err(err) = f.read_exact(out) {
+        if let Err(err) = cached.file.read_exact(out) {
             if err.kind() == std::io::ErrorKind::UnexpectedEof {
-                let available_len = f.metadata().map_or(0, |m| m.len());
+                let available_len = cached.file.metadata().map_or(0, |m| m.len());
+                cached.cached_len = Some(available_len);
                 return Err(WalError::FrameOutOfRange {
                     frame_index,
                     available_len,
@@ -602,19 +613,30 @@ impl WalStore for FileWalStore {
             .file
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(f) = Self::ensure_readable_locked(&self.path, &mut guard)? else {
+        let Some(cached) = Self::ensure_readable_locked(&self.path, &mut guard)? else {
             return Ok(0);
         };
-        wp_wal_stat();
-        let len = f.metadata()?.len();
+        let mut len = if let Some(len) = cached.cached_len {
+            len
+        } else {
+            wp_wal_stat();
+            let len = cached.file.metadata()?.len();
+            cached.cached_len = Some(len);
+            len
+        };
         if offset >= len {
-            return Ok(0);
+            wp_wal_stat();
+            len = cached.file.metadata()?.len();
+            cached.cached_len = Some(len);
+            if offset >= len {
+                return Ok(0);
+            }
         }
-        f.seek(SeekFrom::Start(offset))?;
+        cached.file.seek(SeekFrom::Start(offset))?;
         wp_wal_read();
         let mut total = 0;
         while total < buf.len() {
-            match f.read(&mut buf[total..]) {
+            match cached.file.read(&mut buf[total..]) {
                 Ok(0) => break,
                 Ok(n) => total += n,
                 Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
@@ -629,10 +651,12 @@ impl WalStore for FileWalStore {
             .file
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let f = Self::ensure_writable_locked(&self.path, &mut guard, true)?;
-        f.seek(SeekFrom::Start(0))?;
+        let cached = Self::ensure_writable_locked(&self.path, &mut guard, true)?;
+        cached.file.seek(SeekFrom::Start(0))?;
         wp_wal_write(header.len());
-        f.write_all(header)?;
+        cached.file.write_all(header)?;
+        let header_len = u64::try_from(header.len()).unwrap_or(32);
+        cached.cached_len = Some(cached.cached_len.unwrap_or(0).max(header_len));
         Ok(())
     }
 
@@ -647,14 +671,15 @@ impl WalStore for FileWalStore {
             .file
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(f) = Self::ensure_readable_locked(&self.path, &mut guard)? else {
+        let Some(cached) = Self::ensure_readable_locked(&self.path, &mut guard)? else {
             return Err(WalError::FrameOutOfRange {
                 frame_index: start_frame,
                 available_len: 0,
             });
         };
         wp_wal_stat();
-        let available_len = f.metadata()?.len();
+        let available_len = cached.file.metadata()?.len();
+        cached.cached_len = Some(available_len);
         if offset > available_len {
             return Err(WalError::FrameOutOfRange {
                 frame_index: start_frame,
@@ -664,10 +689,12 @@ impl WalStore for FileWalStore {
         if coalesced_frames.is_empty() {
             return Ok(());
         }
-        let f = Self::ensure_writable_locked(&self.path, &mut guard, false)?;
-        f.seek(SeekFrom::Start(offset))?;
+        let cached = Self::ensure_writable_locked(&self.path, &mut guard, false)?;
+        cached.file.seek(SeekFrom::Start(offset))?;
         wp_wal_write(coalesced_frames.len());
-        f.write_all(coalesced_frames)?;
+        cached.file.write_all(coalesced_frames)?;
+        let end = offset.saturating_add(u64::try_from(coalesced_frames.len()).unwrap_or(u64::MAX));
+        cached.cached_len = Some(cached.cached_len.unwrap_or(available_len).max(end));
         Ok(())
     }
 
@@ -684,9 +711,9 @@ impl WalStore for FileWalStore {
                 Err(err) => return Err(WalError::Io(err)),
             }
         }
-        let f = Self::ensure_writable_locked(&self.path, &mut guard, false)?;
+        let cached = Self::ensure_writable_locked(&self.path, &mut guard, false)?;
         wp_wal_sync();
-        f.sync_all()?;
+        cached.file.sync_all()?;
         Ok(())
     }
 
@@ -703,11 +730,14 @@ impl WalStore for FileWalStore {
                 Err(err) => return Err(WalError::Io(err)),
             }
         }
-        let f = Self::ensure_writable_locked(&self.path, &mut guard, false)?;
+        let cached = Self::ensure_writable_locked(&self.path, &mut guard, false)?;
         wp_wal_stat();
-        let current = f.metadata()?.len();
+        let current = cached.file.metadata()?.len();
         if new_len < current {
-            f.set_len(new_len)?;
+            cached.file.set_len(new_len)?;
+            cached.cached_len = Some(new_len);
+        } else {
+            cached.cached_len = Some(current);
         }
         Ok(())
     }
@@ -732,10 +762,14 @@ impl WalStore for FileWalStore {
             .file
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let f = Self::ensure_writable_locked(&self.path, &mut guard, true)?;
-        f.seek(SeekFrom::Start(offset))?;
+        let cached = Self::ensure_writable_locked(&self.path, &mut guard, true)?;
+        cached.file.seek(SeekFrom::Start(offset))?;
         wp_wal_write(bytes.len());
-        f.write_all(bytes)?;
+        cached.file.write_all(bytes)?;
+        let end = offset.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+        if let Some(prev) = cached.cached_len {
+            cached.cached_len = Some(prev.max(end));
+        }
         Ok(())
     }
 }

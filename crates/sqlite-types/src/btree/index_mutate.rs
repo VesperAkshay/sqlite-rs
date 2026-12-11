@@ -8,23 +8,21 @@ use super::cell::{decode_raw_index_cell, index_local_payload_size};
 use super::mutate::{
     BtreeWorkspace, BtreeWritePlan, PathEntry, StagedPages, apply_leaf_cell_delete_in_place,
     apply_leaf_cell_insert_in_place, can_delete_leaf_cell_in_place, can_insert_leaf_cell_in_place,
-    encode_content_start, write_overflow_chain,
+    encode_content_start, with_trusted_view, write_overflow_chain,
 };
 use super::page::{BtreePageType, BtreePageView, read_u32_be};
 use crate::{
-    IndexColumnSpec, RecordScratch, Value, append_record_into, compare_index_records,
-    compare_index_values_to_record, compare_index_values_to_record_prefix, encode_record_into,
-    encode_varint_into, encoded_record_size, record_has_null_prefix, varint_len,
-};
-#[cfg(test)]
-use crate::{
-    ValueRef, compare_index_valuerefs_to_record, compare_index_valuerefs_to_record_prefix,
+    IndexColumnSpec, RecordScratch, Value, ValueRef, append_record_into, append_record_refs_into,
+    compare_index_records, compare_index_valuerefs_to_record,
+    compare_index_valuerefs_to_record_prefix, compare_index_values_to_record,
+    compare_index_values_to_record_prefix, encode_record_into, encode_record_refs_into,
+    encode_varint_into, encoded_record_refs_size, encoded_record_size, record_has_null_prefix,
+    varint_len,
 };
 
 #[derive(Clone, Copy)]
 enum IndexSearchKey<'a> {
     Values(&'a [Value]),
-    #[cfg(test)]
     ValueRefs(&'a [ValueRef<'a>]),
     EncodedRecord(&'a [u8]),
 }
@@ -56,7 +54,6 @@ impl IndexSearchKey<'_> {
                 Ok(vals.len() >= key_len
                     && !vals[..key_len].iter().any(|v| matches!(v, Value::Null)))
             }
-            #[cfg(test)]
             Self::ValueRefs(refs) => Ok(refs.len() >= key_len
                 && !refs[..key_len].iter().any(|v| matches!(v, ValueRef::Null))),
             Self::EncodedRecord(rec) => {
@@ -86,7 +83,6 @@ impl IndexSearchKey<'_> {
                     compare_index_values_to_record(vals, cell_record, specs)?
                 }
             }
-            #[cfg(test)]
             Self::ValueRefs(refs) => {
                 if prefix_only {
                     compare_index_valuerefs_to_record_prefix(refs, cell_record, specs, cell_rec)?
@@ -237,8 +233,12 @@ pub fn apply_index_delete(
     delete_in_index_staged(ws, root_page, specs, IndexSearchKey::Values(entry_values))
 }
 
-#[cfg(test)]
-pub(crate) fn apply_index_insert_refs(
+/// Inserts a borrowed index entry `(key_cols..., table_rowid)` into index B-tree `root_page`
+/// without cloning `String`/`Vec<u8>` values.
+///
+/// # Errors
+/// Returns [`BtreeError`] if any visited page is corrupt or a `UNIQUE` violation occurs.
+pub fn apply_index_insert_refs(
     ws: &mut dyn BtreeWorkspace,
     root_page: u32,
     specs: &[IndexColumnSpec],
@@ -262,8 +262,11 @@ pub(crate) fn apply_index_insert_refs(
     res
 }
 
-#[cfg(test)]
-pub(crate) fn apply_index_delete_refs(
+/// Deletes a borrowed index entry `(key_cols..., table_rowid)` from index B-tree `root_page`.
+///
+/// # Errors
+/// Returns [`BtreeError`] if any visited page is corrupt or the entry is not found.
+pub fn apply_index_delete_refs(
     ws: &mut dyn BtreeWorkspace,
     root_page: u32,
     specs: &[IndexColumnSpec],
@@ -563,8 +566,9 @@ fn binary_search_interior_index_page(
     };
     let mut low = 0_usize;
     let mut high = cell_count;
-    let mut page_bytes = staged.current_page(page_number)?;
-    let mut view = BtreePageView::parse_with_usable(page_bytes, page_number, usable_size)?;
+    let (mut page_bytes, mut trusted) = staged.current_page_with_trust(page_number)?;
+    let mut view =
+        BtreePageView::parse_with_usable_trusted(page_bytes, page_number, usable_size, trusted)?;
 
     while low < high {
         let mid = low + (high - low) / 2;
@@ -575,6 +579,9 @@ fn binary_search_interior_index_page(
                 total_payload_size,
                 first_overflow_page,
             } => {
+                if !trusted {
+                    staged.mark_page_freeblocks_validated(page_number);
+                }
                 let ord = compare_overflow_probe_buf(
                     staged,
                     first_overflow_page,
@@ -584,16 +591,29 @@ fn binary_search_interior_index_page(
                     false,
                     probe,
                 )?;
-                page_bytes = staged.current_page(page_number)?;
-                view = BtreePageView::parse_with_usable(page_bytes, page_number, usable_size)?;
+                (page_bytes, trusted) = staged.current_page_with_trust(page_number)?;
+                view = BtreePageView::parse_with_usable_trusted(
+                    page_bytes,
+                    page_number,
+                    usable_size,
+                    trusted,
+                )?;
                 ord
             }
         };
         match ord {
             Ordering::Less => high = mid,
             Ordering::Greater => low = mid + 1,
-            Ordering::Equal => return Ok(Err(mid)),
+            Ordering::Equal => {
+                if !trusted {
+                    staged.mark_page_freeblocks_validated(page_number);
+                }
+                return Ok(Err(mid));
+            }
         }
+    }
+    if !trusted {
+        staged.mark_page_freeblocks_validated(page_number);
     }
 
     Ok(Ok(low))
@@ -615,14 +635,12 @@ fn search_index_leaf(
     let usable_size = staged.usable_size();
     let check_unique = unique && target.key_has_no_nulls(specs.len(), &mut probe.key_rec)?;
 
-    let cell_count = {
-        let bytes = staged.current_page(page_number)?;
-        let view = BtreePageView::parse_with_usable(bytes, page_number, usable_size)?;
+    let cell_count = with_trusted_view(staged, page_number, |view| {
         if view.page_type() != BtreePageType::LeafIndex {
             return Err(BtreeError::UnexpectedPageType(view.page_type()));
         }
-        view.cell_count()
-    };
+        Ok(view.cell_count())
+    })?;
 
     let full_cfg = ProbeCfg {
         usable_size,
@@ -634,10 +652,7 @@ fn search_index_leaf(
     let mut high = cell_count;
     while low < high {
         let mid = low + (high - low) / 2;
-        let ptr = {
-            let bytes = staged.current_page(page_number)?;
-            BtreePageView::parse_with_usable(bytes, page_number, usable_size)?.cell_pointer(mid)?
-        };
+        let ptr = with_trusted_view(staged, page_number, |view| view.cell_pointer(mid))?;
         match compare_workspace_index_cell(staged, page_number, ptr, target, full_cfg, probe)? {
             Ordering::Less => high = mid,
             Ordering::Greater => low = mid + 1,
@@ -651,11 +666,7 @@ fn search_index_leaf(
             ..full_cfg
         };
         if let Some(prev_idx) = low.checked_sub(1) {
-            let ptr = {
-                let bytes = staged.current_page(page_number)?;
-                BtreePageView::parse_with_usable(bytes, page_number, usable_size)?
-                    .cell_pointer(prev_idx)?
-            };
+            let ptr = with_trusted_view(staged, page_number, |view| view.cell_pointer(prev_idx))?;
             if compare_workspace_index_cell(staged, page_number, ptr, target, prefix_cfg, probe)?
                 == Ordering::Equal
             {
@@ -663,11 +674,7 @@ fn search_index_leaf(
             }
         }
         if low < cell_count {
-            let ptr = {
-                let bytes = staged.current_page(page_number)?;
-                BtreePageView::parse_with_usable(bytes, page_number, usable_size)?
-                    .cell_pointer(low)?
-            };
+            let ptr = with_trusted_view(staged, page_number, |view| view.cell_pointer(low))?;
             if compare_workspace_index_cell(staged, page_number, ptr, target, prefix_cfg, probe)?
                 == Ordering::Equal
             {
@@ -698,11 +705,10 @@ fn descend_index_to_leaf(
             return Err(BtreeError::InvalidPageReference(current_page));
         }
 
-        let (page_type, cell_count, rightmost_child) = {
-            let page_bytes = staged.current_page(current_page)?;
-            let view = BtreePageView::parse_with_usable(page_bytes, current_page, usable_size)?;
-            (view.page_type(), view.cell_count(), view.rightmost_child())
-        };
+        let (page_type, cell_count, rightmost_child) =
+            with_trusted_view(staged, current_page, |view| {
+                Ok((view.page_type(), view.cell_count(), view.rightmost_child()))
+            })?;
 
         match page_type {
             BtreePageType::LeafIndex => return Ok((current_page, path)),
@@ -727,11 +733,9 @@ fn descend_index_to_leaf(
                         prefix_only: true,
                     };
                     if let Some(prev_idx) = low.checked_sub(1) {
-                        let ptr = {
-                            let page_bytes = staged.current_page(current_page)?;
-                            BtreePageView::parse_with_usable(page_bytes, current_page, usable_size)?
-                                .cell_pointer(prev_idx)?
-                        };
+                        let ptr = with_trusted_view(staged, current_page, |view| {
+                            view.cell_pointer(prev_idx)
+                        })?;
                         if compare_workspace_index_cell(
                             staged,
                             current_page,
@@ -745,11 +749,8 @@ fn descend_index_to_leaf(
                         }
                     }
                     if low < cell_count {
-                        let ptr = {
-                            let page_bytes = staged.current_page(current_page)?;
-                            BtreePageView::parse_with_usable(page_bytes, current_page, usable_size)?
-                                .cell_pointer(low)?
-                        };
+                        let ptr =
+                            with_trusted_view(staged, current_page, |view| view.cell_pointer(low))?;
                         if compare_workspace_index_cell(
                             staged,
                             current_page,
@@ -764,11 +765,9 @@ fn descend_index_to_leaf(
                     }
                 }
                 let (next_child, child_index) = if low < cell_count {
-                    let page_bytes = staged.current_page(current_page)?;
-                    let view =
-                        BtreePageView::parse_with_usable(page_bytes, current_page, usable_size)?;
-                    let ptr = view.cell_pointer(low)?;
-                    let left_child = read_u32_be(page_bytes, usize::from(ptr))?;
+                    let left_child = with_trusted_view(staged, current_page, |view| {
+                        read_u32_be(view.cell_slice(low)?, 0)
+                    })?;
                     (left_child, Some(low))
                 } else {
                     let rightmost = rightmost_child.ok_or(BtreeError::InvalidPageHeader)?;
@@ -1056,7 +1055,6 @@ fn delete_in_index_staged(
     specs: &[IndexColumnSpec],
     target: IndexSearchKey<'_>,
 ) -> Result<(), BtreeError> {
-    let usable_size = staged.usable_size();
     let mut probe = IndexProbeScratch::new();
     let mut path = Vec::new();
     let mut visited = HashSet::new();
@@ -1066,11 +1064,10 @@ fn delete_in_index_staged(
         if current_page == 0 || !visited.insert(current_page) {
             return Err(BtreeError::InvalidPageReference(current_page));
         }
-        let (page_type, cell_count, rightmost_child) = {
-            let page_bytes = staged.current_page(current_page)?;
-            let view = BtreePageView::parse_with_usable(page_bytes, current_page, usable_size)?;
-            (view.page_type(), view.cell_count(), view.rightmost_child())
-        };
+        let (page_type, cell_count, rightmost_child) =
+            with_trusted_view(staged, current_page, |view| {
+                Ok((view.page_type(), view.cell_count(), view.rightmost_child()))
+            })?;
 
         match page_type {
             BtreePageType::LeafIndex => {
@@ -1107,11 +1104,9 @@ fn delete_in_index_staged(
 
                 let low = pos.unwrap_or(cell_count);
                 let (child, child_index) = if low < cell_count {
-                    let page_bytes = staged.current_page(current_page)?;
-                    let view =
-                        BtreePageView::parse_with_usable(page_bytes, current_page, usable_size)?;
-                    let ptr = view.cell_pointer(low)?;
-                    let left_child = read_u32_be(page_bytes, usize::from(ptr))?;
+                    let left_child = with_trusted_view(staged, current_page, |view| {
+                        read_u32_be(view.cell_slice(low)?, 0)
+                    })?;
                     (left_child, Some(low))
                 } else {
                     let rightmost = rightmost_child.ok_or(BtreeError::InvalidPageHeader)?;
@@ -1633,6 +1628,22 @@ fn defrag_leaf_without_idx(
     Ok(())
 }
 
+fn write_index_overflow_cell_tail(
+    staged: &mut dyn BtreeWorkspace,
+    payload_len_u64: u64,
+    local_len: usize,
+    record: &[u8],
+    cell: &mut Vec<u8>,
+) -> Result<(), BtreeError> {
+    cell.reserve(varint_len(payload_len_u64) + local_len + 4);
+    encode_varint_into(payload_len_u64, cell);
+    cell.extend_from_slice(&record[..local_len]);
+
+    let first_overflow = write_overflow_chain(staged, &record[local_len..])?;
+    cell.extend_from_slice(&first_overflow.to_be_bytes());
+    Ok(())
+}
+
 fn encode_index_cell_with_overflow_into(
     staged: &mut dyn BtreeWorkspace,
     values: &[Value],
@@ -1651,25 +1662,42 @@ fn encode_index_cell_with_overflow_into(
         return Ok(());
     }
 
-    let mut record = Vec::new();
-    encode_record_into(values, &mut record)?;
-    cell.reserve(varint_len(payload_len_u64) + local_len + 4);
-    encode_varint_into(payload_len_u64, cell);
-    cell.extend_from_slice(&record[..local_len]);
-
-    let first_overflow = write_overflow_chain(staged, &record[local_len..])?;
-    cell.extend_from_slice(&first_overflow.to_be_bytes());
-    Ok(())
+    let mut record = staged.take_scratch();
+    let res = encode_record_into(values, &mut record)
+        .map_err(BtreeError::from)
+        .and_then(|()| {
+            write_index_overflow_cell_tail(staged, payload_len_u64, local_len, &record, cell)
+        });
+    staged.return_scratch(record);
+    res
 }
 
-#[cfg(test)]
 fn encode_index_cell_refs_with_overflow_into(
     staged: &mut dyn BtreeWorkspace,
     refs: &[ValueRef<'_>],
     cell: &mut Vec<u8>,
 ) -> Result<(), BtreeError> {
-    let owned: Vec<Value> = refs.iter().map(|&r| r.to_owned()).collect();
-    encode_index_cell_with_overflow_into(staged, &owned, cell)
+    let payload_len = encoded_record_refs_size(refs)?;
+    let payload_len_u64 =
+        u64::try_from(payload_len).map_err(|_| BtreeError::PayloadLengthOverflow)?;
+    let local_len = index_local_payload_size(payload_len, staged.usable_size());
+
+    cell.clear();
+    if local_len == payload_len {
+        cell.reserve(varint_len(payload_len_u64) + payload_len);
+        encode_varint_into(payload_len_u64, cell);
+        append_record_refs_into(refs, cell)?;
+        return Ok(());
+    }
+
+    let mut record = staged.take_scratch();
+    let outcome = encode_record_refs_into(refs, &mut record)
+        .map_err(BtreeError::from)
+        .and_then(|()| {
+            write_index_overflow_cell_tail(staged, payload_len_u64, local_len, &record, cell)
+        });
+    staged.return_scratch(record);
+    outcome
 }
 
 fn free_index_cell_overflow(
@@ -2406,5 +2434,75 @@ mod tests {
             assemble_overflow_tail(&mut ws, 1, 100, &mut out),
             Err(BtreeError::InvalidPageReference(1))
         );
+    }
+
+    #[test]
+    fn encode_index_cell_refs_matches_owned_inline_and_overflow() {
+        let page_size = 512;
+        let specs = [
+            IndexColumnSpec {
+                collation: Collation::Binary,
+                descending: false,
+            },
+            IndexColumnSpec {
+                collation: Collation::Binary,
+                descending: false,
+            },
+        ];
+
+        let mut blank_leaf = vec![0_u8; page_size];
+        blank_leaf[0] = 0x0A; // LeafIndex
+        let mut ws_owned =
+            StagedPages::<&[u8], _>::new(2, page_size, 3, |p| -> Result<&[u8], BtreeError> {
+                if p == 2 {
+                    Ok(&blank_leaf)
+                } else {
+                    Err(BtreeError::InvalidPageReference(p))
+                }
+            })
+            .expect("ws_owned");
+        let mut ws_refs =
+            StagedPages::<&[u8], _>::new(2, page_size, 3, |p| -> Result<&[u8], BtreeError> {
+                if p == 2 {
+                    Ok(&blank_leaf)
+                } else {
+                    Err(BtreeError::InvalidPageReference(p))
+                }
+            })
+            .expect("ws_refs");
+
+        // Inline payload
+        let owned_inline = vec![
+            Value::Text("alpha".to_owned()),
+            Value::Integer(42),
+            Value::Integer(1),
+        ];
+        let refs_inline: Vec<ValueRef<'_>> = owned_inline.iter().map(Value::as_ref).collect();
+        let mut cell_owned = Vec::new();
+        let mut cell_refs = Vec::new();
+        encode_index_cell_with_overflow_into(&mut ws_owned, &owned_inline, &mut cell_owned)
+            .expect("owned inline");
+        encode_index_cell_refs_with_overflow_into(&mut ws_refs, &refs_inline, &mut cell_refs)
+            .expect("refs inline");
+        assert_eq!(cell_owned, cell_refs);
+
+        // Overflow payload (> 512 bytes)
+        let big_text = "x".repeat(700);
+        let owned_ov = vec![
+            Value::Text(big_text),
+            Value::Blob(vec![0xAB; 60]),
+            Value::Integer(99),
+        ];
+        let refs_ov: Vec<ValueRef<'_>> = owned_ov.iter().map(Value::as_ref).collect();
+        encode_index_cell_with_overflow_into(&mut ws_owned, &owned_ov, &mut cell_owned)
+            .expect("owned overflow");
+        encode_index_cell_refs_with_overflow_into(&mut ws_refs, &refs_ov, &mut cell_refs)
+            .expect("refs overflow");
+        assert_eq!(cell_owned, cell_refs);
+        assert_eq!(
+            ws_owned.into_plan().allocated_pages.len(),
+            ws_refs.into_plan().allocated_pages.len()
+        );
+        let _ = specs;
     }
 }

@@ -1,6 +1,6 @@
 //! Safe in-process WAL snapshot index (`#![forbid(unsafe_code)]`, zero `-shm` mmap).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use sqlite_storage::{PageId, PageSize};
 
@@ -41,6 +41,7 @@ pub struct WalIndex {
     committed_db_pages: u32,
     last_commit_cksum: Option<WalChecksum>,
     page_frames: HashMap<PageId, Vec<u32>>,
+    frame_pages: Vec<PageId>,
     commit_points: Vec<(u32, u32)>,
 }
 
@@ -55,6 +56,7 @@ impl WalIndex {
             committed_db_pages: 0,
             last_commit_cksum: None,
             page_frames: HashMap::new(),
+            frame_pages: Vec::new(),
             commit_points: Vec::new(),
         }
     }
@@ -66,6 +68,7 @@ impl WalIndex {
         self.committed_db_pages = 0;
         self.last_commit_cksum = Some(header_checksum);
         self.page_frames.clear();
+        self.frame_pages.clear();
         self.commit_points.clear();
     }
 
@@ -76,6 +79,7 @@ impl WalIndex {
         self.committed_db_pages = 0;
         self.last_commit_cksum = None;
         self.page_frames.clear();
+        self.frame_pages.clear();
         self.commit_points.clear();
     }
 
@@ -171,16 +175,22 @@ impl WalIndex {
         if after_frame >= effective_frame {
             return Vec::new();
         }
+        let start_idx = usize::try_from(after_frame).unwrap_or(usize::MAX);
+        let end_idx = usize::try_from(effective_frame)
+            .unwrap_or(usize::MAX)
+            .min(self.frame_pages.len());
+        if start_idx >= end_idx {
+            return Vec::new();
+        }
+        let mut seen = HashSet::with_capacity(end_idx - start_idx);
         let mut out = Vec::new();
-        for (&page_id, frames) in &self.page_frames {
-            if page_id.get() > db_pages {
+        for idx in (start_idx..end_idx).rev() {
+            let page_id = self.frame_pages[idx];
+            if page_id.get() > db_pages || !seen.insert(page_id) {
                 continue;
             }
-            let idx = frames.partition_point(|&frame| frame <= effective_frame);
-            if let Some(frame) = idx.checked_sub(1).map(|i| frames[i])
-                && frame > after_frame
-            {
-                out.push((page_id, frame));
+            if let Ok(frame_no) = u32::try_from(idx + 1) {
+                out.push((page_id, frame_no));
             }
         }
         out.sort_unstable_by_key(|&(page_id, _)| page_id);
@@ -222,10 +232,50 @@ impl WalIndex {
             let frame_idx = first_frame + offset_u32;
             self.page_frames.entry(page_id).or_default().push(frame_idx);
         }
+        self.frame_pages.extend_from_slice(committed_pages);
         self.max_committed_frame = last_frame;
         self.committed_db_pages = db_pages_after_commit;
         self.last_commit_cksum = Some(commit_cksum);
         self.commit_points.push((last_frame, db_pages_after_commit));
         Ok(last_frame)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn latest_frames_in_range_tracks_overwrites_and_truncation() {
+        let mut idx = WalIndex::new(PageSize::new(4096).expect("page size"));
+        idx.reset_generation(
+            WalGeneration {
+                checkpoint_seq: 1,
+                salt1: 10,
+                salt2: 20,
+                checksum_endian: ChecksumEndian::Little,
+            },
+            (1, 2),
+        );
+        let p1 = PageId::new(1).expect("p1");
+        let p2 = PageId::new(2).expect("p2");
+        let p3 = PageId::new(3).expect("p3");
+
+        idx.record_committed_transaction(1, &[p1, p2], 3, (3, 4))
+            .expect("tx1");
+        idx.record_committed_transaction(3, &[p2, p3], 3, (5, 6))
+            .expect("tx2");
+        idx.record_committed_transaction(5, &[p1], 2, (7, 8))
+            .expect("tx3 shrink");
+
+        assert_eq!(
+            idx.latest_frames_in_range(0, 4),
+            vec![(p1, 1), (p2, 3), (p3, 4)]
+        );
+        assert_eq!(idx.latest_frames_in_range(2, 4), vec![(p2, 3), (p3, 4)]);
+        // Snapshot at 5 shrinks db_pages to 2, so p3 must not appear.
+        assert_eq!(idx.latest_frames_in_range(0, 5), vec![(p1, 5), (p2, 3)]);
+        assert_eq!(idx.latest_frames_in_range(3, 5), vec![(p1, 5)]);
+        assert_eq!(idx.latest_frames_in_range(5, 5), []);
     }
 }

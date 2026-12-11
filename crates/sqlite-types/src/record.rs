@@ -131,23 +131,25 @@ pub fn decode_varint(input: &[u8]) -> Result<(u64, usize), RecordError> {
     Ok((value, 9))
 }
 
-fn serial_type_and_payload_len(value: &Value) -> Result<(u64, usize), RecordError> {
+fn serial_type_and_payload_len(value: ValueRef<'_>) -> Result<(u64, usize), RecordError> {
     match value {
-        Value::Null => Ok((0, 0)),
+        ValueRef::Null => Ok((0, 0)),
 
-        Value::Integer(0) => Ok((8, 0)),
-        Value::Integer(1) => Ok((9, 0)),
+        ValueRef::Integer(0) => Ok((8, 0)),
+        ValueRef::Integer(1) => Ok((9, 0)),
 
-        Value::Integer(v) if i8::try_from(*v).is_ok() => Ok((1, 1)),
-        Value::Integer(v) if i16::try_from(*v).is_ok() => Ok((2, 2)),
-        Value::Integer(v) if (-8_388_608..=8_388_607).contains(v) => Ok((3, 3)),
-        Value::Integer(v) if i32::try_from(*v).is_ok() => Ok((4, 4)),
-        Value::Integer(v) if (-140_737_488_355_328..=140_737_488_355_327).contains(v) => Ok((5, 6)),
-        Value::Integer(_) => Ok((6, 8)),
+        ValueRef::Integer(v) if i8::try_from(v).is_ok() => Ok((1, 1)),
+        ValueRef::Integer(v) if i16::try_from(v).is_ok() => Ok((2, 2)),
+        ValueRef::Integer(v) if (-8_388_608..=8_388_607).contains(&v) => Ok((3, 3)),
+        ValueRef::Integer(v) if i32::try_from(v).is_ok() => Ok((4, 4)),
+        ValueRef::Integer(v) if (-140_737_488_355_328..=140_737_488_355_327).contains(&v) => {
+            Ok((5, 6))
+        }
+        ValueRef::Integer(_) => Ok((6, 8)),
 
-        Value::Real(_) => Ok((7, 8)),
+        ValueRef::Real(_) => Ok((7, 8)),
 
-        Value::Blob(bytes) => {
+        ValueRef::Blob(bytes) => {
             let length = u64::try_from(bytes.len()).map_err(|_| RecordError::LengthOverflow)?;
             let serial = length
                 .checked_mul(2)
@@ -156,7 +158,7 @@ fn serial_type_and_payload_len(value: &Value) -> Result<(u64, usize), RecordErro
             Ok((serial, bytes.len()))
         }
 
-        Value::Text(text) => {
+        ValueRef::Text(text) => {
             let length = u64::try_from(text.len()).map_err(|_| RecordError::LengthOverflow)?;
             let serial = length
                 .checked_mul(2)
@@ -174,14 +176,17 @@ fn serial_type_and_payload_len(value: &Value) -> Result<(u64, usize), RecordErro
 /// Returns [`RecordError::LengthOverflow`] if a text or blob length cannot be
 /// represented as a SQLite serial type.
 pub fn serial_type(value: &Value) -> Result<u64, RecordError> {
-    serial_type_and_payload_len(value).map(|(serial, _)| serial)
+    serial_type_and_payload_len(value.as_ref()).map(|(serial, _)| serial)
 }
 
-fn measure_record(values: &[Value]) -> Result<(usize, usize), RecordError> {
+fn measure_record_refs_iter<'a, I>(refs: I) -> Result<(usize, usize), RecordError>
+where
+    I: IntoIterator<Item = ValueRef<'a>>,
+{
     let mut header_body_len = 0_usize;
     let mut payload_len = 0_usize;
 
-    for value in values {
+    for value in refs {
         let (serial, value_len) = serial_type_and_payload_len(value)?;
         header_body_len = header_body_len
             .checked_add(varint_len(serial))
@@ -210,29 +215,16 @@ fn measure_record(values: &[Value]) -> Result<(usize, usize), RecordError> {
     Ok((header_size, payload_len))
 }
 
-/// Returns the exact encoded byte length of `values` in SQLite record format without allocating.
-///
-/// # Errors
-/// Returns [`RecordError::LengthOverflow`] if any serial type or the total size overflows.
-pub fn encoded_record_size(values: &[Value]) -> Result<usize, RecordError> {
-    let (header_size, payload_len) = measure_record(values)?;
-    header_size
-        .checked_add(payload_len)
-        .ok_or(RecordError::LengthOverflow)
-}
-
-/// Appends the two-pass SQLite record encoding of `values` directly onto `output` without
-/// intermediate allocations.
-///
-/// # Errors
-/// Returns [`RecordError::LengthOverflow`] if any value's serial type or record size overflows.
-pub fn append_record_into(values: &[Value], output: &mut Vec<u8>) -> Result<(), RecordError> {
+fn append_record_refs_iter_into<'a, I>(refs: I, output: &mut Vec<u8>) -> Result<(), RecordError>
+where
+    I: Iterator<Item = ValueRef<'a>> + Clone,
+{
     #[cfg(feature = "write-profile")]
     let t0 = std::time::Instant::now();
     #[cfg(feature = "write-profile")]
     let start_len = output.len();
 
-    let (header_size, payload_len) = measure_record(values)?;
+    let (header_size, payload_len) = measure_record_refs_iter(refs.clone())?;
     let total_size = header_size
         .checked_add(payload_len)
         .ok_or(RecordError::LengthOverflow)?;
@@ -241,24 +233,24 @@ pub fn append_record_into(values: &[Value], output: &mut Vec<u8>) -> Result<(), 
     let header_u64 = u64::try_from(header_size).map_err(|_| RecordError::LengthOverflow)?;
     encode_varint_into(header_u64, output);
 
-    for value in values {
+    for value in refs.clone() {
         let (serial, _) = serial_type_and_payload_len(value)?;
         encode_varint_into(serial, output);
     }
 
-    for value in values {
+    for value in refs {
         match value {
-            Value::Null => {}
-            Value::Integer(val) => {
+            ValueRef::Null => {}
+            ValueRef::Integer(val) => {
                 let (_, width) = serial_type_and_payload_len(value)?;
                 if width > 0 {
                     let bytes = val.to_be_bytes();
                     output.extend_from_slice(&bytes[8 - width..]);
                 }
             }
-            Value::Real(val) => output.extend_from_slice(&val.to_be_bytes()),
-            Value::Text(text) => output.extend_from_slice(text.as_bytes()),
-            Value::Blob(bytes) => output.extend_from_slice(bytes),
+            ValueRef::Real(val) => output.extend_from_slice(&val.to_be_bytes()),
+            ValueRef::Text(text) => output.extend_from_slice(text.as_bytes()),
+            ValueRef::Blob(bytes) => output.extend_from_slice(bytes),
         }
     }
 
@@ -270,6 +262,50 @@ pub fn append_record_into(values: &[Value], output: &mut Vec<u8>) -> Result<(), 
     Ok(())
 }
 
+/// Returns the exact encoded byte length of `values` in SQLite record format without allocating.
+///
+/// # Errors
+/// Returns [`RecordError::LengthOverflow`] if any serial type or the total size overflows.
+pub fn encoded_record_size(values: &[Value]) -> Result<usize, RecordError> {
+    let (header_size, payload_len) = measure_record_refs_iter(values.iter().map(Value::as_ref))?;
+    header_size
+        .checked_add(payload_len)
+        .ok_or(RecordError::LengthOverflow)
+}
+
+/// Returns the exact encoded byte length of borrowed `refs` in SQLite record format without
+/// allocating.
+///
+/// # Errors
+/// Returns [`RecordError::LengthOverflow`] if any serial type or the total size overflows.
+pub fn encoded_record_refs_size(refs: &[ValueRef<'_>]) -> Result<usize, RecordError> {
+    let (header_size, payload_len) = measure_record_refs_iter(refs.iter().copied())?;
+    header_size
+        .checked_add(payload_len)
+        .ok_or(RecordError::LengthOverflow)
+}
+
+/// Appends the two-pass SQLite record encoding of `values` directly onto `output` without
+/// intermediate allocations.
+///
+/// # Errors
+/// Returns [`RecordError::LengthOverflow`] if any value's serial type or record size overflows.
+pub fn append_record_into(values: &[Value], output: &mut Vec<u8>) -> Result<(), RecordError> {
+    append_record_refs_iter_into(values.iter().map(Value::as_ref), output)
+}
+
+/// Appends the two-pass SQLite record encoding of borrowed `refs` directly onto `output` without
+/// intermediate allocations or `String`/`Vec<u8>` clones.
+///
+/// # Errors
+/// Returns [`RecordError::LengthOverflow`] if any value's serial type or record size overflows.
+pub fn append_record_refs_into(
+    refs: &[ValueRef<'_>],
+    output: &mut Vec<u8>,
+) -> Result<(), RecordError> {
+    append_record_refs_iter_into(refs.iter().copied(), output)
+}
+
 /// Encodes `values` into SQLite record format inside `output` using a two-pass flat-buffer
 /// encoder (`output` is cleared and reused with zero intermediate `Vec` allocations).
 ///
@@ -278,6 +314,20 @@ pub fn append_record_into(values: &[Value], output: &mut Vec<u8>) -> Result<(), 
 pub fn encode_record_into(values: &[Value], output: &mut Vec<u8>) -> Result<(), RecordError> {
     output.clear();
     append_record_into(values, output)
+}
+
+/// Encodes borrowed `refs` into SQLite record format inside `output` using a two-pass
+/// flat-buffer encoder (`output` is cleared and reused with zero intermediate `Vec` or element
+/// allocations).
+///
+/// # Errors
+/// Returns [`RecordError::LengthOverflow`] if any value's serial type or record size overflows.
+pub fn encode_record_refs_into(
+    refs: &[ValueRef<'_>],
+    output: &mut Vec<u8>,
+) -> Result<(), RecordError> {
+    output.clear();
+    append_record_refs_into(refs, output)
 }
 
 /// Encodes a record containing SQLite values.

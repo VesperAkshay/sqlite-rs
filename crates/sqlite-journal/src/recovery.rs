@@ -1,14 +1,16 @@
 //! Hot-journal startup recovery and idempotent multi-header rollback playback.
 
 use std::collections::HashSet;
+use std::io::SeekFrom;
 use std::path::Path;
 
 use sqlite_storage::WritablePageStore;
 
-use crate::{
-    JournalError, JournalStore, decode_journal_header, decode_journal_record,
-    read_super_journal_trailer,
-};
+use crate::journal::{JournalReader, JournalStore};
+use crate::record::decode_journal_record_ref;
+use crate::{JOURNAL_MAGIC, JournalError, decode_journal_header, read_super_journal_trailer};
+
+const JOURNAL_HEADER_FIELDS_LEN: usize = 28;
 
 /// Summary of actions taken during rollback journal recovery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,7 +50,7 @@ pub fn recover_hot_journal<S: WritablePageStore, J: JournalStore>(
     store: &mut S,
     journal: &mut J,
 ) -> Result<RecoveryReport, JournalError> {
-    let Some(bytes) = journal.read_all()? else {
+    let Some((mut reader, total_len)) = journal.open_reader()? else {
         return Ok(RecoveryReport {
             journal_present: false,
             headers_replayed: 0,
@@ -58,10 +60,11 @@ pub fn recover_hot_journal<S: WritablePageStore, J: JournalStore>(
     };
 
     // Check optional super-journal reference at the tail of the journal.
-    if let Some(super_name) = read_super_journal_trailer(&bytes)
+    if let Some(super_name) = read_super_journal_trailer_stream(&mut *reader, total_len)?
         && !Path::new(&super_name).exists()
     {
         // Super-journal was deleted -> multi-DB transaction already committed.
+        drop(reader);
         journal.remove()?;
         return Ok(RecoveryReport {
             journal_present: true,
@@ -80,12 +83,22 @@ pub fn recover_hot_journal<S: WritablePageStore, J: JournalStore>(
         initial_db_pages: None,
         deferred_page_one: None,
     };
+    let mut record_buf = Vec::new();
 
-    while state.cursor < bytes.len() {
-        if !replay_segment(store, &bytes, db_page_size, &mut state)? {
+    while state.cursor < total_len {
+        if !replay_segment(
+            store,
+            &mut *reader,
+            total_len,
+            db_page_size,
+            &mut state,
+            &mut record_buf,
+        )? {
             break;
         }
     }
+
+    drop(reader);
 
     let mut database_truncated = false;
     if let Some(initial_db_pages) = state.initial_db_pages
@@ -115,7 +128,7 @@ pub fn recover_hot_journal<S: WritablePageStore, J: JournalStore>(
 }
 
 struct PlaybackState {
-    cursor: usize,
+    cursor: u64,
     headers_replayed: usize,
     pages_restored: usize,
     restored_pages: HashSet<sqlite_storage::PageId>,
@@ -123,13 +136,82 @@ struct PlaybackState {
     deferred_page_one: Option<(sqlite_storage::PageId, Vec<u8>)>,
 }
 
+fn read_exact_at(
+    reader: &mut dyn JournalReader,
+    offset: u64,
+    buf: &mut [u8],
+) -> Result<bool, JournalError> {
+    reader.seek(SeekFrom::Start(offset))?;
+    let mut total = 0;
+    while total < buf.len() {
+        match reader.read(&mut buf[total..]) {
+            Ok(0) => return Ok(false),
+            Ok(n) => total += n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(JournalError::Io(err)),
+        }
+    }
+    Ok(true)
+}
+
+fn read_super_journal_trailer_stream(
+    reader: &mut dyn JournalReader,
+    total_len: u64,
+) -> Result<Option<String>, JournalError> {
+    if total_len < 16 {
+        return Ok(None);
+    }
+    let mut footer = [0_u8; 16];
+    if !read_exact_at(reader, total_len - 16, &mut footer)? {
+        return Ok(None);
+    }
+    if footer[8..16] != JOURNAL_MAGIC {
+        return Ok(None);
+    }
+    let name_len = u64::from(u32::from_be_bytes([
+        footer[0], footer[1], footer[2], footer[3],
+    ]));
+    if name_len == 0 || name_len > total_len - 16 || name_len > 65_536 {
+        return Ok(None);
+    }
+    let tail_len = usize::try_from(name_len + 16).map_err(|_| JournalError::InvalidHeader)?;
+    let mut tail = vec![0_u8; tail_len];
+    if !read_exact_at(reader, total_len - name_len - 16, &mut tail)? {
+        return Ok(None);
+    }
+    Ok(read_super_journal_trailer(&tail))
+}
+
 fn replay_segment<S: WritablePageStore>(
     store: &mut S,
-    bytes: &[u8],
+    reader: &mut dyn JournalReader,
+    total_len: u64,
     db_page_size: u32,
     state: &mut PlaybackState,
+    record_buf: &mut Vec<u8>,
 ) -> Result<bool, JournalError> {
-    let header = match decode_journal_header(&bytes[state.cursor..]) {
+    let mut header_buf = [0_u8; JOURNAL_HEADER_FIELDS_LEN];
+    if !read_exact_at(reader, state.cursor, &mut header_buf)? {
+        return Ok(false);
+    }
+    let raw_sector_size = u32::from_be_bytes([
+        header_buf[20],
+        header_buf[21],
+        header_buf[22],
+        header_buf[23],
+    ]);
+    if raw_sector_size < 512 || !raw_sector_size.is_power_of_two() {
+        return Ok(false);
+    }
+    let sector_len = usize::try_from(raw_sector_size).map_err(|_| JournalError::InvalidHeader)?;
+    if state.cursor.saturating_add(u64::from(raw_sector_size)) > total_len {
+        return Ok(false);
+    }
+    record_buf.resize(sector_len, 0);
+    if !read_exact_at(reader, state.cursor, record_buf)? {
+        return Ok(false);
+    }
+    let header = match decode_journal_header(record_buf) {
         Ok(header) => header,
         Err(JournalError::InvalidHeader | JournalError::InvalidMagic) => return Ok(false),
         Err(other) => return Err(other),
@@ -158,33 +240,41 @@ fn replay_segment<S: WritablePageStore>(
         usize::try_from(header.sector_size).map_err(|_| JournalError::InvalidHeader)?;
     let page_len = usize::try_from(header.page_size).map_err(|_| JournalError::InvalidHeader)?;
     let record_stride = 8 + page_len;
-    state.cursor += sector_len;
+    state.cursor += u64::try_from(sector_len).map_err(|_| JournalError::InvalidHeader)?;
 
+    let record_stride_u64 =
+        u64::try_from(record_stride).map_err(|_| JournalError::InvalidHeader)?;
     let max_records = if header.record_count == u32::MAX {
-        bytes.len().saturating_sub(state.cursor) / record_stride
+        usize::try_from(total_len.saturating_sub(state.cursor) / record_stride_u64)
+            .map_err(|_| JournalError::InvalidHeader)?
     } else {
         usize::try_from(header.record_count).map_err(|_| JournalError::InvalidHeader)?
     };
 
+    record_buf.resize(record_stride, 0);
     for _ in 0..max_records {
-        let Some(record_slice) = bytes.get(state.cursor..state.cursor + record_stride) else {
+        if state.cursor.saturating_add(record_stride_u64) > total_len {
+            return Ok(false);
+        }
+        if !read_exact_at(reader, state.cursor, record_buf)? {
+            return Ok(false);
+        }
+
+        let Ok((page_id, page_data, _)) =
+            decode_journal_record_ref(record_buf, page_len, header.nonce)
+        else {
             return Ok(false);
         };
+        state.cursor += record_stride_u64;
 
-        let Ok(record) = decode_journal_record(record_slice, page_len, header.nonce) else {
-            return Ok(false);
-        };
-        state.cursor += record_stride;
-
-        if record.page_id.get() > store.page_count() || !state.restored_pages.insert(record.page_id)
-        {
+        if page_id.get() > store.page_count() || !state.restored_pages.insert(page_id) {
             continue;
         }
 
-        if record.page_id.get() == 1 {
-            state.deferred_page_one = Some((record.page_id, record.data));
+        if page_id.get() == 1 {
+            state.deferred_page_one = Some((page_id, page_data.to_vec()));
         } else {
-            store.write_page(record.page_id, &record.data)?;
+            store.write_page(page_id, page_data)?;
         }
         state.pages_restored += 1;
     }
@@ -193,7 +283,9 @@ fn replay_segment<S: WritablePageStore>(
         return Ok(false);
     }
 
-    state.cursor = align_to_sector(state.cursor, sector_len);
+    let cursor_usize = usize::try_from(state.cursor).map_err(|_| JournalError::InvalidHeader)?;
+    state.cursor = u64::try_from(align_to_sector(cursor_usize, sector_len))
+        .map_err(|_| JournalError::InvalidHeader)?;
     Ok(true)
 }
 

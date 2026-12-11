@@ -1,12 +1,13 @@
 use super::{
     Affinity, BoundColumn, BtreeMutation, Catalog, Cell, DeletePlan, DmlAccessPlan, EngineError,
-    Expr, HashSet, IndexColumnSpec, IndexRangeBound, IndexSchema, InsertPlanCache, JournalStore,
-    LazyTableRow, LockableStore, PagerStreamError, PhysicalInsertPlan, PhysicalInsertSource,
-    RangeBoundExpr, RecordScratch, ResolvedInsertTarget, ScanControl, SchemaError, TableLeafCell,
-    TableSchema, UpdatePlan, Value, WritablePageStore, WriteTransaction, apply_value_affinity,
-    check_constraint_passes, collect_expr_required_cols, decode_record, eval_bound_expr_ref,
-    eval_expr_with_params, execute_upsert_rows, is_truthy, is_truthy_ref, materialize_row_owned,
-    max_record_cols_needed, run_query_with_metrics, validate_insert_values,
+    ExecutionStats, ExecutorSubqueryContext, Expr, HashSet, IndexColumnSpec, IndexRangeBound,
+    IndexSchema, InsertPlanCache, JournalStore, LazyTableRow, LockableStore, PagerStreamError,
+    PhysicalInsertPlan, PhysicalInsertSource, PhysicalOperator, RangeBoundExpr, RecordScratch,
+    ResolvedInsertTarget, ScanControl, SchemaError, TableLeafCell, TableSchema, UpdatePlan, Value,
+    WritablePageStore, WriteTransaction, apply_value_affinity, check_constraint_passes,
+    collect_expr_required_cols, decode_record, eval_bound_expr_ref, eval_expr_with_params,
+    execute_upsert_rows, is_truthy, is_truthy_ref, materialize_row_owned, max_record_cols_needed,
+    run_query_with_metrics, validate_insert_values,
 };
 
 pub(super) fn try_execute_cached_insert<S: LockableStore + WritablePageStore, J: JournalStore>(
@@ -33,6 +34,138 @@ pub(super) fn try_execute_cached_insert<S: LockableStore + WritablePageStore, J:
     execute_insert_direct(tx, &target, values, insert_ops)
 }
 
+fn coerce_values_row(
+    schema: &TableSchema,
+    row_exprs: &[Option<Expr>],
+    params: &[Value],
+) -> Result<Vec<Value>, EngineError> {
+    let mut coerced = Vec::with_capacity(schema.columns.len());
+    for (col, maybe_expr) in schema.columns.iter().zip(row_exprs) {
+        let raw_val = match maybe_expr {
+            Some(expr) => eval_expr_with_params(expr, &schema.columns, &[], &[], params)?,
+            None => col.default_value.clone(),
+        };
+        coerced.push(col.apply_affinity(raw_val));
+    }
+    Ok(coerced)
+}
+
+fn coerce_select_row(target: &ResolvedInsertTarget, src_row: Vec<Value>) -> Vec<Value> {
+    let schema = &target.schema;
+    let mut coerced: Vec<Value> = schema
+        .columns
+        .iter()
+        .map(|col| col.default_value.clone())
+        .collect();
+    for (&col_idx, raw_val) in target.column_mapping.iter().zip(src_row) {
+        coerced[col_idx] = schema.columns[col_idx].apply_affinity(raw_val);
+    }
+    coerced
+}
+
+fn execute_insert_select_streaming<S: LockableStore + WritablePageStore, J: JournalStore>(
+    tx: &mut WriteTransaction<'_, S, J>,
+    target: &ResolvedInsertTarget,
+    sel_op: &PhysicalOperator,
+    ops: &mut Vec<BtreeMutation>,
+    params: &[Value],
+) -> Result<(usize, Option<i64>), EngineError> {
+    tx.begin_statement_undo()?;
+    let res = (|| -> Result<(usize, Option<i64>), EngineError> {
+        ops.clear();
+        let highest_existing = tx.max_table_rowid(target.schema.root_page)?;
+        let mut next_auto_rowid = highest_existing.unwrap_or(0).checked_add(1);
+        let mut batch_rowids = HashSet::new();
+        let mut fallback_rng_state = if next_auto_rowid.is_none() {
+            tx.next_fallback_rowid_seed(target.schema.root_page)
+        } else {
+            0
+        };
+        let mut row_count = 0usize;
+        let mut last_inserted_rowid = None;
+
+        {
+            let reader_ref: &WriteTransaction<'_, S, J> = &*tx;
+            let mut reader = reader_ref;
+            let mut stats = ExecutionStats::default();
+            let mut ctx = ExecutorSubqueryContext {
+                reader: &mut reader,
+                params,
+                stats: &mut stats,
+                subqueries: Vec::new(),
+                cache: Vec::new(),
+                ctes: Vec::new(),
+            };
+            let mut stream = super::super::stream::build_row_stream(sel_op, &mut ctx, &[], 64)?;
+            while let Some(src_row) = stream.next_row(&mut ctx)? {
+                let mut coerced = coerce_select_row(target, src_row);
+                let (rowid, checked_non_duplicate) = resolve_insert_rowid(
+                    &target.schema,
+                    target.rowid_alias_idx,
+                    &mut coerced,
+                    &mut next_auto_rowid,
+                    &mut fallback_rng_state,
+                    |candidate| {
+                        if batch_rowids.contains(&candidate) {
+                            return Ok(true);
+                        }
+                        Ok(reader_ref
+                            .lookup_table_row(target.schema.root_page, candidate)?
+                            .is_some())
+                    },
+                )?;
+                if !batch_rowids.insert(rowid) {
+                    return Err(EngineError::Constraint {
+                        kind: super::ConstraintKind::PrimaryKey,
+                        message: format!(
+                            "UNIQUE constraint failed: duplicate primary key rowid {rowid}"
+                        ),
+                    });
+                }
+                if !checked_non_duplicate
+                    && highest_existing.is_some_and(|m| rowid <= m)
+                    && reader_ref
+                        .lookup_table_row(target.schema.root_page, rowid)?
+                        .is_some()
+                {
+                    return Err(EngineError::Constraint {
+                        kind: super::ConstraintKind::PrimaryKey,
+                        message: format!(
+                            "UNIQUE constraint failed: duplicate primary key rowid {rowid}"
+                        ),
+                    });
+                }
+
+                validate_not_null(&target.schema, target.rowid_alias_idx, &coerced)?;
+                validate_check_constraints(
+                    &target.schema,
+                    target.rowid_alias_idx,
+                    rowid,
+                    &coerced,
+                )?;
+                last_inserted_rowid = Some(rowid);
+                row_count += 1;
+                push_insert_row_ops(target, rowid, coerced, ops);
+            }
+        }
+
+        tx.execute_mutations(ops)?;
+        ops.clear();
+        Ok((row_count, last_inserted_rowid))
+    })();
+    match res {
+        Ok(out) => {
+            tx.commit_statement_undo();
+            Ok(out)
+        }
+        Err(err) => {
+            ops.clear();
+            tx.rollback_statement_undo();
+            Err(err)
+        }
+    }
+}
+
 pub(super) fn execute_insert_with_ops<S: LockableStore + WritablePageStore, J: JournalStore>(
     tx: &mut WriteTransaction<'_, S, J>,
     plan: &PhysicalInsertPlan,
@@ -40,21 +173,38 @@ pub(super) fn execute_insert_with_ops<S: LockableStore + WritablePageStore, J: J
     params: &[Value],
 ) -> Result<(usize, Option<i64>), EngineError> {
     let schema = &plan.target.schema;
+    if plan.on_conflict.is_empty() {
+        match &plan.source {
+            PhysicalInsertSource::Values(rows) => {
+                return execute_insert_rows(tx, &plan.target, rows.len(), ops, |row_idx| {
+                    coerce_values_row(schema, &rows[row_idx], params)
+                });
+            }
+            PhysicalInsertSource::Select(sel_op) if !plan.source_overlaps_target => {
+                return execute_insert_select_streaming(tx, &plan.target, sel_op, ops, params);
+            }
+            PhysicalInsertSource::Select(sel_op) => {
+                let query_res = {
+                    let mut reader = &*tx;
+                    let (q, _) = run_query_with_metrics(sel_op, &mut reader, params)?;
+                    q
+                };
+                let mut iter = query_res.rows.into_iter();
+                return execute_insert_rows(tx, &plan.target, iter.len(), ops, |_| {
+                    let src_row = iter
+                        .next()
+                        .ok_or_else(|| EngineError::Execution("missing source row".to_owned()))?;
+                    Ok(coerce_select_row(&plan.target, src_row))
+                });
+            }
+        }
+    }
+
     let materialized_rows: Vec<Vec<Value>> = match &plan.source {
         PhysicalInsertSource::Values(rows) => {
             let mut out = Vec::with_capacity(rows.len());
             for row_exprs in rows {
-                let mut coerced = Vec::with_capacity(schema.columns.len());
-                for (col, maybe_expr) in schema.columns.iter().zip(row_exprs) {
-                    let raw_val = match maybe_expr {
-                        Some(expr) => {
-                            eval_expr_with_params(expr, &schema.columns, &[], &[], params)?
-                        }
-                        None => col.default_value.clone(),
-                    };
-                    coerced.push(col.apply_affinity(raw_val));
-                }
-                out.push(coerced);
+                out.push(coerce_values_row(schema, row_exprs, params)?);
             }
             out
         }
@@ -66,27 +216,13 @@ pub(super) fn execute_insert_with_ops<S: LockableStore + WritablePageStore, J: J
             };
             let mut out = Vec::with_capacity(query_res.rows.len());
             for src_row in query_res.rows {
-                let mut coerced: Vec<Value> = schema
-                    .columns
-                    .iter()
-                    .map(|col| col.default_value.clone())
-                    .collect();
-                for (&col_idx, raw_val) in plan.target.column_mapping.iter().zip(src_row) {
-                    coerced[col_idx] = schema.columns[col_idx].apply_affinity(raw_val);
-                }
-                out.push(coerced);
+                out.push(coerce_select_row(&plan.target, src_row));
             }
             out
         }
     };
 
-    if plan.on_conflict.is_empty() {
-        execute_insert_rows(tx, &plan.target, materialized_rows.len(), ops, |row_idx| {
-            Ok(materialized_rows[row_idx].clone())
-        })
-    } else {
-        execute_upsert_rows(tx, plan, materialized_rows, ops, params)
-    }
+    execute_upsert_rows(tx, plan, materialized_rows, ops, params)
 }
 
 pub(super) fn execute_insert_direct<S: LockableStore + WritablePageStore, J: JournalStore>(

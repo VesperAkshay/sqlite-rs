@@ -595,6 +595,7 @@ impl<'a, S: WritablePageStore + LockableStore, J: JournalStore> ReadTransaction<
             hot_journal_active: false,
             schema_modified: false,
             commit_phase: CommitPhase::Active,
+            is_autocommit: false,
         })
     }
 

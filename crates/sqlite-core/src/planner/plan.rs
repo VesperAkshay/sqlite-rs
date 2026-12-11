@@ -280,6 +280,7 @@ impl InsertPlanCache {
             source: PlannedInsertSource::Values(rows),
             on_conflict: Vec::new(),
             subqueries: Vec::new(),
+            source_overlaps_target: false,
         })
     }
 }
@@ -362,6 +363,8 @@ pub struct InsertPlan {
     pub on_conflict: Vec<PlannedUpsertClause>,
     /// Planned subqueries appearing in `VALUES` expressions.
     pub subqueries: Vec<LogicalSubquery>,
+    /// True if a `SELECT` source reads from the target table (Halloween protection).
+    pub source_overlaps_target: bool,
 }
 
 /// Validated logical plan for an `UPDATE` statement.
@@ -654,10 +657,11 @@ impl PlanBuilder {
             target_columns,
             catalog,
         )?);
-        let planned_source = match source {
-            InsertSource::Values(values) => {
-                PlannedInsertSource::Values(build_insert_rows(&target, values)?)
-            }
+        let (planned_source, source_overlaps_target) = match source {
+            InsertSource::Values(values) => (
+                PlannedInsertSource::Values(build_insert_rows(&target, values)?),
+                false,
+            ),
             InsertSource::Select(query) => {
                 let mut used_outer = false;
                 let select_plan =
@@ -669,7 +673,8 @@ impl PlanBuilder {
                         actual: output_cols,
                     });
                 }
-                PlannedInsertSource::Select(Box::new(select_plan))
+                let overlaps = logical_plan_touches_table(&select_plan, target.schema.root_page);
+                (PlannedInsertSource::Select(Box::new(select_plan)), overlaps)
             }
         };
         let planned_conflict = on_conflict
@@ -682,6 +687,7 @@ impl PlanBuilder {
             source: planned_source,
             on_conflict: planned_conflict,
             subqueries: Vec::new(),
+            source_overlaps_target,
         })
     }
 
@@ -1500,6 +1506,48 @@ fn find_bound_column<'a>(
         bound_columns
             .iter()
             .find(|c| c.column.name.eq_ignore_ascii_case(name))
+    }
+}
+
+fn table_source_touches_table(
+    source: &TableSource,
+    schema: &TableSchema,
+    target_root: PageId,
+) -> bool {
+    match source {
+        TableSource::BaseTable => schema.root_page == target_root,
+        TableSource::Subquery(sub_plan) => logical_plan_touches_table(sub_plan, target_root),
+        TableSource::Cte(_) => false,
+    }
+}
+
+fn logical_plan_touches_table(plan: &LogicalPlan, target_root: PageId) -> bool {
+    match plan {
+        LogicalPlan::Select(sel) => {
+            table_source_touches_table(&sel.from_source, &sel.schema, target_root)
+                || sel.joins.iter().any(|j| {
+                    table_source_touches_table(&j.table.source, &j.table.schema, target_root)
+                })
+                || sel
+                    .subqueries
+                    .iter()
+                    .any(|sub| logical_plan_touches_table(&sub.plan, target_root))
+        }
+        LogicalPlan::ConstantSelect(cs) => cs
+            .subqueries
+            .iter()
+            .any(|sub| logical_plan_touches_table(&sub.plan, target_root)),
+        LogicalPlan::CompoundSelect(comp) => {
+            logical_plan_touches_table(&comp.left, target_root)
+                || logical_plan_touches_table(&comp.right, target_root)
+        }
+        LogicalPlan::WithQuery(wq) => {
+            wq.ctes
+                .iter()
+                .any(|cte| logical_plan_touches_table(&cte.query, target_root))
+                || logical_plan_touches_table(&wq.body, target_root)
+        }
+        _ => false,
     }
 }
 

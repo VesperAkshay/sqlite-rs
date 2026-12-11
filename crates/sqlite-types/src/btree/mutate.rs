@@ -128,6 +128,19 @@ pub trait BtreeWorkspace {
     /// # Errors
     /// Returns [`BtreeError`] if `page_num` is invalid or cannot be read.
     fn current_page(&mut self, page_num: u32) -> Result<&[u8], BtreeError>;
+    /// Returns the current byte slice for `page_num` along with whether freeblocks
+    /// have already been validated for [`BtreeWorkspace::usable_size`] on this frame.
+    ///
+    /// # Errors
+    /// Returns [`BtreeError`] if `page_num` is invalid or cannot be read.
+    fn current_page_with_trust(&mut self, page_num: u32) -> Result<(&[u8], bool), BtreeError> {
+        self.current_page(page_num).map(|page| (page, false))
+    }
+    /// Records that `page_num`'s current frame passed freeblock validation for
+    /// [`BtreeWorkspace::usable_size`].
+    fn mark_page_freeblocks_validated(&mut self, page_num: u32) {
+        let _ = page_num;
+    }
     /// Takes an owned mutable buffer for `page_num`, capturing any pre-mutation state first.
     ///
     /// # Errors
@@ -182,6 +195,22 @@ pub trait BtreeWorkspace {
     fn invalidate_rightmost_table_hint(&mut self, root_page: u32) {
         let _ = root_page;
     }
+}
+
+pub(super) fn with_trusted_view<T>(
+    ws: &mut dyn BtreeWorkspace,
+    page_num: u32,
+    f: impl FnOnce(&BtreePageView<'_>) -> Result<T, BtreeError>,
+) -> Result<T, BtreeError> {
+    let usable_size = ws.usable_size();
+    let (page_bytes, trusted) = ws.current_page_with_trust(page_num)?;
+    let view =
+        BtreePageView::parse_with_usable_trusted(page_bytes, page_num, usable_size, trusted)?;
+    let res = f(&view)?;
+    if !trusted {
+        ws.mark_page_freeblocks_validated(page_num);
+    }
+    Ok(res)
 }
 
 pub(super) struct StagedPages<P, F> {
@@ -509,8 +538,13 @@ fn insert_in_staged(
     // Fast path: check cached rightmost-leaf hint before descending from root.
     if let Some(hint) = staged.rightmost_table_hint(root_page)
         && rowid > hint.max_rowid
-        && let Ok(page_bytes) = staged.current_page(hint.leaf_page)
-        && let Ok(view) = BtreePageView::parse_with_usable(page_bytes, hint.leaf_page, usable_size)
+        && let Ok((page_bytes, trusted)) = staged.current_page_with_trust(hint.leaf_page)
+        && let Ok(view) = BtreePageView::parse_with_usable_trusted(
+            page_bytes,
+            hint.leaf_page,
+            usable_size,
+            trusted,
+        )
         && view.page_type() == BtreePageType::LeafTable
     {
         let cell_count = view.cell_count();
@@ -522,6 +556,9 @@ fn insert_in_staged(
                 .flatten()
                 .is_some_and(|last_r| last_r < rowid)
         };
+        if !trusted {
+            staged.mark_page_freeblocks_validated(hint.leaf_page);
+        }
         if valid_rightmost_tail {
             #[cfg(feature = "write-profile")]
             crate::write_profile::with_write_profile_mut(|p| p.table_append_fast_hits += 1);
@@ -1623,7 +1660,6 @@ fn descend_to_leaf(
     root_page: u32,
     rowid: i64,
 ) -> Result<(u32, Vec<PathEntry>), BtreeError> {
-    let usable_size = staged.usable_size();
     let mut path = Vec::new();
     let mut visited = HashSet::new();
     let mut current_page = root_page;
@@ -1633,22 +1669,22 @@ fn descend_to_leaf(
             return Err(BtreeError::InvalidPageReference(current_page));
         }
 
-        let page_bytes = staged.current_page(current_page)?;
-        let view = BtreePageView::parse_with_usable(page_bytes, current_page, usable_size)?;
+        let step = with_trusted_view(staged, current_page, |view| match view.page_type() {
+            BtreePageType::LeafTable => Ok(None),
+            BtreePageType::InteriorTable => search_table_interior_child(view, rowid).map(Some),
+            other @ (BtreePageType::InteriorIndex | BtreePageType::LeafIndex) => {
+                Err(BtreeError::UnexpectedPageType(other))
+            }
+        })?;
 
-        match view.page_type() {
-            BtreePageType::LeafTable => return Ok((current_page, path)),
-            BtreePageType::InteriorTable => {
-                let (next_child, child_index) = search_table_interior_child(&view, rowid)?;
-
+        match step {
+            None => return Ok((current_page, path)),
+            Some((next_child, child_index)) => {
                 path.push(PathEntry {
                     page_num: current_page,
                     child_index,
                 });
                 current_page = next_child;
-            }
-            other @ (BtreePageType::InteriorIndex | BtreePageType::LeafIndex) => {
-                return Err(BtreeError::UnexpectedPageType(other));
             }
         }
     }

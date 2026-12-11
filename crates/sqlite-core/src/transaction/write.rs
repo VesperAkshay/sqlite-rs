@@ -11,6 +11,7 @@ use super::{
 /// [`WriteTransaction::commit`] automatically rolls back staged mutations and
 /// releases the database lock.
 #[derive(Debug)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct WriteTransaction<'a, S: WritablePageStore + LockableStore, J: JournalStore> {
     pub(super) manager: &'a mut TransactionManager<S, J>,
     pub(super) state: TransactionState,
@@ -22,6 +23,7 @@ pub struct WriteTransaction<'a, S: WritablePageStore + LockableStore, J: Journal
     pub(super) hot_journal_active: bool,
     pub(super) schema_modified: bool,
     pub(super) commit_phase: CommitPhase,
+    pub(super) is_autocommit: bool,
 }
 
 impl<S: WritablePageStore + LockableStore, J: JournalStore> WriteTransaction<'_, S, J> {
@@ -515,12 +517,23 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> WriteTransaction<'_,
         Ok(())
     }
 
+    /// Marks whether this transaction wraps a single autocommit statement.
+    ///
+    /// In single-statement autocommit mode, statement errors roll back the entire
+    /// transaction, so intra-statement Layer A undo savepoints can be bypassed.
+    pub fn set_autocommit(&mut self, autocommit: bool) {
+        self.is_autocommit = autocommit;
+    }
+
     /// Starts a statement-level Layer A undo savepoint for multi-batch DML (e.g. `UPSERT`).
     ///
     /// # Errors
     ///
     /// Returns [`TransactionError`] if a statement-level undo savepoint is already active.
     pub fn begin_statement_undo(&mut self) -> Result<(), TransactionError> {
+        if self.is_autocommit {
+            return Ok(());
+        }
         self.manager
             .pager
             .begin_statement_undo()
@@ -529,12 +542,17 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> WriteTransaction<'_,
 
     /// Commits the active statement-level undo savepoint, discarding retained pre-images.
     pub fn commit_statement_undo(&mut self) {
+        if self.is_autocommit {
+            return;
+        }
         self.manager.pager.commit_statement_undo();
     }
 
     /// Rolls back all mutations accumulated since [`Self::begin_statement_undo`].
     pub fn rollback_statement_undo(&mut self) {
-        self.manager.pager.rollback_statement_undo();
+        if !self.is_autocommit {
+            self.manager.pager.rollback_statement_undo();
+        }
         self.max_rowids.clear();
     }
 

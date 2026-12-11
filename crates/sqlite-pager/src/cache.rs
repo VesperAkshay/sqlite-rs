@@ -61,6 +61,7 @@ struct CacheFrame {
     write_locked: bool,
     dirty: bool,
     last_access: u64,
+    validated_freeblocks_usable: Option<usize>,
 }
 
 impl CacheFrame {
@@ -217,11 +218,12 @@ impl PageCache {
         Ok(Some(Arc::clone(&frame.data)))
     }
 
-    pub(crate) fn touch_and_borrow_in_batch(
+    pub(crate) fn touch_and_borrow_in_batch_with_trust(
         &mut self,
         page_id: PageId,
         clean_key: CacheKey,
-    ) -> Result<&[u8], PagerError> {
+        usable_size: usize,
+    ) -> Result<(&[u8], bool), PagerError> {
         let tick = self.next_tick();
         if self.dirty.contains_key(&page_id) {
             let frame = self
@@ -233,7 +235,8 @@ impl PageCache {
             }
             frame.last_access = tick;
             self.hits += 1;
-            return Ok(frame.data.as_slice());
+            let trusted = frame.validated_freeblocks_usable == Some(usable_size);
+            return Ok((frame.data.as_slice(), trusted));
         }
         let frame = self
             .clean
@@ -244,7 +247,21 @@ impl PageCache {
         }
         frame.last_access = tick;
         self.hits += 1;
-        Ok(frame.data.as_slice())
+        let trusted = frame.validated_freeblocks_usable == Some(usable_size);
+        Ok((frame.data.as_slice(), trusted))
+    }
+
+    pub(crate) fn mark_freeblocks_validated_in_batch(
+        &mut self,
+        page_id: PageId,
+        clean_key: CacheKey,
+        usable_size: usize,
+    ) {
+        if let Some(frame) = self.dirty.get_mut(&page_id) {
+            frame.validated_freeblocks_usable = Some(usable_size);
+        } else if let Some(frame) = self.clean.get_mut(&clean_key) {
+            frame.validated_freeblocks_usable = Some(usable_size);
+        }
     }
 
     pub(crate) fn insert_clean_for_batch(
@@ -264,6 +281,7 @@ impl PageCache {
                 write_locked: false,
                 dirty: false,
                 last_access: tick,
+                validated_freeblocks_usable: None,
             },
         ) {
             self.recycle_arc(old.data);
@@ -352,6 +370,7 @@ impl PageCache {
                 write_locked: false,
                 dirty: true,
                 last_access: tick,
+                validated_freeblocks_usable: None,
             },
         );
         Ok(copy)
@@ -363,6 +382,7 @@ impl PageCache {
             let old = std::mem::replace(Arc::make_mut(&mut frame.data), buf);
             frame.dirty = true;
             frame.last_access = tick;
+            frame.validated_freeblocks_usable = None;
             self.recycle_buffer(old);
         } else {
             let _ = self.evict_lru_if_full();
@@ -374,6 +394,7 @@ impl PageCache {
                     write_locked: false,
                     dirty: true,
                     last_access: tick,
+                    validated_freeblocks_usable: None,
                 },
             );
         }
@@ -396,6 +417,7 @@ impl PageCache {
                 write_locked: false,
                 dirty: true,
                 last_access: tick,
+                validated_freeblocks_usable: None,
             },
         ) {
             self.recycle_arc(old.data);
@@ -418,6 +440,7 @@ impl PageCache {
         }
         frame.dirty = true;
         frame.last_access = tick;
+        frame.validated_freeblocks_usable = None;
         Ok(Arc::make_mut(&mut frame.data).as_mut_slice())
     }
 
@@ -439,6 +462,7 @@ impl PageCache {
         }
         frame.dirty = true;
         frame.last_access = tick;
+        frame.validated_freeblocks_usable = None;
         Arc::get_mut(&mut frame.data).map(Vec::as_mut_slice)
     }
 
@@ -478,6 +502,7 @@ impl PageCache {
                                 std::mem::replace(Arc::make_mut(&mut frame.data), prev_bytes);
                             frame.dirty = true;
                             frame.last_access = tick;
+                            frame.validated_freeblocks_usable = None;
                             self.recycle_buffer(swapped);
                         } else {
                             self.dirty.insert(
@@ -488,6 +513,7 @@ impl PageCache {
                                     write_locked: false,
                                     dirty: true,
                                     last_access: tick,
+                                    validated_freeblocks_usable: None,
                                 },
                             );
                         }
@@ -520,6 +546,7 @@ impl PageCache {
                         }
                         frame.dirty = true;
                         frame.last_access = tick;
+                        frame.validated_freeblocks_usable = None;
                     }
                 }
             }
@@ -576,6 +603,7 @@ impl PageCache {
                 write_locked: true,
                 dirty: false,
                 last_access: tick,
+                validated_freeblocks_usable: None,
             },
         );
         Ok(Some(copy))
@@ -631,6 +659,7 @@ impl PageCache {
                 write_locked: false,
                 dirty: false,
                 last_access: tick,
+                validated_freeblocks_usable: None,
             },
         );
         self.misses += 1;
@@ -659,6 +688,7 @@ impl PageCache {
                 write_locked: true,
                 dirty: false,
                 last_access: tick,
+                validated_freeblocks_usable: None,
             },
         );
         self.misses += 1;
@@ -673,6 +703,7 @@ impl PageCache {
             frame.write_locked = false;
             frame.pin_count = frame.pin_count.saturating_sub(1);
             frame.last_access = tick;
+            frame.validated_freeblocks_usable = None;
             self.recycle_buffer(old);
         }
     }
@@ -812,6 +843,7 @@ impl PageCache {
                         write_locked: false,
                         dirty: false,
                         last_access: tick,
+                        validated_freeblocks_usable: None,
                     },
                 )
             {
@@ -936,6 +968,7 @@ impl PageCache {
                 let old = std::mem::replace(Arc::make_mut(&mut frame.data), data);
                 frame.dirty = true;
                 frame.last_access = tick;
+                frame.validated_freeblocks_usable = None;
                 self.recycle_buffer(old);
             } else {
                 self.evict_lru_if_full()?;
@@ -947,6 +980,7 @@ impl PageCache {
                         write_locked: false,
                         dirty: true,
                         last_access: tick,
+                        validated_freeblocks_usable: None,
                     },
                 );
             }
@@ -1039,6 +1073,79 @@ mod tests {
         assert!(
             !cache.dirty_page_ids().contains(&p_new),
             "newly allocated page must not be re-inserted into dirty on rollback"
+        );
+    }
+
+    #[test]
+    fn freeblock_validation_cache_hits_and_invalidates_on_mutation_and_rollback() {
+        let mut cache = PageCache::new(4, 2).expect("cache");
+        let p2 = PageId::new(2).expect("p2");
+        let key = CacheKey {
+            page_id: p2,
+            wal_frame: 0,
+            generation: cache.base_gen(),
+        };
+        cache
+            .insert_clean_for_batch(key, vec![0_u8; 512])
+            .expect("insert clean");
+
+        let (_, trusted) = cache
+            .touch_and_borrow_in_batch_with_trust(p2, key, 512)
+            .expect("borrow clean");
+        assert!(!trusted);
+
+        cache.mark_freeblocks_validated_in_batch(p2, key, 512);
+        let (_, trusted_after) = cache
+            .touch_and_borrow_in_batch_with_trust(p2, key, 512)
+            .expect("borrow clean again");
+        assert!(trusted_after);
+
+        let (_, trusted_different_usable) = cache
+            .touch_and_borrow_in_batch_with_trust(p2, key, 500)
+            .expect("borrow clean different usable");
+        assert!(!trusted_different_usable);
+
+        // Mutating into dirty frame resets validation cache.
+        cache.put_dirty_frame_vec(p2, vec![1_u8; 512]);
+        let (_, trusted_dirty) = cache
+            .touch_and_borrow_in_batch_with_trust(p2, key, 512)
+            .expect("borrow dirty");
+        assert!(!trusted_dirty);
+
+        cache.mark_freeblocks_validated_in_batch(p2, key, 512);
+        assert!(
+            cache
+                .touch_and_borrow_in_batch_with_trust(p2, key, 512)
+                .expect("borrow validated dirty")
+                .1
+        );
+
+        // In-place mutable slice resets validation cache.
+        assert!(
+            cache
+                .try_unshared_dirty_mut_slice_in_batch(p2, true)
+                .is_some()
+        );
+        assert!(
+            !cache
+                .touch_and_borrow_in_batch_with_trust(p2, key, 512)
+                .expect("borrow after mut slice")
+                .1
+        );
+
+        // Rollback also resets validation cache.
+        cache.mark_freeblocks_validated_in_batch(p2, key, 512);
+        let mut undo = vec![BatchUndoOp::FullPage {
+            page_id: p2,
+            was_dirty: true,
+            prev_bytes: vec![2_u8; 512],
+        }];
+        cache.rollback_batch(&mut undo, &[], &[], &[], 2);
+        assert!(
+            !cache
+                .touch_and_borrow_in_batch_with_trust(p2, key, 512)
+                .expect("borrow after rollback")
+                .1
         );
     }
 }

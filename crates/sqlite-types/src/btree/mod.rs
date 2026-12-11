@@ -22,7 +22,8 @@ pub use cursor::{
     visit_table_btree_range_stream, visit_table_btree_range_stream_dir, visit_table_btree_stream,
 };
 pub use index_mutate::{
-    apply_index_delete, apply_index_insert, plan_index_delete, plan_index_insert,
+    apply_index_delete, apply_index_delete_refs, apply_index_insert, apply_index_insert_refs,
+    plan_index_delete, plan_index_insert,
 };
 pub use mutate::{
     BtreeWorkspace, BtreeWritePlan, LeafPatchRecorder, LeafPointerShift, NoopPatchRecorder,

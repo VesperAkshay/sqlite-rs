@@ -14,6 +14,14 @@ pub fn journal_path_for<P: AsRef<Path>>(db_path: P) -> PathBuf {
     PathBuf::from(os)
 }
 
+/// Combined `Read + Seek` stream returned by [`JournalStore::open_reader`].
+pub trait JournalReader: Read + Seek {}
+
+impl<T: Read + Seek> JournalReader for T {}
+
+/// Owned seekable journal stream paired with its byte length.
+pub type JournalReaderStream = (Box<dyn JournalReader>, u64);
+
 /// Persistence abstraction for a rollback journal.
 pub trait JournalStore {
     /// Returns `true` if a journal currently exists.
@@ -29,6 +37,19 @@ pub trait JournalStore {
     ///
     /// Returns [`JournalError`] on I/O failure.
     fn read_all(&self) -> Result<Option<Vec<u8>>, JournalError>;
+
+    /// Opens a seekable reader and returns `(reader, total_len)` for streaming recovery.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JournalError`] on I/O failure.
+    fn open_reader(&self) -> Result<Option<JournalReaderStream>, JournalError> {
+        let Some(bytes) = self.read_all()? else {
+            return Ok(None);
+        };
+        let len = u64::try_from(bytes.len()).map_err(|_| JournalError::InvalidHeader)?;
+        Ok(Some((Box::new(std::io::Cursor::new(bytes)), len)))
+    }
 
     /// Creates or truncates the journal and writes `header` at offset `0`.
     ///
@@ -112,6 +133,17 @@ impl JournalStore for FileJournalStore {
         let mut buf = Vec::new();
         f.read_to_end(&mut buf)?;
         Ok(Some(buf))
+    }
+
+    fn open_reader(&self) -> Result<Option<JournalReaderStream>, JournalError> {
+        match File::open(&self.path) {
+            Ok(f) => {
+                let len = f.metadata()?.len();
+                Ok(Some((Box::new(f), len)))
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(JournalError::Io(err)),
+        }
     }
 
     fn create_with_header(&mut self, header: &[u8]) -> Result<(), JournalError> {

@@ -239,14 +239,30 @@ impl<S: WritablePageStore> BtreeWorkspace for PagerBatchWorkspace<'_, S> {
     }
 
     fn current_page(&mut self, page_num: u32) -> Result<&[u8], BtreeError> {
+        self.current_page_with_trust(page_num)
+            .map(|(slice, _)| slice)
+    }
+
+    fn current_page_with_trust(&mut self, page_num: u32) -> Result<(&[u8], bool), BtreeError> {
         let page_id = match self.ensure_loaded(page_num) {
             Ok(id) => id,
             Err(err) => return Err(map_ws_err(&mut self.deferred_error, page_num, err)),
         };
         let clean_key = self.clean_key(page_id);
-        match self.cache.touch_and_borrow_in_batch(page_id, clean_key) {
-            Ok(slice) => Ok(slice),
+        match self
+            .cache
+            .touch_and_borrow_in_batch_with_trust(page_id, clean_key, self.usable_size)
+        {
+            Ok(pair) => Ok(pair),
             Err(err) => Err(map_ws_err(&mut self.deferred_error, page_num, err)),
+        }
+    }
+
+    fn mark_page_freeblocks_validated(&mut self, page_num: u32) {
+        if let Ok(page_id) = PageId::new(page_num) {
+            let clean_key = self.clean_key(page_id);
+            self.cache
+                .mark_freeblocks_validated_in_batch(page_id, clean_key, self.usable_size);
         }
     }
 

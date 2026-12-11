@@ -91,6 +91,22 @@ impl<'a> BtreePageView<'a> {
         page_number: u32,
         usable_size: usize,
     ) -> Result<Self, BtreeError> {
+        Self::parse_with_usable_trusted(page, page_number, usable_size, false)
+    }
+
+    /// Parses a B-tree page header with an explicit `usable_size`, optionally skipping
+    /// `validate_freeblocks` when the caller guarantees the exact cached frame buffer was
+    /// already validated for `usable_size` and has not been modified since.
+    ///
+    /// # Errors
+    /// Returns [`BtreeError`] if `page_number == 0`, `usable_size > page.len()`,
+    /// or the page header, content bounds, or freeblock chain is invalid.
+    pub fn parse_with_usable_trusted(
+        page: &'a [u8],
+        page_number: u32,
+        usable_size: usize,
+        freeblocks_already_validated: bool,
+    ) -> Result<Self, BtreeError> {
         if page_number == 0 || usable_size > page.len() {
             return Err(BtreeError::InvalidPageHeader);
         }
@@ -150,7 +166,7 @@ impl<'a> BtreePageView<'a> {
             return Err(BtreeError::InvalidPageHeader);
         }
 
-        if first_freeblock != 0 {
+        if first_freeblock != 0 && !freeblocks_already_validated {
             validate_freeblocks(page, first_freeblock, effective_content_start, usable_size)?;
         }
 
@@ -635,5 +651,12 @@ mod tests {
             BtreePageView::parse_with_usable(&bad_empty, 2, 480).unwrap_err(),
             BtreeError::InvalidPageHeader
         );
+
+        // 7. Trusted parse skips freeblock walk only when `freeblocks_already_validated` is true.
+        assert_eq!(
+            BtreePageView::parse_with_usable_trusted(&cyclic, 2, 480, false).unwrap_err(),
+            BtreeError::InvalidFreeblock(410)
+        );
+        assert!(BtreePageView::parse_with_usable_trusted(&cyclic, 2, 480, true).is_ok());
     }
 }

@@ -65,6 +65,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
         let mut counters = self.session_counters;
         let outcome = {
             let mut tx = self.tx_manager.begin()?;
+            tx.set_autocommit(true);
             let init_res: Result<ExecutionResult, EngineError> = (|| {
                 self.schema.refresh_in_tx(&tx)?;
                 let PreparedStatement {
@@ -467,6 +468,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
         let mut counters = self.session_counters;
         let outcome = {
             let mut tx = self.tx_manager.begin()?;
+            tx.set_autocommit(true);
             let init_res: Result<ExecutionResult, EngineError> = (|| {
                 self.schema.refresh_in_tx(&tx)?;
                 #[cfg(feature = "write-profile")]

@@ -659,6 +659,7 @@ pub(super) fn ensure_compiled_parts<'a>(
                 alias: None,
                 source: PhysicalInsertSource::Values(rows),
                 on_conflict: Vec::new(),
+                source_overlaps_target: false,
             })
         } else {
             let logical = PlanBuilder::build(statement.clone(), &schema.catalog)?;

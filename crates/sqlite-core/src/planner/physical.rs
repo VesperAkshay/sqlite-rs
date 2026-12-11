@@ -101,6 +101,8 @@ pub struct PhysicalInsertPlan {
     pub source: PhysicalInsertSource,
     /// Validated `ON CONFLICT` clauses.
     pub on_conflict: Vec<PlannedUpsertClause>,
+    /// True if a `SELECT` source reads from the target table (Halloween protection).
+    pub source_overlaps_target: bool,
 }
 
 /// Physical execution plan passed from the planner into the query executor.
@@ -492,6 +494,7 @@ impl PhysicalPlanner {
                     alias: insert.alias,
                     source,
                     on_conflict: insert.on_conflict,
+                    source_overlaps_target: insert.source_overlaps_target,
                 })
             }
             LogicalPlan::Update(update) => {
