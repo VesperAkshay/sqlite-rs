@@ -604,3 +604,105 @@ pub enum BinaryOp {
     /// `/`
     Div,
 }
+
+/// Visits `expr` and its child `Expr` nodes in pre-order.
+///
+/// The visitor returns:
+/// - `Ok(true)` to continue descending into child `Expr` nodes,
+/// - `Ok(false)` to skip child `Expr` nodes of the current node and continue siblings,
+/// - `Err(err)` to abort traversal immediately and return `Err(err)`.
+///
+/// # Errors
+/// Returns the first error returned by `visitor`.
+pub fn try_visit_expr<E, F>(expr: &Expr, visitor: &mut F) -> Result<(), E>
+where
+    F: FnMut(&Expr) -> Result<bool, E>,
+{
+    if !visitor(expr)? {
+        return Ok(());
+    }
+    match expr {
+        Expr::Literal(_)
+        | Expr::Parameter { .. }
+        | Expr::Column { .. }
+        | Expr::Exists { .. }
+        | Expr::ScalarSubquery(_) => Ok(()),
+        Expr::Function { args, filter, .. } => {
+            for arg in args {
+                try_visit_expr(arg, visitor)?;
+            }
+            if let Some(f) = filter {
+                try_visit_expr(f, visitor)?;
+            }
+            Ok(())
+        }
+        Expr::Unary { expr: inner, .. }
+        | Expr::Collate { expr: inner, .. }
+        | Expr::Cast { expr: inner, .. }
+        | Expr::InSubquery { expr: inner, .. } => try_visit_expr(inner, visitor),
+        Expr::Binary { left, right, .. } => {
+            try_visit_expr(left, visitor)?;
+            try_visit_expr(right, visitor)
+        }
+        Expr::Between {
+            expr: inner,
+            low,
+            high,
+            ..
+        } => {
+            try_visit_expr(inner, visitor)?;
+            try_visit_expr(low, visitor)?;
+            try_visit_expr(high, visitor)
+        }
+        Expr::InList {
+            expr: inner, list, ..
+        } => {
+            try_visit_expr(inner, visitor)?;
+            for item in list {
+                try_visit_expr(item, visitor)?;
+            }
+            Ok(())
+        }
+        Expr::Case {
+            operand,
+            when_clauses,
+            else_clause,
+        } => {
+            if let Some(op) = operand {
+                try_visit_expr(op, visitor)?;
+            }
+            for (w, t) in when_clauses {
+                try_visit_expr(w, visitor)?;
+                try_visit_expr(t, visitor)?;
+            }
+            if let Some(el) = else_clause {
+                try_visit_expr(el, visitor)?;
+            }
+            Ok(())
+        }
+        Expr::Like {
+            expr: inner,
+            pattern,
+            escape,
+            ..
+        } => {
+            try_visit_expr(inner, visitor)?;
+            try_visit_expr(pattern, visitor)?;
+            if let Some(esc) = escape {
+                try_visit_expr(esc, visitor)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Visits `expr` and all of its child `Expr` nodes in pre-order.
+pub fn visit_expr<F>(expr: &Expr, visitor: &mut F)
+where
+    F: FnMut(&Expr),
+{
+    let _ = try_visit_expr::<(), _>(expr, &mut |e| {
+        visitor(e);
+        Ok(true)
+    });
+}

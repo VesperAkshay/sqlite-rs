@@ -12,7 +12,7 @@ use crate::schema::{BoundColumn, Catalog, ColumnSchema, IndexSchema, TableSchema
 use crate::sql::{
     AlterTableAction, ColumnDef, CompoundOp, Expr, IndexColumnDef, InsertSource, JoinType, Literal,
     OrderByItem, PragmaArg, QueryBody, QueryExpr, SelectItem, SelectStatement, Statement,
-    TableConstraint, TableRef, UpsertAction, UpsertClause, WithClause,
+    TableConstraint, TableRef, UpsertAction, UpsertClause, WithClause, try_visit_expr, visit_expr,
 };
 
 /// Logical plan for a single SQL statement.
@@ -1623,73 +1623,16 @@ fn count_table_refs_in_body(body: &QueryBody, target: &str) -> usize {
 }
 
 fn count_table_refs_in_expr(expr: &Expr, target: &str) -> usize {
-    match expr {
-        Expr::Literal(_) | Expr::Parameter { .. } | Expr::Column { .. } => 0,
-        Expr::Function { args, filter, .. } => {
-            args.iter()
-                .map(|a| count_table_refs_in_expr(a, target))
-                .sum::<usize>()
-                + filter
-                    .as_deref()
-                    .map_or(0, |f| count_table_refs_in_expr(f, target))
+    let mut count = 0usize;
+    visit_expr(expr, &mut |e| match e {
+        Expr::InSubquery { query, .. }
+        | Expr::Exists { query, .. }
+        | Expr::ScalarSubquery(query) => {
+            count += count_table_refs_in_query(query, target);
         }
-        Expr::Unary { expr, .. } | Expr::Collate { expr, .. } | Expr::Cast { expr, .. } => {
-            count_table_refs_in_expr(expr, target)
-        }
-        Expr::Binary { left, right, .. } => {
-            count_table_refs_in_expr(left, target) + count_table_refs_in_expr(right, target)
-        }
-        Expr::Between {
-            expr, low, high, ..
-        } => {
-            count_table_refs_in_expr(expr, target)
-                + count_table_refs_in_expr(low, target)
-                + count_table_refs_in_expr(high, target)
-        }
-        Expr::InList { expr, list, .. } => {
-            count_table_refs_in_expr(expr, target)
-                + list
-                    .iter()
-                    .map(|i| count_table_refs_in_expr(i, target))
-                    .sum::<usize>()
-        }
-        Expr::InSubquery { expr, query, .. } => {
-            count_table_refs_in_expr(expr, target) + count_table_refs_in_query(query, target)
-        }
-        Expr::Exists { query, .. } | Expr::ScalarSubquery(query) => {
-            count_table_refs_in_query(query, target)
-        }
-        Expr::Case {
-            operand,
-            when_clauses,
-            else_clause,
-        } => {
-            operand
-                .as_deref()
-                .map_or(0, |o| count_table_refs_in_expr(o, target))
-                + when_clauses
-                    .iter()
-                    .map(|(w, t)| {
-                        count_table_refs_in_expr(w, target) + count_table_refs_in_expr(t, target)
-                    })
-                    .sum::<usize>()
-                + else_clause
-                    .as_deref()
-                    .map_or(0, |e| count_table_refs_in_expr(e, target))
-        }
-        Expr::Like {
-            expr,
-            pattern,
-            escape,
-            ..
-        } => {
-            count_table_refs_in_expr(expr, target)
-                + count_table_refs_in_expr(pattern, target)
-                + escape
-                    .as_deref()
-                    .map_or(0, |e| count_table_refs_in_expr(e, target))
-        }
-    }
+        _ => {}
+    });
+    count
 }
 
 fn plan_has_aggregates(plan: &LogicalPlan) -> bool {
@@ -2568,48 +2511,12 @@ fn validate_check_expr(
 }
 
 fn contains_parameter(expr: &Expr) -> bool {
-    match expr {
-        Expr::Parameter { .. } => true,
-        Expr::Literal(_)
-        | Expr::Column { .. }
-        | Expr::InSubquery { .. }
-        | Expr::Exists { .. }
-        | Expr::ScalarSubquery(_) => false,
-        Expr::Function { args, filter, .. } => {
-            args.iter().any(contains_parameter) || filter.as_deref().is_some_and(contains_parameter)
-        }
-        Expr::Unary { expr, .. } | Expr::Collate { expr, .. } | Expr::Cast { expr, .. } => {
-            contains_parameter(expr)
-        }
-        Expr::Binary { left, right, .. } => contains_parameter(left) || contains_parameter(right),
-        Expr::Between {
-            expr, low, high, ..
-        } => contains_parameter(expr) || contains_parameter(low) || contains_parameter(high),
-        Expr::InList { expr, list, .. } => {
-            contains_parameter(expr) || list.iter().any(contains_parameter)
-        }
-        Expr::Case {
-            operand,
-            when_clauses,
-            else_clause,
-        } => {
-            operand.as_deref().is_some_and(contains_parameter)
-                || when_clauses
-                    .iter()
-                    .any(|(w, t)| contains_parameter(w) || contains_parameter(t))
-                || else_clause.as_deref().is_some_and(contains_parameter)
-        }
-        Expr::Like {
-            expr,
-            pattern,
-            escape,
-            ..
-        } => {
-            contains_parameter(expr)
-                || contains_parameter(pattern)
-                || escape.as_deref().is_some_and(contains_parameter)
-        }
-    }
+    try_visit_expr(expr, &mut |e| match e {
+        Expr::Parameter { .. } => Err(()),
+        Expr::InSubquery { .. } | Expr::Exists { .. } | Expr::ScalarSubquery(_) => Ok(false),
+        _ => Ok(true),
+    })
+    .is_err()
 }
 
 fn resolve_upsert_clause(
@@ -2732,14 +2639,13 @@ fn validate_upsert_expr_inner(
     schema: &TableSchema,
     target_qual: &str,
 ) -> Result<(), PlanError> {
-    match expr {
-        Expr::Literal(_) | Expr::Parameter { .. } => Ok(()),
+    try_visit_expr(expr, &mut |e| match e {
         Expr::Column { table, name } => match table.as_deref() {
             Some(q)
                 if q.eq_ignore_ascii_case("excluded") || q.eq_ignore_ascii_case(target_qual) =>
             {
                 if schema.column_index(name).is_some() {
-                    Ok(())
+                    Ok(true)
                 } else {
                     Err(PlanError::UnknownColumn {
                         table: q.to_owned(),
@@ -2753,7 +2659,7 @@ fn validate_upsert_expr_inner(
             }),
             None => {
                 if schema.column_index(name).is_some() {
-                    Ok(())
+                    Ok(true)
                 } else {
                     Err(PlanError::UnknownColumn {
                         table: schema.name.clone(),
@@ -2779,9 +2685,6 @@ fn validate_upsert_expr_inner(
                     "aggregate function {name} is not allowed in DO UPDATE"
                 )));
             }
-            for arg in args {
-                validate_upsert_expr_inner(arg, schema, target_qual)?;
-            }
             let upper = name.to_ascii_uppercase();
             validate_scalar_function_signature(
                 name,
@@ -2791,63 +2694,13 @@ fn validate_upsert_expr_inner(
                 *distinct,
                 filter.as_deref(),
             )?;
-            Ok(())
-        }
-        Expr::Unary { expr, .. } | Expr::Collate { expr, .. } | Expr::Cast { expr, .. } => {
-            validate_upsert_expr_inner(expr, schema, target_qual)
-        }
-        Expr::Binary { left, right, .. } => {
-            validate_upsert_expr_inner(left, schema, target_qual)?;
-            validate_upsert_expr_inner(right, schema, target_qual)
-        }
-        Expr::Between {
-            expr, low, high, ..
-        } => {
-            validate_upsert_expr_inner(expr, schema, target_qual)?;
-            validate_upsert_expr_inner(low, schema, target_qual)?;
-            validate_upsert_expr_inner(high, schema, target_qual)
-        }
-        Expr::InList { expr, list, .. } => {
-            validate_upsert_expr_inner(expr, schema, target_qual)?;
-            for item in list {
-                validate_upsert_expr_inner(item, schema, target_qual)?;
-            }
-            Ok(())
-        }
-        Expr::Case {
-            operand,
-            when_clauses,
-            else_clause,
-        } => {
-            if let Some(op) = operand {
-                validate_upsert_expr_inner(op, schema, target_qual)?;
-            }
-            for (w, t) in when_clauses {
-                validate_upsert_expr_inner(w, schema, target_qual)?;
-                validate_upsert_expr_inner(t, schema, target_qual)?;
-            }
-            if let Some(el) = else_clause {
-                validate_upsert_expr_inner(el, schema, target_qual)?;
-            }
-            Ok(())
-        }
-        Expr::Like {
-            expr,
-            pattern,
-            escape,
-            ..
-        } => {
-            validate_upsert_expr_inner(expr, schema, target_qual)?;
-            validate_upsert_expr_inner(pattern, schema, target_qual)?;
-            if let Some(esc) = escape {
-                validate_upsert_expr_inner(esc, schema, target_qual)?;
-            }
-            Ok(())
+            Ok(true)
         }
         Expr::InSubquery { .. } | Expr::Exists { .. } | Expr::ScalarSubquery(_) => Err(
             PlanError::InvalidUpsert("subqueries are not allowed in DO UPDATE".to_owned()),
         ),
-    }
+        _ => Ok(true),
+    })
 }
 
 fn infer_projection_name(expr: &Expr) -> String {

@@ -1,0 +1,770 @@
+use super::{
+    CacheStats, Catalog, DEFAULT_CACHE_CAPACITY, DatabaseFile, DatabaseStats, DeferredSession,
+    Duration, EngineError, ExecutionResult, ExecutionStats, FileJournalStore, InsertPlanCache,
+    JournalStore, LockableStore, MemoryJournalStore, MemoryPageStore, NEXT_DATABASE_ID, Ordering,
+    PageSize, Pager, Params, Path, PreparedStatement, QueryResult, ReadSession, ReadTransaction,
+    Row, Rows, RowsReader, SchemaState, TransactionManager, TransactionSession, WritablePageStore,
+    WriteTransaction, collect_exactly_one_row, collect_optional_row, ensure_compiled_plan,
+    open_rows_from_plan, parse_statement_for_prepare, validate_preparable_statement,
+    validate_query_statement,
+};
+
+/// Embedded SQL database engine owning storage, journaling, transaction, and schema state.
+pub struct Database<S: LockableStore, J> {
+    pub(super) db_id: u64,
+    pub(super) tx_manager: TransactionManager<S, J>,
+    pub(in crate::execution::executor) schema: SchemaState,
+    pub(super) last_execution_stats: ExecutionStats,
+    pub(super) session_counters: (i64, usize),
+}
+
+impl Database<DatabaseFile, FileJournalStore> {
+    /// Creates a new empty SQLite database file on disk and opens it.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] if the file already exists or initialization fails.
+    pub fn create<P: AsRef<Path>>(path: P, page_size: PageSize) -> Result<Self, EngineError> {
+        let path_ref = path.as_ref();
+        let store = DatabaseFile::create(path_ref, page_size)?;
+        let journal = FileJournalStore::for_database(path_ref);
+        Self::from_parts(store, journal, DEFAULT_CACHE_CAPACITY)
+    }
+
+    /// Opens an existing SQLite database file on disk, recovering any hot journal first.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] if the database cannot be opened or its schema cannot be loaded.
+    pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, EngineError> {
+        let path_ref = path.as_ref();
+        let store = DatabaseFile::open_read_write(path_ref)?;
+        let journal = FileJournalStore::for_database(path_ref);
+        Self::from_parts(store, journal, DEFAULT_CACHE_CAPACITY)
+    }
+
+    /// Opens an existing SQLite database file on disk in read-only mode without modifying it.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] if the database cannot be opened or a hot journal requires write recovery.
+    pub fn open_read_only<P: AsRef<Path>>(path: P) -> Result<Self, EngineError> {
+        let path_ref = path.as_ref();
+        let store = DatabaseFile::open(path_ref)?;
+        let journal = FileJournalStore::for_database(path_ref);
+        Self::from_parts(store, journal, DEFAULT_CACHE_CAPACITY)
+    }
+
+    /// Opens an existing database file in read-write mode, or creates a new one if absent.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] if opening or creating the database fails.
+    pub fn open_or_create<P: AsRef<Path>>(
+        path: P,
+        page_size: PageSize,
+    ) -> Result<Self, EngineError> {
+        let path_ref = path.as_ref();
+        if path_ref.exists() {
+            Self::open(path_ref)
+        } else {
+            Self::create(path_ref, page_size)
+        }
+    }
+}
+
+impl Database<MemoryPageStore, MemoryJournalStore> {
+    /// Creates an empty in-memory SQLite database with the default 4096-byte page size.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] if initialization fails.
+    ///
+    /// # Examples
+    /// ```
+    /// use sqlite_core::Database;
+    ///
+    /// let mut db = Database::open_in_memory().unwrap();
+    /// db.execute("CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT);").unwrap();
+    /// ```
+    pub fn open_in_memory() -> Result<Self, EngineError> {
+        let page_size = PageSize::new(4096)?;
+        Self::open_memory(page_size)
+    }
+
+    /// Creates an empty in-memory SQLite database.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] if initialization fails.
+    pub fn open_memory(page_size: PageSize) -> Result<Self, EngineError> {
+        let store = MemoryPageStore::new_empty(page_size)?;
+        let journal = MemoryJournalStore::new();
+        Self::from_parts(store, journal, DEFAULT_CACHE_CAPACITY)
+    }
+}
+
+/// Builder for configuring and opening a disk-backed [`Database`].
+///
+/// # Examples
+/// ```
+/// use std::time::Duration;
+/// use sqlite_core::{OpenOptions, PageSize};
+///
+/// let opts = OpenOptions::new()
+///     .read_only(false)
+///     .create(true)
+///     .page_size(PageSize::new(4096).unwrap())
+///     .cache_capacity(256)
+///     .busy_timeout(Duration::from_millis(500));
+/// let _ = opts;
+/// ```
+#[derive(Debug, Clone)]
+pub struct OpenOptions {
+    read_only: bool,
+    create_if_missing: bool,
+    page_size: Option<PageSize>,
+    cache_capacity: usize,
+    busy_timeout: Duration,
+}
+
+impl Default for OpenOptions {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl OpenOptions {
+    /// Creates a new [`OpenOptions`] with read-write, create-if-missing, 4096-byte pages,
+    /// default cache capacity, and zero busy timeout.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            read_only: false,
+            create_if_missing: true,
+            page_size: None,
+            cache_capacity: DEFAULT_CACHE_CAPACITY,
+            busy_timeout: Duration::ZERO,
+        }
+    }
+
+    /// Opens the database in read-only mode when `read_only` is `true`.
+    #[must_use]
+    pub const fn read_only(mut self, read_only: bool) -> Self {
+        self.read_only = read_only;
+        self
+    }
+
+    /// Controls whether a missing database file is created when opening in read-write mode.
+    #[must_use]
+    pub const fn create(mut self, create: bool) -> Self {
+        self.create_if_missing = create;
+        self
+    }
+
+    /// Sets the page size used when creating a new database file.
+    #[must_use]
+    pub const fn page_size(mut self, page_size: PageSize) -> Self {
+        self.page_size = Some(page_size);
+        self
+    }
+
+    /// Sets the in-memory page cache capacity (number of cached pages).
+    #[must_use]
+    pub const fn cache_capacity(mut self, capacity: usize) -> Self {
+        self.cache_capacity = capacity;
+        self
+    }
+
+    /// Sets the lock acquisition busy timeout.
+    #[must_use]
+    pub const fn busy_timeout(mut self, timeout: Duration) -> Self {
+        self.busy_timeout = timeout;
+        self
+    }
+
+    /// Opens or creates the database at `path` using the configured options.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] if opening, creating, or loading `sqlite_schema` fails.
+    pub fn open<P: AsRef<Path>>(
+        self,
+        path: P,
+    ) -> Result<Database<DatabaseFile, FileJournalStore>, EngineError> {
+        let path_ref = path.as_ref();
+        let store = if self.read_only {
+            DatabaseFile::open(path_ref)?
+        } else if path_ref.exists() || !self.create_if_missing {
+            DatabaseFile::open_read_write(path_ref)?
+        } else {
+            let page_size = match self.page_size {
+                Some(ps) => ps,
+                None => PageSize::new(4096)?,
+            };
+            DatabaseFile::create(path_ref, page_size)?
+        };
+        let journal = FileJournalStore::for_database(path_ref);
+        let mut db = Database::from_parts(store, journal, self.cache_capacity)?;
+        if !self.busy_timeout.is_zero() {
+            db.set_busy_timeout(self.busy_timeout);
+        }
+        Ok(db)
+    }
+}
+
+impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
+    /// Constructs a [`Database`] from explicit storage, journal, and pager capacity.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] if opening the transaction manager or loading `sqlite_schema` fails.
+    pub fn from_parts(store: S, journal: J, cache_capacity: usize) -> Result<Self, EngineError> {
+        let tx_manager = TransactionManager::open(store, journal, cache_capacity)?;
+        Self::from_tx_manager(tx_manager)
+    }
+
+    /// Constructs a [`Database`] using an explicit [`WalStore`] implementation
+    /// (e.g. a fault-injecting WAL wrapper in `sqlite-sim`).
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] if opening the transaction manager or loading `sqlite_schema` fails.
+    pub fn open_with_wal(
+        store: S,
+        journal: J,
+        wal: Box<dyn sqlite_journal::WalStore + Send>,
+        cache_capacity: usize,
+    ) -> Result<Self, EngineError> {
+        let tx_manager = TransactionManager::open_with_wal(store, journal, wal, cache_capacity)?;
+        Self::from_tx_manager(tx_manager)
+    }
+
+    fn from_tx_manager(mut tx_manager: TransactionManager<S, J>) -> Result<Self, EngineError> {
+        let catalog = Catalog::load(&mut tx_manager)?;
+        let stats = catalog.load_stats(&mut tx_manager)?;
+        let loaded_schema_cookie = tx_manager.pager().current_schema_cookie();
+        Ok(Self {
+            db_id: NEXT_DATABASE_ID.fetch_add(1, Ordering::Relaxed),
+            tx_manager,
+            schema: SchemaState::new(catalog, stats, loaded_schema_cookie),
+            last_execution_stats: ExecutionStats::default(),
+            session_counters: (0, 0),
+        })
+    }
+
+    /// Returns the rowid of the most recent successful row `INSERT` on this connection.
+    #[must_use]
+    pub const fn last_insert_rowid(&self) -> i64 {
+        self.session_counters.0
+    }
+
+    /// Returns the number of rows inserted, updated, or deleted by the most recent DML statement.
+    #[must_use]
+    pub const fn changes(&self) -> usize {
+        self.session_counters.1
+    }
+
+    /// Returns `true` if the database was opened in writable mode (`false` for read-only).
+    #[must_use]
+    pub fn is_writable(&self) -> bool {
+        self.tx_manager.is_writable()
+    }
+
+    /// Configures how long lock acquisition waits when another handle holds a conflicting lock.
+    pub fn set_busy_timeout(&mut self, timeout: std::time::Duration) {
+        self.tx_manager.set_busy_timeout(timeout);
+    }
+
+    /// Returns the currently loaded [`Catalog`].
+    #[must_use]
+    pub fn catalog(&self) -> &Catalog {
+        &self.schema.catalog
+    }
+
+    /// Returns collected optimizer statistics loaded from `sqlite_stat1`.
+    #[must_use]
+    pub const fn stats(&self) -> &DatabaseStats {
+        &self.schema.stats
+    }
+
+    /// Returns runtime execution metrics collected during the most recent `SELECT` query.
+    #[must_use]
+    pub const fn last_execution_stats(&self) -> &ExecutionStats {
+        &self.last_execution_stats
+    }
+
+    /// Returns cumulative rollback-journal and storage page-write telemetry for this database handle.
+    #[must_use]
+    pub const fn io_stats(&self) -> crate::transaction::TransactionIoStats {
+        self.tx_manager.io_stats()
+    }
+
+    /// Returns cumulative page-cache statistics for this database handle.
+    #[must_use]
+    pub fn cache_stats(&self) -> CacheStats {
+        self.tx_manager.pager().stats()
+    }
+
+    /// Borrows the underlying [`Pager`] for read-only cache/snapshot inspection.
+    #[must_use]
+    pub const fn pager(&self) -> &Pager<S> {
+        self.tx_manager.pager()
+    }
+
+    /// Compiles and binds a single SQL statement into a reusable [`PreparedStatement`].
+    ///
+    /// Transaction-control statements (`BEGIN`, `COMMIT`, `ROLLBACK`) and parameterized DDL
+    /// are rejected.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] if lexing/parsing fails, the input does not contain a single
+    /// preparable statement, or schema/plan validation fails.
+    pub fn prepare(&mut self, sql: &str) -> Result<PreparedStatement, EngineError> {
+        #[cfg(feature = "write-profile")]
+        let prepare_started = std::time::Instant::now();
+        #[cfg(feature = "write-profile")]
+        let parse_started = std::time::Instant::now();
+        let parsed = parse_statement_for_prepare(sql)?;
+        #[cfg(feature = "write-profile")]
+        {
+            let parse_ns = parse_started.elapsed().as_nanos();
+            sqlite_types::write_profile::with_write_profile_mut(|p| {
+                p.parse_ns += parse_ns;
+                p.parse_calls += 1;
+            });
+        }
+        validate_preparable_statement(&parsed.statement)?;
+        let mut stmt = PreparedStatement::new(
+            self.db_id,
+            parsed.statement,
+            parsed.parameter_count,
+            parsed.named_slots,
+            None,
+        );
+        let schema = &mut self.schema;
+        let tx_manager = &mut self.tx_manager;
+        tx_manager.with_shared_read_validated(|pager, validation| {
+            schema.refresh_from_pager(pager, validation.schema_cookie)?;
+            ensure_compiled_plan(&mut stmt, schema, None)?;
+            Ok::<(), EngineError>(())
+        })?;
+        #[cfg(feature = "write-profile")]
+        {
+            let prepare_ns = prepare_started.elapsed().as_nanos();
+            sqlite_types::write_profile::with_write_profile_mut(|p| {
+                p.prepare_ns += prepare_ns;
+                p.prepare_calls += 1;
+            });
+        }
+        Ok(stmt)
+    }
+    /// Starts an interactive deferred transaction pinning the current snapshot on first
+    /// read (MVCC snapshot in WAL mode) and upgrading lazily on the first mutating SQL
+    /// statement (`BusySnapshot` if a concurrent writer committed meanwhile).
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] if acquiring a `Shared` lock or refreshing schema fails.
+    pub fn begin_deferred(&mut self) -> Result<DeferredSession<'_, S, J>, EngineError> {
+        let rtx = self.tx_manager.begin_read()?;
+        let cookie = rtx.current_schema_cookie();
+        if let Err(err) = self.schema.refresh_from_pager(rtx.pager(), cookie) {
+            let _ = rtx.rollback();
+            return Err(err);
+        }
+        Ok(DeferredSession {
+            tx: Some(ActiveDeferredTx::Read(rtx)),
+            schema: &mut self.schema,
+            last_execution_stats: &mut self.last_execution_stats,
+            session_counters: &mut self.session_counters,
+            insert_cache: InsertPlanCache::new(),
+            insert_ops: Vec::new(),
+        })
+    }
+
+    /// Executes a single `SELECT` query and returns its [`QueryResult`].
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] if parsing, planning, or execution fails, or if `sql` does not
+    /// execute exactly one `SELECT` statement.
+    pub fn query(&mut self, sql: &str) -> Result<QueryResult, EngineError> {
+        let mut outcomes = self.execute(sql)?;
+        if outcomes.len() != 1 {
+            return Err(EngineError::Execution(format!(
+                "expected 1 statement in query(), got {}",
+                outcomes.len()
+            )));
+        }
+        match outcomes.remove(0) {
+            ExecutionResult::Query(result) => Ok(result),
+            _ => Err(EngineError::Execution(
+                "query() requires a SELECT statement".to_owned(),
+            )),
+        }
+    }
+
+    /// Executes a single `SELECT` query and returns both its [`QueryResult`] and [`ExecutionStats`].
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] if parsing, planning, or execution fails, or if `sql` does not
+    /// execute exactly one `SELECT` statement.
+    pub fn query_with_stats(
+        &mut self,
+        sql: &str,
+    ) -> Result<(QueryResult, ExecutionStats), EngineError> {
+        let result = self.query(sql)?;
+        Ok((result, self.last_execution_stats))
+    }
+
+    /// Runs a Rust closure inside an explicit write transaction across multiple `.execute()` calls.
+    ///
+    /// Commits automatically when `f` returns `Ok` unless the closure already ended the
+    /// transaction via `COMMIT` or `ROLLBACK`. Rolls back automatically on `Err`.
+    ///
+    /// A failing SQL statement executed through [`TransactionSession::execute`] leaves prior
+    /// statements within the session intact (matching SQLite's statement-level abort semantics)
+    /// unless the closure itself returns `Err` or calls `ROLLBACK`.
+    ///
+    /// # Errors
+    /// Propagates any error from starting, executing, committing, or rolling back the transaction.
+    pub fn with_transaction<F, T>(&mut self, f: F) -> Result<T, EngineError>
+    where
+        F: FnOnce(&mut TransactionSession<'_, S, J>) -> Result<T, EngineError>,
+    {
+        let db_id = self.db_id;
+        let (result, needs_reload) = {
+            let tx = self.tx_manager.begin()?;
+            self.schema.refresh_in_tx(&tx)?;
+            let mut session = TransactionSession {
+                db_id,
+                tx: Some(tx),
+                schema: &mut self.schema,
+                last_execution_stats: &mut self.last_execution_stats,
+                session_counters: &mut self.session_counters,
+                insert_cache: InsertPlanCache::new(),
+                insert_ops: Vec::new(),
+                rolled_back: false,
+            };
+            match f(&mut session) {
+                Ok(val) => {
+                    let mut reload = session.rolled_back;
+                    let res = if let Some(active) = session.tx.take() {
+                        match active.commit() {
+                            Ok(_) => Ok(val),
+                            Err(err) => {
+                                reload = true;
+                                Err(err.into())
+                            }
+                        }
+                    } else {
+                        Ok(val)
+                    };
+                    (res, reload)
+                }
+                Err(err) => {
+                    if let Some(active) = session.tx.take() {
+                        let _ = active.rollback();
+                    }
+                    (Err(err), true)
+                }
+            }
+        };
+
+        if needs_reload {
+            let _ = self.schema.reload(&mut self.tx_manager);
+        } else if result.is_ok() {
+            self.schema.loaded_schema_cookie = self.tx_manager.pager().current_schema_cookie();
+        }
+        result
+    }
+
+    /// Executes a single SQL statement with typed parameters, returning the affected row count.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] if parsing, parameter binding, planning, or execution fails.
+    ///
+    /// # Examples
+    /// ```
+    /// use sqlite_core::{Database, params};
+    ///
+    /// let mut db = Database::open_in_memory().unwrap();
+    /// db.execute("CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT);").unwrap();
+    /// let n = db.execute_params("INSERT INTO users VALUES (?1, ?2);", params![1_i64, "alice"]).unwrap();
+    /// assert_eq!(n, 1);
+    /// ```
+    pub fn execute_params<P: Params>(
+        &mut self,
+        sql: &str,
+        params: P,
+    ) -> Result<usize, EngineError> {
+        let mut stmt = self.prepare(sql)?;
+        self.execute_prepared_params(&mut stmt, params)
+    }
+
+    /// Binds `params` into `stmt` and executes it, returning the affected row count.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] if parameter binding or execution fails.
+    pub fn execute_prepared_params<P: Params>(
+        &mut self,
+        stmt: &mut PreparedStatement,
+        params: P,
+    ) -> Result<usize, EngineError> {
+        params.bind_to(stmt)?;
+        match self.execute_prepared(stmt)? {
+            ExecutionResult::RowsAffected(n) => Ok(n),
+            ExecutionResult::Query(q) => Ok(q.rows.len()),
+            ExecutionResult::Ok => Ok(0),
+        }
+    }
+
+    /// Executes a `SELECT` / `EXPLAIN QUERY PLAN` / read `PRAGMA` with typed parameters and returns
+    /// a streaming [`Rows`] cursor holding a read snapshot until dropped.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] if parsing, parameter binding, planning, or lock acquisition fails.
+    pub fn query_rows<P: Params>(
+        &mut self,
+        sql: &str,
+        params: P,
+    ) -> Result<Rows<'_, S, J>, EngineError> {
+        let mut stmt = self.prepare(sql)?;
+        self.query_rows_with_hint(&mut stmt, params, 64)
+    }
+
+    /// Binds `params` into `stmt` and returns a streaming [`Rows`] cursor.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] if parameter binding, validation, or lock acquisition fails.
+    pub fn query_rows_prepared<P: Params>(
+        &mut self,
+        stmt: &mut PreparedStatement,
+        params: P,
+    ) -> Result<Rows<'_, S, J>, EngineError> {
+        self.query_rows_with_hint(stmt, params, 64)
+    }
+
+    fn query_rows_with_hint<P: Params>(
+        &mut self,
+        stmt: &mut PreparedStatement,
+        params: P,
+        batch_hint: usize,
+    ) -> Result<Rows<'_, S, J>, EngineError> {
+        if stmt.db_id != self.db_id {
+            return Err(EngineError::Execution(
+                "prepared statement belongs to a different Database instance".to_owned(),
+            ));
+        }
+        validate_query_statement(&stmt.statement)?;
+        params.bind_to(stmt)?;
+        let rtx = self.tx_manager.begin_read()?;
+        let pager = rtx.pager();
+        let cookie = rtx.current_schema_cookie();
+        self.schema.refresh_from_pager(pager, cookie)?;
+        ensure_compiled_plan(stmt, &self.schema, None)?;
+        let plan = stmt
+            .cached
+            .as_ref()
+            .expect("ensure_compiled_plan populates cached")
+            .physical
+            .clone();
+        let bound_params = stmt.bound_values().to_vec();
+        open_rows_from_plan(
+            RowsReader::OwnedRead(rtx),
+            &self.schema.catalog,
+            &plan,
+            bound_params,
+            batch_hint,
+            self.session_counters,
+            Some(&mut self.last_execution_stats),
+        )
+    }
+
+    /// Executes a query expecting **exactly 1 row**, pulling at most 2 rows from the stream.
+    ///
+    /// Returns [`EngineError::QueryReturnedNoRows`] on 0 rows or
+    /// [`EngineError::QueryReturnedMoreThanOneRow`] on 2 or more rows.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] on query failure, cardinality mismatch, or row extraction failure.
+    pub fn query_row<T, P: Params, F>(
+        &mut self,
+        sql: &str,
+        params: P,
+        f: F,
+    ) -> Result<T, EngineError>
+    where
+        F: FnOnce(&Row<'_>) -> Result<T, EngineError>,
+    {
+        let mut stmt = self.prepare(sql)?;
+        self.query_row_prepared(&mut stmt, params, f)
+    }
+
+    /// Executes a prepared query expecting **exactly 1 row**, pulling at most 2 rows.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] on query failure, cardinality mismatch, or row extraction failure.
+    pub fn query_row_prepared<T, P: Params, F>(
+        &mut self,
+        stmt: &mut PreparedStatement,
+        params: P,
+        f: F,
+    ) -> Result<T, EngineError>
+    where
+        F: FnOnce(&Row<'_>) -> Result<T, EngineError>,
+    {
+        let mut rows = self.query_rows_with_hint(stmt, params, 2)?;
+        collect_exactly_one_row(&mut rows, f)
+    }
+
+    /// Executes a query expecting **0 or 1 row**, pulling at most 2 rows from the stream.
+    ///
+    /// Returns `Ok(None)` on 0 rows or [`EngineError::QueryReturnedMoreThanOneRow`] on 2+ rows.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] on query failure, cardinality mismatch, or row extraction failure.
+    pub fn query_optional<T, P: Params, F>(
+        &mut self,
+        sql: &str,
+        params: P,
+        f: F,
+    ) -> Result<Option<T>, EngineError>
+    where
+        F: FnOnce(&Row<'_>) -> Result<T, EngineError>,
+    {
+        let mut stmt = self.prepare(sql)?;
+        self.query_optional_prepared(&mut stmt, params, f)
+    }
+
+    /// Executes a prepared query expecting **0 or 1 row**, pulling at most 2 rows.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] on query failure, cardinality mismatch, or row extraction failure.
+    pub fn query_optional_prepared<T, P: Params, F>(
+        &mut self,
+        stmt: &mut PreparedStatement,
+        params: P,
+        f: F,
+    ) -> Result<Option<T>, EngineError>
+    where
+        F: FnOnce(&Row<'_>) -> Result<T, EngineError>,
+    {
+        let mut rows = self.query_rows_with_hint(stmt, params, 2)?;
+        collect_optional_row(&mut rows, f)
+    }
+
+    /// Executes a query and maps every returned row into `Vec<T>`.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] if query execution or row mapping fails.
+    pub fn query_map<T, P: Params, F>(
+        &mut self,
+        sql: &str,
+        params: P,
+        f: F,
+    ) -> Result<Vec<T>, EngineError>
+    where
+        F: FnMut(&Row<'_>) -> Result<T, EngineError>,
+    {
+        let mut stmt = self.prepare(sql)?;
+        self.query_map_prepared(&mut stmt, params, f)
+    }
+
+    /// Executes a prepared query and maps every returned row into `Vec<T>`.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] if query execution or row mapping fails.
+    pub fn query_map_prepared<T, P: Params, F>(
+        &mut self,
+        stmt: &mut PreparedStatement,
+        params: P,
+        f: F,
+    ) -> Result<Vec<T>, EngineError>
+    where
+        F: FnMut(&Row<'_>) -> Result<T, EngineError>,
+    {
+        self.query_rows_prepared(stmt, params)?.mapped(f).collect()
+    }
+
+    /// Runs a closure inside an explicit write transaction, committing on `Ok` and rolling back
+    /// automatically on `Err` or panic unwind.
+    ///
+    /// # Errors
+    /// Propagates any error returned by `f` or by starting/committing the transaction.
+    pub fn transaction<T, E, F>(&mut self, f: F) -> Result<T, E>
+    where
+        E: From<EngineError>,
+        F: FnOnce(&mut TransactionSession<'_, S, J>) -> Result<T, E>,
+    {
+        let db_id = self.db_id;
+        let tx = self.tx_manager.begin().map_err(EngineError::from)?;
+        if let Err(err) = self.schema.refresh_in_tx(&tx) {
+            let _ = tx.rollback();
+            return Err(err.into());
+        }
+        let (outcome, needs_reload) = {
+            let mut session = TransactionSession {
+                db_id,
+                tx: Some(tx),
+                schema: &mut self.schema,
+                last_execution_stats: &mut self.last_execution_stats,
+                session_counters: &mut self.session_counters,
+                insert_cache: InsertPlanCache::new(),
+                insert_ops: Vec::new(),
+                rolled_back: false,
+            };
+            match f(&mut session) {
+                Ok(val) => {
+                    let mut reload = session.rolled_back;
+                    let res = if let Some(active) = session.tx.take() {
+                        match active.commit() {
+                            Ok(_) => Ok(val),
+                            Err(err) => {
+                                reload = true;
+                                Err(EngineError::from(err).into())
+                            }
+                        }
+                    } else {
+                        Ok(val)
+                    };
+                    (res, reload)
+                }
+                Err(err) => {
+                    if let Some(active) = session.tx.take() {
+                        let _ = active.rollback();
+                    }
+                    (Err(err), true)
+                }
+            }
+        };
+        if needs_reload {
+            let _ = self.schema.reload(&mut self.tx_manager);
+        } else if outcome.is_ok() {
+            self.schema.loaded_schema_cookie = self.tx_manager.pager().current_schema_cookie();
+        }
+        outcome
+    }
+
+    /// Runs a closure inside a pinned read-only snapshot transaction (`ReadSession`), releasing
+    /// the shared lock and WAL snapshot pin on return or panic.
+    ///
+    /// # Errors
+    /// Propagates any error returned by `f` or by starting the read transaction.
+    pub fn read_transaction<T, E, F>(&mut self, f: F) -> Result<T, E>
+    where
+        E: From<EngineError>,
+        F: FnOnce(&mut ReadSession<'_, S, J>) -> Result<T, E>,
+    {
+        let db_id = self.db_id;
+        let rtx = self.tx_manager.begin_read().map_err(EngineError::from)?;
+        {
+            let pager = rtx.pager();
+            let cookie = rtx.current_schema_cookie();
+            self.schema.refresh_from_pager(pager, cookie)?;
+        }
+        let mut session = ReadSession {
+            db_id,
+            tx: rtx,
+            schema: &self.schema,
+            session_counters: self.session_counters,
+            last_execution_stats: &mut self.last_execution_stats,
+        };
+        f(&mut session)
+    }
+}
+
+pub(super) enum ActiveDeferredTx<'tx, S: LockableStore + WritablePageStore, J: JournalStore> {
+    Read(ReadTransaction<'tx, S, J>),
+    Write(WriteTransaction<'tx, S, J>),
+}

@@ -13,7 +13,7 @@ use crate::planner::{
 use crate::schema::{BoundColumn, ColumnSchema, DatabaseStats, IndexSchema, TableSchema};
 use crate::sql::{
     BinaryOp, ColumnDef, CompoundOp, Expr, IndexColumnDef, JoinType, Literal, OrderByItem,
-    QueryExpr, SortDirection, TableConstraint,
+    QueryExpr, SortDirection, TableConstraint, try_visit_expr, visit_expr,
 };
 
 /// Transaction-control directive emitted by [`PhysicalPlanner`].
@@ -1997,12 +1997,8 @@ fn collect_subquery_expr_col_indices(
     qualifier: Option<&str>,
     out: &mut Vec<usize>,
 ) {
-    match expr {
-        Expr::Literal(_)
-        | Expr::Parameter { .. }
-        | Expr::Exists { .. }
-        | Expr::ScalarSubquery(_) => {}
-        Expr::Column { table, name } => {
+    visit_expr(expr, &mut |e| {
+        if let Expr::Column { table, name } = e {
             let matches_table = match table.as_deref() {
                 Some(q) => {
                     qualifier.is_some_and(|qual| q.eq_ignore_ascii_case(qual))
@@ -2017,135 +2013,18 @@ fn collect_subquery_expr_col_indices(
                 out.push(idx);
             }
         }
-        Expr::Function { args, .. } => {
-            for arg in args {
-                collect_subquery_expr_col_indices(arg, schema, qualifier, out);
-            }
-        }
-        Expr::Unary { expr, .. }
-        | Expr::Collate { expr, .. }
-        | Expr::Cast { expr, .. }
-        | Expr::InSubquery { expr, .. } => {
-            collect_subquery_expr_col_indices(expr, schema, qualifier, out);
-        }
-        Expr::Binary { left, right, .. } => {
-            collect_subquery_expr_col_indices(left, schema, qualifier, out);
-            collect_subquery_expr_col_indices(right, schema, qualifier, out);
-        }
-        Expr::Between {
-            expr, low, high, ..
-        } => {
-            collect_subquery_expr_col_indices(expr, schema, qualifier, out);
-            collect_subquery_expr_col_indices(low, schema, qualifier, out);
-            collect_subquery_expr_col_indices(high, schema, qualifier, out);
-        }
-        Expr::InList { expr, list, .. } => {
-            collect_subquery_expr_col_indices(expr, schema, qualifier, out);
-            for item in list {
-                collect_subquery_expr_col_indices(item, schema, qualifier, out);
-            }
-        }
-        Expr::Case {
-            operand,
-            when_clauses,
-            else_clause,
-        } => {
-            if let Some(op) = operand {
-                collect_subquery_expr_col_indices(op, schema, qualifier, out);
-            }
-            for (w, t) in when_clauses {
-                collect_subquery_expr_col_indices(w, schema, qualifier, out);
-                collect_subquery_expr_col_indices(t, schema, qualifier, out);
-            }
-            if let Some(el) = else_clause {
-                collect_subquery_expr_col_indices(el, schema, qualifier, out);
-            }
-        }
-        Expr::Like {
-            expr,
-            pattern,
-            escape,
-            ..
-        } => {
-            collect_subquery_expr_col_indices(expr, schema, qualifier, out);
-            collect_subquery_expr_col_indices(pattern, schema, qualifier, out);
-            if let Some(esc) = escape {
-                collect_subquery_expr_col_indices(esc, schema, qualifier, out);
-            }
-        }
-    }
+    });
 }
 
 fn collect_expr_col_indices(expr: &Expr, schema: &TableSchema, out: &mut Vec<usize>) {
-    match expr {
-        Expr::Literal(_)
-        | Expr::Parameter { .. }
-        | Expr::Exists { .. }
-        | Expr::ScalarSubquery(_) => {}
-        Expr::Column { name, .. } => {
-            if let Some(idx) = schema.column_index(name)
-                && !out.contains(&idx)
-            {
-                out.push(idx);
-            }
+    visit_expr(expr, &mut |e| {
+        if let Expr::Column { name, .. } = e
+            && let Some(idx) = schema.column_index(name)
+            && !out.contains(&idx)
+        {
+            out.push(idx);
         }
-        Expr::Function { args, .. } => {
-            for arg in args {
-                collect_expr_col_indices(arg, schema, out);
-            }
-        }
-        Expr::Unary { expr, .. }
-        | Expr::Collate { expr, .. }
-        | Expr::Cast { expr, .. }
-        | Expr::InSubquery { expr, .. } => {
-            collect_expr_col_indices(expr, schema, out);
-        }
-        Expr::Binary { left, right, .. } => {
-            collect_expr_col_indices(left, schema, out);
-            collect_expr_col_indices(right, schema, out);
-        }
-        Expr::Between {
-            expr, low, high, ..
-        } => {
-            collect_expr_col_indices(expr, schema, out);
-            collect_expr_col_indices(low, schema, out);
-            collect_expr_col_indices(high, schema, out);
-        }
-        Expr::InList { expr, list, .. } => {
-            collect_expr_col_indices(expr, schema, out);
-            for item in list {
-                collect_expr_col_indices(item, schema, out);
-            }
-        }
-        Expr::Case {
-            operand,
-            when_clauses,
-            else_clause,
-        } => {
-            if let Some(op) = operand {
-                collect_expr_col_indices(op, schema, out);
-            }
-            for (w, t) in when_clauses {
-                collect_expr_col_indices(w, schema, out);
-                collect_expr_col_indices(t, schema, out);
-            }
-            if let Some(el) = else_clause {
-                collect_expr_col_indices(el, schema, out);
-            }
-        }
-        Expr::Like {
-            expr,
-            pattern,
-            escape,
-            ..
-        } => {
-            collect_expr_col_indices(expr, schema, out);
-            collect_expr_col_indices(pattern, schema, out);
-            if let Some(esc) = escape {
-                collect_expr_col_indices(esc, schema, out);
-            }
-        }
-    }
+    });
 }
 
 pub(crate) fn flatten_and(expr: &Expr, out: &mut Vec<Expr>) {
@@ -2173,46 +2052,14 @@ pub(crate) fn combine_conjuncts(conjuncts: &[Expr]) -> Option<Expr> {
 }
 
 fn is_bind_constant_expr(expr: &Expr) -> bool {
-    match expr {
-        Expr::Literal(_) | Expr::Parameter { .. } => true,
+    try_visit_expr(expr, &mut |e| match e {
         Expr::Column { .. }
         | Expr::Function { .. }
         | Expr::Collate { .. }
         | Expr::InSubquery { .. }
         | Expr::Exists { .. }
-        | Expr::ScalarSubquery(_) => false,
-        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } => is_bind_constant_expr(expr),
-        Expr::Binary { left, right, .. } => {
-            is_bind_constant_expr(left) && is_bind_constant_expr(right)
-        }
-        Expr::Between {
-            expr, low, high, ..
-        } => {
-            is_bind_constant_expr(expr) && is_bind_constant_expr(low) && is_bind_constant_expr(high)
-        }
-        Expr::InList { expr, list, .. } => {
-            is_bind_constant_expr(expr) && list.iter().all(is_bind_constant_expr)
-        }
-        Expr::Case {
-            operand,
-            when_clauses,
-            else_clause,
-        } => {
-            operand.as_deref().is_none_or(is_bind_constant_expr)
-                && when_clauses
-                    .iter()
-                    .all(|(w, t)| is_bind_constant_expr(w) && is_bind_constant_expr(t))
-                && else_clause.as_deref().is_none_or(is_bind_constant_expr)
-        }
-        Expr::Like {
-            expr,
-            pattern,
-            escape,
-            ..
-        } => {
-            is_bind_constant_expr(expr)
-                && is_bind_constant_expr(pattern)
-                && escape.as_deref().is_none_or(is_bind_constant_expr)
-        }
-    }
+        | Expr::ScalarSubquery(_) => Err(()),
+        _ => Ok(true),
+    })
+    .is_ok()
 }

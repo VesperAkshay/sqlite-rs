@@ -1,0 +1,228 @@
+use super::{
+    BtreeMutation, Database, EngineError, ExecutionResult, ExecutionStats, JournalStore,
+    LockableStore, PhysicalPlan, QueryResult, SchemaState, Value, WritablePageStore,
+    WriteTransaction, build_vacuum_shadow_pages, check_constraint_passes, eval_expr_with_params,
+    execute_delete, execute_insert_with_ops, execute_update, execute_write_pragma,
+    explain_physical_plan, materialize_row, run_query_with_metrics, with_session_counters,
+};
+
+#[allow(clippy::too_many_lines)]
+pub(super) fn execute_in_tx_ref<S: LockableStore + WritablePageStore, J: JournalStore>(
+    tx: &mut WriteTransaction<'_, S, J>,
+    schema: &mut SchemaState,
+    exec_stats: &mut ExecutionStats,
+    session_counters: &mut (i64, usize),
+    plan: &PhysicalPlan,
+    insert_ops: &mut Vec<BtreeMutation>,
+    params: &[Value],
+) -> Result<ExecutionResult, EngineError> {
+    match plan {
+        PhysicalPlan::CreateTable {
+            name,
+            columns,
+            constraints,
+            raw_sql,
+        } => {
+            schema.catalog.create_table(
+                tx,
+                name.clone(),
+                columns.clone(),
+                constraints.clone(),
+                raw_sql.clone(),
+            )?;
+            schema.bump_generation();
+            Ok(ExecutionResult::Ok)
+        }
+        PhysicalPlan::CreateIndex {
+            name,
+            table,
+            unique,
+            columns,
+            raw_sql,
+        } => {
+            schema.catalog.create_index(
+                tx,
+                name.clone(),
+                table,
+                *unique,
+                columns.clone(),
+                raw_sql.clone(),
+            )?;
+            schema.bump_generation();
+            Ok(ExecutionResult::Ok)
+        }
+        PhysicalPlan::Analyze { target } => {
+            schema.stats = schema.catalog.analyze(tx, target.as_deref())?;
+            schema.bump_generation();
+            Ok(ExecutionResult::Ok)
+        }
+        PhysicalPlan::TableInsert(insert) => {
+            let res = with_session_counters(session_counters.0, session_counters.1, || {
+                execute_insert_with_ops(tx, insert, insert_ops, params)
+            });
+            match res {
+                Ok((changed, last_rid)) => {
+                    session_counters.1 = changed;
+                    if let Some(rid) = last_rid {
+                        session_counters.0 = rid;
+                    }
+                    Ok(ExecutionResult::RowsAffected(changed))
+                }
+                Err(err) => {
+                    session_counters.1 = 0;
+                    Err(err)
+                }
+            }
+        }
+        PhysicalPlan::TableUpdate { plan, access } => {
+            let res = with_session_counters(session_counters.0, session_counters.1, || {
+                execute_update(tx, plan, access, params)
+            });
+            match res {
+                Ok(updated) => {
+                    session_counters.1 = updated;
+                    Ok(ExecutionResult::RowsAffected(updated))
+                }
+                Err(err) => {
+                    session_counters.1 = 0;
+                    Err(err)
+                }
+            }
+        }
+        PhysicalPlan::TableDelete { plan, access } => {
+            let res = with_session_counters(session_counters.0, session_counters.1, || {
+                execute_delete(tx, plan, access, params)
+            });
+            match res {
+                Ok(deleted) => {
+                    session_counters.1 = deleted;
+                    Ok(ExecutionResult::RowsAffected(deleted))
+                }
+                Err(err) => {
+                    session_counters.1 = 0;
+                    Err(err)
+                }
+            }
+        }
+        PhysicalPlan::Query(op) => {
+            let mut reader = &*tx;
+            let (query, run_stats) =
+                with_session_counters(session_counters.0, session_counters.1, || {
+                    run_query_with_metrics(op, &mut reader, params)
+                })?;
+            *exec_stats = run_stats;
+            Ok(ExecutionResult::Query(query))
+        }
+        PhysicalPlan::ExplainQueryPlan(inner) => Ok(ExecutionResult::Query(QueryResult {
+            columns: vec!["detail".to_owned()],
+            rows: explain_physical_plan(inner),
+        })),
+        PhysicalPlan::TransactionControl(_) => {
+            unreachable!("transaction control statements are handled by session runner")
+        }
+        PhysicalPlan::DropTable { name, if_exists } => {
+            let prev_version = schema.catalog.version();
+            schema.catalog.drop_table(tx, name, *if_exists)?;
+            if schema.catalog.version() != prev_version {
+                schema.stats = schema.catalog.load_stats_in_tx(tx)?;
+                schema.bump_generation();
+            }
+            Ok(ExecutionResult::Ok)
+        }
+        PhysicalPlan::DropIndex { name, if_exists } => {
+            let prev_version = schema.catalog.version();
+            schema.catalog.drop_index(tx, name, *if_exists)?;
+            if schema.catalog.version() != prev_version {
+                schema.stats = schema.catalog.load_stats_in_tx(tx)?;
+                schema.bump_generation();
+            }
+            Ok(ExecutionResult::Ok)
+        }
+        PhysicalPlan::AlterTable { table, action } => {
+            if let crate::sql::AlterTableAction::AddColumn { column, .. } = action
+                && !column.checks.is_empty()
+                && let Some(tbl) = schema
+                    .catalog
+                    .tables()
+                    .iter()
+                    .find(|t| t.name.eq_ignore_ascii_case(table))
+                && !column.primary_key
+                && !column.unique
+                && tbl.column_index(&column.name).is_none()
+            {
+                let new_col = crate::schema::ColumnSchema::from_def(column.clone());
+                if !(new_col.not_null && matches!(new_col.default_value, Value::Null)) {
+                    let mut cols = tbl.columns.clone();
+                    cols.push(new_col.clone());
+                    let rowid_alias_idx = tbl.rowid_alias_index();
+                    let cells = tx.read_table(tbl.root_page)?;
+                    for cell in &cells {
+                        let mut row_vals = materialize_row(tbl, cell);
+                        if let Some(alias_idx) = rowid_alias_idx {
+                            row_vals[alias_idx] = Value::Integer(cell.rowid);
+                        }
+                        row_vals.push(new_col.default_value.clone());
+                        for check_expr in &column.checks {
+                            let val =
+                                eval_expr_with_params(check_expr, &cols, &row_vals, &[], &[])?;
+                            if !check_constraint_passes(val.as_ref()) {
+                                return Err(EngineError::Constraint {
+                                    kind: super::ConstraintKind::Check,
+                                    message: "CHECK constraint failed".to_owned(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            schema.catalog.alter_table(tx, table, action.clone())?;
+            schema.stats = schema.catalog.load_stats_in_tx(tx)?;
+            schema.bump_generation();
+            Ok(ExecutionResult::Ok)
+        }
+        PhysicalPlan::Pragma {
+            schema: db_schema,
+            name,
+            arg,
+        } => execute_write_pragma(
+            tx,
+            &schema.catalog,
+            db_schema.as_deref(),
+            name,
+            arg.as_ref(),
+        ),
+        PhysicalPlan::Vacuum { .. } => Err(EngineError::Execution(
+            "cannot VACUUM from within a transaction".to_owned(),
+        )),
+    }
+}
+
+impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
+    pub(super) fn execute_vacuum(
+        &mut self,
+        schema_name: Option<&str>,
+    ) -> Result<ExecutionResult, EngineError> {
+        if let Some(name) = schema_name
+            && !name.eq_ignore_ascii_case("main")
+        {
+            return Err(EngineError::Execution(format!("unknown database {name}")));
+        }
+
+        let schema = &mut self.schema;
+        let result = self.tx_manager.run_vacuum(|pager, validation_cookie| {
+            schema.refresh_from_pager(pager, validation_cookie)?;
+            build_vacuum_shadow_pages(pager, &schema.catalog)
+        });
+        match result {
+            Ok(()) => {
+                self.schema.reload(&mut self.tx_manager)?;
+                Ok(ExecutionResult::Ok)
+            }
+            Err(err) => {
+                self.schema.loaded_schema_cookie = None;
+                self.schema.bump_generation();
+                Err(err)
+            }
+        }
+    }
+}

@@ -13,7 +13,7 @@ use crate::sql::{Expr, JoinType};
 use super::EngineError;
 use super::executor::{
     ExecutorSubqueryContext, HashBuildEntry, IndexSeekRequest, QueryReader, RowidScanBounds,
-    eval_in_probe_keys, eval_index_seek_bounds, eval_limit_int, eval_physical_query_with_ctx,
+    eval_in_probe_keys, eval_index_seek_bounds, eval_limit_window, eval_physical_query_with_ctx,
     eval_rowid_scan_bounds, hash_join_keys, keys_equal_collated, materialize_index_entry,
     probe_index_nested_loop_row, rowid_matches_extra_bounds,
 };
@@ -200,14 +200,7 @@ macro_rules! build_stream_body {
                 limit,
                 offset,
             } => {
-                let skip = match offset {
-                    Some(expr) => eval_limit_int(expr, "OFFSET", $ctx.params)?.max(0),
-                    None => 0,
-                };
-                let take_limit = eval_limit_int(limit, "LIMIT", $ctx.params)?;
-                let skip_u = usize::try_from(skip).unwrap_or(usize::MAX);
-                let remaining =
-                    (take_limit >= 0).then(|| usize::try_from(take_limit).unwrap_or(usize::MAX));
+                let (skip_u, remaining) = eval_limit_window(limit, offset.as_ref(), $ctx.params)?;
                 if remaining == Some(0) {
                     return Ok(Box::new(SliceStream {
                         rows: Vec::new().into_iter(),

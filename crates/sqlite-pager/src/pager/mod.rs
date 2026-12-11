@@ -1,0 +1,65 @@
+//! Pager lifecycle, page acquisition/release, dirty tracking, and B-tree operations.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+
+use sqlite_journal::{
+    ChecksumEndian, WAL_FRAME_HEADER_SIZE, WalChecksum, WalError, WalGeneration, WalHeader,
+    WalIndex, WalStore, encode_wal_frame_into,
+};
+use sqlite_storage::{PageId, PageSize, PageStore, StorageError, WritablePageStore};
+use sqlite_types::{
+    BtreeError, BtreeScanMetrics, BtreeWorkspace, DatabaseHeader, IndexColumnSpec, IndexRangeBound,
+    LeafPatchRecorder, LeafPointerShift, NoopPatchRecorder, RightmostLeafHint, ScanControl,
+    StreamScanError, TableLeafCell, Value, apply_index_delete, apply_index_insert,
+    apply_table_delete, apply_table_insert, apply_table_update, collect_btree_pages,
+    count_table_btree_with_metrics, insert_table_leaf_cell, lookup_table_row_with_metrics,
+    max_table_rowid, scan_index_btree, scan_table_btree_with_metrics, seek_index_eq,
+    seek_index_range_with_metrics, visit_index_range_stream_resumable_with_metrics,
+    visit_table_btree_range_stream_dir, visit_table_btree_stream,
+};
+
+use crate::cache::{BatchUndoOp, CacheKey, FrameSlot, PageCache, UndoByteRange};
+use crate::{CacheStats, Page, PageMut, PagerError};
+
+mod btree;
+mod flush;
+mod read;
+#[cfg(test)]
+mod tests;
+mod types;
+mod undo;
+mod wal_commit;
+mod write;
+
+use read::{read_clean_source_with_overlay, resolve_clean_key_with_overlay};
+pub use types::{
+    BtreeMutation, CacheValidationOutcome, DatabaseVersionSnapshot, PagerStreamError,
+    WalCommitOutcome, WalSyncMode,
+};
+use types::{CacheValidationState, StatementUndoLog, WalOverlay};
+use undo::{
+    PagerBatchWorkspace, append_freelist_pages_ws, apply_free_tree, restore_pager_batch_scratch,
+};
+use wal_commit::{mutation_root_page, patch_header_bytes};
+
+pub(super) type DirtyPageBatch = Vec<(PageId, Vec<u8>)>;
+
+/// Bounded page cache and page manager over a [`PageStore`].
+#[derive(Debug)]
+pub struct Pager<S> {
+    pub(in crate::pager) store: S,
+    pub(in crate::pager) cache: Arc<Mutex<PageCache>>,
+    pub(in crate::pager) validation: types::CacheValidationState,
+    pub(in crate::pager) wal_schema_cookie: Option<[u8; 4]>,
+    pub(in crate::pager) change_counter_updated: bool,
+    pub(in crate::pager) wal_overlay: Option<types::WalOverlay>,
+    pub(in crate::pager) batch_undo_ops: Vec<BatchUndoOp>,
+    pub(in crate::pager) batch_undo_ranges: Vec<UndoByteRange>,
+    pub(in crate::pager) batch_undo_arena: Vec<u8>,
+    pub(in crate::pager) batch_scratch: Vec<u8>,
+    pub(in crate::pager) flush_run_buf: Vec<u8>,
+    pub(in crate::pager) wal_frame_buf: Vec<u8>,
+    pub(in crate::pager) rightmost_table_hints: Vec<(u32, RightmostLeafHint)>,
+    pub(in crate::pager) statement_undo: Option<types::StatementUndoLog>,
+}

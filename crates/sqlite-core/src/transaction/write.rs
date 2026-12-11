@@ -1,0 +1,715 @@
+use super::{
+    BTreeMap, BtreeMutation, BtreeScanMetrics, CacheStats, CommitPhase, IndexColumnSpec,
+    IndexRangeBound, JournalStore, LockableStore, PageId, PageSize, PagerError, PagerStreamError,
+    ScanControl, StorageError, TableLeafCell, TransactionError, TransactionManager,
+    TransactionState, Value, WalSyncMode, WritablePageStore, recover_hot_journal,
+};
+
+/// An active write transaction with 5-state locking and rollback-journal or WAL durability.
+///
+/// Dropping an [`Active`](TransactionState::Active) transaction without calling
+/// [`WriteTransaction::commit`] automatically rolls back staged mutations and
+/// releases the database lock.
+#[derive(Debug)]
+pub struct WriteTransaction<'a, S: WritablePageStore + LockableStore, J: JournalStore> {
+    pub(super) manager: &'a mut TransactionManager<S, J>,
+    pub(super) state: TransactionState,
+    pub(super) is_wal_mode: bool,
+    pub(super) initial_db_pages: u32,
+    pub(super) nonce: u32,
+    pub(super) pre_images: BTreeMap<PageId, Vec<u8>>,
+    pub(super) max_rowids: Vec<(PageId, Option<i64>)>,
+    pub(super) hot_journal_active: bool,
+    pub(super) schema_modified: bool,
+    pub(super) commit_phase: CommitPhase,
+}
+
+impl<S: WritablePageStore + LockableStore, J: JournalStore> WriteTransaction<'_, S, J> {
+    /// Returns the usable byte size per database page.
+    #[must_use]
+    pub fn usable_size(&self) -> usize {
+        self.manager.pager.usable_size()
+    }
+
+    /// Returns a snapshot of the pager's cache statistics.
+    #[must_use]
+    pub fn cache_stats(&self) -> CacheStats {
+        self.manager.pager.stats()
+    }
+
+    /// Returns the `[40..44)` schema cookie observed when this transaction began.
+    #[must_use]
+    pub const fn current_schema_cookie(&self) -> Option<[u8; 4]> {
+        self.manager.pager.current_schema_cookie()
+    }
+
+    /// Returns the active [`WalSyncMode`] (`PRAGMA synchronous`).
+    #[must_use]
+    pub const fn sync_mode(&self) -> WalSyncMode {
+        self.manager.sync_mode()
+    }
+
+    /// Updates [`WalSyncMode`] (`PRAGMA synchronous`).
+    pub const fn set_sync_mode(&mut self, mode: WalSyncMode) {
+        self.manager.set_sync_mode(mode);
+    }
+
+    /// Marks this transaction as modifying schema metadata (`[40..44)` `schema_cookie`).
+    pub(crate) fn mark_schema_modified(&mut self) {
+        self.schema_modified = true;
+    }
+
+    pub(crate) fn next_fallback_rowid_seed(&mut self, root_page: PageId) -> u64 {
+        self.manager.rowid_probe_seq = self.manager.rowid_probe_seq.wrapping_add(1);
+        (u64::from(self.nonce) << 32)
+            ^ (u64::from(root_page.get()) << 16)
+            ^ self.manager.rowid_probe_seq
+    }
+
+    #[must_use]
+    pub(crate) fn page_count(&self) -> u32 {
+        self.manager.pager.page_count()
+    }
+
+    #[must_use]
+    pub(crate) fn page_size(&self) -> PageSize {
+        self.manager.pager.page_size()
+    }
+
+    #[must_use]
+    pub(crate) fn is_in_memory(&self) -> bool {
+        self.manager.pager.is_in_memory()
+    }
+
+    pub(crate) fn read_page_one_bytes(&self) -> Result<Vec<u8>, TransactionError> {
+        Ok(self.manager.pager.read_page_one_bytes()?)
+    }
+
+    pub(crate) fn with_page<R>(
+        &self,
+        page_id: PageId,
+        f: impl FnOnce(&[u8]) -> R,
+    ) -> Result<R, TransactionError> {
+        Ok(self.manager.pager.with_page(page_id, f)?)
+    }
+
+    /// Updates `user_version` (Page 1 `[60..64)`) inside this write transaction without
+    /// modifying `schema_cookie`.
+    ///
+    /// # Errors
+    /// Returns [`TransactionError`] if the transaction is not active, locking fails, or
+    /// writing fails (e.g. read-only store).
+    pub fn set_user_version(&mut self, version: i32) -> Result<(), TransactionError> {
+        self.set_header_i32_field(60, version)
+    }
+
+    /// Updates `application_id` (Page 1 `[68..72)`) inside this write transaction without
+    /// modifying `schema_cookie`.
+    ///
+    /// # Errors
+    /// Returns [`TransactionError`] if the transaction is not active, locking fails, or
+    /// writing fails (e.g. read-only store).
+    pub fn set_application_id(&mut self, app_id: i32) -> Result<(), TransactionError> {
+        self.set_header_i32_field(68, app_id)
+    }
+
+    fn set_header_i32_field(&mut self, offset: usize, value: i32) -> Result<(), TransactionError> {
+        self.prepare_btree_mutation()?;
+        let page_size = self.manager.pager.page_size().as_usize();
+        if self.initial_db_pages >= 1 {
+            self.snapshot_pre_image(PageId::new(1).map_err(PagerError::from)?, page_size)?;
+        }
+        self.manager.pager.update_page_one_i32(offset, value)?;
+        Ok(())
+    }
+
+    /// Reads all rows visible inside the current transaction (including uncommitted dirty pages).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransactionError`] if the transaction is not active or reading fails.
+    pub fn read_table(&self, root_page: PageId) -> Result<Vec<TableLeafCell>, TransactionError> {
+        self.read_table_with_metrics(root_page)
+            .map(|(rows, _)| rows)
+    }
+
+    /// Reads all rows visible inside the current transaction while recording [`BtreeScanMetrics`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransactionError`] if the transaction is not active or reading fails.
+    pub fn read_table_with_metrics(
+        &self,
+        root_page: PageId,
+    ) -> Result<(Vec<TableLeafCell>, BtreeScanMetrics), TransactionError> {
+        if self.state != TransactionState::Active {
+            return Err(TransactionError::NotActive(self.state));
+        }
+        Ok(self.manager.pager.read_table_with_metrics(root_page)?)
+    }
+
+    /// Counts rows visible inside the current transaction directly from leaf cell counts.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransactionError`] if the transaction is not active or counting fails.
+    pub fn count_table_rows_with_metrics(
+        &self,
+        root_page: PageId,
+    ) -> Result<(u64, BtreeScanMetrics), TransactionError> {
+        if self.state != TransactionState::Active {
+            return Err(TransactionError::NotActive(self.state));
+        }
+        Ok(self
+            .manager
+            .pager
+            .count_table_rows_with_metrics(root_page)?)
+    }
+
+    /// Streams raw `(rowid, payload)` records visible inside this transaction without
+    /// decoding full owned rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PagerStreamError::Pager`] on inactive transaction or B-tree/pager failure,
+    /// or [`PagerStreamError::Callback`] if `on_row` fails.
+    pub fn visit_table_stream_with_metrics<E, F>(
+        &self,
+        root_page: PageId,
+        on_row: F,
+    ) -> Result<BtreeScanMetrics, PagerStreamError<E>>
+    where
+        F: FnMut(i64, &[u8]) -> Result<ScanControl, E>,
+    {
+        self.visit_table_range_stream_with_metrics(root_page, None, None, on_row)
+    }
+
+    /// Streams raw `(rowid, payload)` records within optional inclusive `[lower, upper]` rowid
+    /// bounds visible inside this transaction without decoding full owned rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PagerStreamError::Pager`] on inactive transaction or B-tree/pager failure,
+    /// or [`PagerStreamError::Callback`] if `on_row` fails.
+    pub fn visit_table_range_stream_with_metrics<E, F>(
+        &self,
+        root_page: PageId,
+        lower_inclusive: Option<i64>,
+        upper_inclusive: Option<i64>,
+        on_row: F,
+    ) -> Result<BtreeScanMetrics, PagerStreamError<E>>
+    where
+        F: FnMut(i64, &[u8]) -> Result<ScanControl, E>,
+    {
+        if self.state != TransactionState::Active {
+            return Err(PagerStreamError::Pager(PagerError::Storage(
+                StorageError::Io(std::io::Error::other("transaction is not active")),
+            )));
+        }
+        self.manager.pager.visit_table_range_stream_with_metrics(
+            root_page,
+            lower_inclusive,
+            upper_inclusive,
+            on_row,
+        )
+    }
+
+    /// Streams uncommitted-aware raw `(rowid, payload)` records within optional inclusive
+    /// `[lower, upper]` rowid bounds in ascending (`reverse = false`) or descending
+    /// (`reverse = true`) rowid order.
+    ///
+    /// # Errors
+    /// Returns [`PagerStreamError::Pager`] on inactive transaction or B-tree/pager failure,
+    /// or [`PagerStreamError::Callback`] if `on_row` fails.
+    pub fn visit_table_range_stream_dir_with_metrics<E, F>(
+        &self,
+        root_page: PageId,
+        lower_inclusive: Option<i64>,
+        upper_inclusive: Option<i64>,
+        reverse: bool,
+        on_row: F,
+    ) -> Result<BtreeScanMetrics, PagerStreamError<E>>
+    where
+        F: FnMut(i64, &[u8]) -> Result<ScanControl, E>,
+    {
+        if self.state != TransactionState::Active {
+            return Err(PagerStreamError::Pager(PagerError::Storage(
+                StorageError::Io(std::io::Error::other("transaction is not active")),
+            )));
+        }
+        self.manager
+            .pager
+            .visit_table_range_stream_dir_with_metrics(
+                root_page,
+                lower_inclusive,
+                upper_inclusive,
+                reverse,
+                on_row,
+            )
+    }
+
+    /// Reads all entries visible inside the current transaction from index `root_page`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransactionError`] if the transaction is not active or reading fails.
+    pub fn read_index(&self, root_page: PageId) -> Result<Vec<Vec<Value>>, TransactionError> {
+        if self.state != TransactionState::Active {
+            return Err(TransactionError::NotActive(self.state));
+        }
+        Ok(self.manager.pager.read_index(root_page)?)
+    }
+
+    /// Performs an uncommitted-aware point lookup of `rowid` in table `root_page`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransactionError`] if the transaction is not active or lookup fails.
+    pub fn lookup_table_row(
+        &self,
+        root_page: PageId,
+        rowid: i64,
+    ) -> Result<Option<TableLeafCell>, TransactionError> {
+        self.lookup_table_row_with_metrics(root_page, rowid)
+            .map(|(cell, _)| cell)
+    }
+
+    /// Performs an uncommitted-aware point lookup of `rowid` while recording [`BtreeScanMetrics`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransactionError`] if the transaction is not active or lookup fails.
+    pub fn lookup_table_row_with_metrics(
+        &self,
+        root_page: PageId,
+        rowid: i64,
+    ) -> Result<(Option<TableLeafCell>, BtreeScanMetrics), TransactionError> {
+        if self.state != TransactionState::Active {
+            return Err(TransactionError::NotActive(self.state));
+        }
+        Ok(self
+            .manager
+            .pager
+            .lookup_table_row_with_metrics(root_page, rowid)?)
+    }
+
+    /// Seeks uncommitted-aware matching table rowids for `key_prefix` in index `root_page`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransactionError`] if the transaction is not active or index lookup fails.
+    pub fn seek_index_eq(
+        &self,
+        root_page: PageId,
+        specs: &[IndexColumnSpec],
+        key_prefix: &[Value],
+    ) -> Result<Vec<i64>, TransactionError> {
+        if self.state != TransactionState::Active {
+            return Err(TransactionError::NotActive(self.state));
+        }
+        Ok(self
+            .manager
+            .pager
+            .seek_index_eq(root_page, specs, key_prefix)?)
+    }
+
+    /// Seeks uncommitted-aware matching index entries for `eq_prefix` + range bounds.
+    ///
+    /// # Errors
+    /// Returns [`TransactionError`] if the transaction is not active or lookup fails.
+    pub fn seek_index_range(
+        &self,
+        root_page: PageId,
+        specs: &[IndexColumnSpec],
+        eq_prefix: &[Value],
+        range_lower: Option<&IndexRangeBound>,
+        range_upper: Option<&IndexRangeBound>,
+        reverse: bool,
+    ) -> Result<Vec<Vec<Value>>, TransactionError> {
+        self.seek_index_range_with_metrics(
+            root_page,
+            specs,
+            eq_prefix,
+            range_lower,
+            range_upper,
+            reverse,
+        )
+        .map(|(entries, _)| entries)
+    }
+
+    /// Seeks uncommitted-aware matching index entries while recording [`BtreeScanMetrics`].
+    ///
+    /// # Errors
+    /// Returns [`TransactionError`] if the transaction is not active or lookup fails.
+    pub fn seek_index_range_with_metrics(
+        &self,
+        root_page: PageId,
+        specs: &[IndexColumnSpec],
+        eq_prefix: &[Value],
+        range_lower: Option<&IndexRangeBound>,
+        range_upper: Option<&IndexRangeBound>,
+        reverse: bool,
+    ) -> Result<(Vec<Vec<Value>>, BtreeScanMetrics), TransactionError> {
+        if self.state != TransactionState::Active {
+            return Err(TransactionError::NotActive(self.state));
+        }
+        Ok(self.manager.pager.seek_index_range_with_metrics(
+            root_page,
+            specs,
+            eq_prefix,
+            range_lower,
+            range_upper,
+            reverse,
+        )?)
+    }
+
+    /// Streams uncommitted-aware raw index record payloads matching the prefix/range bounds
+    /// without allocating `Vec<Vec<Value>>`.
+    ///
+    /// # Errors
+    /// Returns [`PagerStreamError::Pager`] on inactive transaction or B-tree/pager failure,
+    /// or [`PagerStreamError::Callback`] if `on_entry` fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn visit_index_range_stream_with_metrics<E, F>(
+        &self,
+        root_page: PageId,
+        specs: &[IndexColumnSpec],
+        eq_prefix: &[Value],
+        range_lower: Option<&IndexRangeBound>,
+        range_upper: Option<&IndexRangeBound>,
+        reverse: bool,
+        on_entry: F,
+    ) -> Result<BtreeScanMetrics, PagerStreamError<E>>
+    where
+        F: FnMut(&[u8]) -> Result<ScanControl, E>,
+    {
+        if self.state != TransactionState::Active {
+            return Err(PagerStreamError::Pager(PagerError::Storage(
+                StorageError::Io(std::io::Error::other("transaction is not active")),
+            )));
+        }
+        self.manager.pager.visit_index_range_stream_with_metrics(
+            root_page,
+            specs,
+            eq_prefix,
+            range_lower,
+            range_upper,
+            reverse,
+            on_entry,
+        )
+    }
+
+    /// Resumable variant of [`WriteTransaction::visit_index_range_stream_with_metrics`].
+    ///
+    /// # Errors
+    /// Returns [`PagerStreamError::Pager`] on inactive transaction or B-tree/pager failure,
+    /// or [`PagerStreamError::Callback`] if `on_entry` fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn visit_index_range_stream_resumable_with_metrics<E, F>(
+        &self,
+        root_page: PageId,
+        specs: &[IndexColumnSpec],
+        eq_prefix: &[Value],
+        range_lower: Option<&IndexRangeBound>,
+        range_upper: Option<&IndexRangeBound>,
+        resume_after: Option<&[Value]>,
+        reverse: bool,
+        on_entry: F,
+    ) -> Result<BtreeScanMetrics, PagerStreamError<E>>
+    where
+        F: FnMut(&[u8]) -> Result<ScanControl, E>,
+    {
+        if self.state != TransactionState::Active {
+            return Err(PagerStreamError::Pager(PagerError::Storage(
+                StorageError::Io(std::io::Error::other("transaction is not active")),
+            )));
+        }
+        self.manager
+            .pager
+            .visit_index_range_stream_resumable_with_metrics(
+                root_page,
+                specs,
+                eq_prefix,
+                range_lower,
+                range_upper,
+                resume_after,
+                reverse,
+                on_entry,
+            )
+    }
+
+    /// Returns the highest `rowid` in the table B-tree rooted at `root_page` in `O(height)` reads,
+    /// caching the result transaction-locally and maintaining it across committed-in-tx mutations.
+    ///
+    /// # Errors
+    /// Returns [`TransactionError`] if the transaction is not active or the tree is corrupt.
+    pub fn max_table_rowid(&mut self, root_page: PageId) -> Result<Option<i64>, TransactionError> {
+        if self.state != TransactionState::Active {
+            return Err(TransactionError::NotActive(self.state));
+        }
+        if let Some(&(_, cached)) = self.max_rowids.iter().find(|&&(page, _)| page == root_page) {
+            return Ok(cached);
+        }
+        let max_rowid = self.manager.pager.max_table_rowid(root_page)?;
+        self.max_rowids.push((root_page, max_rowid));
+        Ok(max_rowid)
+    }
+
+    /// Allocates a new empty table-leaf (`0x0D`) page inside this transaction
+    /// (for example, as the root page for a newly created table).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransactionError`] if the transaction is not active or allocation fails.
+    pub fn allocate_table_leaf_page(&mut self) -> Result<PageId, TransactionError> {
+        if self.state != TransactionState::Active {
+            return Err(TransactionError::NotActive(self.state));
+        }
+
+        let page_size = self.manager.pager.page_size().as_usize();
+        self.snapshot_pre_image(PageId::new(1).map_err(PagerError::from)?, page_size)?;
+        let page = self.manager.pager.allocate_table_leaf_page()?;
+        self.snapshot_dirty_pre_images()?;
+        Ok(page)
+    }
+
+    /// Allocates a new empty index-leaf (`0x0A`) page inside this transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransactionError`] if the transaction is not active or allocation fails.
+    pub fn allocate_index_leaf_page(&mut self) -> Result<PageId, TransactionError> {
+        if self.state != TransactionState::Active {
+            return Err(TransactionError::NotActive(self.state));
+        }
+
+        let page_size = self.manager.pager.page_size().as_usize();
+        self.snapshot_pre_image(PageId::new(1).map_err(PagerError::from)?, page_size)?;
+        let page = self.manager.pager.allocate_index_leaf_page()?;
+        self.snapshot_dirty_pre_images()?;
+        Ok(page)
+    }
+
+    /// Executes an atomic multi-tree mutation batch (table + associated indexes) within
+    /// this transaction, capturing rollback journal pre-images for all modified pages.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransactionError`] if the transaction is not active or any mutation in `ops` fails.
+    pub fn execute_mutations(&mut self, ops: &[BtreeMutation]) -> Result<(), TransactionError> {
+        self.prepare_btree_mutation()?;
+        let is_wal = self.is_wal_mode;
+        let initial_db_pages = self.initial_db_pages;
+        let pre_images = &mut self.pre_images;
+        self.manager
+            .pager
+            .execute_mutations_with_preimages(ops, |page_id, orig_bytes| {
+                if !is_wal
+                    && page_id.get() <= initial_db_pages
+                    && !pre_images.contains_key(&page_id)
+                {
+                    pre_images.insert(page_id, orig_bytes.to_vec());
+                }
+            })?;
+        self.update_max_rowids_after_mutations(ops);
+        Ok(())
+    }
+
+    /// Starts a statement-level Layer A undo savepoint for multi-batch DML (e.g. `UPSERT`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransactionError`] if a statement-level undo savepoint is already active.
+    pub fn begin_statement_undo(&mut self) -> Result<(), TransactionError> {
+        self.manager
+            .pager
+            .begin_statement_undo()
+            .map_err(Into::into)
+    }
+
+    /// Commits the active statement-level undo savepoint, discarding retained pre-images.
+    pub fn commit_statement_undo(&mut self) {
+        self.manager.pager.commit_statement_undo();
+    }
+
+    /// Rolls back all mutations accumulated since [`Self::begin_statement_undo`].
+    pub fn rollback_statement_undo(&mut self) {
+        self.manager.pager.rollback_statement_undo();
+        self.max_rowids.clear();
+    }
+
+    fn update_max_rowids_after_mutations(&mut self, ops: &[BtreeMutation]) {
+        for op in ops {
+            match op {
+                BtreeMutation::TableInsert {
+                    root_page, rowid, ..
+                } => {
+                    self.record_table_insert_rowid(*root_page, *rowid);
+                }
+                BtreeMutation::TableUpdate {
+                    root_page,
+                    old_rowid,
+                    new_rowid,
+                    ..
+                } => {
+                    if old_rowid != new_rowid {
+                        self.max_rowids.retain(|(page, _)| page != root_page);
+                    }
+                }
+                BtreeMutation::TableDelete { root_page, .. } => {
+                    self.max_rowids.retain(|(page, _)| page != root_page);
+                }
+                BtreeMutation::IndexInsert { .. } | BtreeMutation::IndexDelete { .. } => {}
+                BtreeMutation::FreeTree { root_page } => {
+                    // Remove any cached max-rowid for the freed root page.
+                    self.max_rowids.retain(|(page, _)| page != root_page);
+                }
+            }
+        }
+    }
+
+    fn record_table_insert_rowid(&mut self, root_page: PageId, rowid: i64) {
+        if let Some((_, cached)) = self
+            .max_rowids
+            .iter_mut()
+            .find(|(page, _)| *page == root_page)
+        {
+            *cached = Some(cached.map_or(rowid, |prev| prev.max(rowid)));
+        }
+    }
+
+    /// Inserts `(rowid, values)` into the table B-tree rooted at `root_page`.
+    ///
+    /// Captures pre-transaction page images for rollback journaling before
+    /// modifying or growing the cached view.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransactionError`] if the transaction is not active or insertion fails.
+    pub fn insert_table_row(
+        &mut self,
+        root_page: PageId,
+        rowid: i64,
+        values: &[Value],
+    ) -> Result<(), TransactionError> {
+        self.prepare_btree_mutation()?;
+        self.manager
+            .pager
+            .insert_table_row(root_page, rowid, values)?;
+        self.record_table_insert_rowid(root_page, rowid);
+        self.snapshot_dirty_pre_images()
+    }
+
+    /// Deletes the row identified by `rowid` from the table B-tree rooted at `root_page`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransactionError`] if the transaction is not active or deletion fails.
+    pub fn delete_table_row(
+        &mut self,
+        root_page: PageId,
+        rowid: i64,
+    ) -> Result<(), TransactionError> {
+        self.prepare_btree_mutation()?;
+        self.manager.pager.delete_table_row(root_page, rowid)?;
+        self.max_rowids.retain(|(page, _)| *page != root_page);
+        self.snapshot_dirty_pre_images()
+    }
+
+    /// Updates row `old_rowid` to `(new_rowid, values)` in the table B-tree rooted at `root_page`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransactionError`] if the transaction is not active or updating fails.
+    pub fn update_table_row(
+        &mut self,
+        root_page: PageId,
+        old_rowid: i64,
+        new_rowid: i64,
+        values: &[Value],
+    ) -> Result<(), TransactionError> {
+        self.prepare_btree_mutation()?;
+        self.manager
+            .pager
+            .update_table_row(root_page, old_rowid, new_rowid, values)?;
+        if old_rowid != new_rowid {
+            self.max_rowids.retain(|(page, _)| *page != root_page);
+        }
+        self.snapshot_dirty_pre_images()
+    }
+
+    fn prepare_btree_mutation(&mut self) -> Result<(), TransactionError> {
+        if self.state != TransactionState::Active {
+            return Err(TransactionError::NotActive(self.state));
+        }
+        let page_size = self.manager.pager.page_size().as_usize();
+        self.snapshot_pre_image(PageId::new(1).map_err(PagerError::from)?, page_size)
+    }
+
+    pub(super) fn snapshot_dirty_pre_images(&mut self) -> Result<(), TransactionError> {
+        let page_size = self.manager.pager.page_size().as_usize();
+        let dirty_ids = self.manager.pager.dirty_pages();
+        for id in dirty_ids {
+            if id.get() <= self.initial_db_pages {
+                self.snapshot_pre_image(id, page_size)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn snapshot_pre_image(
+        &mut self,
+        page_id: PageId,
+        page_size: usize,
+    ) -> Result<(), TransactionError> {
+        if !self.is_wal_mode
+            && page_id.get() <= self.initial_db_pages
+            && !self.pre_images.contains_key(&page_id)
+        {
+            let mut buf = vec![0_u8; page_size];
+            self.manager.pager.store().read_page(page_id, &mut buf)?;
+            self.pre_images.insert(page_id, buf);
+        }
+        Ok(())
+    }
+
+    /// Explicitly rolls back all uncommitted changes made in this transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransactionError`] if restoring database state or removing
+    /// the journal fails.
+    pub fn rollback(mut self) -> Result<TransactionState, TransactionError> {
+        self.rollback_inner()
+    }
+
+    pub(super) fn rollback_inner(&mut self) -> Result<TransactionState, TransactionError> {
+        if self.state != TransactionState::Active || self.commit_phase == CommitPhase::Committed {
+            return Err(TransactionError::NotActive(self.state));
+        }
+
+        if !self.is_wal_mode {
+            if self.hot_journal_active {
+                let _ =
+                    recover_hot_journal(self.manager.pager.store_mut(), &mut self.manager.journal)?;
+                self.hot_journal_active = false;
+            } else {
+                self.manager.journal.remove()?;
+            }
+        }
+
+        self.manager.pager.discard_dirty_pages();
+        let _ = self.manager.pager.store_mut().release_lock();
+        let _ = self.manager.pager.store_mut().release_wal_writer_lock();
+        self.state = TransactionState::RolledBack;
+        Ok(TransactionState::RolledBack)
+    }
+}
+
+impl<S: WritablePageStore + LockableStore, J: JournalStore> Drop for WriteTransaction<'_, S, J> {
+    fn drop(&mut self) {
+        if self.state == TransactionState::Active && self.commit_phase != CommitPhase::Committed {
+            let _ = self.rollback_inner();
+        }
+    }
+}

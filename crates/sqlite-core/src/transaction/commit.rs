@@ -1,0 +1,307 @@
+use super::{
+    Arc, CommitPhase, DEFAULT_SECTOR_SIZE, Instant, JournalError, JournalHeader, JournalStore,
+    LockLevel, LockableStore, PageId, PagerError, TransactionError, TransactionState,
+    WalGeneration, WalHeader, WritablePageStore, WriteTransaction, encode_journal_header,
+};
+
+impl<S: WritablePageStore + LockableStore, J: JournalStore> WriteTransaction<'_, S, J> {
+    /// Commits all changes made in this transaction using SQLite's locking and
+    /// rollback-journal protocol:
+    ///
+    /// 1. Escalate lock `Reserved` → `Pending` → `Exclusive`.
+    /// 2. Write journal header (`record_count = 0`) and pre-image records, then sync journal.
+    /// 3. Write final `record_count` into journal header, then sync journal (hot journal).
+    /// 4. Flush and sync all dirty database pages.
+    /// 5. Remove the rollback journal (commit point) and release locks back to `Unlocked`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransactionError`] on lock contention (`StorageError::Busy`),
+    /// journal failure, or storage failure.
+    pub fn commit(mut self) -> Result<TransactionState, TransactionError> {
+        self.commit_inner()
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn commit_inner(&mut self) -> Result<TransactionState, TransactionError> {
+        if self.state != TransactionState::Active {
+            return Err(TransactionError::NotActive(self.state));
+        }
+
+        let dirty = self.manager.pager.dirty_pages();
+        let grew = self.manager.pager.page_count() > self.initial_db_pages;
+
+        if dirty.is_empty() && !grew {
+            let _ = self.manager.pager.store_mut().release_lock();
+            let _ = self.manager.pager.store_mut().release_wal_writer_lock();
+            self.commit_phase = CommitPhase::Committed;
+            self.state = TransactionState::Committed;
+            let threshold = self.manager.wal_autocheckpoint;
+            self.manager.checkpoint_passive_if_needed(threshold);
+            return Ok(TransactionState::Committed);
+        }
+
+        if self.is_wal_mode {
+            #[cfg(feature = "write-profile")]
+            let commit_t0 = Instant::now();
+            let (wal_gen, end_frame, idx_arc) = {
+                let mut coord = self
+                    .manager
+                    .wal_coord
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let (prev_generation, need_wrap_frame_one, target_gen) = {
+                    let idx_guard = coord
+                        .index
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mx = idx_guard.max_committed_frame();
+                    let wrap = coord.restart_pending
+                        || (mx > 0 && coord.n_backfill == mx && coord.active_readers.is_empty());
+                    let need_new_header = idx_guard.generation().is_none() || wrap;
+                    let target_gen = if need_new_header {
+                        coord.generation_seq.wrapping_add(1).max(1)
+                    } else {
+                        coord.generation_seq
+                    };
+                    (coord.last_generation, wrap, target_gen)
+                };
+                if need_wrap_frame_one {
+                    coord
+                        .index
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clear();
+                    coord.n_backfill = 0;
+                    coord.restart_pending = false;
+                    coord.last_observed_hdr = None;
+                    coord.last_observed_len = 0;
+                }
+                let commit_res = {
+                    let mut wal_store = self
+                        .manager
+                        .wal
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut idx = coord
+                        .index
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    self.manager.pager.flush_wal_commit(
+                        target_gen,
+                        self.manager.sync_mode,
+                        true,
+                        self.schema_modified,
+                        &mut **wal_store,
+                        &mut idx,
+                        prev_generation,
+                    )
+                };
+                let outcome = match commit_res {
+                    Ok(out) => out,
+                    Err(err) => {
+                        let maybe_gen = coord
+                            .index
+                            .read()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .generation();
+                        if let Some(g) = maybe_gen {
+                            coord.last_generation = Some(g);
+                            coord.generation_seq = target_gen;
+                        }
+                        coord.last_observed_hdr = None;
+                        coord.last_observed_len = 0;
+                        return Err(err.into());
+                    }
+                };
+                let frame_stride = u64::try_from(sqlite_journal::WAL_FRAME_HEADER_SIZE)
+                    .unwrap_or(24)
+                    + u64::from(self.manager.pager.page_size().get());
+                let written_end = if outcome.end_frame == 0 {
+                    coord.last_observed_len
+                } else {
+                    u64::try_from(sqlite_journal::WAL_HEADER_SIZE).unwrap_or(32)
+                        + u64::from(outcome.end_frame) * frame_stride
+                };
+                let wal_len = if outcome.frames_written == 0 {
+                    coord.last_observed_len
+                } else {
+                    coord.last_observed_len.max(written_end)
+                };
+                if outcome.wrote_header {
+                    coord.generation_seq = target_gen;
+                }
+                coord.last_observed_len = wal_len;
+                coord.last_observed_hdr = outcome.wal_header.map(WalHeader::encode);
+                if let Some(hdr) = outcome.wal_header {
+                    coord.last_generation = Some(WalGeneration::from(hdr));
+                }
+                self.manager.io_stats.db_pages_written +=
+                    u64::try_from(outcome.frames_written).unwrap_or(0);
+                if outcome.frames_written > 0 && self.manager.sync_mode.sync_wal_on_commit() {
+                    self.manager.io_stats.db_syncs += 1;
+                }
+                self.manager.io_stats.commits += 1;
+                (
+                    coord.generation_seq,
+                    outcome.end_frame,
+                    Arc::clone(&coord.index),
+                )
+            };
+            self.manager.pager.set_wal_overlay(
+                wal_gen,
+                end_frame,
+                idx_arc,
+                Arc::clone(&self.manager.wal),
+            );
+            self.commit_phase = CommitPhase::Committed;
+            self.state = TransactionState::Committed;
+            let _ = self.manager.pager.store_mut().release_lock();
+            let _ = self.manager.pager.store_mut().release_wal_writer_lock();
+            #[cfg(feature = "write-profile")]
+            {
+                let total_commit_ns = commit_t0.elapsed().as_nanos();
+                sqlite_types::write_profile::with_write_profile_mut(|p| {
+                    let accounted = p.wal_resolve_stream_ns
+                        + p.wal_pack_checksum_ns
+                        + p.wal_write_frames_ns
+                        + p.wal_sync_ns;
+                    p.wal_index_cache_unlock_ns += total_commit_ns.saturating_sub(accounted);
+                });
+            }
+            let threshold = self.manager.wal_autocheckpoint;
+            self.manager.checkpoint_passive_if_needed(threshold);
+            return Ok(TransactionState::Committed);
+        }
+
+        let page_size_usize = self.manager.pager.page_size().as_usize();
+        #[cfg(feature = "write-profile")]
+        let commit_started = Instant::now();
+
+        let page_one = PageId::new(1).map_err(PagerError::from)?;
+        self.snapshot_pre_image(page_one, page_size_usize)?;
+
+        #[cfg(feature = "write-profile")]
+        let lock_started = Instant::now();
+        let timeout = self.manager.busy_timeout;
+        let deadline = Instant::now() + timeout;
+        self.manager
+            .pager
+            .store_mut()
+            .acquire_lock_with_timeout(LockLevel::Pending, timeout)?;
+        self.manager.pager.store_mut().acquire_lock_with_timeout(
+            LockLevel::Exclusive,
+            deadline.saturating_duration_since(Instant::now()),
+        )?;
+        #[cfg(feature = "write-profile")]
+        let lock_ns = lock_started.elapsed().as_nanos();
+
+        let page_size = self.manager.pager.page_size().get();
+        let initial_header = encode_journal_header(&JournalHeader {
+            record_count: 0,
+            nonce: self.nonce,
+            initial_db_pages: self.initial_db_pages,
+            sector_size: DEFAULT_SECTOR_SIZE,
+            page_size,
+        })?;
+
+        // Phase 1: Write initial journal header (nRec = 0) and pre-image records, then sync.
+        #[cfg(feature = "write-profile")]
+        let jwrite1_started = Instant::now();
+        self.manager.journal.create_with_header(&initial_header)?;
+        let initial_len = u64::try_from(initial_header.len()).unwrap_or(0);
+        self.manager.io_stats.journal_writes += 1;
+        self.manager.io_stats.journal_bytes += initial_len;
+        let (appended_bytes, append_calls) = self.manager.append_pre_images_chunked(
+            self.pre_images
+                .iter()
+                .map(|(&page_id, orig_bytes)| (page_id, orig_bytes.as_slice())),
+            self.nonce,
+        )?;
+        #[cfg(feature = "write-profile")]
+        let mut profiled_journal_bytes = initial_len + appended_bytes;
+        #[cfg(not(feature = "write-profile"))]
+        let _ = (appended_bytes, append_calls);
+        #[cfg(feature = "write-profile")]
+        let jwrite1_ns = jwrite1_started.elapsed().as_nanos();
+
+        #[cfg(feature = "write-profile")]
+        let jsync1_started = Instant::now();
+        self.manager.journal.sync()?;
+        self.manager.io_stats.journal_syncs += 1;
+        #[cfg(feature = "write-profile")]
+        let jsync1_ns = jsync1_started.elapsed().as_nanos();
+
+        // Phase 2: Finalize nRec in journal header and sync -> journal is now hot.
+        #[cfg(feature = "write-profile")]
+        let jwrite2_started = Instant::now();
+        let record_count =
+            u32::try_from(self.pre_images.len()).map_err(|_| JournalError::InvalidHeader)?;
+        let final_header = encode_journal_header(&JournalHeader {
+            record_count,
+            nonce: self.nonce,
+            initial_db_pages: self.initial_db_pages,
+            sector_size: DEFAULT_SECTOR_SIZE,
+            page_size,
+        })?;
+        self.manager.journal.write_at_start(&final_header)?;
+        let final_len = u64::try_from(final_header.len()).unwrap_or(0);
+        self.manager.io_stats.journal_writes += 1;
+        self.manager.io_stats.journal_bytes += final_len;
+        #[cfg(feature = "write-profile")]
+        {
+            profiled_journal_bytes += final_len;
+        }
+        #[cfg(feature = "write-profile")]
+        let jwrite2_ns = jwrite2_started.elapsed().as_nanos();
+
+        #[cfg(feature = "write-profile")]
+        let jsync2_started = Instant::now();
+        self.manager.journal.sync()?;
+        self.manager.io_stats.journal_syncs += 1;
+        #[cfg(feature = "write-profile")]
+        let jsync2_ns = jsync2_started.elapsed().as_nanos();
+        self.hot_journal_active = true;
+        self.commit_phase = CommitPhase::JournalDurable;
+
+        // Phase 3: Write and sync all dirty database pages (plus updated Page 1 header).
+        let flushed = self.manager.pager.flush_for_commit(self.schema_modified)?;
+        self.manager.io_stats.db_pages_written += u64::try_from(flushed).unwrap_or(0);
+        if flushed > 0 || grew {
+            self.manager.io_stats.db_syncs += 1;
+        }
+        self.manager.io_stats.commits += 1;
+        self.commit_phase = CommitPhase::DatabaseDurable;
+
+        // Phase 4: Delete rollback journal (commit complete), mark Committed BEFORE post-commit bookkeeping.
+        #[cfg(feature = "write-profile")]
+        let remove_started = Instant::now();
+        self.manager.journal.remove()?;
+        self.hot_journal_active = false;
+        self.commit_phase = CommitPhase::Committed;
+        self.state = TransactionState::Committed;
+        let snapshot_res = self.manager.pager.record_committed_snapshot();
+        let _ = self.manager.pager.store_mut().release_lock();
+        if snapshot_res.is_err() {
+            self.manager.pager.invalidate_clean_pages();
+        }
+        snapshot_res?;
+        #[cfg(feature = "write-profile")]
+        {
+            let remove_ns = remove_started.elapsed().as_nanos();
+            let total_ns = commit_started.elapsed().as_nanos();
+            sqlite_types::write_profile::with_write_profile_mut(|p| {
+                p.commit_total_ns += total_ns;
+                p.commit_lock_ns += lock_ns;
+                p.journal_write_ns += jwrite1_ns + jwrite2_ns;
+                p.journal_sync1_ns += jsync1_ns;
+                p.journal_sync2_ns += jsync2_ns;
+                p.journal_bytes_written += profiled_journal_bytes;
+                p.journal_sync_calls += 2;
+                p.journal_append_calls += append_calls;
+                p.journal_remove_unlock_ns += remove_ns;
+            });
+        }
+        Ok(TransactionState::Committed)
+    }
+}

@@ -11,7 +11,7 @@ use crate::planner::physical::{
 };
 use crate::planner::{CostModel, SelectPlan, TableBinding, TableSource};
 use crate::schema::{BoundColumn, DatabaseStats, IndexSchema, TableSchema};
-use crate::sql::{BinaryOp, Expr, JoinType};
+use crate::sql::{BinaryOp, Expr, JoinType, try_visit_expr, visit_expr};
 
 struct JoinStepResult {
     op: PhysicalOperator,
@@ -462,78 +462,31 @@ fn try_hash_join(
 }
 
 fn is_side_join_expr(expr: &Expr, side: &[BoundColumn], other: &[BoundColumn]) -> bool {
-    fn check(expr: &Expr, side: &[BoundColumn], other: &[BoundColumn], saw_col: &mut bool) -> bool {
-        match expr {
-            Expr::Literal(_) | Expr::Parameter { .. } => true,
-            Expr::Column { table, name } => {
-                *saw_col = true;
-                if let Some(q) = table {
-                    side.iter().any(|c| {
-                        c.qualifier.eq_ignore_ascii_case(q)
-                            && c.column.name.eq_ignore_ascii_case(name)
-                    })
-                } else {
-                    let in_side = side
-                        .iter()
-                        .filter(|c| c.column.name.eq_ignore_ascii_case(name))
-                        .count();
-                    let in_other = other
-                        .iter()
-                        .any(|c| c.column.name.eq_ignore_ascii_case(name));
-                    in_side == 1 && !in_other
-                }
-            }
-            Expr::Function { args, .. } => args.iter().all(|a| check(a, side, other, saw_col)),
-            Expr::Unary { expr, .. } | Expr::Collate { expr, .. } => {
-                check(expr, side, other, saw_col)
-            }
-            Expr::Binary { left, right, .. } => {
-                check(left, side, other, saw_col) && check(right, side, other, saw_col)
-            }
-            Expr::Between {
-                expr, low, high, ..
-            } => {
-                check(expr, side, other, saw_col)
-                    && check(low, side, other, saw_col)
-                    && check(high, side, other, saw_col)
-            }
-            Expr::InList { expr, list, .. } => {
-                check(expr, side, other, saw_col)
-                    && list.iter().all(|item| check(item, side, other, saw_col))
-            }
-            Expr::InSubquery { .. } | Expr::Exists { .. } | Expr::ScalarSubquery(_) => false,
-            Expr::Case {
-                operand,
-                when_clauses,
-                else_clause,
-            } => {
-                operand
-                    .as_deref()
-                    .is_none_or(|e| check(e, side, other, saw_col))
-                    && when_clauses.iter().all(|(w, t)| {
-                        check(w, side, other, saw_col) && check(t, side, other, saw_col)
-                    })
-                    && else_clause
-                        .as_deref()
-                        .is_none_or(|e| check(e, side, other, saw_col))
-            }
-            Expr::Cast { expr, .. } => check(expr, side, other, saw_col),
-            Expr::Like {
-                expr,
-                pattern,
-                escape,
-                ..
-            } => {
-                check(expr, side, other, saw_col)
-                    && check(pattern, side, other, saw_col)
-                    && escape
-                        .as_deref()
-                        .is_none_or(|e| check(e, side, other, saw_col))
-            }
-        }
-    }
     let mut saw_col = false;
-    check(expr, side, other, &mut saw_col) && saw_col
+    try_visit_expr(expr, &mut |e| match e {
+        Expr::Column { table, name } => {
+            saw_col = true;
+            let ok = if let Some(q) = table {
+                side.iter().any(|c| {
+                    c.qualifier.eq_ignore_ascii_case(q) && c.column.name.eq_ignore_ascii_case(name)
+                })
+            } else {
+                let in_side = side
+                    .iter()
+                    .filter(|c| c.column.name.eq_ignore_ascii_case(name))
+                    .count();
+                let in_other = other
+                    .iter()
+                    .any(|c| c.column.name.eq_ignore_ascii_case(name));
+                in_side == 1 && !in_other
+            };
+            if ok { Ok(true) } else { Err(()) }
+        }
+        Expr::InSubquery { .. } | Expr::Exists { .. } | Expr::ScalarSubquery(_) => Err(()),
+        _ => Ok(true),
+    })
+    .is_ok()
+        && saw_col
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -741,70 +694,26 @@ fn is_target_col(
 }
 
 fn expr_uses_only_columns(expr: &Expr, allowed: &[BoundColumn]) -> bool {
-    match expr {
-        Expr::Literal(_) | Expr::Parameter { .. } => true,
-        Expr::Column { table, name } => match table {
-            Some(q) => allowed.iter().any(|c| {
-                c.qualifier.eq_ignore_ascii_case(q) && c.column.name.eq_ignore_ascii_case(name)
-            }),
-            None => {
-                allowed
-                    .iter()
-                    .filter(|c| c.column.name.eq_ignore_ascii_case(name))
-                    .count()
-                    == 1
-            }
-        },
-        Expr::Function { args, .. } => args.iter().all(|a| expr_uses_only_columns(a, allowed)),
-        Expr::Unary { expr, .. } | Expr::Collate { expr, .. } => {
-            expr_uses_only_columns(expr, allowed)
+    try_visit_expr(expr, &mut |e| match e {
+        Expr::Column { table, name } => {
+            let ok = match table {
+                Some(q) => allowed.iter().any(|c| {
+                    c.qualifier.eq_ignore_ascii_case(q) && c.column.name.eq_ignore_ascii_case(name)
+                }),
+                None => {
+                    allowed
+                        .iter()
+                        .filter(|c| c.column.name.eq_ignore_ascii_case(name))
+                        .count()
+                        == 1
+                }
+            };
+            if ok { Ok(true) } else { Err(()) }
         }
-        Expr::Binary { left, right, .. } => {
-            expr_uses_only_columns(left, allowed) && expr_uses_only_columns(right, allowed)
-        }
-        Expr::Between {
-            expr, low, high, ..
-        } => {
-            expr_uses_only_columns(expr, allowed)
-                && expr_uses_only_columns(low, allowed)
-                && expr_uses_only_columns(high, allowed)
-        }
-        Expr::InList { expr, list, .. } => {
-            expr_uses_only_columns(expr, allowed)
-                && list
-                    .iter()
-                    .all(|item| expr_uses_only_columns(item, allowed))
-        }
-        Expr::InSubquery { .. } | Expr::Exists { .. } | Expr::ScalarSubquery(_) => false,
-        Expr::Case {
-            operand,
-            when_clauses,
-            else_clause,
-        } => {
-            operand
-                .as_deref()
-                .is_none_or(|e| expr_uses_only_columns(e, allowed))
-                && when_clauses.iter().all(|(w, t)| {
-                    expr_uses_only_columns(w, allowed) && expr_uses_only_columns(t, allowed)
-                })
-                && else_clause
-                    .as_deref()
-                    .is_none_or(|e| expr_uses_only_columns(e, allowed))
-        }
-        Expr::Cast { expr, .. } => expr_uses_only_columns(expr, allowed),
-        Expr::Like {
-            expr,
-            pattern,
-            escape,
-            ..
-        } => {
-            expr_uses_only_columns(expr, allowed)
-                && expr_uses_only_columns(pattern, allowed)
-                && escape
-                    .as_deref()
-                    .is_none_or(|e| expr_uses_only_columns(e, allowed))
-        }
-    }
+        Expr::InSubquery { .. } | Expr::Exists { .. } | Expr::ScalarSubquery(_) => Err(()),
+        _ => Ok(true),
+    })
+    .is_ok()
 }
 
 fn join_key_affinity_compatible(
@@ -940,12 +849,8 @@ fn collect_subquery_expr_table_col_indices(
     table: &TableBinding,
     out: &mut Vec<usize>,
 ) {
-    match expr {
-        Expr::Literal(_)
-        | Expr::Parameter { .. }
-        | Expr::Exists { .. }
-        | Expr::ScalarSubquery(_) => {}
-        Expr::Column { table: qual, name } => {
+    visit_expr(expr, &mut |e| {
+        if let Expr::Column { table: qual, name } = e {
             let belongs = match qual.as_deref() {
                 Some(q) => {
                     q.eq_ignore_ascii_case(&table.qualifier)
@@ -960,63 +865,7 @@ fn collect_subquery_expr_table_col_indices(
                 out.push(idx);
             }
         }
-        Expr::Function { args, .. } => {
-            for arg in args {
-                collect_subquery_expr_table_col_indices(arg, table, out);
-            }
-        }
-        Expr::Unary { expr, .. }
-        | Expr::Collate { expr, .. }
-        | Expr::Cast { expr, .. }
-        | Expr::InSubquery { expr, .. } => {
-            collect_subquery_expr_table_col_indices(expr, table, out);
-        }
-        Expr::Binary { left, right, .. } => {
-            collect_subquery_expr_table_col_indices(left, table, out);
-            collect_subquery_expr_table_col_indices(right, table, out);
-        }
-        Expr::Between {
-            expr, low, high, ..
-        } => {
-            collect_subquery_expr_table_col_indices(expr, table, out);
-            collect_subquery_expr_table_col_indices(low, table, out);
-            collect_subquery_expr_table_col_indices(high, table, out);
-        }
-        Expr::InList { expr, list, .. } => {
-            collect_subquery_expr_table_col_indices(expr, table, out);
-            for item in list {
-                collect_subquery_expr_table_col_indices(item, table, out);
-            }
-        }
-        Expr::Case {
-            operand,
-            when_clauses,
-            else_clause,
-        } => {
-            if let Some(op) = operand {
-                collect_subquery_expr_table_col_indices(op, table, out);
-            }
-            for (w, t) in when_clauses {
-                collect_subquery_expr_table_col_indices(w, table, out);
-                collect_subquery_expr_table_col_indices(t, table, out);
-            }
-            if let Some(el) = else_clause {
-                collect_subquery_expr_table_col_indices(el, table, out);
-            }
-        }
-        Expr::Like {
-            expr,
-            pattern,
-            escape,
-            ..
-        } => {
-            collect_subquery_expr_table_col_indices(expr, table, out);
-            collect_subquery_expr_table_col_indices(pattern, table, out);
-            if let Some(esc) = escape {
-                collect_subquery_expr_table_col_indices(esc, table, out);
-            }
-        }
-    }
+    });
 }
 
 fn collect_table_col_indices(
@@ -1025,12 +874,8 @@ fn collect_table_col_indices(
     all_columns: &[BoundColumn],
     out: &mut Vec<usize>,
 ) {
-    match expr {
-        Expr::Literal(_)
-        | Expr::Parameter { .. }
-        | Expr::Exists { .. }
-        | Expr::ScalarSubquery(_) => {}
-        Expr::Column { table: qual, name } => {
+    visit_expr(expr, &mut |e| {
+        if let Expr::Column { table: qual, name } = e {
             let belongs = if let Some(q) = qual {
                 q.eq_ignore_ascii_case(&table.qualifier)
             } else {
@@ -1047,61 +892,7 @@ fn collect_table_col_indices(
                 out.push(idx);
             }
         }
-        Expr::Function { args, .. } => {
-            for arg in args {
-                collect_table_col_indices(arg, table, all_columns, out);
-            }
-        }
-        Expr::Unary { expr, .. } | Expr::Collate { expr, .. } | Expr::InSubquery { expr, .. } => {
-            collect_table_col_indices(expr, table, all_columns, out);
-        }
-        Expr::Binary { left, right, .. } => {
-            collect_table_col_indices(left, table, all_columns, out);
-            collect_table_col_indices(right, table, all_columns, out);
-        }
-        Expr::Between {
-            expr, low, high, ..
-        } => {
-            collect_table_col_indices(expr, table, all_columns, out);
-            collect_table_col_indices(low, table, all_columns, out);
-            collect_table_col_indices(high, table, all_columns, out);
-        }
-        Expr::InList { expr, list, .. } => {
-            collect_table_col_indices(expr, table, all_columns, out);
-            for item in list {
-                collect_table_col_indices(item, table, all_columns, out);
-            }
-        }
-        Expr::Case {
-            operand,
-            when_clauses,
-            else_clause,
-        } => {
-            if let Some(op) = operand {
-                collect_table_col_indices(op, table, all_columns, out);
-            }
-            for (w, t) in when_clauses {
-                collect_table_col_indices(w, table, all_columns, out);
-                collect_table_col_indices(t, table, all_columns, out);
-            }
-            if let Some(el) = else_clause {
-                collect_table_col_indices(el, table, all_columns, out);
-            }
-        }
-        Expr::Cast { expr, .. } => collect_table_col_indices(expr, table, all_columns, out),
-        Expr::Like {
-            expr,
-            pattern,
-            escape,
-            ..
-        } => {
-            collect_table_col_indices(expr, table, all_columns, out);
-            collect_table_col_indices(pattern, table, all_columns, out);
-            if let Some(esc) = escape {
-                collect_table_col_indices(esc, table, all_columns, out);
-            }
-        }
-    }
+    });
 }
 
 fn collect_applicable_predicates(
@@ -1144,144 +935,49 @@ pub(crate) enum QualifierRefs {
     Unresolved,
 }
 
-#[allow(clippy::too_many_lines)]
 pub(crate) fn referenced_qualifiers(expr: &Expr, all_columns: &[BoundColumn]) -> QualifierRefs {
     enum State {
-        Ok,
         Ambiguous,
         Unresolved,
     }
 
-    #[allow(clippy::too_many_lines)]
-    fn visit(expr: &Expr, all_columns: &[BoundColumn], out: &mut Vec<String>) -> State {
-        match expr {
-            Expr::Literal(_)
-            | Expr::Parameter { .. }
-            | Expr::Exists { .. }
-            | Expr::ScalarSubquery(_) => State::Ok,
-            Expr::Column { table, name } => {
-                let qual = if let Some(q) = table {
-                    let exists = all_columns.iter().any(|c| {
-                        c.qualifier.eq_ignore_ascii_case(q)
-                            && c.column.name.eq_ignore_ascii_case(name)
-                    });
-                    if !exists {
-                        return State::Unresolved;
-                    }
-                    q.clone()
-                } else {
-                    let mut found: Option<&str> = None;
-                    for c in all_columns {
-                        if c.column.name.eq_ignore_ascii_case(name) {
-                            if found.is_some() {
-                                return State::Ambiguous;
-                            }
-                            found = Some(&c.qualifier);
-                        }
-                    }
-                    let Some(q) = found else {
-                        return State::Unresolved;
-                    };
-                    q.to_owned()
-                };
-                if !out
-                    .iter()
-                    .any(|existing| existing.eq_ignore_ascii_case(&qual))
-                {
-                    out.push(qual);
-                }
-                State::Ok
-            }
-            Expr::Function { args, .. } => {
-                for arg in args {
-                    match visit(arg, all_columns, out) {
-                        State::Ok => {}
-                        err => return err,
-                    }
-                }
-                State::Ok
-            }
-            Expr::Unary { expr, .. } | Expr::Collate { expr, .. } | Expr::Cast { expr, .. } => {
-                visit(expr, all_columns, out)
-            }
-            Expr::Binary { left, right, .. } => match visit(left, all_columns, out) {
-                State::Ok => visit(right, all_columns, out),
-                err => err,
-            },
-            Expr::Between {
-                expr, low, high, ..
-            } => match visit(expr, all_columns, out) {
-                State::Ok => match visit(low, all_columns, out) {
-                    State::Ok => visit(high, all_columns, out),
-                    err => err,
-                },
-                err => err,
-            },
-            Expr::InList { expr, list, .. } => {
-                match visit(expr, all_columns, out) {
-                    State::Ok => {}
-                    err => return err,
-                }
-                for item in list {
-                    match visit(item, all_columns, out) {
-                        State::Ok => {}
-                        err => return err,
-                    }
-                }
-                State::Ok
-            }
-            Expr::InSubquery { expr, .. } => visit(expr, all_columns, out),
-            Expr::Case {
-                operand,
-                when_clauses,
-                else_clause,
-            } => {
-                if let Some(op) = operand {
-                    match visit(op, all_columns, out) {
-                        State::Ok => {}
-                        err => return err,
-                    }
-                }
-                for (w, t) in when_clauses {
-                    match visit(w, all_columns, out) {
-                        State::Ok => {}
-                        err => return err,
-                    }
-                    match visit(t, all_columns, out) {
-                        State::Ok => {}
-                        err => return err,
-                    }
-                }
-                if let Some(el) = else_clause {
-                    visit(el, all_columns, out)
-                } else {
-                    State::Ok
-                }
-            }
-            Expr::Like {
-                expr,
-                pattern,
-                escape,
-                ..
-            } => match visit(expr, all_columns, out) {
-                State::Ok => match visit(pattern, all_columns, out) {
-                    State::Ok => {
-                        if let Some(esc) = escape {
-                            visit(esc, all_columns, out)
-                        } else {
-                            State::Ok
-                        }
-                    }
-                    err => err,
-                },
-                err => err,
-            },
-        }
-    }
     let mut out = Vec::new();
-    match visit(expr, all_columns, &mut out) {
-        State::Ok => QualifierRefs::Resolved(out),
-        State::Ambiguous => QualifierRefs::Ambiguous,
-        State::Unresolved => QualifierRefs::Unresolved,
+    match try_visit_expr(expr, &mut |e| {
+        if let Expr::Column { table, name } = e {
+            let qual = if let Some(q) = table {
+                let exists = all_columns.iter().any(|c| {
+                    c.qualifier.eq_ignore_ascii_case(q) && c.column.name.eq_ignore_ascii_case(name)
+                });
+                if !exists {
+                    return Err(State::Unresolved);
+                }
+                q.clone()
+            } else {
+                let mut found: Option<&str> = None;
+                for c in all_columns {
+                    if c.column.name.eq_ignore_ascii_case(name) {
+                        if found.is_some() {
+                            return Err(State::Ambiguous);
+                        }
+                        found = Some(&c.qualifier);
+                    }
+                }
+                let Some(q) = found else {
+                    return Err(State::Unresolved);
+                };
+                q.to_owned()
+            };
+            if !out
+                .iter()
+                .any(|existing: &String| existing.eq_ignore_ascii_case(&qual))
+            {
+                out.push(qual);
+            }
+        }
+        Ok(true)
+    }) {
+        Ok(()) => QualifierRefs::Resolved(out),
+        Err(State::Ambiguous) => QualifierRefs::Ambiguous,
+        Err(State::Unresolved) => QualifierRefs::Unresolved,
     }
 }
