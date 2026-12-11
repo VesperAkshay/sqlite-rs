@@ -31,6 +31,16 @@ impl<S: PageStore> Pager<S> {
         })
     }
 
+    /// Configures the maximum number of dirty pages allowed in memory during a write transaction
+    /// (clamped to at least the clean cache `capacity`).
+    pub fn set_max_dirty_pages(&self, max_dirty_pages: usize) {
+        let mut guard = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.set_max_dirty_pages(max_dirty_pages);
+    }
+
     /// Configures or updates the active WAL snapshot overlay for reads and commits.
     ///
     /// Logical committed page count derives from `index.snapshot_db_pages(read_mark)`

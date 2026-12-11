@@ -87,6 +87,7 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
             None => open_wal_store_and_coord(&store),
         };
         let mut pager = Pager::open(store, cache_capacity)?;
+        pager.set_max_dirty_pages(4_096.max(cache_capacity));
         if pager.store().header().is_wal_mode() {
             let (wal_gen, mx_frame) = sync_wal_from_store(&mut pager, &wal, &wal_coord)?;
             let idx_arc = Arc::clone(

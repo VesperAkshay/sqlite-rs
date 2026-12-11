@@ -1271,6 +1271,191 @@ fn free_overflow_chain_from(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn reclaim_free_span_in_page(
+    page: &mut [u8],
+    header_offset: usize,
+    content_start: usize,
+    first_fb: u16,
+    existing_frag: u8,
+    span_start: usize,
+    span_len: usize,
+    recorder: &mut dyn LeafPatchRecorder,
+) -> Result<bool, BtreeError> {
+    if span_len == 0 {
+        return Ok(true);
+    }
+    if span_len < 4 {
+        let Some(added) = u8::try_from(span_len).ok() else {
+            return Ok(false);
+        };
+        let Some(new_frag) = existing_frag.checked_add(added).filter(|&f| f <= 60) else {
+            return Ok(false);
+        };
+        recorder.save_range(page, header_offset + 7, 1);
+        recorder.save_range(page, span_start, span_len);
+        page[header_offset + 7] = new_frag;
+        page[span_start..span_start + span_len].fill(0);
+        return Ok(true);
+    }
+
+    let (prev, curr) = find_enclosing_freeblocks(page, first_fb, span_start, span_len)?;
+    let right_coalesce = curr != 0 && span_start + span_len == curr;
+    let (merged_size, merged_next) = if right_coalesce {
+        let nn = usize::from(read_u16_be(page, curr)?);
+        let ns = usize::from(read_u16_be(page, curr + 2)?);
+        (span_len + ns, nn)
+    } else {
+        (span_len, curr)
+    };
+    let next_u16 = u16::try_from(merged_next).map_err(|_| BtreeError::PageFull)?;
+    let left_coalesce_total = if let Some((p_off, p_size)) = prev
+        && p_off + p_size == span_start
+    {
+        Some((
+            p_off,
+            u16::try_from(p_size + merged_size).map_err(|_| BtreeError::PageFull)?,
+        ))
+    } else {
+        None
+    };
+    let (merged_u16, start_u16) = (
+        u16::try_from(merged_size).map_err(|_| BtreeError::PageFull)?,
+        u16::try_from(span_start).map_err(|_| BtreeError::PageFull)?,
+    );
+
+    recorder.save_range(page, header_offset + 1, 2);
+    recorder.save_range(page, span_start, span_len);
+    if right_coalesce {
+        recorder.save_range(page, curr, 4);
+    }
+    if let Some((p_off, _)) = prev {
+        recorder.save_range(
+            page,
+            p_off,
+            if left_coalesce_total.is_some() { 4 } else { 2 },
+        );
+    }
+
+    if right_coalesce {
+        page[curr..curr + 4].fill(0);
+    }
+    page[span_start..span_start + span_len].fill(0);
+
+    if let Some((p_off, total_size)) = left_coalesce_total {
+        page[p_off..p_off + 2].copy_from_slice(&next_u16.to_be_bytes());
+        page[p_off + 2..p_off + 4].copy_from_slice(&total_size.to_be_bytes());
+    } else {
+        page[span_start..span_start + 2].copy_from_slice(&next_u16.to_be_bytes());
+        page[span_start + 2..span_start + 4].copy_from_slice(&merged_u16.to_be_bytes());
+        if let Some((p_off, _)) = prev {
+            page[p_off..p_off + 2].copy_from_slice(&start_u16.to_be_bytes());
+        } else {
+            page[header_offset + 1..header_offset + 3].copy_from_slice(&start_u16.to_be_bytes());
+        }
+    }
+
+    trim_leading_freeblock_if_at_content_start(page, header_offset, content_start, recorder)?;
+    Ok(true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_replace_table_leaf_cell_in_place(
+    page: &mut [u8],
+    leaf_page: u32,
+    usable_size: usize,
+    cell_idx: usize,
+    old_start: usize,
+    old_len: usize,
+    new_bytes: &[u8],
+    recorder: &mut dyn LeafPatchRecorder,
+) -> Result<bool, BtreeError> {
+    let view = BtreePageView::parse_with_usable(page, leaf_page, usable_size)?;
+    if view.page_type() != BtreePageType::LeafTable {
+        return Err(BtreeError::UnexpectedPageType(view.page_type()));
+    }
+    let header_offset = if leaf_page == 1 { 100 } else { 0 };
+    let pointer_end = view.pointer_end();
+    let content_start = view.effective_content_start();
+    let first_fb = view.first_freeblock();
+    let existing_frag = view.fragmented_free_bytes();
+    let ptr_off = header_offset + 8 + cell_idx * 2;
+    let new_len = new_bytes.len();
+
+    if new_len == old_len {
+        let Some(end) = old_start.checked_add(old_len) else {
+            return Err(BtreeError::PayloadLengthOverflow);
+        };
+        if end > usable_size || end > page.len() {
+            return Err(BtreeError::PayloadLengthOverflow);
+        }
+        recorder.save_range(page, old_start, old_len);
+        page[old_start..end].copy_from_slice(new_bytes);
+        return Ok(true);
+    }
+
+    if new_len < old_len {
+        let Some(end) = old_start.checked_add(old_len) else {
+            return Err(BtreeError::PayloadLengthOverflow);
+        };
+        if end > usable_size || end > page.len() {
+            return Err(BtreeError::PayloadLengthOverflow);
+        }
+        let span_start = old_start + new_len;
+        let span_len = old_len - new_len;
+        // Validate / check if tiny fragment fits before writing new_bytes so Ok(false) leaves page untouched.
+        if span_len < 4 && usize::from(existing_frag) + span_len > 60 {
+            return Ok(false);
+        }
+        recorder.save_range(page, old_start, new_len);
+        page[old_start..span_start].copy_from_slice(new_bytes);
+        let ok = reclaim_free_span_in_page(
+            page,
+            header_offset,
+            content_start,
+            first_fb,
+            existing_frag,
+            span_start,
+            span_len,
+            recorder,
+        )?;
+        debug_assert!(ok);
+        return Ok(ok);
+    }
+
+    // Growing: place new_bytes at `content_start - new_len` if contiguous space suffices.
+    let contiguous_free = content_start.saturating_sub(pointer_end);
+    if contiguous_free < new_len {
+        return Ok(false);
+    }
+    if old_len < 4 && usize::from(existing_frag) + old_len > 60 {
+        return Ok(false);
+    }
+    let new_start = content_start - new_len;
+    let new_start_u16 = u16::try_from(new_start).map_err(|_| BtreeError::PageFull)?;
+    let encoded_cs = encode_content_start(new_start)?;
+
+    recorder.save_range(page, header_offset + 5, 2);
+    recorder.save_range(page, ptr_off, 2);
+    recorder.save_range(page, new_start, new_len);
+    page[new_start..content_start].copy_from_slice(new_bytes);
+    page[ptr_off..ptr_off + 2].copy_from_slice(&new_start_u16.to_be_bytes());
+    page[header_offset + 5..header_offset + 7].copy_from_slice(&encoded_cs.to_be_bytes());
+
+    let ok = reclaim_free_span_in_page(
+        page,
+        header_offset,
+        new_start,
+        first_fb,
+        existing_frag,
+        old_start,
+        old_len,
+        recorder,
+    )?;
+    debug_assert!(ok);
+    Ok(ok)
+}
+
 fn replace_in_staged(
     staged: &mut dyn BtreeWorkspace,
     root_page: u32,
@@ -1302,21 +1487,22 @@ fn replace_in_staged(
         return Err(err);
     }
 
-    // Equal-length inline overwrite fast path (strictly guarded to non-overflow old cells so
-    // existing overflow chains are never orphaned).
-    if !old_has_overflow && new_cell.len() == old_len {
+    // In-place overwrite fast path (equal, shrinking, or growing into contiguous free space),
+    // strictly guarded to non-overflow old cells so existing overflow chains are never orphaned.
+    if !old_has_overflow {
         let new_bytes = new_cell.as_slice();
         let did_in_place =
             staged.try_mutate_leaf_in_place(leaf_page, &mut |page_mut, recorder| {
-                let Some(end) = old_start.checked_add(old_len) else {
-                    return Err(BtreeError::PayloadLengthOverflow);
-                };
-                if end > usable_size || end > page_mut.len() {
-                    return Err(BtreeError::PayloadLengthOverflow);
-                }
-                recorder.save_range(page_mut, old_start, old_len);
-                page_mut[old_start..end].copy_from_slice(new_bytes);
-                Ok(true)
+                try_replace_table_leaf_cell_in_place(
+                    page_mut,
+                    leaf_page,
+                    usable_size,
+                    idx,
+                    old_start,
+                    old_len,
+                    new_bytes,
+                    recorder,
+                )
             })?;
         if did_in_place {
             staged.return_scratch(new_cell);
@@ -1325,17 +1511,19 @@ fn replace_in_staged(
             return Ok(());
         }
 
-        let mut leaf_buf = staged.take_page_buf(leaf_page)?;
-        let end = old_start
-            .checked_add(old_len)
-            .filter(|&e| e <= usable_size && e <= leaf_buf.len())
-            .ok_or(BtreeError::PayloadLengthOverflow)?;
-        leaf_buf[old_start..end].copy_from_slice(new_bytes);
-        staged.put_modified(leaf_page, leaf_buf);
-        staged.return_scratch(new_cell);
-        #[cfg(feature = "write-profile")]
-        crate::write_profile::with_write_profile_mut(|p| p.table_inplace_updates += 1);
-        return Ok(());
+        if new_bytes.len() == old_len {
+            let mut leaf_buf = staged.take_page_buf(leaf_page)?;
+            let end = old_start
+                .checked_add(old_len)
+                .filter(|&e| e <= usable_size && e <= leaf_buf.len())
+                .ok_or(BtreeError::PayloadLengthOverflow)?;
+            leaf_buf[old_start..end].copy_from_slice(new_bytes);
+            staged.put_modified(leaf_page, leaf_buf);
+            staged.return_scratch(new_cell);
+            #[cfg(feature = "write-profile")]
+            crate::write_profile::with_write_profile_mut(|p| p.table_inplace_updates += 1);
+            return Ok(());
+        }
     }
 
     let leaf_buf = staged.take_page_buf(leaf_page)?;

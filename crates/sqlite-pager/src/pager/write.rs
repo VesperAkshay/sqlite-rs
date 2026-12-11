@@ -272,6 +272,7 @@ impl<S: WritablePageStore> Pager<S> {
             reused_freelist: false,
             scratch: batch_scratch,
             rightmost_hints,
+            on_first_dirty: &mut on_first_dirty,
             deferred_error: None,
         };
 
@@ -420,6 +421,7 @@ impl<S: WritablePageStore> Pager<S> {
             mut allocated,
             scratch,
             rightmost_hints,
+            on_first_dirty,
             ..
         } = ws;
         if let Some(stmt_undo) = self.statement_undo.as_mut() {

@@ -115,6 +115,7 @@ pub(super) struct PagerBatchWorkspace<'a, S: WritablePageStore> {
     pub(super) reused_freelist: bool,
     pub(super) scratch: Vec<u8>,
     pub(super) rightmost_hints: Vec<(u32, RightmostLeafHint)>,
+    pub(super) on_first_dirty: &'a mut dyn FnMut(PageId, &[u8]),
     pub(super) deferred_error: Option<PagerError>,
 }
 
@@ -300,13 +301,18 @@ impl<S: WritablePageStore> BtreeWorkspace for PagerBatchWorkspace<'_, S> {
             return f(slice, &mut noop);
         }
 
-        // Clean pages fall back to `take_page_buf` so Layer B receives a full
-        // pre-batch snapshot via `on_first_dirty`, while already-dirty unshared
-        // frames use compact `PatchRanges` records in `undo_arena`.
-        let Some(slice) = self
+        let clean_key = self.clean_key(page_id);
+        let (was_dirty, slice) = if let Some(slice) = self
             .cache
             .try_unshared_dirty_mut_slice_in_batch(page_id, true)
-        else {
+        {
+            (true, slice)
+        } else if let Some(slice) =
+            self.cache
+                .try_promote_clean_for_patch_in_batch(page_id, clean_key, self.on_first_dirty)
+        {
+            (false, slice)
+        } else {
             return Ok(false);
         };
 
@@ -331,17 +337,23 @@ impl<S: WritablePageStore> BtreeWorkspace for PagerBatchWorkspace<'_, S> {
                 if has_changes {
                     self.undo.push(BatchUndoOp::PatchRanges {
                         page_id,
+                        was_dirty,
                         start_range_idx,
                         end_range_idx,
                         shift,
                     });
                     #[cfg(feature = "write-profile")]
                     crate::write_profile::record_undo_patch(bytes);
+                } else if !was_dirty {
+                    self.cache.discard_promoted_dirty_in_batch(page_id);
                 }
                 Ok(true)
             }
             Ok(false) => {
                 rec.discard();
+                if !was_dirty {
+                    self.cache.discard_promoted_dirty_in_batch(page_id);
+                }
                 Ok(false)
             }
             Err(err) => {
@@ -350,10 +362,13 @@ impl<S: WritablePageStore> BtreeWorkspace for PagerBatchWorkspace<'_, S> {
                     let shift = rec.shift;
                     self.undo.push(BatchUndoOp::PatchRanges {
                         page_id,
+                        was_dirty,
                         start_range_idx,
                         end_range_idx,
                         shift,
                     });
+                } else if !was_dirty {
+                    self.cache.discard_promoted_dirty_in_batch(page_id);
                 }
                 Err(err)
             }
