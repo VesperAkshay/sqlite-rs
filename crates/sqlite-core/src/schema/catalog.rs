@@ -6,15 +6,17 @@ use sqlite_storage::{LockableStore, PageId, PageStore, WritablePageStore};
 use sqlite_types::{TableLeafCell, Value};
 
 use crate::schema::table::{
-    parse_autoindex_ordinal, rewrite_add_column_sql, rewrite_rename_column_in_index_sql,
-    rewrite_rename_column_in_table_sql, rewrite_rename_table_in_index_sql,
-    rewrite_rename_table_in_table_sql,
+    parse_autoindex_ordinal, rewrite_add_column_sql, rewrite_fk_parent_table_in_table_sql,
+    rewrite_rename_column_in_index_sql, rewrite_rename_column_in_table_sql,
+    rewrite_rename_table_in_index_sql, rewrite_rename_table_in_table_sql,
 };
 use crate::schema::{
     ColumnSchema, DatabaseStats, IndexSchema, SQLITE_STAT1_SQL, SQLITE_STAT1_TABLE, SchemaError,
-    TableSchema,
+    TableSchema, ViewSchema,
 };
-use crate::sql::{AlterTableAction, ColumnDef, IndexColumnDef, TableConstraint, parse_statement};
+use crate::sql::{
+    AlterTableAction, ColumnDef, IndexColumnDef, QueryExpr, TableConstraint, parse_statement,
+};
 use crate::transaction::{TransactionManager, WriteTransaction};
 
 const SQLITE_SCHEMA_ROOT_PAGE: u32 = 1;
@@ -26,6 +28,7 @@ type RenameColumnOps = (Vec<BtreeMutation>, Vec<(usize, String)>);
 pub struct Catalog {
     tables: Vec<TableSchema>,
     indexes: Vec<IndexSchema>,
+    views: Vec<ViewSchema>,
     next_schema_rowid: i64,
     version: u64,
 }
@@ -39,6 +42,7 @@ impl Catalog {
     #[allow(clippy::too_many_lines)]
     pub fn load_from_cells(cells: &[TableLeafCell]) -> Result<Self, SchemaError> {
         let mut tables = Vec::new();
+        let mut views = Vec::new();
         let mut deferred_indexes: Vec<(PageId, String, String)> = Vec::new();
         let mut deferred_autoindexes: Vec<(PageId, String, String)> = Vec::new();
         let mut max_rowid = 0i64;
@@ -63,6 +67,13 @@ impl Catalog {
                     )));
                 }
             };
+
+            if obj_type.eq_ignore_ascii_case("view") {
+                if let Value::Text(sql) = &cell.values[4] {
+                    views.push(ViewSchema::from_sql(sql)?);
+                }
+                continue;
+            }
 
             let root_page = match cell.values[3] {
                 Value::Integer(raw) if raw >= 2 => {
@@ -159,6 +170,7 @@ impl Catalog {
         Ok(Self {
             tables,
             indexes,
+            views,
             next_schema_rowid,
             version: 0,
         })
@@ -221,6 +233,20 @@ impl Catalog {
         self.tables
             .iter()
             .find(|table| table.name.eq_ignore_ascii_case(name))
+    }
+
+    /// Looks up a view schema by name (case-insensitive).
+    #[must_use]
+    pub fn get_view(&self, name: &str) -> Option<&ViewSchema> {
+        self.views
+            .iter()
+            .find(|view| view.name.eq_ignore_ascii_case(name))
+    }
+
+    /// Returns all registered views in catalog order.
+    #[must_use]
+    pub fn views(&self) -> &[ViewSchema] {
+        &self.views
     }
 
     /// Looks up an index schema by name (case-insensitive).
@@ -340,6 +366,9 @@ impl Catalog {
     ) -> Result<&TableSchema, SchemaError> {
         if self.get_table(&name).is_some() {
             return Err(SchemaError::TableAlreadyExists(name));
+        }
+        if self.get_view(&name).is_some() {
+            return Err(SchemaError::ViewAlreadyExists(name));
         }
         if self.get_index(&name).is_some() {
             return Err(SchemaError::IndexAlreadyExists(name));
@@ -871,6 +900,11 @@ impl Catalog {
             .position(|t| t.name.eq_ignore_ascii_case(name));
 
         let Some(tbl_pos) = tbl_pos else {
+            if self.get_view(name).is_some() {
+                return Err(SchemaError::InvalidCatalogRow(format!(
+                    "use DROP VIEW to delete view {name}"
+                )));
+            }
             if if_exists {
                 return Ok(());
             }
@@ -1134,9 +1168,12 @@ impl Catalog {
         if new_name.to_ascii_lowercase().starts_with("sqlite_") {
             return Err(SchemaError::ReservedTableName(new_name));
         }
-        if self.get_table(&new_name).is_some() || self.get_index(&new_name).is_some() {
+        if self.get_table(&new_name).is_some()
+            || self.get_view(&new_name).is_some()
+            || self.get_index(&new_name).is_some()
+        {
             return Err(SchemaError::InvalidAlterTable(format!(
-                "there is already another table or index with this name: {new_name}"
+                "there is already another table, view, or index with this name: {new_name}"
             )));
         }
 
@@ -1144,10 +1181,16 @@ impl Catalog {
         let schema_root = PageId::new(SQLITE_SCHEMA_ROOT_PAGE)?;
         let schema_cells = tx.read_table(schema_root)?;
 
-        let new_table_sql = rewrite_rename_table_in_table_sql(&old_table.raw_sql, &new_name)?;
+        let mut new_table_sql = rewrite_rename_table_in_table_sql(&old_table.raw_sql, &new_name)?;
+        if let Some(rewritten_self_fk) =
+            rewrite_fk_parent_table_in_table_sql(&new_table_sql, &old_table.name, &new_name)?
+        {
+            new_table_sql = rewritten_self_fk;
+        }
         let mut ops: Vec<BtreeMutation> = Vec::new();
         let mut rewritten_indexes: Vec<(usize, String)> = Vec::new();
         let mut rewritten_autoindexes: Vec<(usize, String)> = Vec::new();
+        let mut rewritten_fk_tables: Vec<(usize, String)> = Vec::new();
 
         for cell in &schema_cells {
             if cell.values.len() < 5 {
@@ -1176,6 +1219,26 @@ impl Catalog {
                     new_rowid: cell.rowid,
                     values: updated_row,
                 });
+            } else if obj_type.eq_ignore_ascii_case("table")
+                && let Value::Text(child_sql) = &cell.values[4]
+                && let Some(rewritten_child_sql) =
+                    rewrite_fk_parent_table_in_table_sql(child_sql, &old_table.name, &new_name)?
+            {
+                let mut updated_row = cell.values.clone();
+                updated_row[4] = Value::Text(rewritten_child_sql.clone());
+                ops.push(BtreeMutation::TableUpdate {
+                    root_page: schema_root,
+                    old_rowid: cell.rowid,
+                    new_rowid: cell.rowid,
+                    values: updated_row,
+                });
+                if let Some(pos) = self
+                    .tables
+                    .iter()
+                    .position(|t| t.name.eq_ignore_ascii_case(obj_name))
+                {
+                    rewritten_fk_tables.push((pos, rewritten_child_sql));
+                }
             } else if obj_type.eq_ignore_ascii_case("index")
                 && tbl_name.eq_ignore_ascii_case(&old_table.name)
             {
@@ -1248,7 +1311,14 @@ impl Catalog {
         tx.mark_schema_modified();
 
         self.tables[tbl_pos].name.clone_from(&new_name);
-        self.tables[tbl_pos].raw_sql = new_table_sql;
+        self.tables[tbl_pos].raw_sql.clone_from(&new_table_sql);
+        self.tables[tbl_pos].foreign_keys =
+            TableSchema::from_sql(self.tables[tbl_pos].root_page, &new_table_sql)?.foreign_keys;
+        for (pos, child_sql) in rewritten_fk_tables {
+            self.tables[pos].foreign_keys =
+                TableSchema::from_sql(self.tables[pos].root_page, &child_sql)?.foreign_keys;
+            self.tables[pos].raw_sql = child_sql;
+        }
         for (pos, idx_sql) in rewritten_indexes {
             self.indexes[pos].table_name.clone_from(&new_name);
             self.indexes[pos].raw_sql = idx_sql;
@@ -1470,10 +1540,118 @@ impl Catalog {
         tx.execute_mutations(&ops)?;
         tx.mark_schema_modified();
 
+        let parsed_updated = TableSchema::from_sql(self.tables[tbl_pos].root_page, &new_table_sql)?;
         self.tables[tbl_pos].columns.push(col_schema);
-        self.tables[tbl_pos].checks =
-            TableSchema::from_sql(self.tables[tbl_pos].root_page, &new_table_sql)?.checks;
+        self.tables[tbl_pos].checks = parsed_updated.checks;
+        self.tables[tbl_pos].foreign_keys = parsed_updated.foreign_keys;
         self.tables[tbl_pos].raw_sql = new_table_sql;
+        self.version = self.version.wrapping_add(1);
+        Ok(())
+    }
+
+    /// Registers a `CREATE VIEW` in `sqlite_schema` (`rootpage = 0`) and updates the catalog.
+    ///
+    /// # Errors
+    /// Returns [`SchemaError`] if the name is reserved, already exists, or writing fails.
+    pub fn create_view<S: LockableStore + WritablePageStore, J: JournalStore>(
+        &mut self,
+        tx: &mut WriteTransaction<'_, S, J>,
+        if_not_exists: bool,
+        name: String,
+        columns: Option<Vec<String>>,
+        query: QueryExpr,
+        raw_sql: String,
+    ) -> Result<(), SchemaError> {
+        let lower = name.to_ascii_lowercase();
+        if lower.starts_with("sqlite_") {
+            return Err(SchemaError::ReservedTableName(name));
+        }
+        if self.get_table(&name).is_some() {
+            return Err(SchemaError::TableAlreadyExists(name));
+        }
+        if self.get_index(&name).is_some() {
+            return Err(SchemaError::IndexAlreadyExists(name));
+        }
+        if self.get_view(&name).is_some() {
+            if if_not_exists {
+                return Ok(());
+            }
+            return Err(SchemaError::ViewAlreadyExists(name));
+        }
+
+        let schema_rowid = self.next_schema_rowid;
+        let row = [
+            Value::Text("view".to_owned()),
+            Value::Text(name.clone()),
+            Value::Text(name.clone()),
+            Value::Integer(0),
+            Value::Text(raw_sql.clone()),
+        ];
+        tx.insert_table_row(PageId::new(SQLITE_SCHEMA_ROOT_PAGE)?, schema_rowid, &row)?;
+        tx.mark_schema_modified();
+        self.next_schema_rowid = schema_rowid.checked_add(1).ok_or_else(|| {
+            SchemaError::InvalidCatalogRow("sqlite_schema rowid overflow".to_owned())
+        })?;
+        self.views.push(ViewSchema {
+            name,
+            columns,
+            query,
+            raw_sql,
+        });
+        self.version = self.version.wrapping_add(1);
+        Ok(())
+    }
+
+    /// Drops a named view from `sqlite_schema` and removes it from the in-memory catalog.
+    ///
+    /// # Errors
+    /// Returns [`SchemaError`] if `name` is a table, missing (without `IF EXISTS`), or writing fails.
+    pub fn drop_view<S: LockableStore + WritablePageStore, J: JournalStore>(
+        &mut self,
+        tx: &mut WriteTransaction<'_, S, J>,
+        name: &str,
+        if_exists: bool,
+    ) -> Result<(), SchemaError> {
+        if self.get_table(name).is_some() {
+            return Err(SchemaError::InvalidCatalogRow(format!(
+                "use DROP TABLE to delete table {name}"
+            )));
+        }
+        let Some(pos) = self
+            .views
+            .iter()
+            .position(|v| v.name.eq_ignore_ascii_case(name))
+        else {
+            if if_exists {
+                return Ok(());
+            }
+            return Err(SchemaError::ViewNotFound(name.to_owned()));
+        };
+
+        let view_name = self.views[pos].name.clone();
+        let schema_root = PageId::new(SQLITE_SCHEMA_ROOT_PAGE)?;
+        let schema_cells = tx.read_table(schema_root)?;
+        let mut ops = Vec::new();
+        for cell in &schema_cells {
+            if cell.values.len() < 5 {
+                continue;
+            }
+            let Some(Value::Text(obj_type)) = cell.values.first() else {
+                continue;
+            };
+            let Some(Value::Text(obj_name)) = cell.values.get(1) else {
+                continue;
+            };
+            if obj_type.eq_ignore_ascii_case("view") && obj_name.eq_ignore_ascii_case(&view_name) {
+                ops.push(BtreeMutation::TableDelete {
+                    root_page: schema_root,
+                    rowid: cell.rowid,
+                });
+            }
+        }
+        tx.execute_mutations(&ops)?;
+        tx.mark_schema_modified();
+        self.views.remove(pos);
         self.version = self.version.wrapping_add(1);
         Ok(())
     }

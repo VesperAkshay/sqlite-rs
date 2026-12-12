@@ -1,14 +1,96 @@
 use super::{
-    ActiveDeferredTx, BtreeMutation, Catalog, DatabaseStats, EngineError, ExecutionResult,
-    ExecutionStats, InsertPlanCache, InsertSource, JournalStore, LockableStore, Params,
-    PhysicalPlan, PhysicalPlanner, PlanBuilder, PreparedStatement, QueryResult, Row, Rows,
+    ActiveDeferredTx, BtreeMutation, Catalog, ConflictAction, DatabaseStats, EngineError,
+    ExecutionResult, ExecutionStats, InsertPlanCache, InsertSource, JournalStore, LockableStore,
+    Params, PhysicalPlan, PhysicalPlanner, PlanBuilder, PreparedStatement, QueryResult, Row, Rows,
     RowsReader, SchemaState, Statement, TxControlOp, Value, WritablePageStore, WriteTransaction,
     collect_exactly_one_row, collect_optional_row, ensure_compiled_parts, ensure_compiled_plan,
     execute_in_tx_ref, execute_read_pragma, explain_physical_plan, is_mutating_pragma,
-    open_rows_from_plan, parse_statement_for_prepare, parse_statements, run_query_with_metrics,
-    try_execute_cached_insert, validate_preparable_statement, validate_query_statement,
-    with_session_counters,
+    is_returning_dml_stmt, open_rows_from_plan, parse_statement_for_prepare, parse_statements,
+    run_query_with_metrics, try_execute_cached_insert, validate_preparable_statement,
+    validate_query_statement, with_session_counters,
 };
+
+fn is_or_rollback_constraint_err(plan: &PhysicalPlan, err: &EngineError) -> bool {
+    let is_or_rollback = matches!(
+        plan,
+        PhysicalPlan::TableInsert(ins) if ins.conflict_action == ConflictAction::Rollback
+    ) || matches!(
+        plan,
+        PhysicalPlan::TableUpdate { plan: upd, .. }
+            if upd.conflict_action == ConflictAction::Rollback
+    );
+    is_or_rollback
+        && matches!(
+            err,
+            EngineError::Constraint { .. }
+                | EngineError::Schema(crate::schema::SchemaError::NotNullViolation { .. })
+        )
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct ActiveSavepoint {
+    pub(super) name: String,
+    pub(super) pager_idx: usize,
+    pub(super) catalog: Catalog,
+    pub(super) stats: DatabaseStats,
+    pub(super) generation: u64,
+}
+
+pub(super) fn push_savepoint_on_tx<S: LockableStore + WritablePageStore, J: JournalStore>(
+    tx: &mut WriteTransaction<'_, S, J>,
+    schema: &SchemaState,
+    savepoints: &mut Vec<ActiveSavepoint>,
+    name: &str,
+) {
+    let pager_idx = tx.begin_savepoint_undo();
+    savepoints.push(ActiveSavepoint {
+        name: name.to_owned(),
+        pager_idx,
+        catalog: schema.catalog.clone(),
+        stats: schema.stats.clone(),
+        generation: schema.catalog_generation,
+    });
+}
+
+pub(super) fn release_savepoint_on_tx<S: LockableStore + WritablePageStore, J: JournalStore>(
+    tx: &mut WriteTransaction<'_, S, J>,
+    savepoints: &mut Vec<ActiveSavepoint>,
+    name: &str,
+) -> Result<(), EngineError> {
+    let Some(pos) = savepoints
+        .iter()
+        .rposition(|sp| sp.name.eq_ignore_ascii_case(name))
+    else {
+        return Err(EngineError::Execution(format!("no such savepoint: {name}")));
+    };
+    let pager_idx = savepoints[pos].pager_idx;
+    savepoints.truncate(pos);
+    tx.release_savepoint_undo(pager_idx);
+    Ok(())
+}
+
+pub(super) fn rollback_to_savepoint_on_tx<S: LockableStore + WritablePageStore, J: JournalStore>(
+    tx: &mut WriteTransaction<'_, S, J>,
+    schema: &mut SchemaState,
+    insert_cache: &mut InsertPlanCache,
+    savepoints: &mut Vec<ActiveSavepoint>,
+    name: &str,
+) -> Result<(), EngineError> {
+    let Some(pos) = savepoints
+        .iter()
+        .rposition(|sp| sp.name.eq_ignore_ascii_case(name))
+    else {
+        return Err(EngineError::Execution(format!("no such savepoint: {name}")));
+    };
+    let pager_idx = savepoints[pos].pager_idx;
+    schema.catalog = savepoints[pos].catalog.clone();
+    schema.stats = savepoints[pos].stats.clone();
+    schema.catalog_generation = savepoints[pos].generation;
+    insert_cache.clear();
+    savepoints.truncate(pos + 1);
+    tx.rollback_to_savepoint_undo(pager_idx);
+    Ok(())
+}
 
 impl<S: LockableStore + WritablePageStore, J: JournalStore> ActiveDeferredTx<'_, S, J> {
     pub(super) fn commit(self) -> Result<(), EngineError> {
@@ -66,6 +148,7 @@ pub(super) fn upgrade_deferred_to_write<
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn execute_in_deferred_tx<S: LockableStore + WritablePageStore, J: JournalStore>(
     active: &mut Option<ActiveDeferredTx<'_, S, J>>,
     schema: &mut SchemaState,
@@ -74,6 +157,7 @@ pub(super) fn execute_in_deferred_tx<S: LockableStore + WritablePageStore, J: Jo
     plan: &PhysicalPlan,
     insert_ops: &mut Vec<BtreeMutation>,
     params: &[Value],
+    foreign_keys_enabled: bool,
 ) -> Result<ExecutionResult, EngineError> {
     let is_read_only = matches!(
         plan,
@@ -126,6 +210,7 @@ pub(super) fn execute_in_deferred_tx<S: LockableStore + WritablePageStore, J: Jo
                 name,
                 arg.as_ref(),
                 rtx.sync_mode(),
+                foreign_keys_enabled,
             ),
             _ => unreachable!("guarded by is_read_only"),
         };
@@ -140,6 +225,7 @@ pub(super) fn execute_in_deferred_tx<S: LockableStore + WritablePageStore, J: Jo
         plan,
         insert_ops,
         params,
+        foreign_keys_enabled,
     )
 }
 
@@ -152,6 +238,8 @@ pub struct DeferredSession<'tx, S: LockableStore + WritablePageStore, J: Journal
     pub(super) session_counters: &'tx mut (i64, usize),
     pub(super) insert_cache: InsertPlanCache,
     pub(super) insert_ops: Vec<BtreeMutation>,
+    pub(super) savepoints: Vec<ActiveSavepoint>,
+    pub(super) foreign_keys_enabled: bool,
 }
 
 impl<S: LockableStore + WritablePageStore, J: JournalStore> DeferredSession<'_, S, J> {
@@ -182,6 +270,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> DeferredSession<'_, 
     /// Returns [`EngineError`] if parsing, planning, or execution fails, or
     /// [`EngineError::Transaction`] with [`TransactionError::BusySnapshot`] when
     /// upgrading a stale WAL snapshot on write.
+    #[allow(clippy::too_many_lines)]
     pub fn execute(&mut self, sql: &str) -> Result<Vec<ExecutionResult>, EngineError> {
         if !self.is_active() {
             return Err(EngineError::Execution(
@@ -197,13 +286,16 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> DeferredSession<'_, 
                 ));
             }
             if let Statement::Insert {
+                conflict_action: ConflictAction::Abort,
                 table,
                 alias: None,
                 columns,
                 source: InsertSource::Values(values),
                 on_conflict,
+                returning,
             } = &stmt
                 && on_conflict.is_empty()
+                && returning.is_empty()
             {
                 let tx = upgrade_deferred_to_write(&mut self.tx, self.schema)?;
                 match try_execute_cached_insert(
@@ -242,6 +334,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> DeferredSession<'_, 
                     let active = self.tx.take().ok_or_else(|| {
                         EngineError::Execution("transaction already closed".to_owned())
                     })?;
+                    self.savepoints.clear();
                     self.insert_cache.clear();
                     self.insert_ops.clear();
                     active.commit()?;
@@ -251,6 +344,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> DeferredSession<'_, 
                     let active = self.tx.take().ok_or_else(|| {
                         EngineError::Execution("transaction already closed".to_owned())
                     })?;
+                    self.savepoints.clear();
                     self.schema.loaded_schema_cookie = None;
                     self.schema.bump_generation();
                     self.insert_cache.clear();
@@ -258,7 +352,28 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> DeferredSession<'_, 
                     active.rollback()?;
                     ExecutionResult::Ok
                 }
-                other => execute_in_deferred_tx(
+                PhysicalPlan::TransactionControl(TxControlOp::Savepoint(name)) => {
+                    let tx = upgrade_deferred_to_write(&mut self.tx, self.schema)?;
+                    push_savepoint_on_tx(tx, self.schema, &mut self.savepoints, &name);
+                    ExecutionResult::Ok
+                }
+                PhysicalPlan::TransactionControl(TxControlOp::Release(name)) => {
+                    let tx = upgrade_deferred_to_write(&mut self.tx, self.schema)?;
+                    release_savepoint_on_tx(tx, &mut self.savepoints, &name)?;
+                    ExecutionResult::Ok
+                }
+                PhysicalPlan::TransactionControl(TxControlOp::RollbackTo(name)) => {
+                    let tx = upgrade_deferred_to_write(&mut self.tx, self.schema)?;
+                    rollback_to_savepoint_on_tx(
+                        tx,
+                        self.schema,
+                        &mut self.insert_cache,
+                        &mut self.savepoints,
+                        &name,
+                    )?;
+                    ExecutionResult::Ok
+                }
+                other => match execute_in_deferred_tx(
                     &mut self.tx,
                     self.schema,
                     self.last_execution_stats,
@@ -266,7 +381,23 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> DeferredSession<'_, 
                     &other,
                     &mut self.insert_ops,
                     &[],
-                )?,
+                    self.foreign_keys_enabled,
+                ) {
+                    Ok(res) => res,
+                    Err(err) => {
+                        if is_or_rollback_constraint_err(&other, &err) {
+                            if let Some(active) = self.tx.take() {
+                                let _ = active.rollback();
+                            }
+                            self.savepoints.clear();
+                            self.schema.loaded_schema_cookie = None;
+                            self.schema.bump_generation();
+                            self.insert_cache.clear();
+                            self.insert_ops.clear();
+                        }
+                        return Err(err);
+                    }
+                },
             };
             results.push(outcome);
         }
@@ -348,13 +479,120 @@ pub struct TransactionSession<'tx, S: LockableStore + WritablePageStore, J: Jour
     pub(super) insert_cache: InsertPlanCache,
     pub(super) insert_ops: Vec<BtreeMutation>,
     pub(super) rolled_back: bool,
+    pub(super) savepoints: Vec<ActiveSavepoint>,
+    pub(super) foreign_keys_enabled: bool,
 }
 
-impl<S: LockableStore + WritablePageStore, J: JournalStore> TransactionSession<'_, S, J> {
+/// RAII nested savepoint handle returned by [`TransactionSession::savepoint`].
+///
+/// Dropping a [`Savepoint`] without calling [`Savepoint::commit`] automatically rolls back
+/// all changes made inside the savepoint and releases it.
+pub struct Savepoint<'tx, 'db, S: LockableStore + WritablePageStore, J: JournalStore> {
+    session: &'tx mut TransactionSession<'db, S, J>,
+    name: String,
+    active: bool,
+}
+
+impl<S: LockableStore + WritablePageStore, J: JournalStore> Savepoint<'_, '_, S, J> {
+    /// Releases this savepoint and all inner savepoints, merging their undo logs into the
+    /// enclosing transaction or savepoint.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] if the underlying transaction is closed or the savepoint was
+    /// already released.
+    pub fn commit(mut self) -> Result<(), EngineError> {
+        self.active = false;
+        self.session.release_savepoint(&self.name)
+    }
+
+    /// Rolls back all mutations made inside this savepoint and releases it from the stack.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] if the underlying transaction is closed.
+    pub fn rollback(mut self) -> Result<(), EngineError> {
+        self.active = false;
+        self.session.rollback_and_release_savepoint(&self.name)
+    }
+}
+
+impl<'db, S: LockableStore + WritablePageStore, J: JournalStore> std::ops::Deref
+    for Savepoint<'_, 'db, S, J>
+{
+    type Target = TransactionSession<'db, S, J>;
+
+    fn deref(&self) -> &Self::Target {
+        self.session
+    }
+}
+
+impl<S: LockableStore + WritablePageStore, J: JournalStore> std::ops::DerefMut
+    for Savepoint<'_, '_, S, J>
+{
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.session
+    }
+}
+
+impl<S: LockableStore + WritablePageStore, J: JournalStore> Drop for Savepoint<'_, '_, S, J> {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            let _ = self.session.rollback_and_release_savepoint(&self.name);
+        }
+    }
+}
+
+impl<'db, S: LockableStore + WritablePageStore, J: JournalStore> TransactionSession<'db, S, J> {
+    /// Opens a named nested [`Savepoint`] inside this write transaction.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] if the transaction has already been closed.
+    pub fn savepoint(&mut self, name: &str) -> Result<Savepoint<'_, 'db, S, J>, EngineError> {
+        let tx = self
+            .tx
+            .as_mut()
+            .ok_or_else(|| EngineError::Execution("transaction already closed".to_owned()))?;
+        push_savepoint_on_tx(tx, self.schema, &mut self.savepoints, name);
+        Ok(Savepoint {
+            session: self,
+            name: name.to_owned(),
+            active: true,
+        })
+    }
+
+    fn release_savepoint(&mut self, name: &str) -> Result<(), EngineError> {
+        let tx = self
+            .tx
+            .as_mut()
+            .ok_or_else(|| EngineError::Execution("transaction already closed".to_owned()))?;
+        release_savepoint_on_tx(tx, &mut self.savepoints, name)
+    }
+
+    fn rollback_and_release_savepoint(&mut self, name: &str) -> Result<(), EngineError> {
+        let tx = self
+            .tx
+            .as_mut()
+            .ok_or_else(|| EngineError::Execution("transaction already closed".to_owned()))?;
+        rollback_to_savepoint_on_tx(
+            tx,
+            self.schema,
+            &mut self.insert_cache,
+            &mut self.savepoints,
+            name,
+        )?;
+        release_savepoint_on_tx(tx, &mut self.savepoints, name)
+    }
+
     /// Returns `true` if this write transaction is still open (not yet committed or rolled back).
     #[must_use]
     pub const fn is_active(&self) -> bool {
         self.tx.is_some()
+    }
+
+    /// Returns the number of active savepoints on this session's stack.
+    #[must_use]
+    pub const fn savepoint_depth(&self) -> usize {
+        self.savepoints.len()
     }
 
     /// Returns the currently loaded [`Catalog`] including uncommitted DDL in this transaction.
@@ -423,6 +661,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> TransactionSession<'
     /// # Errors
     /// Returns [`EngineError`] if the statement belongs to another [`Database`], the transaction
     /// is closed, or planning/execution fails.
+    #[allow(clippy::too_many_lines)]
     pub fn execute_prepared(
         &mut self,
         stmt: &mut PreparedStatement,
@@ -444,6 +683,65 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> TransactionSession<'
         } = stmt;
         let plan =
             ensure_compiled_parts(statement, cached, self.schema, Some(&mut self.insert_cache))?;
+        match plan {
+            PhysicalPlan::TransactionControl(TxControlOp::Begin) => {
+                return Err(EngineError::Execution(
+                    "cannot start a transaction within an active transaction".to_owned(),
+                ));
+            }
+            PhysicalPlan::TransactionControl(TxControlOp::Commit) => {
+                let tx = self.tx.take().ok_or_else(|| {
+                    EngineError::Execution("transaction already closed".to_owned())
+                })?;
+                self.savepoints.clear();
+                self.insert_cache.clear();
+                self.insert_ops.clear();
+                tx.commit()?;
+                return Ok(ExecutionResult::Ok);
+            }
+            PhysicalPlan::TransactionControl(TxControlOp::Rollback) => {
+                let tx = self.tx.take().ok_or_else(|| {
+                    EngineError::Execution("transaction already closed".to_owned())
+                })?;
+                self.savepoints.clear();
+                self.rolled_back = true;
+                self.insert_cache.clear();
+                self.insert_ops.clear();
+                tx.rollback()?;
+                return Ok(ExecutionResult::Ok);
+            }
+            PhysicalPlan::TransactionControl(TxControlOp::Savepoint(name)) => {
+                let name = name.clone();
+                let tx = self.tx.as_mut().ok_or_else(|| {
+                    EngineError::Execution("transaction already closed".to_owned())
+                })?;
+                push_savepoint_on_tx(tx, self.schema, &mut self.savepoints, &name);
+                return Ok(ExecutionResult::Ok);
+            }
+            PhysicalPlan::TransactionControl(TxControlOp::Release(name)) => {
+                let name = name.clone();
+                let tx = self.tx.as_mut().ok_or_else(|| {
+                    EngineError::Execution("transaction already closed".to_owned())
+                })?;
+                release_savepoint_on_tx(tx, &mut self.savepoints, &name)?;
+                return Ok(ExecutionResult::Ok);
+            }
+            PhysicalPlan::TransactionControl(TxControlOp::RollbackTo(name)) => {
+                let name = name.clone();
+                let tx = self.tx.as_mut().ok_or_else(|| {
+                    EngineError::Execution("transaction already closed".to_owned())
+                })?;
+                rollback_to_savepoint_on_tx(
+                    tx,
+                    self.schema,
+                    &mut self.insert_cache,
+                    &mut self.savepoints,
+                    &name,
+                )?;
+                return Ok(ExecutionResult::Ok);
+            }
+            _ => {}
+        }
         #[cfg(feature = "write-profile")]
         let exec_started = std::time::Instant::now();
         let res = execute_in_tx_ref(
@@ -454,6 +752,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> TransactionSession<'
             plan,
             &mut self.insert_ops,
             params,
+            self.foreign_keys_enabled,
         );
         #[cfg(feature = "write-profile")]
         {
@@ -462,6 +761,17 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> TransactionSession<'
                 p.exec_stmt_ns += exec_ns;
                 p.exec_stmt_calls += 1;
             });
+        }
+        if let Err(ref err) = res
+            && is_or_rollback_constraint_err(plan, err)
+        {
+            if let Some(tx) = self.tx.take() {
+                let _ = tx.rollback();
+            }
+            self.savepoints.clear();
+            self.rolled_back = true;
+            self.insert_cache.clear();
+            self.insert_ops.clear();
         }
         res
     }
@@ -480,7 +790,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> TransactionSession<'
         ) || matches!(
             &stmt.statement,
             Statement::Pragma { name, arg, .. } if !is_mutating_pragma(name, arg.as_ref())
-        );
+        ) || is_returning_dml_stmt(&stmt.statement);
         if !is_query_stmt {
             return Err(EngineError::Execution(
                 "query_prepared() requires a SELECT, EXPLAIN QUERY PLAN, or read PRAGMA statement"
@@ -516,13 +826,16 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> TransactionSession<'
         let mut results = Vec::with_capacity(statements.len());
         for stmt in statements {
             if let Statement::Insert {
+                conflict_action: ConflictAction::Abort,
                 table,
                 alias: None,
                 columns,
                 source: InsertSource::Values(values),
                 on_conflict,
+                returning,
             } = &stmt
                 && on_conflict.is_empty()
+                && returning.is_empty()
             {
                 let tx = self.tx.as_mut().ok_or_else(|| {
                     EngineError::Execution("transaction already closed".to_owned())
@@ -575,6 +888,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> TransactionSession<'
                     let tx = self.tx.take().ok_or_else(|| {
                         EngineError::Execution("transaction already closed".to_owned())
                     })?;
+                    self.savepoints.clear();
                     self.insert_cache.clear();
                     self.insert_ops.clear();
                     tx.commit()?;
@@ -584,17 +898,45 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> TransactionSession<'
                     let tx = self.tx.take().ok_or_else(|| {
                         EngineError::Execution("transaction already closed".to_owned())
                     })?;
+                    self.savepoints.clear();
                     self.rolled_back = true;
                     self.insert_cache.clear();
                     self.insert_ops.clear();
                     tx.rollback()?;
                     ExecutionResult::Ok
                 }
+                PhysicalPlan::TransactionControl(TxControlOp::Savepoint(name)) => {
+                    let tx = self.tx.as_mut().ok_or_else(|| {
+                        EngineError::Execution("transaction already closed".to_owned())
+                    })?;
+                    push_savepoint_on_tx(tx, self.schema, &mut self.savepoints, &name);
+                    ExecutionResult::Ok
+                }
+                PhysicalPlan::TransactionControl(TxControlOp::Release(name)) => {
+                    let tx = self.tx.as_mut().ok_or_else(|| {
+                        EngineError::Execution("transaction already closed".to_owned())
+                    })?;
+                    release_savepoint_on_tx(tx, &mut self.savepoints, &name)?;
+                    ExecutionResult::Ok
+                }
+                PhysicalPlan::TransactionControl(TxControlOp::RollbackTo(name)) => {
+                    let tx = self.tx.as_mut().ok_or_else(|| {
+                        EngineError::Execution("transaction already closed".to_owned())
+                    })?;
+                    rollback_to_savepoint_on_tx(
+                        tx,
+                        self.schema,
+                        &mut self.insert_cache,
+                        &mut self.savepoints,
+                        &name,
+                    )?;
+                    ExecutionResult::Ok
+                }
                 other => {
                     let tx = self.tx.as_mut().ok_or_else(|| {
                         EngineError::Execution("transaction already closed".to_owned())
                     })?;
-                    execute_in_tx_ref(
+                    match execute_in_tx_ref(
                         tx,
                         self.schema,
                         self.last_execution_stats,
@@ -602,7 +944,22 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> TransactionSession<'
                         &other,
                         &mut self.insert_ops,
                         &[],
-                    )?
+                        self.foreign_keys_enabled,
+                    ) {
+                        Ok(res) => res,
+                        Err(err) => {
+                            if is_or_rollback_constraint_err(&other, &err) {
+                                if let Some(tx) = self.tx.take() {
+                                    let _ = tx.rollback();
+                                }
+                                self.savepoints.clear();
+                                self.rolled_back = true;
+                                self.insert_cache.clear();
+                                self.insert_ops.clear();
+                            }
+                            return Err(err);
+                        }
+                    }
                 }
             };
             results.push(outcome);
@@ -675,6 +1032,19 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> TransactionSession<'
             return Err(EngineError::Execution(
                 "prepared statement belongs to a different Database instance".to_owned(),
             ));
+        }
+        if is_returning_dml_stmt(&stmt.statement) {
+            params.bind_to(stmt)?;
+            return match self.execute_prepared(stmt)? {
+                ExecutionResult::Query(qr) => Ok(Rows::from_query_result(
+                    qr,
+                    *self.session_counters,
+                    Some(self.last_execution_stats),
+                )),
+                _ => Err(EngineError::Execution(
+                    "RETURNING statement did not produce query rows".to_owned(),
+                )),
+            };
         }
         validate_query_statement(&stmt.statement)?;
         params.bind_to(stmt)?;

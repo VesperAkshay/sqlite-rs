@@ -22,7 +22,8 @@ use crate::sql::SqlError;
 use crate::transaction::TransactionError;
 
 pub use executor::{
-    Database, DeferredSession, MappedRows, OpenOptions, ReadSession, Rows, TransactionSession,
+    Database, DeferredSession, MappedRows, OpenOptions, ReadSession, Rows, Savepoint,
+    TransactionSession,
 };
 pub use prepared::{FromSql, Params, PreparedStatement, Row, ToSql};
 
@@ -84,6 +85,8 @@ pub enum ConstraintKind {
     NotNull,
     /// `CHECK (...)` expression constraint.
     Check,
+    /// `FOREIGN KEY (...) REFERENCES ...` constraint.
+    ForeignKey,
 }
 
 impl fmt::Display for ConstraintKind {
@@ -93,6 +96,7 @@ impl fmt::Display for ConstraintKind {
             Self::PrimaryKey => f.write_str("PRIMARY KEY"),
             Self::NotNull => f.write_str("NOT NULL"),
             Self::Check => f.write_str("CHECK"),
+            Self::ForeignKey => f.write_str("FOREIGN KEY"),
         }
     }
 }

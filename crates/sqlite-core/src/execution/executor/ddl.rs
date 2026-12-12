@@ -6,7 +6,7 @@ use super::{
     explain_physical_plan, materialize_row, run_query_with_metrics, with_session_counters,
 };
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 pub(super) fn execute_in_tx_ref<S: LockableStore + WritablePageStore, J: JournalStore>(
     tx: &mut WriteTransaction<'_, S, J>,
     schema: &mut SchemaState,
@@ -15,6 +15,7 @@ pub(super) fn execute_in_tx_ref<S: LockableStore + WritablePageStore, J: Journal
     plan: &PhysicalPlan,
     insert_ops: &mut Vec<BtreeMutation>,
     params: &[Value],
+    foreign_keys_enabled: bool,
 ) -> Result<ExecutionResult, EngineError> {
     match plan {
         PhysicalPlan::CreateTable {
@@ -58,15 +59,25 @@ pub(super) fn execute_in_tx_ref<S: LockableStore + WritablePageStore, J: Journal
         }
         PhysicalPlan::TableInsert(insert) => {
             let res = with_session_counters(session_counters.0, session_counters.1, || {
-                execute_insert_with_ops(tx, insert, insert_ops, params)
+                execute_insert_with_ops(
+                    tx,
+                    &schema.catalog,
+                    foreign_keys_enabled,
+                    insert,
+                    insert_ops,
+                    params,
+                )
             });
             match res {
-                Ok((changed, last_rid)) => {
+                Ok((changed, last_rid, returning)) => {
                     session_counters.1 = changed;
                     if let Some(rid) = last_rid {
                         session_counters.0 = rid;
                     }
-                    Ok(ExecutionResult::RowsAffected(changed))
+                    Ok(match returning {
+                        Some(q) => ExecutionResult::Query(q),
+                        None => ExecutionResult::RowsAffected(changed),
+                    })
                 }
                 Err(err) => {
                     session_counters.1 = 0;
@@ -76,12 +87,22 @@ pub(super) fn execute_in_tx_ref<S: LockableStore + WritablePageStore, J: Journal
         }
         PhysicalPlan::TableUpdate { plan, access } => {
             let res = with_session_counters(session_counters.0, session_counters.1, || {
-                execute_update(tx, plan, access, params)
+                execute_update(
+                    tx,
+                    &schema.catalog,
+                    foreign_keys_enabled,
+                    plan,
+                    access,
+                    params,
+                )
             });
             match res {
-                Ok(updated) => {
+                Ok((updated, returning)) => {
                     session_counters.1 = updated;
-                    Ok(ExecutionResult::RowsAffected(updated))
+                    Ok(match returning {
+                        Some(q) => ExecutionResult::Query(q),
+                        None => ExecutionResult::RowsAffected(updated),
+                    })
                 }
                 Err(err) => {
                     session_counters.1 = 0;
@@ -91,12 +112,22 @@ pub(super) fn execute_in_tx_ref<S: LockableStore + WritablePageStore, J: Journal
         }
         PhysicalPlan::TableDelete { plan, access } => {
             let res = with_session_counters(session_counters.0, session_counters.1, || {
-                execute_delete(tx, plan, access, params)
+                execute_delete(
+                    tx,
+                    &schema.catalog,
+                    foreign_keys_enabled,
+                    plan,
+                    access,
+                    params,
+                )
             });
             match res {
-                Ok(deleted) => {
+                Ok((deleted, returning)) => {
                     session_counters.1 = deleted;
-                    Ok(ExecutionResult::RowsAffected(deleted))
+                    Ok(match returning {
+                        Some(q) => ExecutionResult::Query(q),
+                        None => ExecutionResult::RowsAffected(deleted),
+                    })
                 }
                 Err(err) => {
                     session_counters.1 = 0;
@@ -120,7 +151,31 @@ pub(super) fn execute_in_tx_ref<S: LockableStore + WritablePageStore, J: Journal
         PhysicalPlan::TransactionControl(_) => {
             unreachable!("transaction control statements are handled by session runner")
         }
+        PhysicalPlan::CreateView {
+            if_not_exists,
+            name,
+            columns,
+            query,
+            raw_sql,
+        } => {
+            let prev_version = schema.catalog.version();
+            schema.catalog.create_view(
+                tx,
+                *if_not_exists,
+                name.clone(),
+                columns.clone(),
+                (**query).clone(),
+                raw_sql.clone(),
+            )?;
+            if schema.catalog.version() != prev_version {
+                schema.bump_generation();
+            }
+            Ok(ExecutionResult::Ok)
+        }
         PhysicalPlan::DropTable { name, if_exists } => {
+            if foreign_keys_enabled {
+                super::fk::enforce_drop_table_fk(tx, &schema.catalog, name)?;
+            }
             let prev_version = schema.catalog.version();
             schema.catalog.drop_table(tx, name, *if_exists)?;
             if schema.catalog.version() != prev_version {
@@ -134,6 +189,14 @@ pub(super) fn execute_in_tx_ref<S: LockableStore + WritablePageStore, J: Journal
             schema.catalog.drop_index(tx, name, *if_exists)?;
             if schema.catalog.version() != prev_version {
                 schema.stats = schema.catalog.load_stats_in_tx(tx)?;
+                schema.bump_generation();
+            }
+            Ok(ExecutionResult::Ok)
+        }
+        PhysicalPlan::DropView { name, if_exists } => {
+            let prev_version = schema.catalog.version();
+            schema.catalog.drop_view(tx, name, *if_exists)?;
+            if schema.catalog.version() != prev_version {
                 schema.bump_generation();
             }
             Ok(ExecutionResult::Ok)
@@ -190,6 +253,7 @@ pub(super) fn execute_in_tx_ref<S: LockableStore + WritablePageStore, J: Journal
             db_schema.as_deref(),
             name,
             arg.as_ref(),
+            foreign_keys_enabled,
         ),
         PhysicalPlan::Vacuum { .. } => Err(EngineError::Execution(
             "cannot VACUUM from within a transaction".to_owned(),

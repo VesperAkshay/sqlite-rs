@@ -7,6 +7,8 @@ use super::{
     resolve_clean_key_with_overlay, restore_pager_batch_scratch,
 };
 
+type CapturedPreimage = (PageId, Option<(bool, Vec<u8>)>);
+
 impl<S: WritablePageStore> Pager<S> {
     /// Acquires an exclusive mutable buffer for `page_id`.
     ///
@@ -424,7 +426,11 @@ impl<S: WritablePageStore> Pager<S> {
             on_first_dirty,
             ..
         } = ws;
-        if let Some(stmt_undo) = self.statement_undo.as_mut() {
+        if let Some(stmt_undo) = self
+            .statement_undo
+            .as_mut()
+            .or_else(|| self.savepoint_stack.last_mut())
+        {
             for op in &undo {
                 if let BatchUndoOp::FullPage {
                     page_id,
@@ -615,15 +621,65 @@ impl<S: WritablePageStore> Pager<S> {
         patch_header_bytes(&mut p1_buf, new_count, bump_change_counter, false);
         dirty_batch.insert(0, (p1, p1_buf));
 
+        let pre_images = self.capture_preimages_for_active_undo(&dirty_batch, old_count)?;
         let mut guard = self
             .cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.apply_dirty_batch(dirty_batch, new_count)?;
+        drop(guard);
+        self.push_captured_preimages_to_active_undo(pre_images);
         if bump_change_counter {
             self.change_counter_updated = true;
         }
         Ok(new_id)
+    }
+
+    fn capture_preimages_for_active_undo(
+        &self,
+        batch: &[(PageId, Vec<u8>)],
+        old_count: u32,
+    ) -> Result<Vec<CapturedPreimage>, PagerError> {
+        if self.statement_undo.is_none() && self.savepoint_stack.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut captured = Vec::with_capacity(batch.len());
+        for &(page_id, _) in batch {
+            if page_id.get() > old_count {
+                captured.push((page_id, None));
+            } else {
+                let was_dirty = {
+                    let guard = self
+                        .cache
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard.contains_dirty(page_id)
+                };
+                let prev_bytes = self.acquire(page_id)?.as_slice().to_vec();
+                captured.push((page_id, Some((was_dirty, prev_bytes))));
+            }
+        }
+        Ok(captured)
+    }
+
+    fn push_captured_preimages_to_active_undo(&mut self, captured: Vec<CapturedPreimage>) {
+        let Some(target) = self
+            .statement_undo
+            .as_mut()
+            .or_else(|| self.savepoint_stack.last_mut())
+        else {
+            return;
+        };
+        for (page_id, entry) in captured {
+            match entry {
+                None => target.allocated.push(page_id),
+                Some((was_dirty, prev_bytes)) => target.undo.push(BatchUndoOp::FullPage {
+                    page_id,
+                    was_dirty,
+                    prev_bytes,
+                }),
+            }
+        }
     }
 
     /// Updates a signed 32-bit big-endian integer field in Page 1's header at byte
@@ -650,11 +706,15 @@ impl<S: WritablePageStore> Pager<S> {
             (self.acquire(p1)?.as_slice().to_vec(), old_count)
         };
         p1_buf[offset..offset + 4].copy_from_slice(&value.to_be_bytes());
+        let batch = vec![(p1, p1_buf)];
+        let pre_images = self.capture_preimages_for_active_undo(&batch, old_count)?;
         let mut guard = self
             .cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.apply_dirty_batch(vec![(p1, p1_buf)], new_count)?;
+        guard.apply_dirty_batch(batch, new_count)?;
+        drop(guard);
+        self.push_captured_preimages_to_active_undo(pre_images);
         Ok(())
     }
 }

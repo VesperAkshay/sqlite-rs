@@ -12,12 +12,12 @@ use crate::planner::{
 };
 use crate::schema::{BoundColumn, ColumnSchema, DatabaseStats, IndexSchema, TableSchema};
 use crate::sql::{
-    BinaryOp, ColumnDef, CompoundOp, Expr, IndexColumnDef, JoinType, Literal, OrderByItem,
-    QueryExpr, SortDirection, TableConstraint, try_visit_expr, visit_expr,
+    BinaryOp, ColumnDef, CompoundOp, ConflictAction, Expr, IndexColumnDef, JoinType, Literal,
+    OrderByItem, QueryExpr, SortDirection, TableConstraint, try_visit_expr, visit_expr,
 };
 
 /// Transaction-control directive emitted by [`PhysicalPlanner`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TxControlOp {
     /// Start an explicit write transaction (`BEGIN`).
     Begin,
@@ -25,6 +25,12 @@ pub enum TxControlOp {
     Commit,
     /// Roll back the active write transaction (`ROLLBACK`).
     Rollback,
+    /// Create a named savepoint (`SAVEPOINT <name>`).
+    Savepoint(String),
+    /// Release a named savepoint (`RELEASE [SAVEPOINT] <name>`).
+    Release(String),
+    /// Roll back to a named savepoint (`ROLLBACK TO [SAVEPOINT] <name>`).
+    RollbackTo(String),
 }
 
 /// Equi-join key specification for [`PhysicalOperator::HashJoin`].
@@ -93,6 +99,8 @@ pub enum PhysicalInsertSource {
 /// Physical execution plan for `INSERT INTO` / `UPSERT`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PhysicalInsertPlan {
+    /// Conflict resolution policy (`ABORT` by default).
+    pub conflict_action: ConflictAction,
     /// Resolved target table, column mapping, and indexes.
     pub target: Arc<ResolvedInsertTarget>,
     /// Optional target table alias.
@@ -103,6 +111,8 @@ pub struct PhysicalInsertPlan {
     pub on_conflict: Vec<PlannedUpsertClause>,
     /// True if a `SELECT` source reads from the target table (Halloween protection).
     pub source_overlaps_target: bool,
+    /// Resolved `RETURNING` projection columns.
+    pub returning: Vec<ProjectedColumn>,
 }
 
 /// Physical execution plan passed from the planner into the query executor.
@@ -132,6 +142,19 @@ pub enum PhysicalPlan {
         /// Original `CREATE [UNIQUE] INDEX` DDL string.
         raw_sql: String,
     },
+    /// Create a new view and register it in `sqlite_schema`.
+    CreateView {
+        /// Whether `IF NOT EXISTS` was specified.
+        if_not_exists: bool,
+        /// View name.
+        name: String,
+        /// Optional explicit column name list.
+        columns: Option<Vec<String>>,
+        /// Underlying `SELECT` / compound query AST.
+        query: Box<crate::sql::QueryExpr>,
+        /// Original `CREATE VIEW` DDL string.
+        raw_sql: String,
+    },
     /// Drop a table and dependent indexes by name, freeing all pages onto the freelist.
     DropTable {
         /// Target table name.
@@ -142,6 +165,13 @@ pub enum PhysicalPlan {
     /// Drop an explicit index by name, freeing all pages onto the freelist.
     DropIndex {
         /// Target index name.
+        name: String,
+        /// Whether `IF EXISTS` was specified.
+        if_exists: bool,
+    },
+    /// Drop a view by name from `sqlite_schema`.
+    DropView {
+        /// Target view name.
         name: String,
         /// Whether `IF EXISTS` was specified.
         if_exists: bool,
@@ -449,6 +479,7 @@ impl PhysicalPlanner {
 
     /// Converts a [`LogicalPlan`] into a [`PhysicalPlan`] using collected [`DatabaseStats`].
     #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub fn plan_with_stats(logical: LogicalPlan, stats: &DatabaseStats) -> PhysicalPlan {
         match logical {
             LogicalPlan::CreateTable {
@@ -475,12 +506,26 @@ impl PhysicalPlanner {
                 columns,
                 raw_sql,
             },
+            LogicalPlan::CreateView {
+                if_not_exists,
+                name,
+                columns,
+                query,
+                raw_sql,
+            } => PhysicalPlan::CreateView {
+                if_not_exists,
+                name,
+                columns,
+                query,
+                raw_sql,
+            },
             LogicalPlan::DropTable { name, if_exists } => {
                 PhysicalPlan::DropTable { name, if_exists }
             }
             LogicalPlan::DropIndex { name, if_exists } => {
                 PhysicalPlan::DropIndex { name, if_exists }
             }
+            LogicalPlan::DropView { name, if_exists } => PhysicalPlan::DropView { name, if_exists },
             LogicalPlan::AlterTable { table, action } => PhysicalPlan::AlterTable { table, action },
             LogicalPlan::Insert(insert) => {
                 let source = match insert.source {
@@ -490,11 +535,13 @@ impl PhysicalPlanner {
                     }
                 };
                 PhysicalPlan::TableInsert(PhysicalInsertPlan {
+                    conflict_action: insert.conflict_action,
                     target: insert.target,
                     alias: insert.alias,
                     source,
                     on_conflict: insert.on_conflict,
                     source_overlaps_target: insert.source_overlaps_target,
+                    returning: insert.returning,
                 })
             }
             LogicalPlan::Update(update) => {
@@ -524,6 +571,15 @@ impl PhysicalPlanner {
             LogicalPlan::Begin => PhysicalPlan::TransactionControl(TxControlOp::Begin),
             LogicalPlan::Commit => PhysicalPlan::TransactionControl(TxControlOp::Commit),
             LogicalPlan::Rollback => PhysicalPlan::TransactionControl(TxControlOp::Rollback),
+            LogicalPlan::Savepoint(name) => {
+                PhysicalPlan::TransactionControl(TxControlOp::Savepoint(name))
+            }
+            LogicalPlan::Release(name) => {
+                PhysicalPlan::TransactionControl(TxControlOp::Release(name))
+            }
+            LogicalPlan::RollbackTo(name) => {
+                PhysicalPlan::TransactionControl(TxControlOp::RollbackTo(name))
+            }
             LogicalPlan::ExplainQueryPlan(inner) => {
                 PhysicalPlan::ExplainQueryPlan(Box::new(Self::plan_with_stats(*inner, stats)))
             }
@@ -849,8 +905,10 @@ pub fn explain_physical_plan(plan: &PhysicalPlan) -> Vec<Vec<Value>> {
         PhysicalPlan::CreateIndex { name, table, .. } => {
             lines.push(format!("CREATE INDEX {name} ON {table}"));
         }
+        PhysicalPlan::CreateView { name, .. } => lines.push(format!("CREATE VIEW {name}")),
         PhysicalPlan::DropTable { name, .. } => lines.push(format!("DROP TABLE {name}")),
         PhysicalPlan::DropIndex { name, .. } => lines.push(format!("DROP INDEX {name}")),
+        PhysicalPlan::DropView { name, .. } => lines.push(format!("DROP VIEW {name}")),
         PhysicalPlan::AlterTable { table, .. } => lines.push(format!("ALTER TABLE {table}")),
         PhysicalPlan::TableInsert(p) => lines.push(format!("INSERT INTO {}", p.target.schema.name)),
         PhysicalPlan::TableUpdate { plan, access } => {

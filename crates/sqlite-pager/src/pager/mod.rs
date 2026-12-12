@@ -62,4 +62,5 @@ pub struct Pager<S> {
     pub(in crate::pager) wal_frame_buf: Vec<u8>,
     pub(in crate::pager) rightmost_table_hints: Vec<(u32, RightmostLeafHint)>,
     pub(in crate::pager) statement_undo: Option<types::StatementUndoLog>,
+    pub(in crate::pager) savepoint_stack: Vec<types::StatementUndoLog>,
 }

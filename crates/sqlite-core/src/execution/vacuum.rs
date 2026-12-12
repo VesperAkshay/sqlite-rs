@@ -65,6 +65,16 @@ pub(crate) fn build_vacuum_shadow_pages<S: PageStore>(
             &mut shadow_catalog,
         )?;
         rebuild_explicit_indexes(target_catalog, &mut tx, &mut shadow_catalog)?;
+        for view in target_catalog.views() {
+            shadow_catalog.create_view(
+                &mut tx,
+                false,
+                view.name.clone(),
+                view.columns.clone(),
+                view.query.clone(),
+                view.raw_sql.clone(),
+            )?;
+        }
         tx.commit()?;
     }
 

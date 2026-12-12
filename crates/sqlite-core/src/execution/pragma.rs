@@ -144,6 +144,7 @@ pub(crate) fn execute_read_pragma<R: PragmaStoreReader>(
     name: &str,
     arg: Option<&PragmaArg>,
     sync_mode: WalSyncMode,
+    foreign_keys_enabled: bool,
 ) -> Result<ExecutionResult, EngineError> {
     validate_pragma_schema(schema)?;
     let lower = name.to_ascii_lowercase();
@@ -156,6 +157,19 @@ pub(crate) fn execute_read_pragma<R: PragmaStoreReader>(
         "application_id" => read_i32_header_pragma(reader, "application_id", 68, arg),
         "journal_mode" => handle_journal_mode_pragma(reader, arg),
         "synchronous" => handle_synchronous_pragma(arg, sync_mode),
+        "foreign_keys" => {
+            // Inside an active transaction, PRAGMA foreign_keys = ... is a silent no-op in SQLite.
+            if arg.is_some() {
+                Ok(ExecutionResult::Ok)
+            } else {
+                Ok(single_cell_query(
+                    "foreign_keys",
+                    Value::Integer(i64::from(u8::from(foreign_keys_enabled))),
+                ))
+            }
+        }
+        "foreign_key_list" => handle_foreign_key_list_pragma(catalog, arg),
+        "foreign_key_check" => handle_foreign_key_check_pragma(reader, catalog, arg),
         "wal_checkpoint" => Err(EngineError::Execution(
             "cannot checkpoint from within a transaction".to_owned(),
         )),
@@ -174,6 +188,7 @@ pub(crate) fn execute_write_pragma<S: LockableStore + WritablePageStore, J: Jour
     schema: Option<&str>,
     name: &str,
     arg: Option<&PragmaArg>,
+    foreign_keys_enabled: bool,
 ) -> Result<ExecutionResult, EngineError> {
     validate_pragma_schema(schema)?;
     if let Some(arg) = arg {
@@ -204,7 +219,40 @@ pub(crate) fn execute_write_pragma<S: LockableStore + WritablePageStore, J: Jour
         }
     }
     let sync_mode = tx.sync_mode();
-    execute_read_pragma(tx, catalog, schema, name, arg, sync_mode)
+    execute_read_pragma(
+        tx,
+        catalog,
+        schema,
+        name,
+        arg,
+        sync_mode,
+        foreign_keys_enabled,
+    )
+}
+
+pub(crate) fn parse_foreign_keys_arg(arg: &PragmaArg) -> Result<bool, EngineError> {
+    match arg {
+        PragmaArg::Integer(n) => Ok(*n != 0),
+        PragmaArg::Ident(s) | PragmaArg::String(s) => {
+            if s.eq_ignore_ascii_case("on")
+                || s.eq_ignore_ascii_case("true")
+                || s.eq_ignore_ascii_case("yes")
+                || s == "1"
+            {
+                Ok(true)
+            } else if s.eq_ignore_ascii_case("off")
+                || s.eq_ignore_ascii_case("false")
+                || s.eq_ignore_ascii_case("no")
+                || s == "0"
+            {
+                Ok(false)
+            } else {
+                Err(EngineError::Execution(format!(
+                    "unsupported foreign_keys value '{s}'"
+                )))
+            }
+        }
+    }
 }
 
 pub(crate) fn validate_pragma_schema(schema: Option<&str>) -> Result<(), EngineError> {
@@ -477,6 +525,23 @@ fn handle_table_info_pragma(
         "pk".to_owned(),
     ];
     let Some(table) = catalog.get_table(&table_name) else {
+        if let Some(view) = catalog.get_view(&table_name)
+            && let Ok(view_cols) = crate::planner::plan::plan_view_columns(view, catalog)
+        {
+            let mut rows = Vec::with_capacity(view_cols.len());
+            for (idx, col) in view_cols.iter().enumerate() {
+                let cid = i64::try_from(idx).unwrap_or(i64::MAX);
+                rows.push(vec![
+                    Value::Integer(cid),
+                    Value::Text(col.name.clone()),
+                    Value::Text(col.data_type.clone()),
+                    Value::Integer(0),
+                    Value::Null,
+                    Value::Integer(0),
+                ]);
+            }
+            return Ok(ExecutionResult::Query(QueryResult { columns, rows }));
+        }
         return Ok(ExecutionResult::Query(QueryResult {
             columns,
             rows: Vec::new(),
@@ -610,6 +675,23 @@ fn handle_index_list_pragma<R: PragmaStoreReader>(
         "partial".to_owned(),
     ];
     let Some(table) = catalog.get_table(&table_name) else {
+        if let Some(view) = catalog.get_view(&table_name)
+            && let Ok(view_cols) = crate::planner::plan::plan_view_columns(view, catalog)
+        {
+            let mut rows = Vec::with_capacity(view_cols.len());
+            for (idx, col) in view_cols.iter().enumerate() {
+                let cid = i64::try_from(idx).unwrap_or(i64::MAX);
+                rows.push(vec![
+                    Value::Integer(cid),
+                    Value::Text(col.name.clone()),
+                    Value::Text(col.data_type.clone()),
+                    Value::Integer(0),
+                    Value::Null,
+                    Value::Integer(0),
+                ]);
+            }
+            return Ok(ExecutionResult::Query(QueryResult { columns, rows }));
+        }
         return Ok(ExecutionResult::Query(QueryResult {
             columns,
             rows: Vec::new(),
@@ -1778,4 +1860,208 @@ fn read_i32_slice(bytes: &[u8], offset: usize) -> Result<i32, EngineError> {
         .get(offset..offset + 4)
         .ok_or_else(|| btree_err(&BtreeError::InvalidPageHeader))?;
     Ok(i32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+pub(crate) fn resolve_parent_pk_columns(parent: &TableSchema) -> Vec<String> {
+    let mut pk_cols: Vec<(u16, String)> = parent
+        .columns
+        .iter()
+        .filter(|c| c.pk_ordinal > 0)
+        .map(|c| (c.pk_ordinal, c.name.clone()))
+        .collect();
+    pk_cols.sort_by_key(|(ord, _)| *ord);
+    pk_cols.into_iter().map(|(_, name)| name).collect()
+}
+
+fn handle_foreign_key_list_pragma(
+    catalog: &Catalog,
+    arg: Option<&PragmaArg>,
+) -> Result<ExecutionResult, EngineError> {
+    let table_name = extract_name_arg("foreign_key_list", arg)?;
+    let columns = vec![
+        "id".to_owned(),
+        "seq".to_owned(),
+        "table".to_owned(),
+        "from".to_owned(),
+        "to".to_owned(),
+        "on_update".to_owned(),
+        "on_delete".to_owned(),
+        "match".to_owned(),
+    ];
+    let Some(table) = catalog.get_table(&table_name) else {
+        return Ok(ExecutionResult::Query(QueryResult {
+            columns,
+            rows: Vec::new(),
+        }));
+    };
+    let mut rows = Vec::new();
+    for (fkid, fk) in table.foreign_keys.iter().rev().enumerate() {
+        let id_i64 = i64::try_from(fkid).unwrap_or(i64::MAX);
+        for (seq, child_col) in fk.child_columns.iter().enumerate() {
+            let to_val = fk
+                .parent_columns
+                .as_ref()
+                .and_then(|cols| cols.get(seq))
+                .map_or(Value::Null, |c| Value::Text(c.clone()));
+            rows.push(vec![
+                Value::Integer(id_i64),
+                Value::Integer(i64::try_from(seq).unwrap_or(i64::MAX)),
+                Value::Text(fk.parent_table.clone()),
+                Value::Text(child_col.clone()),
+                to_val,
+                Value::Text(fk.on_update.as_pragma_str().to_owned()),
+                Value::Text(fk.on_delete.as_pragma_str().to_owned()),
+                Value::Text(fk.match_clause.clone()),
+            ]);
+        }
+    }
+    Ok(ExecutionResult::Query(QueryResult { columns, rows }))
+}
+
+#[allow(clippy::too_many_lines)]
+fn handle_foreign_key_check_pragma<R: PragmaStoreReader>(
+    reader: &R,
+    catalog: &Catalog,
+    arg: Option<&PragmaArg>,
+) -> Result<ExecutionResult, EngineError> {
+    let columns = vec![
+        "table".to_owned(),
+        "rowid".to_owned(),
+        "parent".to_owned(),
+        "fkid".to_owned(),
+    ];
+    let targets: Vec<&TableSchema> = match arg {
+        Some(a) => {
+            let table_name = extract_name_arg("foreign_key_check", Some(a))?;
+            let tbl = catalog
+                .get_table(&table_name)
+                .ok_or(crate::schema::SchemaError::TableNotFound(table_name))?;
+            vec![tbl]
+        }
+        None => catalog.tables().iter().collect(),
+    };
+
+    let mut rows = Vec::new();
+    for table in targets {
+        if table.foreign_keys.is_empty() {
+            continue;
+        }
+        let child_cells = scan_table_cells_via_reader(reader, table.root_page)?;
+        if child_cells.is_empty() {
+            continue;
+        }
+        for (fkid, fk) in table.foreign_keys.iter().rev().enumerate() {
+            let fkid_i64 = i64::try_from(fkid).unwrap_or(i64::MAX);
+            let child_indices: Vec<usize> = fk
+                .child_columns
+                .iter()
+                .filter_map(|c| table.column_index(c))
+                .collect();
+            if child_indices.len() != fk.child_columns.len() {
+                continue;
+            }
+            let parent_opt = catalog.get_table(&fk.parent_table);
+            let parent_info = parent_opt.and_then(|parent| {
+                let pcol_names: Vec<String> = match &fk.parent_columns {
+                    Some(cols) => cols.clone(),
+                    None => resolve_parent_pk_columns(parent),
+                };
+                if pcol_names.len() != fk.child_columns.len() {
+                    return None;
+                }
+                let p_indices: Vec<usize> = pcol_names
+                    .iter()
+                    .filter_map(|c| parent.column_index(c))
+                    .collect();
+                if p_indices.len() != pcol_names.len() {
+                    return None;
+                }
+                let specs: Vec<IndexColumnSpec> = p_indices
+                    .iter()
+                    .map(|&idx| IndexColumnSpec {
+                        collation: parent.columns[idx].collation,
+                        descending: false,
+                    })
+                    .collect();
+                Some((parent, p_indices, specs))
+            });
+
+            let parent_cells = match parent_info {
+                Some((parent, _, _)) => {
+                    Some(scan_table_cells_via_reader(reader, parent.root_page)?)
+                }
+                None => None,
+            };
+
+            for cell in &child_cells {
+                let mut child_key = Vec::with_capacity(child_indices.len());
+                let mut has_null = false;
+                for &idx in &child_indices {
+                    let val = if table.columns[idx].is_rowid_alias {
+                        Value::Integer(cell.rowid)
+                    } else {
+                        cell.values.get(idx).cloned().unwrap_or(Value::Null)
+                    };
+                    if matches!(val, Value::Null) {
+                        has_null = true;
+                        break;
+                    }
+                    child_key.push(val);
+                }
+                if has_null {
+                    continue;
+                }
+
+                let matched = match (&parent_info, &parent_cells) {
+                    (Some((parent, p_indices, specs)), Some(p_cells)) => {
+                        let coerced_key: Vec<Value> = child_key
+                            .iter()
+                            .zip(p_indices.iter())
+                            .map(|(v, &p_idx)| parent.columns[p_idx].apply_affinity(v.clone()))
+                            .collect();
+                        p_cells.iter().any(|p_cell| {
+                            let p_key: Vec<Value> = p_indices
+                                .iter()
+                                .map(|&p_idx| {
+                                    if parent.columns[p_idx].is_rowid_alias {
+                                        Value::Integer(p_cell.rowid)
+                                    } else {
+                                        p_cell.values.get(p_idx).cloned().unwrap_or(Value::Null)
+                                    }
+                                })
+                                .collect();
+                            compare_index_keys(&coerced_key, &p_key, specs) == Ordering::Equal
+                        })
+                    }
+                    _ => false,
+                };
+
+                if !matched {
+                    rows.push(vec![
+                        Value::Text(table.name.clone()),
+                        Value::Integer(cell.rowid),
+                        Value::Text(fk.parent_table.clone()),
+                        Value::Integer(fkid_i64),
+                    ]);
+                }
+            }
+        }
+    }
+
+    rows.sort_by(|a, b| {
+        let tbl_cmp = match (&a[0], &b[0]) {
+            (Value::Text(x), Value::Text(y)) => x.cmp(y),
+            _ => Ordering::Equal,
+        };
+        tbl_cmp
+            .then_with(|| match (&a[1], &b[1]) {
+                (Value::Integer(x), Value::Integer(y)) => x.cmp(y),
+                _ => Ordering::Equal,
+            })
+            .then_with(|| match (&a[3], &b[3]) {
+                (Value::Integer(x), Value::Integer(y)) => x.cmp(y),
+                _ => Ordering::Equal,
+            })
+    });
+    Ok(ExecutionResult::Query(QueryResult { columns, rows }))
 }

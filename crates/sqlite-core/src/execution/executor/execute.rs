@@ -1,14 +1,32 @@
 use super::{
-    ActiveDeferredTx, Database, EngineError, ExecutionResult, ExecutionStats, InsertPlanCache,
-    InsertSource, JournalStore, LockableStore, PhysicalPlan, PhysicalPlanner, PlanBuilder,
-    PreparedStatement, QueryResult, Statement, TxControlOp, WritablePageStore,
-    busy_timeout_query_result, ensure_compiled_parts, execute_in_deferred_tx, execute_in_tx_ref,
-    execute_read_pragma, explain_physical_plan, is_mutating_pragma, journal_mode_query_result,
-    parse_busy_timeout_arg, parse_journal_mode_name, parse_statements, parse_synchronous_mode_arg,
-    parse_wal_autocheckpoint_arg, parse_wal_checkpoint_mode_arg, run_query_with_metrics,
-    try_execute_cached_insert, upgrade_deferred_to_write, validate_pragma_schema,
-    wal_autocheckpoint_query_result, wal_checkpoint_query_result, with_session_counters,
+    ActiveDeferredTx, ActiveSavepoint, ConflictAction, Database, EngineError, ExecutionResult,
+    ExecutionStats, InsertPlanCache, InsertSource, JournalStore, LockableStore, PhysicalPlan,
+    PhysicalPlanner, PlanBuilder, PreparedStatement, QueryResult, Statement, TxControlOp,
+    WritablePageStore, busy_timeout_query_result, ensure_compiled_parts, execute_in_deferred_tx,
+    execute_in_tx_ref, execute_read_pragma, explain_physical_plan, is_mutating_pragma,
+    journal_mode_query_result, parse_busy_timeout_arg, parse_journal_mode_name, parse_statements,
+    parse_synchronous_mode_arg, parse_wal_autocheckpoint_arg, parse_wal_checkpoint_mode_arg,
+    push_savepoint_on_tx, release_savepoint_on_tx, rollback_to_savepoint_on_tx,
+    run_query_with_metrics, try_execute_cached_insert, upgrade_deferred_to_write,
+    validate_pragma_schema, wal_autocheckpoint_query_result, wal_checkpoint_query_result,
+    with_session_counters,
 };
+
+fn is_or_fail_constraint_err(plan: &PhysicalPlan, err: &EngineError) -> bool {
+    let is_or_fail = matches!(
+        plan,
+        PhysicalPlan::TableInsert(ins) if ins.conflict_action == ConflictAction::Fail
+    ) || matches!(
+        plan,
+        PhysicalPlan::TableUpdate { plan: upd, .. } if upd.conflict_action == ConflictAction::Fail
+    );
+    is_or_fail
+        && matches!(
+            err,
+            EngineError::Constraint { .. }
+                | EngineError::Schema(crate::schema::SchemaError::NotNullViolation { .. })
+        )
+}
 
 impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
     /// Executes a prepared statement (`SELECT`, `INSERT`, `UPDATE`, `DELETE`, `EXPLAIN QUERY PLAN`, or DDL)
@@ -17,6 +35,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
     /// # Errors
     /// Returns [`EngineError`] if the statement belongs to a different [`Database`], cache/schema
     /// validation fails, auto-reprepare fails after schema changes, or execution fails.
+    #[allow(clippy::too_many_lines)]
     pub fn execute_prepared(
         &mut self,
         stmt: &mut PreparedStatement,
@@ -66,6 +85,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
         let outcome = {
             let mut tx = self.tx_manager.begin()?;
             tx.set_autocommit(true);
+            let mut commit_on_fail_err = false;
             let init_res: Result<ExecutionResult, EngineError> = (|| {
                 self.schema.refresh_in_tx(&tx)?;
                 let PreparedStatement {
@@ -85,6 +105,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
                     plan,
                     &mut ops,
                     params,
+                    self.foreign_keys_enabled,
                 );
                 #[cfg(feature = "write-profile")]
                 {
@@ -94,6 +115,11 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
                         p.exec_stmt_calls += 1;
                     });
                 }
+                if let Err(ref err) = res
+                    && is_or_fail_constraint_err(plan, err)
+                {
+                    commit_on_fail_err = true;
+                }
                 res
             })();
             match init_res {
@@ -102,7 +128,11 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
                     Err(err) => Err(err.into()),
                 },
                 Err(err) => {
-                    let _ = tx.rollback();
+                    if commit_on_fail_err {
+                        let _ = tx.commit();
+                    } else {
+                        let _ = tx.rollback();
+                    }
                     Err(err)
                 }
             }
@@ -161,6 +191,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
                             name,
                             arg.as_ref(),
                             sync_mode,
+                            self.foreign_keys_enabled,
                         )?;
                         Ok((res, None))
                     }
@@ -231,6 +262,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
     /// # Errors
     /// Returns [`EngineError`] if parsing, planning, or execution fails, or if a `BEGIN` block
     /// is left open without `COMMIT` or `ROLLBACK`.
+    #[allow(clippy::too_many_lines)]
     pub fn execute(&mut self, sql: &str) -> Result<Vec<ExecutionResult>, EngineError> {
         #[cfg(feature = "write-profile")]
         let parse_started = std::time::Instant::now();
@@ -250,7 +282,14 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
             match stmt {
                 Statement::Begin => {
                     results.push(ExecutionResult::Ok);
-                    self.execute_explicit_block(&mut iter, &mut results)?;
+                    self.execute_explicit_block(None, &mut iter, &mut results)?;
+                }
+                Statement::Savepoint { name } => {
+                    results.push(ExecutionResult::Ok);
+                    self.execute_explicit_block(Some(name), &mut iter, &mut results)?;
+                }
+                Statement::Release { name } | Statement::RollbackTo { name } => {
+                    return Err(EngineError::Execution(format!("no such savepoint: {name}")));
                 }
                 Statement::Commit => {
                     return Err(EngineError::Execution(
@@ -289,6 +328,16 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
                 } if name.eq_ignore_ascii_case("busy_timeout") => {
                     results
                         .push(self.execute_busy_timeout_pragma(schema.as_deref(), arg.as_ref())?);
+                }
+                Statement::Pragma {
+                    ref schema,
+                    ref name,
+                    arg: Some(ref arg),
+                } if name.eq_ignore_ascii_case("foreign_keys") => {
+                    crate::execution::pragma::validate_pragma_schema(schema.as_deref())?;
+                    self.foreign_keys_enabled =
+                        crate::execution::pragma::parse_foreign_keys_arg(arg)?;
+                    results.push(ExecutionResult::Ok);
                 }
                 Statement::Pragma {
                     ref name, ref arg, ..
@@ -446,6 +495,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
                             &name,
                             arg.as_ref(),
                             sync_mode,
+                            self.foreign_keys_enabled,
                         )?;
                         Ok((res, None))
                     }
@@ -469,6 +519,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
         let outcome = {
             let mut tx = self.tx_manager.begin()?;
             tx.set_autocommit(true);
+            let mut commit_on_fail_err = false;
             let init_res: Result<ExecutionResult, EngineError> = (|| {
                 self.schema.refresh_in_tx(&tx)?;
                 #[cfg(feature = "write-profile")]
@@ -485,7 +536,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
                         p.plan_calls += 1;
                     });
                 }
-                execute_in_tx_ref(
+                let res = execute_in_tx_ref(
                     &mut tx,
                     &mut self.schema,
                     &mut self.last_execution_stats,
@@ -493,7 +544,14 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
                     &plan,
                     &mut ops,
                     &[],
-                )
+                    self.foreign_keys_enabled,
+                );
+                if let Err(ref err) = res
+                    && is_or_fail_constraint_err(&plan, err)
+                {
+                    commit_on_fail_err = true;
+                }
+                res
             })();
             match init_res {
                 Ok(res) => match tx.commit() {
@@ -501,7 +559,11 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
                     Err(err) => Err(err.into()),
                 },
                 Err(err) => {
-                    let _ = tx.rollback();
+                    if commit_on_fail_err {
+                        let _ = tx.commit();
+                    } else {
+                        let _ = tx.rollback();
+                    }
                     Err(err)
                 }
             }
@@ -518,6 +580,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
     #[allow(clippy::too_many_lines)]
     fn execute_explicit_block<I>(
         &mut self,
+        initial_savepoint: Option<String>,
         iter: &mut I,
         results: &mut Vec<ExecutionResult>,
     ) -> Result<(), EngineError>
@@ -531,6 +594,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
             Failed(EngineError),
         }
 
+        let started_with_savepoint = initial_savepoint.is_some();
         let mut counters = self.session_counters;
         let outcome = {
             let rtx = self.tx_manager.begin_read()?;
@@ -540,16 +604,31 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
             let mut end = BlockEnd::Unterminated;
             let mut insert_cache = InsertPlanCache::new();
             let mut insert_ops = Vec::new();
+            let mut savepoints: Vec<ActiveSavepoint> = Vec::new();
+            if let Some(sp_name) = initial_savepoint {
+                match upgrade_deferred_to_write(&mut active, &mut self.schema) {
+                    Ok(tx) => push_savepoint_on_tx(tx, &self.schema, &mut savepoints, &sp_name),
+                    Err(err) => {
+                        if let Some(tx) = active.take() {
+                            let _ = tx.rollback();
+                        }
+                        return Err(err);
+                    }
+                }
+            }
 
             for inner_stmt in iter {
                 if let Statement::Insert {
+                    conflict_action: ConflictAction::Abort,
                     table,
                     alias: None,
                     columns,
                     source: InsertSource::Values(values),
                     on_conflict,
+                    returning,
                 } = &inner_stmt
                     && on_conflict.is_empty()
+                    && returning.is_empty()
                 {
                     let res = (|| -> Result<usize, EngineError> {
                         let tx = upgrade_deferred_to_write(&mut active, &mut self.schema)?;
@@ -628,6 +707,62 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
                         };
                         break;
                     }
+                    PhysicalPlan::TransactionControl(TxControlOp::Savepoint(name)) => {
+                        match upgrade_deferred_to_write(&mut active, &mut self.schema) {
+                            Ok(tx) => {
+                                push_savepoint_on_tx(tx, &self.schema, &mut savepoints, &name);
+                                results.push(ExecutionResult::Ok);
+                            }
+                            Err(err) => {
+                                end = BlockEnd::Failed(err);
+                                break;
+                            }
+                        }
+                    }
+                    PhysicalPlan::TransactionControl(TxControlOp::Release(name)) => {
+                        let res = (|| -> Result<bool, EngineError> {
+                            let tx = upgrade_deferred_to_write(&mut active, &mut self.schema)?;
+                            release_savepoint_on_tx(tx, &mut savepoints, &name)?;
+                            Ok(started_with_savepoint && savepoints.is_empty())
+                        })();
+                        match res {
+                            Ok(true) => {
+                                let tx = active.take().expect("transaction active in loop");
+                                end = match tx.commit() {
+                                    Ok(()) => {
+                                        results.push(ExecutionResult::Ok);
+                                        BlockEnd::Committed
+                                    }
+                                    Err(err) => BlockEnd::Failed(err),
+                                };
+                                break;
+                            }
+                            Ok(false) => results.push(ExecutionResult::Ok),
+                            Err(err) => {
+                                end = BlockEnd::Failed(err);
+                                break;
+                            }
+                        }
+                    }
+                    PhysicalPlan::TransactionControl(TxControlOp::RollbackTo(name)) => {
+                        let res = (|| -> Result<(), EngineError> {
+                            let tx = upgrade_deferred_to_write(&mut active, &mut self.schema)?;
+                            rollback_to_savepoint_on_tx(
+                                tx,
+                                &mut self.schema,
+                                &mut insert_cache,
+                                &mut savepoints,
+                                &name,
+                            )
+                        })();
+                        match res {
+                            Ok(()) => results.push(ExecutionResult::Ok),
+                            Err(err) => {
+                                end = BlockEnd::Failed(err);
+                                break;
+                            }
+                        }
+                    }
                     other => {
                         match execute_in_deferred_tx(
                             &mut active,
@@ -637,6 +772,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
                             &other,
                             &mut insert_ops,
                             &[],
+                            self.foreign_keys_enabled,
                         ) {
                             Ok(res) => results.push(res),
                             Err(err) => {

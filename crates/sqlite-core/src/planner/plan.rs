@@ -10,9 +10,10 @@ use crate::planner::PlanError;
 use crate::schema::table::parse_collation_name;
 use crate::schema::{BoundColumn, Catalog, ColumnSchema, IndexSchema, TableSchema};
 use crate::sql::{
-    AlterTableAction, ColumnDef, CompoundOp, Expr, IndexColumnDef, InsertSource, JoinType, Literal,
-    OrderByItem, PragmaArg, QueryBody, QueryExpr, SelectItem, SelectStatement, Statement,
-    TableConstraint, TableRef, UpsertAction, UpsertClause, WithClause, try_visit_expr, visit_expr,
+    AlterTableAction, ColumnDef, CompoundOp, ConflictAction, Expr, IndexColumnDef, InsertSource,
+    JoinType, Literal, OrderByItem, PragmaArg, QueryBody, QueryExpr, SelectItem, SelectStatement,
+    Statement, TableConstraint, TableRef, UpsertAction, UpsertClause, WithClause, try_visit_expr,
+    visit_expr,
 };
 
 /// Logical plan for a single SQL statement.
@@ -42,6 +43,19 @@ pub enum LogicalPlan {
         /// Original `CREATE [UNIQUE] INDEX` SQL text.
         raw_sql: String,
     },
+    /// Create a new view and register it in `sqlite_schema`.
+    CreateView {
+        /// Whether `IF NOT EXISTS` was specified.
+        if_not_exists: bool,
+        /// View name.
+        name: String,
+        /// Optional explicit column name list.
+        columns: Option<Vec<String>>,
+        /// Underlying `SELECT` / compound query AST.
+        query: Box<QueryExpr>,
+        /// Original `CREATE VIEW` SQL text.
+        raw_sql: String,
+    },
     /// Drop an existing table and all dependent indexes, reclaiming all pages onto the freelist.
     DropTable {
         /// Target table name.
@@ -52,6 +66,13 @@ pub enum LogicalPlan {
     /// Drop an existing explicit index, reclaiming all its pages onto the freelist.
     DropIndex {
         /// Target index name.
+        name: String,
+        /// Whether `IF EXISTS` was specified.
+        if_exists: bool,
+    },
+    /// Drop an existing view from `sqlite_schema`.
+    DropView {
+        /// Target view name.
         name: String,
         /// Whether `IF EXISTS` was specified.
         if_exists: bool,
@@ -83,6 +104,12 @@ pub enum LogicalPlan {
     Commit,
     /// Roll back the active write transaction.
     Rollback,
+    /// Create a named savepoint (`SAVEPOINT <name>`).
+    Savepoint(String),
+    /// Release a named savepoint (`RELEASE [SAVEPOINT] <name>`).
+    Release(String),
+    /// Roll back to a named savepoint (`ROLLBACK TO [SAVEPOINT] <name>`).
+    RollbackTo(String),
     /// Inspect physical query plan (`EXPLAIN QUERY PLAN`).
     ExplainQueryPlan(Box<LogicalPlan>),
     /// Collect and persist table and index statistics (`ANALYZE [target]`).
@@ -275,12 +302,14 @@ impl InsertPlanCache {
         let target = self.get_or_resolve(table, target_columns, catalog)?;
         let rows = build_insert_rows(&target, values)?;
         Ok(InsertPlan {
+            conflict_action: ConflictAction::Abort,
             target,
             alias: None,
             source: PlannedInsertSource::Values(rows),
             on_conflict: Vec::new(),
             subqueries: Vec::new(),
             source_overlaps_target: false,
+            returning: Vec::new(),
         })
     }
 }
@@ -353,6 +382,8 @@ pub struct PlannedUpsertClause {
 /// Validated logical plan for an `INSERT INTO` statement.
 #[derive(Debug, Clone, PartialEq)]
 pub struct InsertPlan {
+    /// Conflict resolution policy (`ABORT` by default).
+    pub conflict_action: ConflictAction,
     /// Shared resolved destination table, column mapping, and index metadata.
     pub target: Arc<ResolvedInsertTarget>,
     /// Target table alias (used in `DO UPDATE` expressions).
@@ -365,11 +396,15 @@ pub struct InsertPlan {
     pub subqueries: Vec<LogicalSubquery>,
     /// True if a `SELECT` source reads from the target table (Halloween protection).
     pub source_overlaps_target: bool,
+    /// Resolved `RETURNING` projection columns.
+    pub returning: Vec<ProjectedColumn>,
 }
 
 /// Validated logical plan for an `UPDATE` statement.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UpdatePlan {
+    /// Conflict resolution policy (`ABORT` by default).
+    pub conflict_action: ConflictAction,
     /// Resolved schema of the target table.
     pub schema: TableSchema,
     /// Secondary indexes maintained on the target table.
@@ -380,6 +415,8 @@ pub struct UpdatePlan {
     pub filter: Option<Expr>,
     /// Planned subqueries appearing in `SET` or `WHERE` expressions.
     pub subqueries: Vec<LogicalSubquery>,
+    /// Resolved `RETURNING` projection columns.
+    pub returning: Vec<ProjectedColumn>,
 }
 
 /// Validated logical plan for a `DELETE FROM` statement.
@@ -393,6 +430,8 @@ pub struct DeletePlan {
     pub filter: Option<Expr>,
     /// Planned subqueries appearing in `WHERE` expressions.
     pub subqueries: Vec<LogicalSubquery>,
+    /// Resolved `RETURNING` projection columns.
+    pub returning: Vec<ProjectedColumn>,
 }
 
 /// Source kind for a [`TableBinding`] or [`SelectPlan`].
@@ -562,6 +601,7 @@ impl PlanBuilder {
     /// # Errors
     /// Returns [`PlanError`] if a referenced table or column does not exist or an `INSERT`
     /// target list does not match the destination table schema.
+    #[allow(clippy::too_many_lines)]
     pub fn build(statement: Statement, catalog: &Catalog) -> Result<LogicalPlan, PlanError> {
         match statement {
             Statement::CreateTable {
@@ -584,18 +624,48 @@ impl PlanBuilder {
                 unique,
                 columns,
                 raw_sql,
-            } => Ok(LogicalPlan::CreateIndex {
+            } => {
+                if catalog.get_view(&table).is_some() {
+                    return Err(PlanError::InvalidQuery(format!(
+                        "views may not be indexed: {table}"
+                    )));
+                }
+                Ok(LogicalPlan::CreateIndex {
+                    name,
+                    table,
+                    unique,
+                    columns,
+                    raw_sql,
+                })
+            }
+            Statement::CreateView {
+                if_not_exists,
                 name,
-                table,
-                unique,
                 columns,
+                query,
                 raw_sql,
-            }),
+            } => {
+                if query_contains_parameter(&query) {
+                    return Err(PlanError::InvalidQuery(
+                        "parameters are not allowed in views".to_owned(),
+                    ));
+                }
+                Ok(LogicalPlan::CreateView {
+                    if_not_exists,
+                    name,
+                    columns,
+                    query,
+                    raw_sql,
+                })
+            }
             Statement::DropTable { name, if_exists } => {
                 Ok(LogicalPlan::DropTable { name, if_exists })
             }
             Statement::DropIndex { name, if_exists } => {
                 Ok(LogicalPlan::DropIndex { name, if_exists })
+            }
+            Statement::DropView { name, if_exists } => {
+                Ok(LogicalPlan::DropView { name, if_exists })
             }
             Statement::AlterTable { table, action } => {
                 if let AlterTableAction::AddColumn { column, .. } = &action {
@@ -608,28 +678,44 @@ impl PlanBuilder {
             }
             Statement::Vacuum { schema } => Ok(LogicalPlan::Vacuum { schema }),
             Statement::Insert {
+                conflict_action,
                 table,
                 alias,
                 columns,
                 source,
                 on_conflict,
+                returning,
             } => Self::plan_insert(
+                conflict_action,
                 &table,
                 alias,
                 columns.as_deref(),
                 source,
                 on_conflict,
+                returning,
                 catalog,
             )
             .map(LogicalPlan::Insert),
             Statement::Update {
+                conflict_action,
                 table,
                 assignments,
                 filter,
-            } => Self::plan_update(&table, assignments, filter, catalog).map(LogicalPlan::Update),
-            Statement::Delete { table, filter } => {
-                Self::plan_delete(&table, filter, catalog).map(LogicalPlan::Delete)
-            }
+                returning,
+            } => Self::plan_update(
+                conflict_action,
+                &table,
+                assignments,
+                filter,
+                returning,
+                catalog,
+            )
+            .map(LogicalPlan::Update),
+            Statement::Delete {
+                table,
+                filter,
+                returning,
+            } => Self::plan_delete(&table, filter, returning, catalog).map(LogicalPlan::Delete),
             Statement::Select(query) => {
                 let mut used_outer = false;
                 Self::plan_query_expr(*query, catalog, &[], &[], &mut used_outer)
@@ -637,6 +723,9 @@ impl PlanBuilder {
             Statement::Begin => Ok(LogicalPlan::Begin),
             Statement::Commit => Ok(LogicalPlan::Commit),
             Statement::Rollback => Ok(LogicalPlan::Rollback),
+            Statement::Savepoint { name } => Ok(LogicalPlan::Savepoint(name)),
+            Statement::Release { name } => Ok(LogicalPlan::Release(name)),
+            Statement::RollbackTo { name } => Ok(LogicalPlan::RollbackTo(name)),
             Statement::ExplainQueryPlan(inner) => Ok(LogicalPlan::ExplainQueryPlan(Box::new(
                 Self::build(*inner, catalog)?,
             ))),
@@ -644,14 +733,22 @@ impl PlanBuilder {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn plan_insert(
+        conflict_action: ConflictAction,
         table: &str,
         alias: Option<String>,
         target_columns: Option<&[String]>,
         source: InsertSource,
         on_conflict: Vec<UpsertClause>,
+        returning: Vec<SelectItem>,
         catalog: &Catalog,
     ) -> Result<InsertPlan, PlanError> {
+        if catalog.get_view(table).is_some() {
+            return Err(PlanError::InvalidQuery(format!(
+                "cannot modify {table} because it is a view"
+            )));
+        }
         let target = Arc::new(ResolvedInsertTarget::resolve(
             table,
             target_columns,
@@ -662,6 +759,10 @@ impl PlanBuilder {
                 PlannedInsertSource::Values(build_insert_rows(&target, values)?),
                 false,
             ),
+            InsertSource::DefaultValues => {
+                let row = vec![None; target.schema.columns.len()];
+                (PlannedInsertSource::Values(vec![row]), false)
+            }
             InsertSource::Select(query) => {
                 let mut used_outer = false;
                 let select_plan =
@@ -681,22 +782,33 @@ impl PlanBuilder {
             .into_iter()
             .map(|clause| resolve_upsert_clause(&target, alias.as_deref(), clause))
             .collect::<Result<Vec<_>, _>>()?;
+        let resolved_returning =
+            resolve_returning_items(&target.schema, alias.as_deref(), returning, catalog)?;
         Ok(InsertPlan {
+            conflict_action,
             target,
             alias,
             source: planned_source,
             on_conflict: planned_conflict,
             subqueries: Vec::new(),
             source_overlaps_target,
+            returning: resolved_returning,
         })
     }
 
     fn plan_update(
+        conflict_action: ConflictAction,
         table: &str,
         assignments: Vec<(String, Expr)>,
         filter: Option<Expr>,
+        returning: Vec<SelectItem>,
         catalog: &Catalog,
     ) -> Result<UpdatePlan, PlanError> {
+        if catalog.get_view(table).is_some() {
+            return Err(PlanError::InvalidQuery(format!(
+                "cannot modify {table} because it is a view"
+            )));
+        }
         if is_system_schema_name(table) {
             return Err(PlanError::ReadOnlyTable(table.to_owned()));
         }
@@ -729,21 +841,30 @@ impl PlanBuilder {
         if let Some(ref predicate) = filter {
             validate_expr_columns(predicate, &schema, &[], catalog, &mut subqueries)?;
         }
+        let resolved_returning = resolve_returning_items(&schema, None, returning, catalog)?;
 
         Ok(UpdatePlan {
+            conflict_action,
             indexes: catalog.indexes_for_table(&schema.name),
             schema,
             assignments: resolved_assignments,
             filter,
             subqueries,
+            returning: resolved_returning,
         })
     }
 
     fn plan_delete(
         table: &str,
         filter: Option<Expr>,
+        returning: Vec<SelectItem>,
         catalog: &Catalog,
     ) -> Result<DeletePlan, PlanError> {
+        if catalog.get_view(table).is_some() {
+            return Err(PlanError::InvalidQuery(format!(
+                "cannot modify {table} because it is a view"
+            )));
+        }
         if is_system_schema_name(table) {
             return Err(PlanError::ReadOnlyTable(table.to_owned()));
         }
@@ -756,12 +877,14 @@ impl PlanBuilder {
         if let Some(ref predicate) = filter {
             validate_expr_columns(predicate, &schema, &[], catalog, &mut subqueries)?;
         }
+        let resolved_returning = resolve_returning_items(&schema, None, returning, catalog)?;
 
         Ok(DeletePlan {
             indexes: catalog.indexes_for_table(&schema.name),
             schema,
             filter,
             subqueries,
+            returning: resolved_returning,
         })
     }
 
@@ -1402,7 +1525,124 @@ fn synthesized_table_schema(name: &str, columns: Vec<ColumnSchema>) -> TableSche
         root_page: PageId::new(1).expect("page 1"),
         columns,
         checks: Vec::new(),
+        foreign_keys: Vec::new(),
         raw_sql: String::new(),
+    }
+}
+
+std::thread_local! {
+    static ACTIVE_VIEWS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+struct ActiveViewGuard;
+
+impl ActiveViewGuard {
+    fn push(name: String) -> Self {
+        ACTIVE_VIEWS.with(|stack| stack.borrow_mut().push(name));
+        Self
+    }
+}
+
+impl Drop for ActiveViewGuard {
+    fn drop(&mut self) {
+        ACTIVE_VIEWS.with(|stack| {
+            let _ = stack.borrow_mut().pop();
+        });
+    }
+}
+
+fn plan_view_expansion(
+    view: &crate::schema::ViewSchema,
+    catalog: &Catalog,
+) -> Result<(LogicalPlan, Vec<ColumnSchema>), PlanError> {
+    let is_circular = ACTIVE_VIEWS.with(|stack| {
+        stack
+            .borrow()
+            .iter()
+            .any(|active| active.eq_ignore_ascii_case(&view.name))
+    });
+    if is_circular {
+        return Err(PlanError::InvalidQuery(format!(
+            "view {} is circularly defined",
+            view.name
+        )));
+    }
+    let _guard = ActiveViewGuard::push(view.name.clone());
+    let mut dummy_outer = false;
+    let plan =
+        PlanBuilder::plan_query_expr(view.query.clone(), catalog, &[], &[], &mut dummy_outer)?;
+    let mut cols = logical_plan_output_columns(&plan);
+    if let Some(ref explicit) = view.columns {
+        if explicit.len() != cols.len() {
+            return Err(PlanError::InvalidQuery(format!(
+                "expected {} columns for '{}' but got {}",
+                explicit.len(),
+                view.name,
+                cols.len()
+            )));
+        }
+        for (col, new_name) in cols.iter_mut().zip(explicit.iter()) {
+            col.name.clone_from(new_name);
+        }
+    }
+    Ok((plan, cols))
+}
+
+pub(crate) fn plan_view_columns(
+    view: &crate::schema::ViewSchema,
+    catalog: &Catalog,
+) -> Result<Vec<ColumnSchema>, PlanError> {
+    let (_, cols) = plan_view_expansion(view, catalog)?;
+    Ok(cols)
+}
+
+fn query_contains_parameter(query: &QueryExpr) -> bool {
+    if let Some(ref w) = query.with {
+        for cte in &w.ctes {
+            if query_contains_parameter(&cte.query) {
+                return true;
+            }
+        }
+    }
+    query_body_contains_parameter(&query.body)
+        || query.order_by.iter().any(|o| contains_parameter(&o.expr))
+        || query.limit.as_ref().is_some_and(contains_parameter)
+        || query.offset.as_ref().is_some_and(contains_parameter)
+}
+
+fn query_body_contains_parameter(body: &QueryBody) -> bool {
+    match body {
+        QueryBody::Select(sel) => select_contains_parameter(sel),
+        QueryBody::Compound { left, right, .. } => {
+            query_body_contains_parameter(left) || select_contains_parameter(right)
+        }
+    }
+}
+
+fn select_contains_parameter(sel: &SelectStatement) -> bool {
+    let from_has = sel.from.as_ref().is_some_and(table_ref_contains_parameter);
+    let joins_have = sel.joins.iter().any(|j| {
+        table_ref_contains_parameter(&j.table) || j.on.as_ref().is_some_and(contains_parameter)
+    });
+    let cols_have = sel.columns.iter().any(|c| match c {
+        SelectItem::Expr { expr, .. } => contains_parameter(expr),
+        SelectItem::Wildcard { .. } => false,
+    });
+    from_has
+        || joins_have
+        || cols_have
+        || sel.filter.as_ref().is_some_and(contains_parameter)
+        || sel.group_by.iter().any(contains_parameter)
+        || sel.having.as_ref().is_some_and(contains_parameter)
+        || sel.order_by.iter().any(|o| contains_parameter(&o.expr))
+        || sel.limit.as_ref().is_some_and(contains_parameter)
+        || sel.offset.as_ref().is_some_and(contains_parameter)
+}
+
+fn table_ref_contains_parameter(tr: &TableRef) -> bool {
+    match tr {
+        TableRef::Table { .. } => false,
+        TableRef::Subquery { query, .. } => query_contains_parameter(query),
     }
 }
 
@@ -1428,10 +1668,23 @@ fn resolve_table_ref(
                     TableSource::Cte(cte.name.clone()),
                 ));
             }
-            let schema = resolve_readable_table(&name, catalog)?;
-            let qualifier = alias.unwrap_or_else(|| schema.name.clone());
-            let indexes = catalog.indexes_for_table(&schema.name);
-            Ok((schema, indexes, qualifier, TableSource::BaseTable))
+            if let Ok(schema) = resolve_readable_table(&name, catalog) {
+                let qualifier = alias.unwrap_or_else(|| schema.name.clone());
+                let indexes = catalog.indexes_for_table(&schema.name);
+                return Ok((schema, indexes, qualifier, TableSource::BaseTable));
+            }
+            if let Some(view) = catalog.get_view(&name) {
+                let (plan, cols) = plan_view_expansion(view, catalog)?;
+                let qualifier = alias.unwrap_or_else(|| view.name.clone());
+                let schema = synthesized_table_schema(&qualifier, cols);
+                return Ok((
+                    schema,
+                    Vec::new(),
+                    qualifier,
+                    TableSource::Subquery(Box::new(plan)),
+                ));
+            }
+            Err(PlanError::TableNotFound(name))
         }
         TableRef::Subquery { query, alias } => {
             let mut dummy_outer = false;
@@ -1456,9 +1709,14 @@ fn infer_projected_column_schema(
 ) -> ColumnSchema {
     let affinity = infer_expr_affinity(&proj.expr, bound_columns);
     let collation = infer_expr_collation(&proj.expr, bound_columns);
+    let data_type = match &proj.expr {
+        Expr::Column { table, name } => find_bound_column(table.as_deref(), name, bound_columns)
+            .map_or_else(String::new, |c| c.column.data_type.clone()),
+        _ => String::new(),
+    };
     ColumnSchema {
         name: proj.name.clone(),
-        data_type: String::new(),
+        data_type,
         affinity,
         primary_key: false,
         pk_ordinal: 0,
@@ -1811,6 +2069,7 @@ fn sqlite_schema_virtual_table() -> TableSchema {
             col("sql", "TEXT", Affinity::Text),
         ],
         checks: Vec::new(),
+        foreign_keys: Vec::new(),
         raw_sql: "CREATE TABLE sqlite_schema(type text,name text,tbl_name text,rootpage integer,sql text)"
             .to_owned(),
     }
@@ -2749,6 +3008,86 @@ fn validate_upsert_expr_inner(
         ),
         _ => Ok(true),
     })
+}
+
+fn resolve_returning_items(
+    schema: &TableSchema,
+    alias: Option<&str>,
+    returning: Vec<SelectItem>,
+    catalog: &Catalog,
+) -> Result<Vec<ProjectedColumn>, PlanError> {
+    if returning.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut check_schema = schema.clone();
+    if let Some(a) = alias {
+        a.clone_into(&mut check_schema.name);
+    }
+    for rname in ["rowid", "_rowid_", "oid"] {
+        if check_schema.column_index(rname).is_none() {
+            check_schema.columns.push(ColumnSchema {
+                name: rname.to_owned(),
+                data_type: "INTEGER".to_owned(),
+                affinity: Affinity::Integer,
+                collation: Collation::Binary,
+                primary_key: false,
+                pk_ordinal: 0,
+                is_rowid_alias: false,
+                not_null: false,
+                unique: false,
+                default_value: crate::Value::Null,
+                default_sql: None,
+            });
+        }
+    }
+    let check_schema = &check_schema;
+    let mut out = Vec::new();
+    for item in returning {
+        match item {
+            SelectItem::Wildcard { table: None } => {
+                for col in &schema.columns {
+                    out.push(ProjectedColumn {
+                        name: col.name.clone(),
+                        expr: Expr::Column {
+                            table: None,
+                            name: col.name.clone(),
+                        },
+                    });
+                }
+            }
+            SelectItem::Wildcard { table: Some(_) } => {
+                return Err(PlanError::InvalidQuery(
+                    "RETURNING may not use \"TABLE.*\" wildcards".to_owned(),
+                ));
+            }
+            SelectItem::Expr { expr, alias } => {
+                let mut subqueries = Vec::new();
+                validate_expr_columns(&expr, check_schema, &[], catalog, &mut subqueries)?;
+                if !subqueries.is_empty() {
+                    return Err(PlanError::InvalidQuery(
+                        "subqueries are not allowed in RETURNING".to_owned(),
+                    ));
+                }
+                let mut has_agg = false;
+                let _ = try_visit_expr(&expr, &mut |node| {
+                    if let Expr::Function { name, .. } = node
+                        && is_aggregate_function_name(name)
+                    {
+                        has_agg = true;
+                    }
+                    Ok::<bool, PlanError>(!has_agg)
+                });
+                if has_agg {
+                    return Err(PlanError::InvalidQuery(
+                        "aggregate functions are not allowed in RETURNING".to_owned(),
+                    ));
+                }
+                let name = alias.unwrap_or_else(|| infer_projection_name(&expr));
+                out.push(ProjectedColumn { name, expr });
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn infer_projection_name(expr: &Expr) -> String {

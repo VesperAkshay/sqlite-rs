@@ -27,6 +27,7 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> WriteTransaction<'_,
         if self.state != TransactionState::Active {
             return Err(TransactionError::NotActive(self.state));
         }
+        self.manager.pager.clear_savepoint_undo();
 
         let dirty = self.manager.pager.dirty_pages();
         let grew = self.manager.pager.page_count() > self.initial_db_pages;

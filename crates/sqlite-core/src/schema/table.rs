@@ -7,8 +7,8 @@ use sqlite_types::{Affinity, Collation, IndexColumnSpec, Value};
 
 use crate::schema::SchemaError;
 use crate::sql::{
-    ColumnDef, Expr, IndexColumnDef, Keyword, Literal, SortDirection, Statement, TableConstraint,
-    Token, TokenKind, parse_statement, tokenize,
+    ColumnDef, Expr, ForeignKeyAction, IndexColumnDef, Keyword, Literal, QueryExpr, SortDirection,
+    Statement, TableConstraint, Token, TokenKind, parse_statement, tokenize,
 };
 
 /// Column definition resolved with SQLite type affinity and rowid-alias status.
@@ -174,6 +174,66 @@ pub(crate) fn real_to_exact_i64(num: f64) -> Option<i64> {
     }
 }
 
+/// Parsed `FOREIGN KEY` constraint metadata attached to a [`TableSchema`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForeignKeySchema {
+    /// Child table column names in declaration order.
+    pub child_columns: Vec<String>,
+    /// Referenced parent table name.
+    pub parent_table: String,
+    /// Referenced parent column names (`None` = parent `PRIMARY KEY`).
+    pub parent_columns: Option<Vec<String>>,
+    /// Referential action on parent `DELETE`.
+    pub on_delete: ForeignKeyAction,
+    /// Referential action on parent `UPDATE`.
+    pub on_update: ForeignKeyAction,
+    /// `MATCH` clause (`"NONE"` by default).
+    pub match_clause: String,
+    /// Whether `DEFERRABLE`.
+    pub deferrable: bool,
+    /// Whether `INITIALLY DEFERRED`.
+    pub initially_deferred: bool,
+}
+
+/// View metadata loaded from `sqlite_schema` (`type = 'view'`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ViewSchema {
+    /// View name.
+    pub name: String,
+    /// Optional explicit column name list.
+    pub columns: Option<Vec<String>>,
+    /// Underlying `SELECT` / compound query definition.
+    pub query: QueryExpr,
+    /// Original `CREATE VIEW` SQL stored in `sqlite_schema.sql`.
+    pub raw_sql: String,
+}
+
+impl ViewSchema {
+    /// Parses a `CREATE VIEW` SQL statement into a [`ViewSchema`].
+    ///
+    /// # Errors
+    /// Returns [`SchemaError`] if `sql` does not parse as a `CREATE VIEW` statement.
+    pub fn from_sql(sql: &str) -> Result<Self, SchemaError> {
+        match parse_statement(sql)? {
+            Statement::CreateView {
+                name,
+                columns,
+                query,
+                raw_sql,
+                ..
+            } => Ok(Self {
+                name,
+                columns,
+                query: *query,
+                raw_sql,
+            }),
+            _ => Err(SchemaError::InvalidCatalogRow(format!(
+                "expected CREATE VIEW SQL in sqlite_schema, found: {sql}"
+            ))),
+        }
+    }
+}
+
 /// Resolved table metadata stored in `sqlite_schema`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TableSchema {
@@ -185,6 +245,8 @@ pub struct TableSchema {
     pub columns: Vec<ColumnSchema>,
     /// `CHECK (<expr>)` constraints declared on columns or table.
     pub checks: Vec<Expr>,
+    /// `FOREIGN KEY` constraints declared on columns or table.
+    pub foreign_keys: Vec<ForeignKeySchema>,
     /// Original `CREATE TABLE` SQL stored in `sqlite_schema.sql`.
     pub raw_sql: String,
 }
@@ -195,6 +257,7 @@ impl TableSchema {
     /// # Errors
     /// Returns [`SchemaError::InvalidTableDefinition`] when the table has no columns,
     /// duplicate column names, or multiple `PRIMARY KEY` columns.
+    #[allow(clippy::too_many_lines)]
     pub fn from_create_table(
         root_page: PageId,
         name: String,
@@ -212,6 +275,7 @@ impl TableSchema {
         let mut pk_count = 0usize;
         let mut resolved = Vec::with_capacity(columns.len());
         let mut checks = Vec::new();
+        let mut foreign_keys = Vec::new();
 
         for mut def in columns {
             let lower = def.name.to_ascii_lowercase();
@@ -226,6 +290,18 @@ impl TableSchema {
             }
             let _ = parse_collation_name(def.collation.as_deref(), Collation::Binary)?;
             checks.append(&mut def.checks);
+            for fk in def.foreign_keys.drain(..) {
+                foreign_keys.push(ForeignKeySchema {
+                    child_columns: vec![def.name.clone()],
+                    parent_table: fk.parent_table,
+                    parent_columns: fk.parent_columns,
+                    on_delete: fk.on_delete,
+                    on_update: fk.on_update,
+                    match_clause: fk.match_clause,
+                    deferrable: fk.deferrable,
+                    initially_deferred: fk.initially_deferred,
+                });
+            }
             resolved.push(ColumnSchema::from_def(def));
         }
 
@@ -239,6 +315,42 @@ impl TableSchema {
                     table_pk_count += 1;
                 }
                 TableConstraint::Unique { .. } => {}
+                TableConstraint::ForeignKey {
+                    columns: fk_cols,
+                    fk,
+                    ..
+                } => {
+                    foreign_keys.push(ForeignKeySchema {
+                        child_columns: fk_cols,
+                        parent_table: fk.parent_table,
+                        parent_columns: fk.parent_columns,
+                        on_delete: fk.on_delete,
+                        on_update: fk.on_update,
+                        match_clause: fk.match_clause,
+                        deferrable: fk.deferrable,
+                        initially_deferred: fk.initially_deferred,
+                    });
+                }
+            }
+        }
+
+        for fk in &foreign_keys {
+            for col_name in &fk.child_columns {
+                if !resolved
+                    .iter()
+                    .any(|c| c.name.eq_ignore_ascii_case(col_name))
+                {
+                    return Err(SchemaError::InvalidTableDefinition(format!(
+                        "unknown column \"{col_name}\" in foreign key definition"
+                    )));
+                }
+            }
+            if let Some(ref pcols) = fk.parent_columns
+                && pcols.len() != fk.child_columns.len()
+            {
+                return Err(SchemaError::InvalidTableDefinition(
+                    "number of columns in foreign key does not match the number of columns in the referenced table".to_owned(),
+                ));
             }
         }
 
@@ -261,6 +373,7 @@ impl TableSchema {
             root_page,
             columns: resolved,
             checks,
+            foreign_keys,
             raw_sql,
         })
     }
@@ -352,7 +465,7 @@ impl TableSchema {
                     let resolved = self.resolve_index_col_defs(uq_cols)?;
                     push_unique_autoindex(&mut defs, resolved);
                 }
-                TableConstraint::Check { .. } => {}
+                TableConstraint::Check { .. } | TableConstraint::ForeignKey { .. } => {}
             }
         }
 
@@ -568,6 +681,32 @@ fn apply_span_edits(src: &str, mut edits: Vec<(usize, usize)>, replacement: &str
         out.replace_range(start..end, replacement);
     }
     out
+}
+
+pub(crate) fn rewrite_fk_parent_table_in_table_sql(
+    raw_sql: &str,
+    old_parent: &str,
+    new_parent: &str,
+) -> Result<Option<String>, SchemaError> {
+    let tokens = tokenize(raw_sql)?;
+    let mut edits = Vec::new();
+    let mut i = 0;
+    while i + 1 < tokens.len() {
+        if matches!(tokens[i].kind, TokenKind::Keyword(Keyword::References))
+            && let Some(ident) = token_ident_name(raw_sql, &tokens[i + 1])
+            && ident.eq_ignore_ascii_case(old_parent)
+        {
+            edits.push((tokens[i + 1].start, tokens[i + 1].end));
+        }
+        i += 1;
+    }
+    if edits.is_empty() {
+        return Ok(None);
+    }
+    let formatted = format_sql_ident(new_parent);
+    let rewritten = apply_span_edits(raw_sql, edits, &formatted);
+    let _ = parse_statement(&rewritten)?;
+    Ok(Some(rewritten))
 }
 
 /// Rewrites `CREATE TABLE <old> (...)` DDL to rename the table, validating the rewritten SQL

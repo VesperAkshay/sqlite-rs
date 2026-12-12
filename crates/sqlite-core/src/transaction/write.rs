@@ -556,6 +556,27 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> WriteTransaction<'_,
         self.max_rowids.clear();
     }
 
+    /// Pushes a savepoint undo frame onto the pager's savepoint stack and returns its index.
+    pub fn begin_savepoint_undo(&mut self) -> usize {
+        self.manager.pager.begin_savepoint_undo()
+    }
+
+    /// Releases savepoint `index` and all inner savepoints above it.
+    pub fn release_savepoint_undo(&mut self, index: usize) {
+        self.manager.pager.release_savepoint_undo(index);
+    }
+
+    /// Rolls back mutations at and above savepoint `index`, keeping savepoint `index` active.
+    pub fn rollback_to_savepoint_undo(&mut self, index: usize) {
+        self.manager.pager.rollback_to_savepoint_undo(index);
+        self.max_rowids.clear();
+    }
+
+    /// Discards all active savepoint undo frames.
+    pub fn clear_savepoint_undo(&mut self) {
+        self.manager.pager.clear_savepoint_undo();
+    }
+
     fn update_max_rowids_after_mutations(&mut self, ops: &[BtreeMutation]) {
         for op in ops {
             match op {

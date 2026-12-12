@@ -638,14 +638,21 @@ impl<'a> Row<'a> {
 
 pub(crate) fn validate_preparable_statement(stmt: &Statement) -> Result<(), EngineError> {
     match stmt {
-        Statement::Begin | Statement::Commit | Statement::Rollback => Err(EngineError::Execution(
+        Statement::Begin
+        | Statement::Commit
+        | Statement::Rollback
+        | Statement::Savepoint { .. }
+        | Statement::Release { .. }
+        | Statement::RollbackTo { .. } => Err(EngineError::Execution(
             "cannot prepare transaction control statement; use Database::with_transaction or TransactionSession"
                 .to_owned(),
         )),
         Statement::CreateTable { .. }
         | Statement::CreateIndex { .. }
+        | Statement::CreateView { .. }
         | Statement::DropTable { .. }
         | Statement::DropIndex { .. }
+        | Statement::DropView { .. }
         | Statement::AlterTable { .. } => {
             if statement_contains_parameter(stmt) {
                 return Err(EngineError::Execution(
@@ -669,12 +676,17 @@ fn statement_contains_parameter(stmt: &Statement) -> bool {
     match stmt {
         Statement::CreateTable { .. }
         | Statement::CreateIndex { .. }
+        | Statement::CreateView { .. }
         | Statement::DropTable { .. }
         | Statement::DropIndex { .. }
+        | Statement::DropView { .. }
         | Statement::AlterTable { .. }
         | Statement::Begin
         | Statement::Commit
         | Statement::Rollback
+        | Statement::Savepoint { .. }
+        | Statement::Release { .. }
+        | Statement::RollbackTo { .. }
         | Statement::Analyze { .. }
         | Statement::Pragma { .. }
         | Statement::Vacuum { .. } => false,
@@ -682,6 +694,7 @@ fn statement_contains_parameter(stmt: &Statement) -> bool {
         Statement::Insert {
             source,
             on_conflict,
+            returning,
             ..
         } => {
             let src_has = match source {
@@ -689,8 +702,14 @@ fn statement_contains_parameter(stmt: &Statement) -> bool {
                     values.iter().any(|row| row.iter().any(expr_contains_param))
                 }
                 crate::sql::InsertSource::Select(query) => query_contains_param(query),
+                crate::sql::InsertSource::DefaultValues => false,
             };
+            let ret_has = returning.iter().any(|item| match item {
+                crate::sql::SelectItem::Expr { expr, .. } => expr_contains_param(expr),
+                crate::sql::SelectItem::Wildcard { .. } => false,
+            });
             src_has
+                || ret_has
                 || on_conflict.iter().any(|c| {
                     let target_has = c
                         .target
@@ -713,12 +732,25 @@ fn statement_contains_parameter(stmt: &Statement) -> bool {
         Statement::Update {
             assignments,
             filter,
+            returning,
             ..
         } => {
             assignments.iter().any(|(_, e)| expr_contains_param(e))
                 || filter.as_ref().is_some_and(expr_contains_param)
+                || returning.iter().any(|item| match item {
+                    crate::sql::SelectItem::Expr { expr, .. } => expr_contains_param(expr),
+                    crate::sql::SelectItem::Wildcard { .. } => false,
+                })
         }
-        Statement::Delete { filter, .. } => filter.as_ref().is_some_and(expr_contains_param),
+        Statement::Delete {
+            filter, returning, ..
+        } => {
+            filter.as_ref().is_some_and(expr_contains_param)
+                || returning.iter().any(|item| match item {
+                    crate::sql::SelectItem::Expr { expr, .. } => expr_contains_param(expr),
+                    crate::sql::SelectItem::Wildcard { .. } => false,
+                })
+        }
         Statement::Select(query) => query_contains_param(query),
     }
 }

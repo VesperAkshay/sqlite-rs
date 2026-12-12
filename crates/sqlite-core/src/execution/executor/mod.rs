@@ -53,8 +53,8 @@ use crate::planner::{
 use crate::schema::table::apply_value_affinity;
 use crate::schema::{BoundColumn, Catalog, DatabaseStats, IndexSchema, SchemaError, TableSchema};
 use crate::sql::{
-    CompoundOp, Expr, InsertSource, JoinType, Literal, OrderByItem, QueryExpr, Statement,
-    parse_statement_for_prepare, parse_statements,
+    CompoundOp, ConflictAction, Expr, InsertSource, JoinType, Literal, OrderByItem, QueryExpr,
+    Statement, parse_statement_for_prepare, parse_statements,
 };
 use crate::transaction::{ReadTransaction, TransactionManager, WriteTransaction};
 
@@ -64,6 +64,7 @@ mod dml;
 mod execute;
 mod fast_paths_agg;
 mod fast_paths_scan;
+mod fk;
 mod query;
 mod query_eval;
 mod reader;
@@ -73,7 +74,7 @@ mod upsert;
 
 pub use database::{Database, OpenOptions};
 pub use rows::{MappedRows, ReadSession, Rows};
-pub use session::{DeferredSession, TransactionSession};
+pub use session::{DeferredSession, Savepoint, TransactionSession};
 
 use database::ActiveDeferredTx;
 use ddl::execute_in_tx_ref;
@@ -82,10 +83,10 @@ pub(in crate::execution) use dml::eval_index_seek_bounds;
 use dml::{
     EvalIndexSeekBounds, PendingUpdate, RowidBoundEval, allocate_auto_rowid,
     build_index_entry_without_row_clone, build_update_ops, collect_dml_index_seek_rows,
-    collect_dml_range_rows, collect_dml_target_rows, eval_rowid_bound, execute_delete,
-    execute_insert_direct, execute_insert_rows, execute_insert_with_ops, execute_update,
-    next_positive_candidate_rowid, next_splitmix64, push_insert_row_ops, resolve_insert_rowid,
-    try_execute_cached_insert, validate_check_constraints, validate_not_null,
+    collect_dml_range_rows, collect_dml_target_rows, eval_returning_row, eval_rowid_bound,
+    execute_delete, execute_insert_direct, execute_insert_rows, execute_insert_with_ops,
+    execute_update, next_positive_candidate_rowid, next_splitmix64, push_insert_row_ops,
+    resolve_insert_rowid, try_execute_cached_insert, validate_check_constraints, validate_not_null,
     values_structurally_equal,
 };
 pub(in crate::execution) use fast_paths_agg::probe_index_nested_loop_row;
@@ -128,10 +129,13 @@ use reader::{
 #[allow(unused_imports)]
 use rows::{
     RowsReader, collect_exactly_one_row, collect_optional_row, ensure_compiled_parts,
-    ensure_compiled_plan, execute_read_pragma_in_rtx, open_rows_from_plan,
+    ensure_compiled_plan, execute_read_pragma_in_rtx, is_returning_dml_stmt, open_rows_from_plan,
     validate_query_statement,
 };
-use session::{execute_in_deferred_tx, upgrade_deferred_to_write};
+use session::{
+    ActiveSavepoint, execute_in_deferred_tx, push_savepoint_on_tx, release_savepoint_on_tx,
+    rollback_to_savepoint_on_tx, upgrade_deferred_to_write,
+};
 use upsert::execute_upsert_rows;
 
 pub(super) const DEFAULT_CACHE_CAPACITY: usize = 64;

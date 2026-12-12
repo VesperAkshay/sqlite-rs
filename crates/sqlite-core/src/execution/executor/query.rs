@@ -203,18 +203,19 @@ pub(in crate::execution) fn eval_physical_query_with_ctx<R: QueryReader>(
                         ctx.stats,
                     );
                 }
-                if let PhysicalOperator::IndexNestedLoopJoin {
-                    left,
-                    left_columns,
-                    right_schema,
-                    right_index,
-                    right_columns,
-                    join_type,
-                    lookup_keys,
-                    covering,
-                    residual_on,
-                    ..
-                } = input.as_ref()
+                if ctx.ctes.is_empty()
+                    && let PhysicalOperator::IndexNestedLoopJoin {
+                        left,
+                        left_columns,
+                        right_schema,
+                        right_index,
+                        right_columns,
+                        join_type,
+                        lookup_keys,
+                        covering,
+                        residual_on,
+                        ..
+                    } = input.as_ref()
                 {
                     return eval_streaming_index_join_aggregate(
                         left,

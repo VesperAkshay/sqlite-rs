@@ -5,8 +5,8 @@ use super::{
     PageSize, Pager, Params, Path, PreparedStatement, QueryResult, ReadSession, ReadTransaction,
     Row, Rows, RowsReader, SchemaState, TransactionManager, TransactionSession, WritablePageStore,
     WriteTransaction, collect_exactly_one_row, collect_optional_row, ensure_compiled_plan,
-    open_rows_from_plan, parse_statement_for_prepare, validate_preparable_statement,
-    validate_query_statement,
+    is_returning_dml_stmt, open_rows_from_plan, parse_statement_for_prepare,
+    validate_preparable_statement, validate_query_statement,
 };
 
 /// Embedded SQL database engine owning storage, journaling, transaction, and schema state.
@@ -16,6 +16,7 @@ pub struct Database<S: LockableStore, J> {
     pub(in crate::execution::executor) schema: SchemaState,
     pub(super) last_execution_stats: ExecutionStats,
     pub(super) session_counters: (i64, usize),
+    pub(super) foreign_keys_enabled: bool,
 }
 
 impl Database<DatabaseFile, FileJournalStore> {
@@ -241,6 +242,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
             schema: SchemaState::new(catalog, stats, loaded_schema_cookie),
             last_execution_stats: ExecutionStats::default(),
             session_counters: (0, 0),
+            foreign_keys_enabled: false,
         })
     }
 
@@ -370,6 +372,8 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
             session_counters: &mut self.session_counters,
             insert_cache: InsertPlanCache::new(),
             insert_ops: Vec::new(),
+            savepoints: Vec::new(),
+            foreign_keys_enabled: self.foreign_keys_enabled,
         })
     }
 
@@ -435,6 +439,8 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
                 insert_cache: InsertPlanCache::new(),
                 insert_ops: Vec::new(),
                 rolled_back: false,
+                savepoints: Vec::new(),
+                foreign_keys_enabled: self.foreign_keys_enabled,
             };
             match f(&mut session) {
                 Ok(val) => {
@@ -545,6 +551,19 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
             return Err(EngineError::Execution(
                 "prepared statement belongs to a different Database instance".to_owned(),
             ));
+        }
+        if is_returning_dml_stmt(&stmt.statement) {
+            params.bind_to(stmt)?;
+            return match self.execute_prepared(stmt)? {
+                ExecutionResult::Query(qr) => Ok(Rows::from_query_result(
+                    qr,
+                    self.session_counters,
+                    Some(&mut self.last_execution_stats),
+                )),
+                _ => Err(EngineError::Execution(
+                    "RETURNING statement did not produce query rows".to_owned(),
+                )),
+            };
         }
         validate_query_statement(&stmt.statement)?;
         params.bind_to(stmt)?;
@@ -703,6 +722,8 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
                 insert_cache: InsertPlanCache::new(),
                 insert_ops: Vec::new(),
                 rolled_back: false,
+                savepoints: Vec::new(),
+                foreign_keys_enabled: self.foreign_keys_enabled,
             };
             match f(&mut session) {
                 Ok(val) => {

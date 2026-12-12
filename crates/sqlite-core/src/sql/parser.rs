@@ -1,10 +1,10 @@
 //! Recursive-descent SQL parser producing [`Statement`] ASTs.
 
 use crate::sql::ast::{
-    AlterTableAction, BinaryOp, ColumnDef, CompoundOp, CteDef, Expr, IndexColumnDef, InsertSource,
-    JoinClause, JoinType, Literal, OrderByItem, PragmaArg, QueryBody, QueryExpr, SelectItem,
-    SelectStatement, SortDirection, Statement, TableConstraint, TableRef, UnaryOp, UpsertAction,
-    UpsertClause, UpsertTarget, UpsertTargetColumn, WithClause,
+    AlterTableAction, BinaryOp, ColumnDef, CompoundOp, ConflictAction, CteDef, Expr,
+    IndexColumnDef, InsertSource, JoinClause, JoinType, Literal, OrderByItem, PragmaArg, QueryBody,
+    QueryExpr, SelectItem, SelectStatement, SortDirection, Statement, TableConstraint, TableRef,
+    UnaryOp, UpsertAction, UpsertClause, UpsertTarget, UpsertTargetColumn, WithClause,
 };
 use crate::sql::error::SqlError;
 use crate::sql::lexer::{Keyword, ParameterToken, Token, TokenKind, tokenize};
@@ -226,12 +226,16 @@ impl Parser<'_> {
                     self.parse_query_expr(Some(with))?,
                 )))
             } else if self.consume_keyword(Keyword::Insert) {
-                self.parse_insert(Some(with))
+                self.parse_insert(Some(with), None)
+            } else if self.consume_keyword(Keyword::Replace) {
+                self.parse_insert(Some(with), Some(ConflictAction::Replace))
             } else {
                 Err(self.error_here("expected SELECT or INSERT after WITH clause"))
             }
         } else if self.consume_keyword(Keyword::Insert) {
-            self.parse_insert(None)
+            self.parse_insert(None, None)
+        } else if self.consume_keyword(Keyword::Replace) {
+            self.parse_insert(None, Some(ConflictAction::Replace))
         } else if self.consume_keyword(Keyword::Update) {
             self.parse_update()
         } else if self.consume_keyword(Keyword::Delete) {
@@ -246,7 +250,20 @@ impl Parser<'_> {
             Ok(Statement::Commit)
         } else if self.consume_keyword(Keyword::Rollback) {
             let _ = self.consume_keyword(Keyword::Transaction);
-            Ok(Statement::Rollback)
+            if self.consume_keyword(Keyword::To) {
+                let _ = self.consume_keyword(Keyword::Savepoint);
+                let name = self.expect_identifier()?;
+                Ok(Statement::RollbackTo { name })
+            } else {
+                Ok(Statement::Rollback)
+            }
+        } else if self.consume_keyword(Keyword::Savepoint) {
+            let name = self.expect_identifier()?;
+            Ok(Statement::Savepoint { name })
+        } else if self.consume_keyword(Keyword::Release) {
+            let _ = self.consume_keyword(Keyword::Savepoint);
+            let name = self.expect_identifier()?;
+            Ok(Statement::Release { name })
         } else if self.consume_keyword(Keyword::Explain) {
             self.expect_keyword(Keyword::Query)?;
             self.expect_keyword(Keyword::Plan)?;
@@ -291,16 +308,26 @@ impl Parser<'_> {
         if self.consume_keyword(Keyword::Index) {
             return self.parse_create_index(start_byte, false);
         }
+        if self.consume_keyword(Keyword::View) {
+            return self.parse_create_view(start_byte);
+        }
         self.parse_create_table(start_byte)
     }
 
     fn parse_drop(&mut self) -> Result<Statement, SqlError> {
-        let is_table = if self.consume_keyword(Keyword::Table) {
-            true
+        enum DropKind {
+            Table,
+            Index,
+            View,
+        }
+        let kind = if self.consume_keyword(Keyword::Table) {
+            DropKind::Table
         } else if self.consume_keyword(Keyword::Index) {
-            false
+            DropKind::Index
+        } else if self.consume_keyword(Keyword::View) {
+            DropKind::View
         } else {
-            return Err(self.error_here("expected TABLE or INDEX after DROP"));
+            return Err(self.error_here("expected TABLE, INDEX, or VIEW after DROP"));
         };
         let if_exists = if self.consume_keyword(Keyword::If) {
             self.expect_keyword(Keyword::Exists)?;
@@ -309,10 +336,10 @@ impl Parser<'_> {
             false
         };
         let name = self.expect_identifier()?;
-        Ok(if is_table {
-            Statement::DropTable { name, if_exists }
-        } else {
-            Statement::DropIndex { name, if_exists }
+        Ok(match kind {
+            DropKind::Table => Statement::DropTable { name, if_exists },
+            DropKind::Index => Statement::DropIndex { name, if_exists },
+            DropKind::View => Statement::DropView { name, if_exists },
         })
     }
 
@@ -404,6 +431,7 @@ impl Parser<'_> {
         })
     }
 
+    #[allow(clippy::too_many_lines)]
     fn parse_create_table(&mut self, start_byte: usize) -> Result<Statement, SqlError> {
         self.expect_keyword(Keyword::Table)?;
         let name = self.expect_identifier()?;
@@ -415,7 +443,11 @@ impl Parser<'_> {
             let is_table_constraint = matches!(
                 self.peek().map(|t| &t.kind),
                 Some(TokenKind::Keyword(
-                    Keyword::Primary | Keyword::Unique | Keyword::Check | Keyword::Constraint
+                    Keyword::Primary
+                        | Keyword::Unique
+                        | Keyword::Check
+                        | Keyword::Foreign
+                        | Keyword::Constraint
                 ))
             );
             if is_table_constraint {
@@ -465,10 +497,20 @@ impl Parser<'_> {
                         name: constraint_name,
                         expr,
                     });
+                } else if self.consume_keyword(Keyword::Foreign) {
+                    self.expect_keyword(Keyword::Key)?;
+                    let fk_cols = self.parse_parenthesized_ident_list()?;
+                    self.expect_keyword(Keyword::References)?;
+                    let fk = self.parse_foreign_key_def()?;
+                    constraints.push(TableConstraint::ForeignKey {
+                        name: constraint_name,
+                        columns: fk_cols,
+                        fk,
+                    });
                 } else {
-                    return Err(
-                        self.error_here("expected PRIMARY KEY, UNIQUE, or CHECK after CONSTRAINT")
-                    );
+                    return Err(self.error_here(
+                        "expected PRIMARY KEY, UNIQUE, CHECK, or FOREIGN KEY after CONSTRAINT",
+                    ));
                 }
             } else {
                 let (col, _) = self.parse_column_def()?;
@@ -541,6 +583,7 @@ impl Parser<'_> {
         let mut default_sql = None;
         let mut collation = None;
         let mut checks = Vec::new();
+        let mut foreign_keys = Vec::new();
 
         while let Some(tok) = self.peek() {
             match &tok.kind {
@@ -580,6 +623,10 @@ impl Parser<'_> {
                     let (lit, raw_dflt) = self.parse_default_literal()?;
                     default_value = Some(lit);
                     default_sql = Some(raw_dflt);
+                }
+                TokenKind::Keyword(Keyword::References) => {
+                    self.advance();
+                    foreign_keys.push(self.parse_foreign_key_def()?);
                 }
                 TokenKind::Identifier(part) => {
                     type_parts.push(part.clone());
@@ -637,9 +684,142 @@ impl Parser<'_> {
                 default_sql,
                 collation,
                 checks,
+                foreign_keys,
             },
             raw_col_def,
         ))
+    }
+
+    fn parse_create_view(&mut self, start_byte: usize) -> Result<Statement, SqlError> {
+        let if_not_exists = if self.consume_keyword(Keyword::If) {
+            self.expect_keyword(Keyword::Not)?;
+            self.expect_keyword(Keyword::Exists)?;
+            true
+        } else {
+            false
+        };
+        let name = self.expect_identifier()?;
+        let columns = if self.peek().is_some_and(|t| t.kind == TokenKind::LParen) {
+            Some(self.parse_parenthesized_ident_list()?)
+        } else {
+            None
+        };
+        self.expect_keyword(Keyword::As)?;
+        let with = if self.consume_keyword(Keyword::With) {
+            Some(self.parse_with_clause()?)
+        } else {
+            None
+        };
+        self.expect_keyword(Keyword::Select)?;
+        let query = Box::new(self.parse_query_expr(with)?);
+        let end_byte = self
+            .pos
+            .checked_sub(1)
+            .and_then(|idx| self.tokens.get(idx))
+            .map_or(self.sql.len(), |t| t.end);
+        let raw_sql = self.sql[start_byte..end_byte].trim().to_owned();
+        Ok(Statement::CreateView {
+            if_not_exists,
+            name,
+            columns,
+            query,
+            raw_sql,
+        })
+    }
+
+    fn parse_parenthesized_ident_list(&mut self) -> Result<Vec<String>, SqlError> {
+        self.expect_kind(&TokenKind::LParen)?;
+        let mut cols = Vec::new();
+        loop {
+            cols.push(self.expect_identifier()?);
+            if !self.consume_kind(&TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect_kind(&TokenKind::RParen)?;
+        Ok(cols)
+    }
+
+    fn parse_foreign_key_def(&mut self) -> Result<crate::sql::ForeignKeyDef, SqlError> {
+        let parent_table = self.expect_identifier()?;
+        let parent_columns = if self.peek().is_some_and(|t| t.kind == TokenKind::LParen) {
+            Some(self.parse_parenthesized_ident_list()?)
+        } else {
+            None
+        };
+        let mut on_delete = crate::sql::ForeignKeyAction::NoAction;
+        let mut on_update = crate::sql::ForeignKeyAction::NoAction;
+        let mut match_clause = String::from("NONE");
+        let mut deferrable = false;
+        let mut initially_deferred = false;
+
+        loop {
+            if self.consume_keyword(Keyword::On) {
+                if self.consume_keyword(Keyword::Delete) {
+                    on_delete = self.parse_fk_action()?;
+                } else if self.consume_keyword(Keyword::Update) {
+                    on_update = self.parse_fk_action()?;
+                } else {
+                    return Err(self.error_here("expected DELETE or UPDATE after ON"));
+                }
+            } else if self.consume_keyword(Keyword::Match) {
+                match_clause = self.expect_identifier()?.to_ascii_uppercase();
+            } else if self.consume_keyword(Keyword::Not) {
+                self.expect_keyword(Keyword::Deferrable)?;
+                deferrable = false;
+                initially_deferred = false;
+                if self.consume_keyword(Keyword::Initially) {
+                    if self.consume_keyword(Keyword::Deferred) {
+                        initially_deferred = true;
+                    } else {
+                        self.expect_keyword(Keyword::Immediate)?;
+                    }
+                }
+            } else if self.consume_keyword(Keyword::Deferrable) {
+                deferrable = true;
+                if self.consume_keyword(Keyword::Initially) {
+                    if self.consume_keyword(Keyword::Deferred) {
+                        initially_deferred = true;
+                    } else {
+                        self.expect_keyword(Keyword::Immediate)?;
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+
+        Ok(crate::sql::ForeignKeyDef {
+            parent_table,
+            parent_columns,
+            on_delete,
+            on_update,
+            match_clause,
+            deferrable,
+            initially_deferred,
+        })
+    }
+
+    fn parse_fk_action(&mut self) -> Result<crate::sql::ForeignKeyAction, SqlError> {
+        use crate::sql::ForeignKeyAction;
+        if self.consume_keyword(Keyword::Cascade) {
+            Ok(ForeignKeyAction::Cascade)
+        } else if self.consume_keyword(Keyword::Restrict) {
+            Ok(ForeignKeyAction::Restrict)
+        } else if self.consume_keyword(Keyword::No) {
+            self.expect_keyword(Keyword::Action)?;
+            Ok(ForeignKeyAction::NoAction)
+        } else if self.consume_keyword(Keyword::Set) {
+            if self.consume_keyword(Keyword::Null) {
+                Ok(ForeignKeyAction::SetNull)
+            } else if self.consume_keyword(Keyword::Default) {
+                Ok(ForeignKeyAction::SetDefault)
+            } else {
+                Err(self.error_here("expected NULL or DEFAULT after SET"))
+            }
+        } else {
+            Err(self.error_here("expected CASCADE, RESTRICT, NO ACTION, SET NULL, or SET DEFAULT"))
+        }
     }
 
     fn parse_default_literal(&mut self) -> Result<(Literal, String), SqlError> {
@@ -772,8 +952,66 @@ impl Parser<'_> {
         }
     }
 
+    fn parse_optional_conflict_action(&mut self) -> Result<ConflictAction, SqlError> {
+        if !self.consume_keyword(Keyword::Or) {
+            return Ok(ConflictAction::Abort);
+        }
+        if self.consume_keyword(Keyword::Abort) {
+            Ok(ConflictAction::Abort)
+        } else if self.consume_keyword(Keyword::Fail) {
+            Ok(ConflictAction::Fail)
+        } else if self.consume_keyword(Keyword::Ignore) {
+            Ok(ConflictAction::Ignore)
+        } else if self.consume_keyword(Keyword::Replace) {
+            Ok(ConflictAction::Replace)
+        } else if self.consume_keyword(Keyword::Rollback) {
+            Ok(ConflictAction::Rollback)
+        } else {
+            Err(self.error_here("expected ABORT, FAIL, IGNORE, REPLACE, or ROLLBACK after OR"))
+        }
+    }
+
+    fn parse_optional_returning(&mut self) -> Result<Vec<SelectItem>, SqlError> {
+        if self.consume_keyword(Keyword::Returning) {
+            self.parse_select_item_list()
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
+    fn parse_select_item_list(&mut self) -> Result<Vec<SelectItem>, SqlError> {
+        let mut columns = Vec::new();
+        loop {
+            if self.consume_kind(&TokenKind::Star) {
+                columns.push(SelectItem::Wildcard { table: None });
+            } else if let Some(qualifier) = self.consume_qualified_wildcard() {
+                columns.push(SelectItem::Wildcard {
+                    table: Some(qualifier),
+                });
+            } else {
+                let expr = self.parse_expr()?;
+                let alias = self.parse_optional_alias()?;
+                columns.push(SelectItem::Expr { expr, alias });
+            }
+
+            if !self.consume_kind(&TokenKind::Comma) {
+                break;
+            }
+        }
+        Ok(columns)
+    }
+
     #[allow(clippy::too_many_lines)]
-    fn parse_insert(&mut self, with: Option<WithClause>) -> Result<Statement, SqlError> {
+    fn parse_insert(
+        &mut self,
+        with: Option<WithClause>,
+        forced_action: Option<ConflictAction>,
+    ) -> Result<Statement, SqlError> {
+        let conflict_action = if let Some(action) = forced_action {
+            action
+        } else {
+            self.parse_optional_conflict_action()?
+        };
         self.expect_keyword(Keyword::Into)?;
         let table = self.expect_identifier()?;
         let alias = if self.consume_keyword(Keyword::As) {
@@ -820,8 +1058,14 @@ impl Parser<'_> {
             InsertSource::Values(values)
         } else if self.consume_keyword(Keyword::Select) {
             InsertSource::Select(Box::new(self.parse_query_expr(with)?))
+        } else if self.consume_keyword(Keyword::Default) {
+            if with.is_some() {
+                return Err(self.error_here("WITH clause is only supported on INSERT ... SELECT"));
+            }
+            self.expect_keyword(Keyword::Values)?;
+            InsertSource::DefaultValues
         } else {
-            return Err(self.error_here("expected VALUES or SELECT in INSERT"));
+            return Err(self.error_here("expected VALUES, SELECT, or DEFAULT VALUES in INSERT"));
         };
 
         let mut on_conflict = Vec::new();
@@ -895,12 +1139,16 @@ impl Parser<'_> {
             on_conflict.push(UpsertClause { target, action });
         }
 
+        let returning = self.parse_optional_returning()?;
+
         Ok(Statement::Insert {
+            conflict_action,
             table,
             alias,
             columns,
             source,
             on_conflict,
+            returning,
         })
     }
 
@@ -1020,25 +1268,7 @@ impl Parser<'_> {
 
     fn parse_select_arm(&mut self) -> Result<SelectStatement, SqlError> {
         let distinct = self.consume_keyword(Keyword::Distinct);
-
-        let mut columns = Vec::new();
-        loop {
-            if self.consume_kind(&TokenKind::Star) {
-                columns.push(SelectItem::Wildcard { table: None });
-            } else if let Some(qualifier) = self.consume_qualified_wildcard() {
-                columns.push(SelectItem::Wildcard {
-                    table: Some(qualifier),
-                });
-            } else {
-                let expr = self.parse_expr()?;
-                let alias = self.parse_optional_alias()?;
-                columns.push(SelectItem::Expr { expr, alias });
-            }
-
-            if !self.consume_kind(&TokenKind::Comma) {
-                break;
-            }
-        }
+        let columns = self.parse_select_item_list()?;
 
         let from = if self.consume_keyword(Keyword::From) {
             Some(self.parse_table_ref()?)
@@ -1253,6 +1483,7 @@ impl Parser<'_> {
     }
 
     fn parse_update(&mut self) -> Result<Statement, SqlError> {
+        let conflict_action = self.parse_optional_conflict_action()?;
         let table = self.expect_identifier()?;
         self.expect_keyword(Keyword::Set)?;
 
@@ -1272,11 +1503,14 @@ impl Parser<'_> {
         } else {
             None
         };
+        let returning = self.parse_optional_returning()?;
 
         Ok(Statement::Update {
+            conflict_action,
             table,
             assignments,
             filter,
+            returning,
         })
     }
 
@@ -1288,7 +1522,12 @@ impl Parser<'_> {
         } else {
             None
         };
-        Ok(Statement::Delete { table, filter })
+        let returning = self.parse_optional_returning()?;
+        Ok(Statement::Delete {
+            table,
+            filter,
+            returning,
+        })
     }
 
     fn parse_expr(&mut self) -> Result<Expr, SqlError> {

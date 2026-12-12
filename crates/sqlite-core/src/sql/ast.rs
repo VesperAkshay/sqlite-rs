@@ -27,6 +27,19 @@ pub enum Statement {
         /// Original `CREATE [UNIQUE] INDEX` DDL snippet stored in `sqlite_schema.sql`.
         raw_sql: String,
     },
+    /// `CREATE VIEW [IF NOT EXISTS] <name> [(<columns...>)] AS <query>`
+    CreateView {
+        /// Whether `IF NOT EXISTS` was specified.
+        if_not_exists: bool,
+        /// View name.
+        name: String,
+        /// Optional explicit column name list.
+        columns: Option<Vec<String>>,
+        /// Underlying `SELECT` / compound query definition.
+        query: Box<QueryExpr>,
+        /// Original `CREATE VIEW` DDL snippet stored in `sqlite_schema.sql`.
+        raw_sql: String,
+    },
     /// `DROP TABLE [IF EXISTS] <name>`
     DropTable {
         /// Target table name.
@@ -41,6 +54,13 @@ pub enum Statement {
         /// Whether `IF EXISTS` was specified.
         if_exists: bool,
     },
+    /// `DROP VIEW [IF EXISTS] <name>`
+    DropView {
+        /// Target view name.
+        name: String,
+        /// Whether `IF EXISTS` was specified.
+        if_exists: bool,
+    },
     /// `ALTER TABLE <table> RENAME ... | ADD [COLUMN] ...`
     AlterTable {
         /// Target table name.
@@ -48,34 +68,44 @@ pub enum Statement {
         /// Specific schema alteration.
         action: AlterTableAction,
     },
-    /// `INSERT INTO <table> [AS <alias>] [(columns...)] VALUES ... | SELECT ... [ON CONFLICT ...]`
+    /// `INSERT [OR <action>] INTO <table> [AS <alias>] [(columns...)] VALUES ... | SELECT ... | DEFAULT VALUES [ON CONFLICT ...] [RETURNING ...]`
     Insert {
+        /// Conflict resolution policy (`ABORT` by default).
+        conflict_action: ConflictAction,
         /// Target table name.
         table: String,
         /// Optional target table alias for `ON CONFLICT ... DO UPDATE`.
         alias: Option<String>,
         /// Optional explicit target column list.
         columns: Option<Vec<String>>,
-        /// Row source (`VALUES` or `SELECT`).
+        /// Row source (`VALUES`, `SELECT`, or `DEFAULT VALUES`).
         source: InsertSource,
         /// Optional `ON CONFLICT` clauses in declaration order.
         on_conflict: Vec<UpsertClause>,
+        /// Optional `RETURNING` projection list.
+        returning: Vec<SelectItem>,
     },
-    /// `UPDATE <table> SET col = expr, ... [WHERE <expr>]`
+    /// `UPDATE [OR <action>] <table> SET col = expr, ... [WHERE <expr>] [RETURNING ...]`
     Update {
+        /// Conflict resolution policy (`ABORT` by default).
+        conflict_action: ConflictAction,
         /// Target table name.
         table: String,
         /// Column assignments `(column_name, value_expr)`.
         assignments: Vec<(String, Expr)>,
         /// Optional `WHERE` predicate.
         filter: Option<Expr>,
+        /// Optional `RETURNING` projection list.
+        returning: Vec<SelectItem>,
     },
-    /// `DELETE FROM <table> [WHERE <expr>]`
+    /// `DELETE FROM <table> [WHERE <expr>] [RETURNING ...]`
     Delete {
         /// Target table name.
         table: String,
         /// Optional `WHERE` predicate.
         filter: Option<Expr>,
+        /// Optional `RETURNING` projection list.
+        returning: Vec<SelectItem>,
     },
     /// `[WITH ...] SELECT ...` (including compound `UNION`/`INTERSECT`/`EXCEPT` queries).
     Select(Box<QueryExpr>),
@@ -85,6 +115,21 @@ pub enum Statement {
     Commit,
     /// `ROLLBACK [TRANSACTION]`
     Rollback,
+    /// `SAVEPOINT <name>`
+    Savepoint {
+        /// Savepoint identifier.
+        name: String,
+    },
+    /// `RELEASE [SAVEPOINT] <name>`
+    Release {
+        /// Savepoint identifier.
+        name: String,
+    },
+    /// `ROLLBACK [TRANSACTION] TO [SAVEPOINT] <name>`
+    RollbackTo {
+        /// Savepoint identifier.
+        name: String,
+    },
     /// `EXPLAIN QUERY PLAN <statement>`
     ExplainQueryPlan(Box<Statement>),
     /// `ANALYZE [table_or_index]`
@@ -177,6 +222,57 @@ pub struct ColumnDef {
     pub collation: Option<String>,
     /// Column-level `CHECK (<expr>)` constraints.
     pub checks: Vec<Expr>,
+    /// Column-level `REFERENCES ...` foreign key constraints.
+    pub foreign_keys: Vec<ForeignKeyDef>,
+}
+
+/// Referential action for `ON DELETE` or `ON UPDATE` in a `FOREIGN KEY` constraint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ForeignKeyAction {
+    /// `NO ACTION` (default).
+    #[default]
+    NoAction,
+    /// `RESTRICT`.
+    Restrict,
+    /// `SET NULL`.
+    SetNull,
+    /// `SET DEFAULT`.
+    SetDefault,
+    /// `CASCADE`.
+    Cascade,
+}
+
+impl ForeignKeyAction {
+    /// Returns the SQLite `PRAGMA foreign_key_list` string representation.
+    #[must_use]
+    pub const fn as_pragma_str(self) -> &'static str {
+        match self {
+            Self::NoAction => "NO ACTION",
+            Self::Restrict => "RESTRICT",
+            Self::SetNull => "SET NULL",
+            Self::SetDefault => "SET DEFAULT",
+            Self::Cascade => "CASCADE",
+        }
+    }
+}
+
+/// Parsed `REFERENCES <parent_table> [(<parent_cols...>)] [ON DELETE ...] [ON UPDATE ...]` clause.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForeignKeyDef {
+    /// Referenced parent table name.
+    pub parent_table: String,
+    /// Referenced parent column names (`None` = parent `PRIMARY KEY`).
+    pub parent_columns: Option<Vec<String>>,
+    /// Action taken on parent row deletion.
+    pub on_delete: ForeignKeyAction,
+    /// Action taken on parent key update.
+    pub on_update: ForeignKeyAction,
+    /// Parsed `MATCH <name>` clause (`NONE` if omitted).
+    pub match_clause: String,
+    /// Whether the constraint is `DEFERRABLE` (false by default / `NOT DEFERRABLE`).
+    pub deferrable: bool,
+    /// Whether `INITIALLY DEFERRED` was specified.
+    pub initially_deferred: bool,
 }
 
 /// Table-level constraint inside a `CREATE TABLE` statement.
@@ -203,6 +299,31 @@ pub enum TableConstraint {
         /// Boolean check expression.
         expr: Expr,
     },
+    /// `[CONSTRAINT <name>] FOREIGN KEY (cols...) REFERENCES ...`
+    ForeignKey {
+        /// Optional constraint name.
+        name: Option<String>,
+        /// Child table column names.
+        columns: Vec<String>,
+        /// Target parent table and referential actions.
+        fk: ForeignKeyDef,
+    },
+}
+
+/// SQLite `ON CONFLICT` / `INSERT OR ...` / `UPDATE OR ...` resolution policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ConflictAction {
+    /// Statement-atomic rollback on constraint violation (default).
+    #[default]
+    Abort,
+    /// Keep prior rows in statement, stop and error on failing row.
+    Fail,
+    /// Skip conflicting row and continue.
+    Ignore,
+    /// Delete conflicting rows and insert/update replacement row.
+    Replace,
+    /// Roll back the entire active transaction on constraint violation.
+    Rollback,
 }
 
 /// Row source for an `INSERT` statement.
@@ -212,6 +333,8 @@ pub enum InsertSource {
     Values(Vec<Vec<Expr>>),
     /// `SELECT ...` (including `WITH` and compound queries).
     Select(Box<QueryExpr>),
+    /// `DEFAULT VALUES`
+    DefaultValues,
 }
 
 /// Single `ON CONFLICT` upsert clause on an `INSERT` statement.

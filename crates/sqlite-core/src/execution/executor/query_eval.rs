@@ -246,7 +246,10 @@ pub(super) fn eval_row_stream_with_ctx<R: QueryReader>(
             }
             Ok(out)
         }
-        PhysicalOperator::HashJoin { .. } => {
+        PhysicalOperator::HashJoin { .. }
+        | PhysicalOperator::IndexNestedLoopJoin { .. }
+        | PhysicalOperator::WithCtes { .. }
+        | PhysicalOperator::Compound { .. } => {
             let mut stream = super::stream::build_row_stream(op, ctx, outer, 64)?;
             let mut out = Vec::new();
             while let Some(row) = stream.next_row(ctx)? {

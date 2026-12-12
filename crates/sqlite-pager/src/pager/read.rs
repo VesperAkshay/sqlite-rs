@@ -28,6 +28,7 @@ impl<S: PageStore> Pager<S> {
             wal_frame_buf: Vec::new(),
             rightmost_table_hints: Vec::new(),
             statement_undo: None,
+            savepoint_stack: Vec::new(),
         })
     }
 

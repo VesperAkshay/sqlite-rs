@@ -13,7 +13,10 @@ use crate::transaction::TransactionError;
 
 pub use catalog::Catalog;
 pub use stats::{DatabaseStats, IndexStats, SQLITE_STAT1_SQL, SQLITE_STAT1_TABLE, TableStats};
-pub use table::{BoundColumn, ColumnSchema, IndexColumnSchema, IndexSchema, TableSchema};
+pub use table::{
+    BoundColumn, ColumnSchema, ForeignKeySchema, IndexColumnSchema, IndexSchema, TableSchema,
+    ViewSchema,
+};
 
 /// Errors returned while loading or mutating schema metadata.
 #[derive(Debug)]
@@ -26,10 +29,14 @@ pub enum SchemaError {
     Transaction(TransactionError),
     /// Attempted to create a table whose name already exists.
     TableAlreadyExists(String),
+    /// Attempted to create a view whose name already exists.
+    ViewAlreadyExists(String),
     /// Attempted to create an index whose name already exists.
     IndexAlreadyExists(String),
     /// Referenced table does not exist in the catalog.
     TableNotFound(String),
+    /// Referenced view does not exist in the catalog.
+    ViewNotFound(String),
     /// Attempted to create a reserved internal object name.
     ReservedTableName(String),
     /// Malformed or unsupported `CREATE TABLE` definition.
@@ -74,8 +81,10 @@ impl fmt::Display for SchemaError {
             Self::Storage(err) => write!(f, "schema storage error: {err}"),
             Self::Transaction(err) => write!(f, "schema transaction error: {err}"),
             Self::TableAlreadyExists(name) => write!(f, "table '{name}' already exists"),
+            Self::ViewAlreadyExists(name) => write!(f, "view '{name}' already exists"),
             Self::IndexAlreadyExists(name) => write!(f, "index '{name}' already exists"),
             Self::TableNotFound(name) => write!(f, "no such table: {name}"),
+            Self::ViewNotFound(name) => write!(f, "no such view: {name}"),
             Self::ReservedTableName(name) => {
                 write!(f, "object name reserved for internal use: {name}")
             }
@@ -110,8 +119,10 @@ impl std::error::Error for SchemaError {
             Self::Storage(err) => Some(err),
             Self::Transaction(err) => Some(err),
             Self::TableAlreadyExists(_)
+            | Self::ViewAlreadyExists(_)
             | Self::IndexAlreadyExists(_)
             | Self::TableNotFound(_)
+            | Self::ViewNotFound(_)
             | Self::ReservedTableName(_)
             | Self::InvalidTableDefinition(_)
             | Self::InvalidIndexDefinition(_)

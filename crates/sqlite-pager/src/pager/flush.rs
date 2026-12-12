@@ -236,6 +236,8 @@ impl<S: WritablePageStore> Pager<S> {
         self.validation = CacheValidationState::Unvalidated;
         self.change_counter_updated = false;
         self.rightmost_table_hints.clear();
+        self.statement_undo = None;
+        self.savepoint_stack.clear();
     }
 
     /// Clears all cached frames after a full-database compaction (`VACUUM`), updates

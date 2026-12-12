@@ -1,19 +1,22 @@
 use super::{
-    BoundColumn, BtreeMutation, EngineError, ExecutionStats, Expr, IndexSeekRequest, JournalStore,
-    LockableStore, PendingUpdate, PhysicalInsertPlan, PlannedUpsertAction, QueryReader,
-    ScanControl, UpdatePlan, UpsertConflictTarget, Value, WritablePageStore, WriteTransaction,
-    build_update_ops, decode_record, eval_bound_expr_with_params, is_truthy, push_insert_row_ops,
+    BoundColumn, BtreeMutation, ConflictAction, EngineError, ExecutionStats, Expr,
+    IndexSeekRequest, JournalStore, LockableStore, PendingUpdate, PhysicalInsertPlan,
+    PlannedUpsertAction, QueryReader, QueryResult, ScanControl, UpdatePlan, UpsertConflictTarget,
+    Value, WritablePageStore, WriteTransaction, build_update_ops, decode_record,
+    eval_bound_expr_with_params, eval_returning_row, is_truthy, push_insert_row_ops,
     resolve_insert_rowid, validate_check_constraints, validate_not_null,
 };
 
 #[allow(clippy::too_many_lines)]
 pub(super) fn execute_upsert_rows<S: LockableStore + WritablePageStore, J: JournalStore>(
     tx: &mut WriteTransaction<'_, S, J>,
+    catalog: &super::Catalog,
+    foreign_keys_enabled: bool,
     plan: &PhysicalInsertPlan,
     rows: Vec<Vec<Value>>,
     ops: &mut Vec<BtreeMutation>,
     params: &[Value],
-) -> Result<(usize, Option<i64>), EngineError> {
+) -> Result<(usize, Option<i64>, Option<QueryResult>), EngineError> {
     let target = &plan.target;
     let schema = &target.schema;
     let target_qual = plan.alias.as_deref().unwrap_or(&schema.name);
@@ -22,10 +25,15 @@ pub(super) fn execute_upsert_rows<S: LockableStore + WritablePageStore, J: Journ
     let target_only_cols = BoundColumn::from_table(target_qual, schema);
 
     tx.begin_statement_undo()?;
-    let res = (|| -> Result<(usize, Option<i64>), EngineError> {
+    let res = (|| -> Result<(usize, Option<i64>, Option<QueryResult>), EngineError> {
         let mut changed = 0usize;
         let mut last_inserted_rowid = None;
         let mut fallback_rng_state = 0u64;
+        let mut returning_rows = if plan.returning.is_empty() {
+            None
+        } else {
+            Some(Vec::with_capacity(rows.len()))
+        };
 
         for mut coerced in rows {
             let highest_existing = tx.max_table_rowid(schema.root_page)?;
@@ -109,10 +117,25 @@ pub(super) fn execute_upsert_rows<S: LockableStore + WritablePageStore, J: Journ
             if conflicts.is_empty() {
                 validate_not_null(schema, target.rowid_alias_idx, &coerced)?;
                 validate_check_constraints(schema, target.rowid_alias_idx, rowid, &coerced)?;
+                if let Some(ref mut ret_rows) = returning_rows {
+                    ret_rows.push(eval_returning_row(
+                        &plan.returning,
+                        schema,
+                        target.rowid_alias_idx,
+                        rowid,
+                        &coerced,
+                        params,
+                    )?);
+                }
                 ops.clear();
+                let fk_row = (foreign_keys_enabled && !schema.foreign_keys.is_empty())
+                    .then(|| coerced.clone());
                 push_insert_row_ops(target, rowid, coerced, ops);
                 tx.execute_mutations(ops)?;
                 ops.clear();
+                if let Some(ref r) = fk_row {
+                    super::fk::check_child_fks_for_row(tx, catalog, schema, rowid, r, false)?;
+                }
                 changed += 1;
                 last_inserted_rowid = Some(rowid);
             } else {
@@ -242,15 +265,35 @@ pub(super) fn execute_upsert_rows<S: LockableStore + WritablePageStore, J: Journ
                         }
 
                         let dummy_update_plan = UpdatePlan {
+                            conflict_action: ConflictAction::Abort,
                             schema: schema.clone(),
                             indexes: target.indexes.iter().map(|i| i.schema.clone()).collect(),
                             assignments: assignments.clone(),
                             filter: None,
                             subqueries: Vec::new(),
+                            returning: Vec::new(),
                         };
                         let touches_rowid_alias = target
                             .rowid_alias_idx
                             .is_some_and(|a| assignments.iter().any(|(idx, _)| *idx == a));
+                        if let Some(ref mut ret_rows) = returning_rows {
+                            ret_rows.push(eval_returning_row(
+                                &plan.returning,
+                                schema,
+                                target.rowid_alias_idx,
+                                new_rowid,
+                                &new_full_row,
+                                params,
+                            )?);
+                        }
+                        let fk_tuple = foreign_keys_enabled.then(|| {
+                            (
+                                existing_rid,
+                                existing_row.clone(),
+                                new_rowid,
+                                new_full_row.clone(),
+                            )
+                        });
                         let update_ops = build_update_ops(
                             &dummy_update_plan,
                             &[PendingUpdate {
@@ -263,12 +306,34 @@ pub(super) fn execute_upsert_rows<S: LockableStore + WritablePageStore, J: Journ
                             touches_rowid_alias,
                         );
                         tx.execute_mutations(&update_ops)?;
+                        if let Some((old_r, old_row, new_r, new_row)) = fk_tuple {
+                            if !schema.foreign_keys.is_empty() {
+                                super::fk::check_child_fks_for_row(
+                                    tx, catalog, schema, new_r, &new_row, false,
+                                )?;
+                            }
+                            let mut deferred_fk = Vec::new();
+                            let mut visited_updates = std::collections::HashSet::new();
+                            super::fk::enforce_parent_updates(
+                                tx,
+                                catalog,
+                                schema,
+                                &[(old_r, old_row, new_r, new_row)],
+                                &mut deferred_fk,
+                                &mut visited_updates,
+                            )?;
+                            super::fk::verify_deferred_parent_checks(tx, catalog, &deferred_fk)?;
+                        }
                         changed += 1;
                     }
                 }
             }
         }
-        Ok((changed, last_inserted_rowid))
+        let returning_res = returning_rows.map(|rows| QueryResult {
+            columns: plan.returning.iter().map(|p| p.name.clone()).collect(),
+            rows,
+        });
+        Ok((changed, last_inserted_rowid, returning_res))
     })();
 
     match res {

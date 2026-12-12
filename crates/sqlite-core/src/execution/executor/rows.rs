@@ -10,6 +10,19 @@ use super::{
     parse_statement_for_prepare, validate_pragma_schema, validate_preparable_statement,
     with_session_counters,
 };
+use crate::sql::ConflictAction;
+
+fn empty_cache_stats() -> CacheStats {
+    CacheStats {
+        hits: 0,
+        misses: 0,
+        evictions: 0,
+        cached_pages: 0,
+        pinned_pages: 0,
+        dirty_pages: 0,
+        capacity: 0,
+    }
+}
 
 /// Interactive read-only snapshot session passed to [`Database::read_transaction`].
 pub struct ReadSession<'tx, S: LockableStore + WritablePageStore, J: JournalStore> {
@@ -211,6 +224,7 @@ pub(super) enum RowsReader<'tx, S: LockableStore + WritablePageStore, J: Journal
     OwnedRead(ReadTransaction<'tx, S, J>),
     BorrowedRead(&'tx ReadTransaction<'tx, S, J>),
     BorrowedWrite(&'tx WriteTransaction<'tx, S, J>),
+    None,
 }
 
 macro_rules! dispatch_rows_reader {
@@ -219,6 +233,9 @@ macro_rules! dispatch_rows_reader {
             Self::OwnedRead(r) => QueryReader::$method(&mut (&*r) $(, $arg)*),
             Self::BorrowedRead(r) => QueryReader::$method(&mut (*r) $(, $arg)*),
             Self::BorrowedWrite(w) => QueryReader::$method(&mut (*w) $(, $arg)*),
+            Self::None => Err(EngineError::Execution(
+                "no reader attached to materialized Rows".to_owned(),
+            )),
         }
     };
 }
@@ -229,6 +246,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> QueryReader for Rows
             Self::OwnedRead(r) => r.cache_stats(),
             Self::BorrowedRead(r) => (*r).cache_stats(),
             Self::BorrowedWrite(w) => (*w).cache_stats(),
+            Self::None => empty_cache_stats(),
         }
     }
 
@@ -410,10 +428,39 @@ impl<'tx, S: LockableStore + WritablePageStore, J: JournalStore> Rows<'tx, S, J>
             mapper: f,
         }
     }
+
+    pub(super) fn from_query_result(
+        qr: QueryResult,
+        session_counters: (i64, usize),
+        last_execution_stats: Option<&'tx mut ExecutionStats>,
+    ) -> Self
+    where
+        S: 'tx,
+        J: 'tx,
+    {
+        Self {
+            reader: RowsReader::None,
+            params: Vec::new(),
+            stats: ExecutionStats::default(),
+            subqueries: Vec::new(),
+            cache: Vec::new(),
+            ctes: Vec::new(),
+            stream: super::stream::build_slice_row_stream(qr.rows),
+            columns: qr.columns,
+            current_row: Vec::new(),
+            finished: false,
+            session_counters,
+            last_execution_stats,
+            before_cache_stats: empty_cache_stats(),
+        }
+    }
 }
 
 impl<S: LockableStore + WritablePageStore, J: JournalStore> Drop for Rows<'_, S, J> {
     fn drop(&mut self) {
+        if matches!(self.reader, RowsReader::None) {
+            return;
+        }
         if let Some(last) = self.last_execution_stats.take() {
             let after = self.reader.cache_stats();
             self.stats.cache_hits = after.hits.saturating_sub(self.before_cache_stats.hits);
@@ -442,6 +489,15 @@ where
             Ok(None) => None,
             Err(err) => Some(Err(err)),
         }
+    }
+}
+
+pub(super) fn is_returning_dml_stmt(stmt: &Statement) -> bool {
+    match stmt {
+        Statement::Insert { returning, .. }
+        | Statement::Update { returning, .. }
+        | Statement::Delete { returning, .. } => !returning.is_empty(),
+        _ => false,
     }
 }
 
@@ -521,7 +577,7 @@ pub(super) fn open_rows_from_plan<
                 RowsReader::BorrowedRead(r) => {
                     execute_read_pragma_in_rtx(r, catalog, schema.as_deref(), name, arg.as_ref())?
                 }
-                RowsReader::BorrowedWrite(_) => {
+                RowsReader::BorrowedWrite(_) | RowsReader::None => {
                     return Err(EngineError::Execution(
                         "PRAGMA via query_rows inside write transaction is not supported; use execute()"
                             .to_owned(),
@@ -569,7 +625,7 @@ pub(super) fn execute_read_pragma_in_rtx<S: LockableStore + WritablePageStore, J
     } else if name.eq_ignore_ascii_case("busy_timeout") {
         busy_timeout_query_result(Duration::ZERO)
     } else {
-        execute_read_pragma(rtx, catalog, schema, name, arg, rtx.sync_mode())?
+        execute_read_pragma(rtx, catalog, schema, name, arg, rtx.sync_mode(), false)?
     };
     match res {
         ExecutionResult::Query(qr) => Ok(qr),
@@ -635,15 +691,18 @@ pub(super) fn ensure_compiled_parts<'a>(
         let plan_started = std::time::Instant::now();
         let physical = if let (
             Statement::Insert {
+                conflict_action: ConflictAction::Abort,
                 table,
                 alias: None,
                 columns,
                 source: InsertSource::Values(values),
                 on_conflict,
+                returning,
             },
             Some(cache),
         ) = (statement, insert_cache)
             && on_conflict.is_empty()
+            && returning.is_empty()
         {
             let insert_plan = cache.build_insert_plan(
                 table,
@@ -655,11 +714,13 @@ pub(super) fn ensure_compiled_parts<'a>(
                 unreachable!()
             };
             PhysicalPlan::TableInsert(PhysicalInsertPlan {
+                conflict_action: crate::sql::ConflictAction::Abort,
                 target: insert_plan.target,
                 alias: None,
                 source: PhysicalInsertSource::Values(rows),
                 on_conflict: Vec::new(),
                 source_overlaps_target: false,
+                returning: Vec::new(),
             })
         } else {
             let logical = PlanBuilder::build(statement.clone(), &schema.catalog)?;

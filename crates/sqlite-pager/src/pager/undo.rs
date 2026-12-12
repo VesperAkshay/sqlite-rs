@@ -34,11 +34,16 @@ impl<S: PageStore> Pager<S> {
         Ok(())
     }
 
-    /// Commits and discards the active statement-level undo log, recycling retained buffers.
+    /// Commits and discards the active statement-level undo log, recycling retained buffers
+    /// (or merging them into the innermost active savepoint if one exists).
     pub fn commit_statement_undo(&mut self) {
         let Some(mut stmt_undo) = self.statement_undo.take() else {
             return;
         };
+        if let Some(parent_sp) = self.savepoint_stack.last_mut() {
+            merge_undo_log(parent_sp, &mut stmt_undo);
+            return;
+        }
         let mut guard = self
             .cache
             .lock()
@@ -70,6 +75,128 @@ impl<S: PageStore> Pager<S> {
             stmt_undo.initial_logical_count,
         );
     }
+
+    /// Pushes a new savepoint frame onto the pager's savepoint undo stack, returning its
+    /// zero-based stack index.
+    pub fn begin_savepoint_undo(&mut self) -> usize {
+        let initial_logical_count = {
+            let guard = self
+                .cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.logical_page_count()
+        };
+        let idx = self.savepoint_stack.len();
+        self.savepoint_stack.push(StatementUndoLog {
+            undo: Vec::new(),
+            ranges: Vec::new(),
+            arena: Vec::new(),
+            allocated: Vec::new(),
+            initial_logical_count,
+            initial_change_counter_updated: self.change_counter_updated,
+        });
+        idx
+    }
+
+    /// Releases the savepoint at `index` and all inner savepoints above it, merging their
+    /// undo logs into the enclosing savepoint (or discarding them if `index == 0`).
+    pub fn release_savepoint_undo(&mut self, index: usize) {
+        if index >= self.savepoint_stack.len() {
+            return;
+        }
+        let mut tail: Vec<StatementUndoLog> = self.savepoint_stack.drain(index..).collect();
+        if let Some(parent) = self.savepoint_stack.last_mut() {
+            for mut sp in tail {
+                merge_undo_log(parent, &mut sp);
+            }
+            return;
+        }
+        let mut guard = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for mut sp in tail.drain(..) {
+            for op in sp.undo.drain(..) {
+                if let BatchUndoOp::FullPage { prev_bytes, .. } = op {
+                    guard.recycle_buffer(prev_bytes);
+                }
+            }
+        }
+    }
+
+    /// Rolls back all mutations accumulated at and above savepoint `index` in strict LIFO
+    /// order while keeping savepoint `index` active (empty) on the stack.
+    pub fn rollback_to_savepoint_undo(&mut self, index: usize) {
+        if index >= self.savepoint_stack.len() {
+            return;
+        }
+        let mut target_sp = None;
+        while self.savepoint_stack.len() > index {
+            let Some(mut sp) = self.savepoint_stack.pop() else {
+                break;
+            };
+            let initial_logical_count = sp.initial_logical_count;
+            let initial_cc = sp.initial_change_counter_updated;
+            self.change_counter_updated = initial_cc;
+            self.rightmost_table_hints.clear();
+            let mut guard = self
+                .cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.rollback_batch(
+                &mut sp.undo,
+                &sp.ranges,
+                &sp.arena,
+                &sp.allocated,
+                initial_logical_count,
+            );
+            drop(guard);
+            if self.savepoint_stack.len() == index {
+                target_sp = Some((initial_logical_count, initial_cc));
+            }
+        }
+        if let Some((initial_logical_count, initial_change_counter_updated)) = target_sp {
+            self.savepoint_stack.push(StatementUndoLog {
+                undo: Vec::new(),
+                ranges: Vec::new(),
+                arena: Vec::new(),
+                allocated: Vec::new(),
+                initial_logical_count,
+                initial_change_counter_updated,
+            });
+        }
+    }
+
+    /// Discards all savepoint undo frames (used on transaction commit or full rollback).
+    pub fn clear_savepoint_undo(&mut self) {
+        if self.savepoint_stack.is_empty() {
+            return;
+        }
+        self.release_savepoint_undo(0);
+    }
+}
+
+pub(super) fn merge_undo_log(dst: &mut StatementUndoLog, src: &mut StatementUndoLog) {
+    let base_ranges = dst.ranges.len();
+    let base_arena = dst.arena.len();
+    dst.arena.extend_from_slice(&src.arena);
+    for mut r in src.ranges.drain(..) {
+        r.arena_start += base_arena;
+        dst.ranges.push(r);
+    }
+    for mut op in src.undo.drain(..) {
+        if let BatchUndoOp::PatchRanges {
+            start_range_idx,
+            end_range_idx,
+            ..
+        } = &mut op
+        {
+            *start_range_idx += base_ranges;
+            *end_range_idx += base_ranges;
+        }
+        dst.undo.push(op);
+    }
+    dst.allocated.append(&mut src.allocated);
 }
 
 pub(super) fn restore_pager_batch_scratch<S>(
