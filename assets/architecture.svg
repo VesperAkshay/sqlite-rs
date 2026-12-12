@@ -1,0 +1,152 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 470" width="100%" role="img" aria-label="sqlite-rs 7-crate workspace architecture">
+  <style>
+    .sans { font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Helvetica, Arial, sans-serif; }
+    .mono { font-family: ui-monospace, "JetBrains Mono", SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+
+    .tick-down {
+      stroke-dasharray: 4 14;
+      animation: flowDown 1.4s linear infinite;
+    }
+    .tick-left {
+      stroke-dasharray: 4 12;
+      animation: flowLeft 1.6s linear infinite;
+    }
+    .scan-bar {
+      animation: simSweep 3.2s ease-in-out infinite;
+    }
+
+    @keyframes flowDown {
+      from { stroke-dashoffset: 18; }
+      to   { stroke-dashoffset: 0; }
+    }
+    @keyframes flowLeft {
+      from { stroke-dashoffset: 0; }
+      to   { stroke-dashoffset: 16; }
+    }
+    @keyframes simSweep {
+      0%   { width: 28px; }
+      75%  { width: 252px; }
+      100% { width: 252px; }
+    }
+  </style>
+
+  <!-- Canvas -->
+  <rect x="1" y="1" width="1118" height="468" rx="12" fill="#09090B" stroke="#222226" stroke-width="1"/>
+
+  <!-- Top Header Bar -->
+  <text x="44" y="42" fill="#FAFAFA" font-size="12.5" font-weight="600" letter-spacing="1.6" class="mono">ARCHITECTURE // WORKSPACE TOPOLOGY</text>
+  <text x="1076" y="42" text-anchor="end" fill="#52525B" font-size="11.5" class="mono">7 CRATES · ZERO UNSAFE · ZERO EXTERNAL DEPS</text>
+  <line x1="44" y1="58" x2="1076" y2="58" stroke="#1C1C20" stroke-width="1"/>
+
+  <!-- Connectors -->
+  <g fill="none" stroke-width="1.2">
+    <!-- Row 1 -> Row 2 -->
+    <line x1="209" y1="144" x2="209" y2="180" stroke="#27272A"/>
+    <line x1="209" y1="144" x2="209" y2="180" stroke="#A1A1AA" class="tick-down"/>
+    <line x1="555" y1="144" x2="555" y2="180" stroke="#27272A"/>
+    <line x1="555" y1="144" x2="555" y2="180" stroke="#A1A1AA" class="tick-down" style="animation-delay: -0.6s;"/>
+
+    <!-- Row 2 -> Row 3 -->
+    <line x1="151" y1="250" x2="151" y2="286" stroke="#27272A"/>
+    <line x1="151" y1="250" x2="151" y2="286" stroke="#E54D2E" class="tick-down"/>
+    <line x1="382" y1="250" x2="382" y2="286" stroke="#27272A"/>
+    <line x1="382" y1="250" x2="382" y2="286" stroke="#A1A1AA" class="tick-down" style="animation-delay: -0.4s;"/>
+    <line x1="613" y1="250" x2="613" y2="286" stroke="#27272A"/>
+    <line x1="613" y1="250" x2="613" y2="286" stroke="#E54D2E" class="tick-down" style="animation-delay: -0.8s;"/>
+
+    <!-- Row 3 -> Row 4 -->
+    <line x1="151" y1="356" x2="151" y2="388" stroke="#27272A" stroke-dasharray="2 4"/>
+    <line x1="382" y1="356" x2="382" y2="388" stroke="#27272A" stroke-dasharray="2 4"/>
+    <line x1="613" y1="356" x2="613" y2="388" stroke="#27272A" stroke-dasharray="2 4"/>
+
+    <!-- sqlite-sim Fault Injection Feeds -->
+    <line x1="776" y1="215" x2="720" y2="215" stroke="#27272A"/>
+    <line x1="776" y1="215" x2="720" y2="215" stroke="#E54D2E" class="tick-left"/>
+    <polygon points="720,215 728,211 728,219" fill="#E54D2E"/>
+
+    <line x1="776" y1="321" x2="720" y2="321" stroke="#27272A"/>
+    <line x1="776" y1="321" x2="720" y2="321" stroke="#E54D2E" class="tick-left" style="animation-delay: -0.7s;"/>
+    <polygon points="720,321 728,317 728,325" fill="#E54D2E"/>
+  </g>
+
+  <!-- ROW 1: Interfaces -->
+  <g>
+    <rect x="44" y="78" width="330" height="66" rx="8" fill="#111113" stroke="#242428" stroke-width="1"/>
+    <text x="62" y="104" fill="#FAFAFA" font-size="14" font-weight="600" class="mono">sqlite-cli</text>
+    <text x="356" y="104" text-anchor="end" fill="#52525B" font-size="10.5" class="mono">01</text>
+    <text x="62" y="126" fill="#8A8A93" font-size="12" class="sans">REPL, dot-commands, batch SQL execution</text>
+
+    <rect x="390" y="78" width="330" height="66" rx="8" fill="#111113" stroke="#242428" stroke-width="1"/>
+    <text x="408" y="104" fill="#FAFAFA" font-size="14" font-weight="600" class="mono">Rust Library API</text>
+    <text x="702" y="104" text-anchor="end" fill="#52525B" font-size="10.5" class="mono">02</text>
+    <text x="408" y="126" fill="#8A8A93" font-size="12" class="sans">OpenOptions · params![] · Lending Rows · Tx</text>
+  </g>
+
+  <!-- ROW 2: Core SQL Engine -->
+  <g>
+    <rect x="44" y="180" width="676" height="70" rx="8" fill="#141418" stroke="#323238" stroke-width="1"/>
+    <rect x="44" y="192" width="3" height="46" rx="1.5" fill="#E54D2E"/>
+    <text x="64" y="208" fill="#FAFAFA" font-size="15" font-weight="700" class="mono">sqlite-core</text>
+    <text x="702" y="208" text-anchor="end" fill="#E54D2E" font-size="10.5" font-weight="600" letter-spacing="1.2" class="mono">03 · SQL ENGINE</text>
+    <text x="64" y="232" fill="#A1A1AA" font-size="12.5" class="sans">Lexer · Parser · Planner · Prepared Statements · Aggregations · ACID Transactions</text>
+  </g>
+
+  <!-- ROW 3: Storage Subsystem -->
+  <g>
+    <rect x="44" y="286" width="214" height="70" rx="8" fill="#111113" stroke="#242428" stroke-width="1"/>
+    <text x="60" y="313" fill="#FAFAFA" font-size="13.5" font-weight="600" class="mono">sqlite-storage</text>
+    <text x="242" y="313" text-anchor="end" fill="#52525B" font-size="10.5" class="mono">04</text>
+    <text x="60" y="336" fill="#8A8A93" font-size="11.5" class="sans">Format 3 B-Trees &amp; Cells</text>
+
+    <rect x="275" y="286" width="214" height="70" rx="8" fill="#111113" stroke="#242428" stroke-width="1"/>
+    <text x="291" y="313" fill="#FAFAFA" font-size="13.5" font-weight="600" class="mono">sqlite-pager</text>
+    <text x="473" y="313" text-anchor="end" fill="#52525B" font-size="10.5" class="mono">05</text>
+    <text x="291" y="336" fill="#8A8A93" font-size="11.5" class="sans">Page Cache &amp; Snapshots</text>
+
+    <rect x="506" y="286" width="214" height="70" rx="8" fill="#111113" stroke="#242428" stroke-width="1"/>
+    <text x="522" y="313" fill="#FAFAFA" font-size="13.5" font-weight="600" class="mono">sqlite-journal</text>
+    <text x="704" y="313" text-anchor="end" fill="#52525B" font-size="10.5" class="mono">06</text>
+    <text x="522" y="336" fill="#8A8A93" font-size="11.5" class="sans">WAL &amp; Rollback Journals</text>
+  </g>
+
+  <!-- ROW 4: Foundation -->
+  <g>
+    <rect x="44" y="388" width="676" height="46" rx="8" fill="#0E0E11" stroke="#222226" stroke-width="1"/>
+    <text x="62" y="416" fill="#D4D4D8" font-size="13.5" font-weight="600" class="mono">sqlite-types</text>
+    <text x="190" y="416" fill="#71717A" font-size="12" class="sans">SQLite Values · Serial Types · Varints · Page IDs · Error Taxonomy</text>
+    <text x="702" y="416" text-anchor="end" fill="#52525B" font-size="10.5" class="mono">07</text>
+  </g>
+
+  <!-- RIGHT PANEL: Deterministic Simulation Harness -->
+  <g>
+    <rect x="776" y="78" width="300" height="356" rx="8" fill="#0E0E11" stroke="#27272A" stroke-width="1"/>
+    <rect x="776" y="78" width="300" height="3" rx="1.5" fill="#E54D2E"/>
+
+    <text x="800" y="110" fill="#FAFAFA" font-size="15" font-weight="700" class="mono">sqlite-sim</text>
+    <text x="1052" y="110" text-anchor="end" fill="#E54D2E" font-size="10" font-weight="600" letter-spacing="1.2" class="mono">DST</text>
+    <text x="800" y="130" fill="#8A8A93" font-size="12" class="sans">Deterministic Verification Harness</text>
+
+    <line x1="800" y1="146" x2="1052" y2="146" stroke="#1E1E22" stroke-width="1"/>
+
+    <!-- Sim Block 1 -->
+    <rect x="800" y="164" width="252" height="62" rx="6" fill="#111113" stroke="#222226"/>
+    <text x="814" y="187" fill="#E4E4E7" font-size="12" font-weight="600" class="mono">Fault Injection</text>
+    <text x="814" y="209" fill="#71717A" font-size="11.5" class="sans">Power loss, torn writes &amp; fsync drops</text>
+
+    <!-- Sim Block 2 -->
+    <rect x="800" y="238" width="252" height="62" rx="6" fill="#111113" stroke="#222226"/>
+    <text x="814" y="261" fill="#E4E4E7" font-size="12" font-weight="600" class="mono">Dual-Mode Differential</text>
+    <text x="814" y="283" fill="#71717A" font-size="11.5" class="sans">WAL vs. rollback state verification</text>
+
+    <!-- Sim Telemetry Footer -->
+    <text x="800" y="334" fill="#52525B" font-size="10" font-weight="600" letter-spacing="1.4" class="mono">CAMPAIGN COVERAGE</text>
+    <text x="800" y="366" fill="#FAFAFA" font-size="26" font-weight="700" letter-spacing="-0.8" class="mono">50,000+</text>
+    <text x="928" y="366" fill="#71717A" font-size="11.5" class="mono">steps / run</text>
+
+    <!-- Crisp Animated Progress Rule -->
+    <rect x="800" y="384" width="252" height="4" rx="2" fill="#1C1C20"/>
+    <rect x="800" y="384" width="28" height="4" rx="2" fill="#E54D2E" class="scan-bar"/>
+
+    <text x="800" y="410" fill="#52525B" font-size="10" class="mono">SEEDED · REPRODUCIBLE · OFFLINE</text>
+  </g>
+</svg>

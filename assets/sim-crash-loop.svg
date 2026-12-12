@@ -1,0 +1,106 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 310" width="100%" role="img" aria-label="sqlite-sim deterministic crash testing and differential verification loop">
+  <style>
+    .sans { font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Helvetica, Arial, sans-serif; }
+    .mono { font-family: ui-monospace, "JetBrains Mono", SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+
+    .cursor-move {
+      animation: moveCursor 6s linear infinite;
+    }
+    .fault-flash {
+      animation: flashFault 6s ease-in-out infinite;
+    }
+    .ok-flash {
+      animation: flashOk 6s ease-in-out infinite;
+    }
+
+    @keyframes moveCursor {
+      0%   { transform: translateX(0px); }
+      100% { transform: translateX(968px); }
+    }
+    @keyframes flashFault {
+      0%, 28%   { stroke: #27272A; fill: #111113; }
+      34%, 48%  { stroke: #E54D2E; fill: #1F1210; }
+      56%, 100% { stroke: #27272A; fill: #111113; }
+    }
+    @keyframes flashOk {
+      0%, 74%   { stroke: #27272A; fill: #111113; }
+      80%, 95%  { stroke: #E4E4E7; fill: #18181C; }
+      100%      { stroke: #27272A; fill: #111113; }
+    }
+  </style>
+
+  <!-- Canvas -->
+  <rect x="1" y="1" width="1118" height="308" rx="12" fill="#09090B" stroke="#222226" stroke-width="1"/>
+
+  <!-- Header -->
+  <text x="44" y="40" fill="#FAFAFA" font-size="12" font-weight="600" letter-spacing="1.6" class="mono">SQLITE-SIM // DETERMINISTIC CRASH &amp; DIFFERENTIAL LOOP</text>
+  <text x="1076" y="40" text-anchor="end" fill="#52525B" font-size="11" class="mono">SEEDED PRNG · REPRODUCIBLE FAILURE TRACE</text>
+  <line x1="44" y1="54" x2="1076" y2="54" stroke="#1C1C20" stroke-width="1"/>
+
+  <!-- 4 Phase Cards -->
+  <!-- Phase 1 -->
+  <rect x="44" y="76" width="235" height="106" rx="8" fill="#111113" stroke="#242428"/>
+  <text x="62" y="100" fill="#52525B" font-size="10" font-weight="600" class="mono">PHASE 01</text>
+  <text x="62" y="123" fill="#FAFAFA" font-size="14" font-weight="600" class="mono">Seeded Workload</text>
+  <text x="62" y="146" fill="#8A8A93" font-size="11.5" class="sans">Concurrent reads, batch inserts,</text>
+  <text x="62" y="164" fill="#8A8A93" font-size="11.5" class="sans">rollbacks, and WAL checkpoints</text>
+
+  <!-- Phase 2 (Fault Injection) -->
+  <rect x="303" y="76" width="235" height="106" rx="8" fill="#111113" stroke="#27272A" stroke-width="1.2" class="fault-flash"/>
+  <text x="321" y="100" fill="#E54D2E" font-size="10" font-weight="600" class="mono">PHASE 02 · FAULT</text>
+  <text x="321" y="123" fill="#FAFAFA" font-size="14" font-weight="600" class="mono">Crash Injection</text>
+  <text x="321" y="146" fill="#8A8A93" font-size="11.5" class="sans">Sudden power cut, torn 4K pages,</text>
+  <text x="321" y="164" fill="#8A8A93" font-size="11.5" class="sans">and dropped fsync barriers</text>
+
+  <!-- Phase 3 -->
+  <rect x="562" y="76" width="235" height="106" rx="8" fill="#111113" stroke="#242428"/>
+  <text x="580" y="100" fill="#52525B" font-size="10" font-weight="600" class="mono">PHASE 03</text>
+  <text x="580" y="123" fill="#FAFAFA" font-size="14" font-weight="600" class="mono">Cold Recovery</text>
+  <text x="580" y="146" fill="#8A8A93" font-size="11.5" class="sans">Reopen image, validate frame</text>
+  <text x="580" y="164" fill="#8A8A93" font-size="11.5" class="sans">checksums, replay committed tx</text>
+
+  <!-- Phase 4 -->
+  <rect x="821" y="76" width="255" height="106" rx="8" fill="#111113" stroke="#27272A" stroke-width="1.2" class="ok-flash"/>
+  <text x="839" y="100" fill="#A1A1AA" font-size="10" font-weight="600" class="mono">PHASE 04 · INVARIANT</text>
+  <text x="839" y="123" fill="#FAFAFA" font-size="14" font-weight="600" class="mono">Dual-Mode Diff</text>
+  <text x="839" y="146" fill="#8A8A93" font-size="11.5" class="sans">Assert WAL state == Rollback state</text>
+  <text x="839" y="164" fill="#8A8A93" font-size="11.5" class="sans">and B-Tree structural integrity</text>
+
+  <!-- Small Phase Connectors -->
+  <g stroke="#3F3F46" stroke-width="1.2" fill="none">
+    <path d="M 279 129 H 301 M 296 125 L 301 129 L 296 133"/>
+    <path d="M 538 129 H 560 M 555 125 L 560 129 L 555 133"/>
+    <path d="M 797 129 H 819 M 814 125 L 819 129 L 814 133"/>
+  </g>
+
+  <!-- Live Timeline Rail -->
+  <rect x="44" y="206" width="1032" height="76" rx="8" fill="#0E0E11" stroke="#1E1E22"/>
+
+  <!-- Rail Base Line -->
+  <line x1="76" y1="242" x2="1044" y2="242" stroke="#27272A" stroke-width="1.5"/>
+
+  <!-- Tick Markers on Rail -->
+  <g font-size="10" class="mono" text-anchor="middle">
+    <circle cx="104"  cy="242" r="3.5" fill="#52525B"/>
+    <text   x="104"   y="266" fill="#71717A">TX #01</text>
+
+    <circle cx="242"  cy="242" r="3.5" fill="#52525B"/>
+    <text   x="242"   y="266" fill="#71717A">TX #02</text>
+
+    <!-- Crash Cut Marker -->
+    <line x1="420" y1="226" x2="420" y2="256" stroke="#E54D2E" stroke-width="2"/>
+    <text x="420" y="220" fill="#E54D2E" font-size="9.5" font-weight="700">POWER LOSS</text>
+    <text x="420" y="272" fill="#E54D2E">TORN WRITE</text>
+
+    <circle cx="678"  cy="242" r="3.5" fill="#A1A1AA"/>
+    <text   x="678"   y="266" fill="#A1A1AA">REPLAY WAL</text>
+
+    <circle cx="948"  cy="242" r="4" fill="#FAFAFA"/>
+    <text   x="948"   y="266" fill="#FAFAFA" font-weight="600">STATE OK · REPEAT 50,000x</text>
+  </g>
+
+  <!-- Moving Simulation Cursor -->
+  <g class="cursor-move">
+    <rect x="74" y="232" width="4" height="20" rx="2" fill="#E54D2E"/>
+  </g>
+</svg>

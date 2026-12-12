@@ -1,0 +1,100 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 315" width="100%" role="img" aria-label="sqlite-rs v0.6.0 vs SQLite 3.54.1 C benchmark scorecard">
+  <style>
+    .sans { font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Helvetica, Arial, sans-serif; }
+    .mono { font-family: ui-monospace, "JetBrains Mono", SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+
+    .bar-grow {
+      transform-box: fill-box;
+      transform-origin: left center;
+      animation: growX 1.1s cubic-bezier(0.22, 1, 0.36, 1) both;
+    }
+    .dot-live {
+      animation: livePulse 2.8s ease-in-out infinite;
+    }
+
+    @keyframes growX {
+      from { transform: scaleX(0); }
+      to   { transform: scaleX(1); }
+    }
+    @keyframes livePulse {
+      0%, 100% { opacity: 1; }
+      50%      { opacity: 0.35; }
+    }
+  </style>
+
+  <!-- Canvas -->
+  <rect x="1" y="1" width="1118" height="313" rx="12" fill="#09090B" stroke="#222226" stroke-width="1"/>
+
+  <!-- Header + Legend -->
+  <rect x="44" y="31" width="7" height="7" rx="1" fill="#E54D2E" class="dot-live"/>
+  <text x="62" y="38" fill="#FAFAFA" font-size="12" font-weight="600" letter-spacing="1.6" class="mono">PERFORMANCE SCORECARD // MEDIAN LATENCY (LOWER IS BETTER)</text>
+
+  <!-- Legend -->
+  <rect x="786" y="30" width="10" height="10" rx="2" fill="#E54D2E"/>
+  <text x="804" y="39" fill="#E4E4E7" font-size="11" class="mono">sqlite-rs v0.6.0</text>
+
+  <rect x="938" y="30" width="10" height="10" rx="2" fill="#52525B"/>
+  <text x="956" y="39" fill="#A1A1AA" font-size="11" class="mono">SQLite 3.54.1 (C)</text>
+
+  <line x1="44" y1="54" x2="1076" y2="54" stroke="#1C1C20" stroke-width="1"/>
+
+  <!-- Vertical Subtle Gridlines (Chart Area: x=340..960, width=620) -->
+  <g stroke="#16161A" stroke-width="1">
+    <line x1="340" y1="68" x2="340" y2="274"/>
+    <line x1="495" y1="68" x2="495" y2="274"/>
+    <line x1="650" y1="68" x2="650" y2="274"/>
+    <line x1="805" y1="68" x2="805" y2="274"/>
+    <line x1="960" y1="68" x2="960" y2="274"/>
+  </g>
+
+  <!-- ROW 1: Verified v0.6.0 Batch Insert (2 indexes, WAL + NORMAL) -->
+  <g>
+    <text x="44" y="96" fill="#FAFAFA" font-size="13" font-weight="600" class="sans">Prepared Batch Insert</text>
+    <text x="44" y="114" fill="#71717A" font-size="11" class="mono">2 secondary indexes · WAL + NORMAL</text>
+
+    <!-- sqlite-rs: 7.968 ms -->
+    <rect x="340" y="80" width="540" height="15" rx="3" fill="#E54D2E" class="bar-grow"/>
+    <text x="892" y="92" fill="#FAFAFA" font-size="11.5" font-weight="600" class="mono">7.968 ms</text>
+
+    <!-- SQLite C: 1.955 ms (proportional: 1.955/7.968 * 540 = 132px) -->
+    <rect x="340" y="101" width="132" height="15" rx="3" fill="#52525B" class="bar-grow" style="animation-delay: 0.12s;"/>
+    <text x="484" y="113" fill="#A1A1AA" font-size="11.5" class="mono">1.955 ms</text>
+  </g>
+
+  <line x1="44" y1="136" x2="1076" y2="136" stroke="#16161A" stroke-width="1"/>
+
+  <!-- ROW 2: Verified v0.6.0 Point Lookup (200x autocommit, DELETE + FULL) -->
+  <g>
+    <text x="44" y="166" fill="#FAFAFA" font-size="13" font-weight="600" class="sans">Prepared Point Lookup</text>
+    <text x="44" y="184" fill="#71717A" font-size="11" class="mono">200x autocommit · DELETE + FULL</text>
+
+    <!-- sqlite-rs: 4.079 ms (proportional: 4.079/6.864 * 480 = 285px) -->
+    <rect x="340" y="150" width="285" height="15" rx="3" fill="#E54D2E" class="bar-grow" style="animation-delay: 0.2s;"/>
+    <text x="637" y="162" fill="#FAFAFA" font-size="11.5" font-weight="600" class="mono">4.079 ms (0.59x)</text>
+
+    <!-- SQLite C: 6.864 ms -->
+    <rect x="340" y="171" width="480" height="15" rx="3" fill="#52525B" class="bar-grow" style="animation-delay: 0.3s;"/>
+    <text x="832" y="183" fill="#A1A1AA" font-size="11.5" class="mono">6.864 ms</text>
+  </g>
+
+  <line x1="44" y1="206" x2="1076" y2="206" stroke="#16161A" stroke-width="1"/>
+
+  <!-- ROW 3: Verified v0.6.0 Aggregation (COUNT / SUM / GROUP BY, WAL + NORMAL) -->
+  <g>
+    <text x="44" y="236" fill="#FAFAFA" font-size="13" font-weight="600" class="sans">Full Scan &amp; Aggregation</text>
+    <text x="44" y="254" fill="#71717A" font-size="11" class="mono">GROUP BY · WAL + NORMAL</text>
+
+    <!-- sqlite-rs: 0.203 ms (proportional: 0.203/0.271 * 290 = 217px) -->
+    <rect x="340" y="220" width="217" height="15" rx="3" fill="#E54D2E" class="bar-grow" style="animation-delay: 0.38s;"/>
+    <text x="569" y="232" fill="#FAFAFA" font-size="11.5" font-weight="600" class="mono">0.203 ms (0.75x)</text>
+
+    <!-- SQLite C: 0.271 ms -->
+    <rect x="340" y="241" width="290" height="15" rx="3" fill="#52525B" class="bar-grow" style="animation-delay: 0.48s;"/>
+    <text x="642" y="253" fill="#A1A1AA" font-size="11.5" class="mono">0.271 ms</text>
+  </g>
+
+  <!-- Footer Note -->
+  <line x1="44" y1="276" x2="1076" y2="276" stroke="#1C1C20" stroke-width="1"/>
+  <text x="44" y="298" fill="#52525B" font-size="10.5" class="mono">RELEASE PROFILE · PURE SAFE RUST (#![forbid(unsafe_code)]) · ZERO C FFI</text>
+  <text x="1076" y="298" text-anchor="end" fill="#52525B" font-size="10.5" class="mono">V0.6.0 BASELINE</text>
+</svg>
