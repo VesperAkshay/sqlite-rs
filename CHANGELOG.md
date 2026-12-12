@@ -2,6 +2,34 @@
 
 All notable changes to `sqlite-rs` are documented in this file.
 
+## [0.6.0] - 2026-12-12
+
+### Added
+- **OLTP SQL Completeness (`N6.2`):**
+  - Added nested `SAVEPOINT` / `RELEASE [SAVEPOINT]` / `ROLLBACK TO [SAVEPOINT]` and RAII `TransactionSession::savepoint()` (`Savepoint` guard with automatic rollback on `Drop`).
+  - Added `INSERT` / `UPDATE` conflict resolution clauses (`OR IGNORE`, `OR REPLACE`, `OR ABORT`, `OR FAIL`, `OR ROLLBACK`), `REPLACE INTO`, `DEFAULT VALUES`, and DML `RETURNING` on `INSERT`, `UPDATE`, and `DELETE`.
+  - Added `CREATE VIEW [IF NOT EXISTS]` and `DROP VIEW [IF EXISTS]` with Format 3 `sqlite_schema` persistence, `PRAGMA table_info(<view>)`, `VACUUM` preservation, and `ALTER TABLE` rewrites.
+  - Added full `FOREIGN KEY` enforcement (`PRAGMA foreign_keys`, `foreign_key_list`, `foreign_key_check`, `MATCH SIMPLE`, `NO ACTION`, `RESTRICT`, `CASCADE`, `SET NULL`, `SET DEFAULT`, `DROP TABLE` parent protection, and atomic cascade rollback).
+- **Partial Indexes, Cost-Based Optimizer & Operator Memory Budgets (`N6.3`):**
+  - Added `CREATE [UNIQUE] INDEX ... WHERE ...`, partial `ON CONFLICT (...) WHERE ...` targets, and implication-based partial-index planning.
+  - Added cost-based `IndexNestedLoopJoin` vs. `HashJoin` selection, `RowidScan` without `ORDER BY`, `ANALYZE`/`sqlite_stat1` selectivity, and bounded subset-DP join ordering (`n <= 8` with `LEFT JOIN` barriers, cutting `6a_left_join_indexed_2000` `2.82x`).
+  - Added configurable `OpenOptions::max_operator_memory` and `PRAGMA max_operator_memory` (`EngineError::MemoryLimitExceeded`).
+- **Release Validation (`N6.4`):**
+  - Verified `120,000` dual-mode differential steps (`12/12` runs, `0` failures), `3,772` CLI `--fault-sweep --fault-sweep-io` boundary cases (`external_sqlite = true`), `sim_ci` (`16/16`), `fault_exhaustive` (`6/6`, `live_unusable = 0`), and archived [`benchmarks/baseline-v0.6.0.md`](benchmarks/baseline-v0.6.0.md) vs. SQLite `3.54.1` C.
+
+### Changed
+- **Architecture & Modularization (`N6.0`):**
+  - Split `executor.rs` (`8,336` lines), `pager.rs` (`4,650` lines), and `transaction.rs` (`3,630` lines) into focused submodules, and unified exhaustive `Expr` traversal (`try_visit_expr` / `visit_expr`) and shared `LIMIT`/`OFFSET` clamping.
+- **Write-Path CPU & `PageCache` Scaling (`N6.1`):**
+  - Added cached `CacheFrame` freeblock validation (`parse_with_usable_trusted`), zero-alloc `encode_record_refs_into` / `encode_index_cell_refs_with_overflow_into`, `WriteTransaction::max_rowids` cache hits, zero-clone single-row `VALUES`, and Halloween-safe streaming `INSERT INTO ... SELECT`.
+  - Added `PatchRanges` clean-page promotion and unequal-length in-place `replace_in_staged` (`UndoCopy` `14 -> 6` / `1,023` `PatchOp`s on `prepared_update_500_indexed`), reusable `PagerBatchWorkspace` scratch buffers, `O(1)` slot-indexed `CleanLru`, `max_dirty_pages` (`4,096`) lifting the 64-page transaction ceiling, `FileWalStore` cached length, `O(delta_frames)` `WalIndex`, and streaming `recover_hot_journal`.
+- **API Encapsulation & `crates.io` Readiness (`N6.3`):**
+  - Sealed `sqlite-core` root public API (`pub(crate)` internals, `#[non_exhaustive]` enums, MSRV `1.89`, `cargo package --list` ready) and expanded `sqlite-sim` differential fuzzing across `v0.6.0` SQL features.
+
+### Fixed
+- **Validation & Hardening (`N6.4`):**
+  - Fixed WAL `PRAGMA wal_checkpoint(RESTART)` + `VACUUM` frame-wrap guard, `TransactionSession` `ROLLBACK` schema-cookie invalidation, live-handle WAL `VACUUM` I/O-fault atomicity, and Format 3 `gap <= 3` freeblock coalescing.
+
 ## [0.5.1] - 2026-12-08
 
 ### Fixed
