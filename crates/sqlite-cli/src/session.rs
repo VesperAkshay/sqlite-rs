@@ -341,10 +341,10 @@ fn run_db_stream_with_history<
             match run_statements_outer(db, queue, out, err, config, interactive, history)? {
                 StepFlow::Continue => break,
                 StepFlow::Quit => return Ok(()),
-                StepFlow::EnterTransaction(remaining) => {
+                StepFlow::EnterTransaction(mut remaining) => {
                     let quit = run_tx_loop(
                         db,
-                        remaining,
+                        &mut remaining,
                         &mut sql_buf,
                         reader,
                         out,
@@ -356,7 +356,7 @@ fn run_db_stream_with_history<
                     if quit {
                         return Ok(());
                     }
-                    queue = VecDeque::new();
+                    queue = remaining;
                 }
             }
         }
@@ -391,11 +391,14 @@ fn run_statements_outer<
                 return Err(CliError::SqlDiagnostic(diag));
             }
         };
-        if matches!(
-            parsed.first(),
-            Some(Statement::Begin | Statement::Savepoint { .. })
-        ) {
-            return Ok(StepFlow::EnterTransaction(stmts));
+        match parsed.first() {
+            Some(Statement::Begin) => return Ok(StepFlow::EnterTransaction(stmts)),
+            Some(Statement::Savepoint { .. }) => {
+                history.pop();
+                stmts.push_front(stmt_sql);
+                return Ok(StepFlow::EnterTransaction(stmts));
+            }
+            _ => {}
         }
 
         match db.execute(&stmt_sql) {
@@ -422,7 +425,7 @@ fn run_tx_loop<
     E: Write,
 >(
     db: &mut Database<S, J>,
-    mut pending: VecDeque<String>,
+    pending: &mut VecDeque<String>,
     sql_buf: &mut String,
     reader: &mut R,
     out: &mut W,
@@ -431,29 +434,32 @@ fn run_tx_loop<
     interactive: bool,
     history: &mut Vec<String>,
 ) -> Result<bool, CliError> {
-    let started_with_savepoint = pending
-        .front()
-        .is_some_and(|s| s.trim_start().to_ascii_uppercase().starts_with("SAVEPOINT"));
+    let started_with_savepoint = pending.front().is_some_and(|s| {
+        parse_statements(s)
+            .is_ok_and(|stmts| matches!(stmts.first(), Some(Statement::Savepoint { .. })))
+    });
     let mut quit_requested = false;
     let outcome = db.with_transaction(|tx_sess| {
-        while let Some(stmt_sql) = pending.pop_front() {
-            history.push(stmt_sql.clone());
-            if let Err(e) = exec_in_session(tx_sess, &stmt_sql, config, out) {
-                let diag = format_sql_diagnostic(&stmt_sql, &e);
-                if interactive {
-                    writeln!(err, "Error: {diag}")
-                        .map_err(|io| EngineError::Execution(io.to_string()))?;
-                } else {
-                    return Err(EngineError::Execution(diag));
+        let mut line = String::new();
+        loop {
+            while let Some(stmt_sql) = pending.pop_front() {
+                history.push(stmt_sql.clone());
+                if let Err(e) = exec_in_session(tx_sess, &stmt_sql, config, out) {
+                    let diag = format_sql_diagnostic(&stmt_sql, &e);
+                    if interactive {
+                        writeln!(err, "Error: {diag}")
+                            .map_err(|io| EngineError::Execution(io.to_string()))?;
+                    } else {
+                        return Err(EngineError::Execution(diag));
+                    }
+                }
+                if !tx_sess.is_active()
+                    || (started_with_savepoint && tx_sess.savepoint_depth() == 0)
+                {
+                    return Ok(());
                 }
             }
-            if !tx_sess.is_active() || (started_with_savepoint && tx_sess.savepoint_depth() == 0) {
-                return Ok(());
-            }
-        }
 
-        let mut line = String::new();
-        while tx_sess.is_active() && !(started_with_savepoint && tx_sess.savepoint_depth() == 0) {
             if interactive {
                 let prompt = if sql_buf.trim().is_empty() {
                     "sqlite-rs*> "
@@ -507,23 +513,7 @@ fn run_tx_loop<
             }
 
             sql_buf.push_str(&line);
-            for stmt_sql in drain_complete_statements(sql_buf) {
-                if !tx_sess.is_active()
-                    || (started_with_savepoint && tx_sess.savepoint_depth() == 0)
-                {
-                    break;
-                }
-                history.push(stmt_sql.clone());
-                if let Err(e) = exec_in_session(tx_sess, &stmt_sql, config, out) {
-                    let diag = format_sql_diagnostic(&stmt_sql, &e);
-                    if interactive {
-                        writeln!(err, "Error: {diag}")
-                            .map_err(|io| EngineError::Execution(io.to_string()))?;
-                    } else {
-                        return Err(EngineError::Execution(diag));
-                    }
-                }
-            }
+            pending.extend(drain_complete_statements(sql_buf));
         }
         Ok(())
     });

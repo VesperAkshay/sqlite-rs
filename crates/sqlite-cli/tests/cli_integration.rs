@@ -640,3 +640,141 @@ INSERT INTO t VALUES (2, 'uncommitted');
         "unclosed BEGIN must be rolled back on EOF"
     );
 }
+
+#[test]
+fn piped_standalone_savepoint_rollback_to_and_release() {
+    let dir = TempDir::new("standalone_savepoint");
+    let db_path = dir.child("sp.db");
+    let db_str = db_path.to_str().expect("utf-8 path");
+
+    let input = "\
+CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT);
+SAVEPOINT sp1;
+INSERT INTO t VALUES (1, 'discarded');
+ROLLBACK TO sp1;
+INSERT INTO t VALUES (2, 'kept');
+RELEASE sp1; SELECT id, v FROM t ORDER BY id;
+";
+    let (out, err) =
+        run_in_process(&["--mode", "list", db_str], input, false).expect("piped standalone sp");
+    assert_eq!(err, "");
+    assert_eq!(
+        normalize_newlines(&out),
+        "id|v\n2|kept\n",
+        "standalone SAVEPOINT + ROLLBACK TO + RELEASE must persist only kept row"
+    );
+
+    // Reopen and verify persistence on disk.
+    let (reopen_out, _) = run_in_process(
+        &["--mode", "list", db_str, "SELECT id, v FROM t ORDER BY id;"],
+        "",
+        false,
+    )
+    .expect("reopen verify");
+    assert_eq!(normalize_newlines(&reopen_out), "id|v\n2|kept\n");
+}
+
+#[test]
+fn nested_duplicate_savepoints_and_eof_rollback() {
+    let dir = TempDir::new("nested_dup_sp");
+    let db_path = dir.child("sp_nested.db");
+    let db_str = db_path.to_str().expect("utf-8 path");
+
+    let input = "\
+CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT);
+SAVEPOINT s;
+INSERT INTO t VALUES (1, 'outer');
+SAVEPOINT s;
+INSERT INTO t VALUES (2, 'inner');
+RELEASE s;
+ROLLBACK TO s;
+INSERT INTO t VALUES (3, 'after_rollback_to');
+RELEASE s;
+";
+    let (_, err) =
+        run_in_process(&["--mode", "list", db_str], input, false).expect("nested duplicate sp");
+    assert_eq!(err, "");
+
+    let (check_out, _) = run_in_process(
+        &["--mode", "list", db_str, "SELECT id, v FROM t ORDER BY id;"],
+        "",
+        false,
+    )
+    .expect("verify nested duplicate sp");
+    assert_eq!(
+        normalize_newlines(&check_out),
+        "id|v\n3|after_rollback_to\n",
+        "RELEASE inner s must keep outer s active; ROLLBACK TO s must undo 1 & 2"
+    );
+
+    // Unclosed standalone SAVEPOINT hitting EOF must roll back cleanly.
+    let eof_input = "\
+SAVEPOINT unclosed;
+INSERT INTO t VALUES (99, 'uncommitted_sp');
+";
+    let (_, eof_err) =
+        run_in_process(&["--mode", "list", db_str], eof_input, false).expect("unclosed sp eof");
+    assert_eq!(eof_err, "");
+
+    let (after_eof, _) = run_in_process(
+        &["--mode", "list", db_str, "SELECT id, v FROM t ORDER BY id;"],
+        "",
+        false,
+    )
+    .expect("verify unclosed sp eof");
+    assert_eq!(
+        normalize_newlines(&after_eof),
+        "id|v\n3|after_rollback_to\n",
+        "unclosed standalone SAVEPOINT must roll back on EOF"
+    );
+}
+
+#[test]
+fn dot_tables_and_schema_include_views() {
+    let input = "\
+CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT, active INT);
+CREATE VIEW v_active AS SELECT id, name FROM items WHERE active = 1;
+.tables
+.tables v_
+.schema
+.schema v_active
+";
+    let (out, err) = run_in_process(&[":memory:"], input, false).expect("dot tables/schema views");
+    assert_eq!(err, "");
+    let out = normalize_newlines(&out);
+    assert!(
+        out.contains("items\nv_active\n"),
+        "expected .tables to list items and v_active, got:\n{out}"
+    );
+    assert!(
+        out.contains("CREATE VIEW v_active AS SELECT id, name FROM items WHERE active = 1;"),
+        "expected .schema to include CREATE VIEW, got:\n{out}"
+    );
+    // `.schema v_active` must return only the view DDL.
+    let tail = out.lines().last().unwrap_or("");
+    assert_eq!(
+        tail,
+        "CREATE VIEW v_active AS SELECT id, name FROM items WHERE active = 1;"
+    );
+}
+
+#[test]
+fn dot_indexes_shows_partial_where_predicate() {
+    let input = "\
+CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT, active INT);
+CREATE INDEX idx_items_name ON items(name);
+CREATE UNIQUE INDEX idx_items_active_name ON items(name) WHERE active = 1;
+.indexes items
+";
+    let (out, err) = run_in_process(&[":memory:"], input, false).expect("dot indexes partial");
+    assert_eq!(err, "");
+    let out = normalize_newlines(&out);
+    assert!(
+        out.contains("idx_items_name (on items(name))\n"),
+        "missing regular index line in:\n{out}"
+    );
+    assert!(
+        out.contains("idx_items_active_name (UNIQUE on items(name) WHERE active = 1)\n"),
+        "missing partial WHERE clause in:\n{out}"
+    );
+}

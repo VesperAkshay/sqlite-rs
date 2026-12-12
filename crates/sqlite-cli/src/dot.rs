@@ -147,6 +147,7 @@ pub fn format_tables(catalog: &Catalog, pattern: Option<&str>) -> String {
         .tables()
         .iter()
         .map(|t| t.name.as_str())
+        .chain(catalog.views().iter().map(|v| v.name.as_str()))
         .filter(|name| {
             needle
                 .as_ref()
@@ -167,10 +168,18 @@ pub fn format_schema(catalog: &Catalog, table_filter: Option<&str>) -> String {
         {
             continue;
         }
-        statements.push(format!("{};", table.raw_sql));
+        statements.push(format!("{};", table.raw_sql.trim_end_matches(';')));
         for index in catalog.indexes_for_table(&table.name) {
-            statements.push(format!("{};", index.raw_sql));
+            statements.push(format!("{};", index.raw_sql.trim_end_matches(';')));
         }
+    }
+    for view in catalog.views() {
+        if let Some(target) = table_filter
+            && !view.name.eq_ignore_ascii_case(target)
+        {
+            continue;
+        }
+        statements.push(format!("{};", view.raw_sql.trim_end_matches(';')));
     }
     statements.join("\n")
 }
@@ -204,15 +213,91 @@ pub fn format_indexes(catalog: &Catalog, table_filter: Option<&str>) -> String {
                 .collect(),
             None => Vec::new(),
         };
+        let where_suffix = if idx.where_clause.is_some() {
+            extract_where_clause(&idx.raw_sql)
+                .map(|w| format!(" {w}"))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
         lines.push(format!(
-            "{} ({}on {}({}))",
+            "{} ({}on {}({}){})",
             idx.name,
             unique_tag,
             idx.table_name,
-            cols.join(", ")
+            cols.join(", "),
+            where_suffix
         ));
     }
     lines.join("\n")
+}
+
+fn extract_where_clause(raw_sql: &str) -> Option<&str> {
+    let bytes = raw_sql.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut depth = 0usize;
+    while i < len {
+        match bytes[i] {
+            b'\'' | b'"' | b'`' => {
+                let quote = bytes[i];
+                i += 1;
+                while i < len {
+                    if bytes[i] == quote {
+                        i += 1;
+                        if i < len && bytes[i] == quote {
+                            i += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'[' => {
+                i += 1;
+                while i < len && bytes[i] != b']' {
+                    i += 1;
+                }
+                if i < len {
+                    i += 1;
+                }
+            }
+            b'-' if i + 1 < len && bytes[i + 1] == b'-' => {
+                i += 2;
+                while i < len && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if i + 1 < len && bytes[i + 1] == b'*' => {
+                i += 2;
+                while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(len);
+            }
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            b'w' | b'W' if depth == 0 && i + 5 <= len => {
+                let prev_ok =
+                    i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+                let next_ok =
+                    i + 5 == len || !(bytes[i + 5].is_ascii_alphanumeric() || bytes[i + 5] == b'_');
+                if prev_ok && next_ok && raw_sql[i..i + 5].eq_ignore_ascii_case("WHERE") {
+                    return Some(raw_sql[i..].trim().trim_end_matches(';').trim_end());
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    None
 }
 
 /// Formats `.stats` summary using last query metrics and loaded `sqlite_stat1` metadata.
