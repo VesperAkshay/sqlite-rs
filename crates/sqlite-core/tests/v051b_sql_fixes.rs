@@ -288,9 +288,9 @@ fn bug12_alter_add_column_validates_check_and_existing_rows() {
 #[test]
 fn medium_sql_fixes_differential_parity() {
     // 1. ALTER TABLE RENAME TO with qualified CHECK.
-    // Older system `sqlite3` (e.g. macOS 3.43) rejects table-qualified CHECK on RENAME;
-    // SQLite 3.45+ / 3.55.0 rewrites `t1.a` to `"t2".a` and succeeds.
-    if sqlite3_version_at_least(3, 45, 0) {
+    // Older system `sqlite3` (e.g. macOS < 3.54) rejects table-qualified CHECK on RENAME;
+    // SQLite 3.54+ / 3.55.0 rewrites `t1.a` to `"t2".a` and succeeds.
+    if sqlite3_version_at_least(3, 54, 0) {
         assert_differential(
             &[
                 "CREATE TABLE t1 (a INT, CHECK (t1.a > 0));",
