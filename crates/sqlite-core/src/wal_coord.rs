@@ -14,6 +14,7 @@ use sqlite_storage::{PageSize, PageStore};
 
 /// WAL checkpoint mode matching `PRAGMA wal_checkpoint(...)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CheckpointMode {
     /// Non-blocking partial or full backfill up to `min_reader_mark`.
     Passive,

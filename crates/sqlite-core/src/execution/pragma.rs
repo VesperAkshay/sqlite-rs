@@ -651,7 +651,7 @@ fn autoindex_columns(table: &TableSchema, auto_ordinal: usize) -> Vec<(usize, St
         .enumerate()
         .filter(|(_, c)| c.unique)
         .nth(unique_idx)
-        .map_or_default(|(idx, c)| vec![(idx, c.name.clone())])
+        .map_or_else(Vec::new, |(idx, c)| vec![(idx, c.name.clone())])
 }
 
 fn parse_autoindex_ordinal(name: &str) -> usize {
@@ -705,11 +705,15 @@ fn handle_index_list_pragma<R: PragmaStoreReader>(
         if !entry.tbl_name.eq_ignore_ascii_case(&table.name) {
             continue;
         }
-        let (unique_flag, origin) = if entry.is_autoindex {
+        let (unique_flag, origin, partial_flag) = if entry.is_autoindex {
             let ord = parse_autoindex_ordinal(&entry.name);
-            (1_i64, autoindex_origin(table, ord))
+            (1_i64, autoindex_origin(table, ord), 0_i64)
         } else if let Some(idx) = catalog.get_index(&entry.name) {
-            (i64::from(u8::from(idx.unique)), "c")
+            (
+                i64::from(u8::from(idx.unique)),
+                "c",
+                i64::from(u8::from(idx.where_clause.is_some())),
+            )
         } else {
             continue;
         };
@@ -718,7 +722,7 @@ fn handle_index_list_pragma<R: PragmaStoreReader>(
             Value::Text(entry.name),
             Value::Integer(unique_flag),
             Value::Text(origin.to_owned()),
-            Value::Integer(0),
+            Value::Integer(partial_flag),
         ]);
         seq += 1;
     }
@@ -1571,13 +1575,31 @@ fn check_single_index_against_table<R: PragmaStoreReader>(
             return;
         }
     };
-    if entries.len() != rows_by_rowid.len() {
+    let expected_count = if let Some(ref pred) = index.where_clause {
+        let mut count = 0usize;
+        for row in rows_by_rowid.values() {
+            if let Ok(v) = crate::execution::expression::eval_expr_with_params(
+                pred,
+                &table.columns,
+                row,
+                &[],
+                &[],
+            ) && crate::execution::expression::is_truthy(&v)
+            {
+                count += 1;
+            }
+        }
+        count
+    } else {
+        rows_by_rowid.len()
+    };
+    if entries.len() != expected_count {
         ctx.push_error(format!(
-            "Index '{}' has {} entries, table '{}' has {} rows",
+            "Index '{}' has {} entries, table '{}' has {} expected rows",
             index.name,
             entries.len(),
             table.name,
-            rows_by_rowid.len()
+            expected_count
         ));
     }
     let key_len = index.columns.len();

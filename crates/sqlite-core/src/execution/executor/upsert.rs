@@ -4,7 +4,7 @@ use super::{
     PlannedUpsertAction, QueryReader, QueryResult, ScanControl, UpdatePlan, UpsertConflictTarget,
     Value, WritablePageStore, WriteTransaction, build_update_ops, decode_record,
     eval_bound_expr_with_params, eval_returning_row, is_truthy, push_insert_row_ops,
-    resolve_insert_rowid, validate_check_constraints, validate_not_null,
+    resolve_insert_rowid, row_matches_partial_index, validate_check_constraints, validate_not_null,
 };
 
 #[allow(clippy::too_many_lines)]
@@ -66,6 +66,15 @@ pub(super) fn execute_upsert_rows<S: LockableStore + WritablePageStore, J: Journ
             }
             for (idx_pos, idx_target) in target.indexes.iter().enumerate() {
                 if !idx_target.schema.unique {
+                    continue;
+                }
+                if !row_matches_partial_index(
+                    &idx_target.schema,
+                    schema,
+                    target.rowid_alias_idx,
+                    rowid,
+                    &coerced,
+                )? {
                     continue;
                 }
                 let mut key_vals = Vec::with_capacity(idx_target.schema.columns.len());
@@ -130,7 +139,7 @@ pub(super) fn execute_upsert_rows<S: LockableStore + WritablePageStore, J: Journ
                 ops.clear();
                 let fk_row = (foreign_keys_enabled && !schema.foreign_keys.is_empty())
                     .then(|| coerced.clone());
-                push_insert_row_ops(target, rowid, coerced, ops);
+                push_insert_row_ops(target, rowid, coerced, ops)?;
                 tx.execute_mutations(ops)?;
                 ops.clear();
                 if let Some(ref r) = fk_row {
@@ -304,7 +313,7 @@ pub(super) fn execute_upsert_rows<S: LockableStore + WritablePageStore, J: Journ
                                 table_values: updated,
                             }],
                             touches_rowid_alias,
-                        );
+                        )?;
                         tx.execute_mutations(&update_ops)?;
                         if let Some((old_r, old_row, new_r, new_row)) = fk_tuple {
                             if !schema.foreign_keys.is_empty() {

@@ -13,7 +13,7 @@ use crate::planner::{
 use crate::schema::{BoundColumn, ColumnSchema, DatabaseStats, IndexSchema, TableSchema};
 use crate::sql::{
     BinaryOp, ColumnDef, CompoundOp, ConflictAction, Expr, IndexColumnDef, JoinType, Literal,
-    OrderByItem, QueryExpr, SortDirection, TableConstraint, try_visit_expr, visit_expr,
+    OrderByItem, QueryExpr, SortDirection, TableConstraint, UnaryOp, try_visit_expr, visit_expr,
 };
 
 /// Transaction-control directive emitted by [`PhysicalPlanner`].
@@ -139,6 +139,8 @@ pub enum PhysicalPlan {
         unique: bool,
         /// Indexed column definitions.
         columns: Vec<IndexColumnDef>,
+        /// Optional partial-index `WHERE` predicate.
+        where_clause: Option<Expr>,
         /// Original `CREATE [UNIQUE] INDEX` DDL string.
         raw_sql: String,
     },
@@ -498,12 +500,14 @@ impl PhysicalPlanner {
                 table,
                 unique,
                 columns,
+                where_clause,
                 raw_sql,
             } => PhysicalPlan::CreateIndex {
                 name,
                 table,
                 unique,
                 columns,
+                where_clause,
                 raw_sql,
             },
             LogicalPlan::CreateView {
@@ -1289,6 +1293,10 @@ pub(crate) fn plan_table_source_costed(
     match &table.source {
         TableSource::Subquery(sub_plan) => {
             let sub_op = PhysicalPlanner::plan_query_op((**sub_plan).clone(), stats);
+            let (mut est_rows, est_cost) = estimate_physical_op_cardinality(&sub_op, stats);
+            if !conjuncts.is_empty() {
+                est_rows = (est_rows * 0.25).max(1.0);
+            }
             let mut op = PhysicalOperator::SubqueryScan {
                 input: Box::new(sub_op),
                 qualifier: table.qualifier.clone(),
@@ -1301,7 +1309,7 @@ pub(crate) fn plan_table_source_costed(
                     predicate: pred,
                 };
             }
-            return (op, 100.0, 100.0, false);
+            return (op, est_rows, est_cost, false);
         }
         TableSource::Cte(cte_name) => {
             let mut op = PhysicalOperator::CteScan {
@@ -1374,12 +1382,60 @@ pub(crate) fn plan_table_source_costed(
         },
     };
     let seq_cost = CostModel::estimate_table_scan_cost(&single_select, stats, conjuncts.len());
-    let rowid_cand = if single_select.order_by.is_empty() {
-        None
-    } else {
-        select_rowid_candidate(&single_select, conjuncts)
-    };
+    let (table_rows, _) = CostModel::estimate_table_size(&table.schema, stats);
+    let rowid_cand = select_rowid_candidate(&single_select, conjuncts).map(|rc| {
+        let eq_slice = rc.eq_expr.as_slice();
+        let rowid_rows = CostModel::estimate_index_rows(
+            table_rows,
+            None,
+            eq_slice,
+            rc.range_lower.is_some(),
+            rc.range_upper.is_some(),
+            false,
+            false,
+        );
+        let est = CostModel::estimate_index_scan_cost(
+            &single_select,
+            table_rows,
+            rowid_rows,
+            rc.residual.len(),
+            true,
+            rc.order_by_eliminated,
+        );
+        (rc, est)
+    });
     let chosen = select_best_index(&single_select, conjuncts, stats);
+
+    let prefer_rowid = match (&rowid_cand, &chosen) {
+        (Some((_, r_est)), Some(i_cand)) => {
+            r_est.total_cost <= i_cand.estimated_cost && r_est.total_cost < seq_cost.total_cost
+        }
+        (Some((rc, r_est)), None) => {
+            rc.order_by_eliminated || r_est.total_cost < seq_cost.total_cost
+        }
+        _ => false,
+    };
+
+    if prefer_rowid && let Some((rc, r_est)) = rowid_cand {
+        let residual_expr = combine_conjuncts(&rc.residual);
+        let order_satisfied = rc.order_by_eliminated;
+        let mut op = PhysicalOperator::RowidScan {
+            schema: table.schema.clone(),
+            eq_expr: rc.eq_expr,
+            range_lower: rc.range_lower,
+            range_upper: rc.range_upper,
+            reverse: rc.reverse,
+        };
+        if let Some(predicate) = residual_expr {
+            op = PhysicalOperator::Filter {
+                input: Box::new(op),
+                row_columns: table_cols,
+                predicate,
+            };
+        }
+        return (op, r_est.scan_rows, r_est.total_cost, order_satisfied);
+    }
+
     if let Some(cand) = chosen {
         let covering = full_select.joins.is_empty() && cand.covering;
         let residual_expr = combine_conjuncts(&cand.residual);
@@ -1409,27 +1465,6 @@ pub(crate) fn plan_table_source_costed(
         );
     }
 
-    if let Some(rc) = rowid_cand
-        && rc.order_by_eliminated
-    {
-        let residual_expr = combine_conjuncts(&rc.residual);
-        let mut op = PhysicalOperator::RowidScan {
-            schema: table.schema.clone(),
-            eq_expr: rc.eq_expr,
-            range_lower: rc.range_lower,
-            range_upper: rc.range_upper,
-            reverse: rc.reverse,
-        };
-        if let Some(predicate) = residual_expr {
-            op = PhysicalOperator::Filter {
-                input: Box::new(op),
-                row_columns: table_cols,
-                predicate,
-            };
-        }
-        return (op, seq_cost.scan_rows, seq_cost.total_cost, true);
-    }
-
     let mut op = PhysicalOperator::TableScan {
         schema: table.schema.clone(),
     };
@@ -1441,6 +1476,99 @@ pub(crate) fn plan_table_source_costed(
         };
     }
     (op, seq_cost.scan_rows, seq_cost.total_cost, false)
+}
+
+fn estimate_physical_op_cardinality(op: &PhysicalOperator, stats: &DatabaseStats) -> (f64, f64) {
+    match op {
+        PhysicalOperator::TableScan { schema } => CostModel::estimate_table_size(schema, stats),
+        PhysicalOperator::RowidScan {
+            schema,
+            eq_expr,
+            range_lower,
+            range_upper,
+            ..
+        } => {
+            let (rows, pages) = CostModel::estimate_table_size(schema, stats);
+            let eq_slice = eq_expr.as_slice();
+            let est = CostModel::estimate_index_rows(
+                rows,
+                None,
+                eq_slice,
+                range_lower.is_some(),
+                range_upper.is_some(),
+                false,
+                false,
+            );
+            (est, pages.min(est).max(1.0))
+        }
+        PhysicalOperator::IndexRangeScan {
+            schema,
+            index,
+            eq_prefix,
+            range_lower,
+            range_upper,
+            ..
+        } => {
+            let (rows, pages) = CostModel::estimate_table_size(schema, stats);
+            let ist = stats.index(&schema.name, &index.name);
+            let est = CostModel::estimate_index_rows(
+                rows,
+                ist,
+                eq_prefix,
+                range_lower.is_some(),
+                range_upper.is_some(),
+                false,
+                false,
+            );
+            (est, pages.min(est).max(1.0))
+        }
+        PhysicalOperator::Filter { input, .. } => {
+            let (r, c) = estimate_physical_op_cardinality(input, stats);
+            ((r * 0.25).max(1.0), c)
+        }
+        PhysicalOperator::Projection { input, .. }
+        | PhysicalOperator::Sort { input, .. }
+        | PhysicalOperator::Distinct { input, .. }
+        | PhysicalOperator::SubqueryScope { input, .. }
+        | PhysicalOperator::SubqueryScan { input, .. }
+        | PhysicalOperator::WithCtes { input, .. } => {
+            estimate_physical_op_cardinality(input, stats)
+        }
+        PhysicalOperator::Limit { input, limit, .. } => {
+            let (r, c) = estimate_physical_op_cardinality(input, stats);
+            if let Expr::Literal(Literal::Integer(n)) = limit {
+                #[allow(clippy::cast_precision_loss)]
+                let lim = (*n).max(0) as f64;
+                (r.min(lim), c.min(lim.max(1.0)))
+            } else {
+                (r, c)
+            }
+        }
+        PhysicalOperator::Aggregate {
+            group_by, input, ..
+        } => {
+            let (r, c) = estimate_physical_op_cardinality(input, stats);
+            if group_by.is_empty() {
+                (1.0, c)
+            } else {
+                ((r * 0.2).max(1.0), c)
+            }
+        }
+        PhysicalOperator::HashJoin { left, right, .. }
+        | PhysicalOperator::NestedLoopJoin { left, right, .. } => {
+            let (lr, lc) = estimate_physical_op_cardinality(left, stats);
+            let (rr, rc) = estimate_physical_op_cardinality(right, stats);
+            ((lr.max(rr) * 0.5).max(1.0), lc + rc)
+        }
+        PhysicalOperator::IndexNestedLoopJoin {
+            left, right_schema, ..
+        } => {
+            let (lr, lc) = estimate_physical_op_cardinality(left, stats);
+            let (_, rc) = CostModel::estimate_table_size(right_schema, stats);
+            (lr, lc + rc)
+        }
+        _ => (100.0, 100.0),
+    }
 }
 
 struct IndexCandidate {
@@ -1553,6 +1681,215 @@ fn select_best_index(
     best
 }
 
+fn split_and_conjuncts_list(expr: &Expr, out: &mut Vec<Expr>) {
+    if let Expr::Binary {
+        left,
+        op: BinaryOp::And,
+        right,
+    } = expr
+    {
+        split_and_conjuncts_list(left, out);
+        split_and_conjuncts_list(right, out);
+    } else {
+        out.push(expr.clone());
+    }
+}
+
+pub(crate) fn expr_implies_partial_predicate(query_conjuncts: &[Expr], index_pred: &Expr) -> bool {
+    if query_conjuncts.is_empty() {
+        return false;
+    }
+    let mut required = Vec::new();
+    split_and_conjuncts_list(index_pred, &mut required);
+    required
+        .iter()
+        .all(|req| query_conjuncts.iter().any(|q| expr_implies_single(q, req)))
+}
+
+fn expr_implies_single(premise: &Expr, target: &Expr) -> bool {
+    if expr_structurally_equiv(premise, target) {
+        return true;
+    }
+    // Check `col IS NOT NULL` implied by `col = non_null`, `col > lit`, `col >= lit`, `col < lit`, `col <= lit`, `col LIKE lit`, `col GLOB lit`.
+    if let Expr::Unary {
+        op: UnaryOp::IsNotNull,
+        expr: target_inner,
+    } = target
+    {
+        match premise {
+            Expr::Binary {
+                left,
+                op: BinaryOp::Eq | BinaryOp::Gt | BinaryOp::Gte | BinaryOp::Lt | BinaryOp::Lte,
+                right,
+            } => {
+                if expr_structurally_equiv(left, target_inner) && is_non_null_literal(right) {
+                    return true;
+                }
+                if expr_structurally_equiv(right, target_inner) && is_non_null_literal(left) {
+                    return true;
+                }
+            }
+            Expr::Like {
+                expr: like_inner,
+                pattern,
+                negated: false,
+                ..
+            } => {
+                if expr_structurally_equiv(like_inner, target_inner) && is_non_null_literal(pattern)
+                {
+                    return true;
+                }
+            }
+            Expr::InList {
+                expr: in_inner,
+                list,
+                negated: false,
+            } if expr_structurally_equiv(in_inner, target_inner)
+                && !list.is_empty()
+                && list.iter().all(is_non_null_literal) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    // Check numeric range strengthening: `col = k` / `col > k` / `col >= k` / `col < k` / `col <= k`.
+    if let (
+        Expr::Binary {
+            left: p_l,
+            op: p_op,
+            right: p_r,
+        },
+        Expr::Binary {
+            left: t_l,
+            op: t_op,
+            right: t_r,
+        },
+    ) = (premise, target)
+        && expr_structurally_equiv(p_l, t_l)
+        && let (Some(pv), Some(tv)) = (literal_as_f64(p_r), literal_as_f64(t_r))
+    {
+        return match (p_op, t_op) {
+            (BinaryOp::Eq, BinaryOp::Gt) => pv > tv,
+            (BinaryOp::Eq | BinaryOp::Gt | BinaryOp::Gte, BinaryOp::Gte)
+            | (BinaryOp::Gt, BinaryOp::Gt) => pv >= tv,
+            (BinaryOp::Gte, BinaryOp::Gt) | (BinaryOp::Eq | BinaryOp::Lte, BinaryOp::Lt) => {
+                if *p_op == BinaryOp::Gte {
+                    pv > tv
+                } else {
+                    pv < tv
+                }
+            }
+            (BinaryOp::Eq | BinaryOp::Lt | BinaryOp::Lte, BinaryOp::Lte)
+            | (BinaryOp::Lt, BinaryOp::Lt) => pv <= tv,
+            _ => false,
+        };
+    }
+    false
+}
+
+fn is_non_null_literal(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Literal(Literal::Integer(_) | Literal::Real(_) | Literal::Text(_) | Literal::Blob(_))
+    )
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn literal_as_f64(expr: &Expr) -> Option<f64> {
+    match expr {
+        Expr::Literal(Literal::Integer(i)) => Some(*i as f64),
+        Expr::Literal(Literal::Real(f)) if f.is_finite() => Some(*f),
+        _ => None,
+    }
+}
+
+fn expr_structurally_equiv(a: &Expr, b: &Expr) -> bool {
+    match (a, b) {
+        (Expr::Literal(la), Expr::Literal(lb)) => la == lb,
+        (
+            Expr::Column {
+                table: ta,
+                name: na,
+            },
+            Expr::Column {
+                table: tb,
+                name: nb,
+            },
+        ) => {
+            na.eq_ignore_ascii_case(nb)
+                && match (ta, tb) {
+                    (Some(x), Some(y)) => x.eq_ignore_ascii_case(y),
+                    (None | Some(_), None) | (None, Some(_)) => true,
+                }
+        }
+        (Expr::Unary { op: oa, expr: ea }, Expr::Unary { op: ob, expr: eb }) => {
+            oa == ob && expr_structurally_equiv(ea, eb)
+        }
+        (
+            Expr::Binary {
+                left: la,
+                op: oa,
+                right: ra,
+            },
+            Expr::Binary {
+                left: lb,
+                op: ob,
+                right: rb,
+            },
+        ) => {
+            if oa == ob && expr_structurally_equiv(la, lb) && expr_structurally_equiv(ra, rb) {
+                return true;
+            }
+            let flipped = match oa {
+                BinaryOp::Eq => Some(BinaryOp::Eq),
+                BinaryOp::Neq => Some(BinaryOp::Neq),
+                BinaryOp::Lt => Some(BinaryOp::Gt),
+                BinaryOp::Lte => Some(BinaryOp::Gte),
+                BinaryOp::Gt => Some(BinaryOp::Lt),
+                BinaryOp::Gte => Some(BinaryOp::Lte),
+                BinaryOp::Add => Some(BinaryOp::Add),
+                BinaryOp::Mul => Some(BinaryOp::Mul),
+                _ => None,
+            };
+            flipped.is_some_and(|f| {
+                f == *ob && expr_structurally_equiv(la, rb) && expr_structurally_equiv(ra, lb)
+            })
+        }
+        (
+            Expr::Function {
+                name: na,
+                args: aa,
+                wildcard: wa,
+                distinct: da,
+                filter: fa,
+            },
+            Expr::Function {
+                name: nb,
+                args: ab,
+                wildcard: wb,
+                distinct: db,
+                filter: fb,
+            },
+        ) => {
+            na.eq_ignore_ascii_case(nb)
+                && wa == wb
+                && da == db
+                && aa.len() == ab.len()
+                && aa
+                    .iter()
+                    .zip(ab.iter())
+                    .all(|(x, y)| expr_structurally_equiv(x, y))
+                && match (fa, fb) {
+                    (Some(x), Some(y)) => expr_structurally_equiv(x, y),
+                    (None, None) => true,
+                    _ => false,
+                }
+        }
+        _ => false,
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn evaluate_index_candidate(
     select: &SelectPlan,
@@ -1561,6 +1898,11 @@ fn evaluate_index_candidate(
     stats: &DatabaseStats,
     table_rows: f64,
 ) -> Option<IndexCandidate> {
+    if let Some(ref pred) = index.where_clause
+        && !expr_implies_partial_predicate(conjuncts, pred)
+    {
+        return None;
+    }
     let mut used = vec![false; conjuncts.len()];
     let mut eq_prefix = Vec::new();
 

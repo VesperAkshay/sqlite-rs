@@ -3,6 +3,7 @@ name = "sqlite-core"
 description = "SQL parser, catalog, cost-based planner, streaming executor, and transactions for sqlite-rs"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 readme = "../../README.md"
@@ -19,10 +20,10 @@ write-profile = [
 ]
 
 [dependencies]
-sqlite-journal = { path = "../sqlite-journal" }
-sqlite-pager = { path = "../sqlite-pager" }
-sqlite-storage = { path = "../sqlite-storage" }
-sqlite-types = { path = "../sqlite-types" }
+sqlite-journal = { workspace = true }
+sqlite-pager = { workspace = true }
+sqlite-storage = { workspace = true }
+sqlite-types = { workspace = true }
 
 [lints]
 workspace = true

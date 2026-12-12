@@ -3,8 +3,9 @@
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
+use sqlite_core::__internal::Catalog;
+use sqlite_core::DatabaseStats;
 use sqlite_core::ExecutionStats;
-use sqlite_core::schema::{Catalog, DatabaseStats};
 
 use crate::format::{BlobMode, OutputMode, format_execution_stats};
 

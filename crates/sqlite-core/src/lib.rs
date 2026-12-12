@@ -1,12 +1,61 @@
-//! Initial crate for the independent Rust SQLite-compatible engine.
+//! Independent, pure-Rust (`#![forbid(unsafe_code)]`) SQLite Format 3 compatible database engine.
+//!
+//! `sqlite-core` provides a high-level embedded SQL API with ACID transactions (`DELETE` rollback
+//! journal and `WAL` modes), nested `SAVEPOINT`s, prepared statements, typed parameter binding,
+//! views, foreign keys, partial indexes, and cost-based query planning.
+//!
+//! # Quickstart
+//!
+//! ```rust
+//! use sqlite_core::{Database, EngineError, OpenOptions, PageSize, params};
+//!
+//! # fn main() -> Result<(), EngineError> {
+//! let _opts = OpenOptions::new()
+//!     .page_size(PageSize::new(4096)?)
+//!     .cache_capacity(256);
+//! let mut db = Database::open_in_memory()?;
+//!
+//! db.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL, qty INTEGER);")?;
+//!
+//! db.transaction(|tx| -> Result<(), EngineError> {
+//!     tx.execute_params(
+//!         "INSERT INTO items (name, qty) VALUES (?1, ?2);",
+//!         params!["widget", 10_i64],
+//!     )?;
+//!     let mut sp = tx.savepoint("temp")?;
+//!     sp.execute_params(
+//!         "INSERT INTO items (name, qty) VALUES (?1, ?2);",
+//!         params!["discarded", 0_i64],
+//!     )?;
+//!     sp.rollback()?;
+//!     Ok(())
+//! })?;
+//!
+//! let count: i64 = db.query_row("SELECT COUNT(*) FROM items;", (), |row| row.get(0))?;
+//! assert_eq!(count, 1);
+//! # Ok(())
+//! # }
+//! ```
 #![forbid(unsafe_code)]
 
-pub mod execution;
-pub mod planner;
-pub mod schema;
-pub mod sql;
-pub mod transaction;
+pub(crate) mod execution;
+pub(crate) mod planner;
+pub(crate) mod schema;
+pub(crate) mod sql;
+pub(crate) mod transaction;
 mod wal_coord;
+
+#[doc(hidden)]
+pub mod __internal {
+    pub use crate::planner::{
+        CostModel, LogicalPlan, PhysicalOperator, PhysicalPlan, PhysicalPlanner, PlanBuilder,
+    };
+    pub use crate::schema::Catalog;
+    pub use crate::sql::{Statement, parse_statement, parse_statements};
+    pub use crate::transaction::{
+        ReadTransaction, TransactionManager, TransactionState, WriteTransaction,
+    };
+}
 
 pub use execution::{
     ConstraintKind, Database, DeferredSession, EngineError, ExecutionResult, ExecutionStats,
@@ -16,26 +65,16 @@ pub use execution::{
 pub use planner::PlanError;
 pub use schema::{DatabaseStats, IndexStats, SchemaError, TableStats};
 pub use sqlite_journal::{
-    DEFAULT_SECTOR_SIZE, FileJournalStore, JOURNAL_MAGIC, JournalError, JournalHeader,
-    JournalRecord, JournalStore, MemoryJournalStore, RecoveryReport, WalError, WalStore,
-    encode_journal_header, encode_journal_record, encode_super_journal_trailer, journal_path_for,
-    read_super_journal_trailer, recover_hot_journal,
+    FileJournalStore, JournalError, JournalStore, MemoryJournalStore, WalError, WalStore,
 };
-pub use sqlite_pager::{
-    BtreeMutation, CacheStats, CacheValidationOutcome, DatabaseVersionSnapshot, Page, PageMut,
-    Pager, PagerError, WalSyncMode,
-};
+pub use sqlite_pager::{CacheStats, PagerError, WalSyncMode};
 pub use sqlite_storage::{
-    DatabaseFile, LockLevel, LockableStore, MemoryPageStore, PageId, PageSize, PageStore,
-    StorageError, WritablePageStore,
+    DatabaseFile, LockableStore, MemoryPageStore, PageId, PageSize, StorageError, WritablePageStore,
 };
 #[cfg(feature = "write-profile")]
 pub use sqlite_types::write_profile;
-pub use sqlite_types::{ErrorCode, TableLeafCell, Value};
-pub use transaction::{
-    ReadTransaction, TransactionError, TransactionIoStats, TransactionManager, TransactionState,
-    WriteTransaction,
-};
+pub use sqlite_types::{ErrorCode, Value};
+pub use transaction::{TransactionError, TransactionIoStats};
 pub use wal_coord::{CheckpointMode, CheckpointOutcome};
 
 /// Engine identity and current migration milestone.

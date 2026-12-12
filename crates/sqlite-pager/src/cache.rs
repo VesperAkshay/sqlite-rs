@@ -1070,7 +1070,7 @@ impl PageCache {
         self.logical_page_count = committed_page_count;
     }
 
-    pub(crate) fn clear_all_frames(&mut self, committed_page_count: u32) -> Result<(), PagerError> {
+    pub(crate) fn ensure_no_busy_frames(&self) -> Result<(), PagerError> {
         for (&page_id, frame) in &self.dirty {
             if frame.write_locked || frame.pin_count > 0 {
                 return Err(PagerError::PageBusy(page_id));
@@ -1081,6 +1081,11 @@ impl PageCache {
                 return Err(PagerError::PageBusy(key.page_id));
             }
         }
+        Ok(())
+    }
+
+    pub(crate) fn clear_all_frames(&mut self, committed_page_count: u32) -> Result<(), PagerError> {
+        self.ensure_no_busy_frames()?;
         self.dirty.clear();
         self.clean.clear();
         self.clean_lru.clear();

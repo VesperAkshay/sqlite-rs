@@ -10,10 +10,10 @@ use crate::planner::PlanError;
 use crate::schema::table::parse_collation_name;
 use crate::schema::{BoundColumn, Catalog, ColumnSchema, IndexSchema, TableSchema};
 use crate::sql::{
-    AlterTableAction, ColumnDef, CompoundOp, ConflictAction, Expr, IndexColumnDef, InsertSource,
-    JoinType, Literal, OrderByItem, PragmaArg, QueryBody, QueryExpr, SelectItem, SelectStatement,
-    Statement, TableConstraint, TableRef, UpsertAction, UpsertClause, WithClause, try_visit_expr,
-    visit_expr,
+    AlterTableAction, BinaryOp, ColumnDef, CompoundOp, ConflictAction, Expr, IndexColumnDef,
+    InsertSource, JoinType, Literal, OrderByItem, PragmaArg, QueryBody, QueryExpr, SelectItem,
+    SelectStatement, Statement, TableConstraint, TableRef, UpsertAction, UpsertClause, WithClause,
+    try_visit_expr, visit_expr,
 };
 
 /// Logical plan for a single SQL statement.
@@ -40,6 +40,8 @@ pub enum LogicalPlan {
         unique: bool,
         /// Indexed column definitions.
         columns: Vec<IndexColumnDef>,
+        /// Optional partial-index `WHERE` predicate.
+        where_clause: Option<Expr>,
         /// Original `CREATE [UNIQUE] INDEX` SQL text.
         raw_sql: String,
     },
@@ -134,7 +136,7 @@ pub enum LogicalPlan {
 }
 
 /// Pre-resolved secondary index schema and cached [`IndexColumnSpec`] ordering metadata.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CachedIndexTarget {
     /// Index definition from [`Catalog`].
     pub schema: IndexSchema,
@@ -623,6 +625,7 @@ impl PlanBuilder {
                 table,
                 unique,
                 columns,
+                where_clause,
                 raw_sql,
             } => {
                 if catalog.get_view(&table).is_some() {
@@ -635,6 +638,7 @@ impl PlanBuilder {
                     table,
                     unique,
                     columns,
+                    where_clause,
                     raw_sql,
                 })
             }
@@ -2826,6 +2830,7 @@ fn contains_parameter(expr: &Expr) -> bool {
     .is_err()
 }
 
+#[allow(clippy::too_many_lines)]
 fn resolve_upsert_clause(
     target: &ResolvedInsertTarget,
     alias: Option<&str>,
@@ -2834,15 +2839,19 @@ fn resolve_upsert_clause(
     let conflict_target = match clause.target {
         None => None,
         Some(t) => {
-            if t.where_clause.is_some() {
-                return Err(PlanError::InvalidUpsert(
-                    "partial-index WHERE in ON CONFLICT target is not supported".to_owned(),
-                ));
-            }
             if t.columns.is_empty() {
                 return Err(PlanError::InvalidUpsert(
                     "ON CONFLICT target requires at least one column".to_owned(),
                 ));
+            }
+            if let Some(ref pred) = t.where_clause {
+                validate_expr_columns(
+                    pred,
+                    &target.schema,
+                    &[],
+                    &Catalog::default(),
+                    &mut Vec::new(),
+                )?;
             }
             let mut resolved_cols = Vec::with_capacity(t.columns.len());
             for tc in t.columns {
@@ -2871,6 +2880,23 @@ fn resolve_upsert_clause(
                         .to_owned(),
                 ));
             }
+            let mut target_conjuncts = Vec::new();
+            if let Some(ref pred) = t.where_clause {
+                let mut cur = vec![pred.clone()];
+                while let Some(e) = cur.pop() {
+                    if let Expr::Binary {
+                        left,
+                        op: BinaryOp::And,
+                        right,
+                    } = e
+                    {
+                        cur.push(*left);
+                        cur.push(*right);
+                    } else {
+                        target_conjuncts.push(e);
+                    }
+                }
+            }
             if resolved_cols.len() == 1
                 && Some(resolved_cols[0].0) == target.rowid_alias_idx
                 && resolved_cols[0]
@@ -2887,6 +2913,16 @@ fn resolve_upsert_clause(
                                 && explicit_coll.is_none_or(|c| c == ic.collation)
                         })
                     })
+                    && match (&t.where_clause, &idx.schema.where_clause) {
+                        (None | Some(_), None) => true,
+                        (Some(_), Some(idx_pred)) => {
+                            super::physical::expr_implies_partial_predicate(
+                                &target_conjuncts,
+                                idx_pred,
+                            )
+                        }
+                        (None, Some(_)) => false,
+                    }
             }) {
                 Some(UpsertConflictTarget::Index(idx_pos))
             } else {
@@ -3183,6 +3219,7 @@ mod tests {
                 table,
                 unique,
                 columns,
+                where_clause,
                 raw_sql,
             } = crate::sql::parse_statement("CREATE UNIQUE INDEX idx_code ON items(code);")
                 .unwrap()
@@ -3190,7 +3227,15 @@ mod tests {
                 unreachable!();
             };
             catalog
-                .create_index(&mut tx, name, &table, unique, columns, raw_sql)
+                .create_index(
+                    &mut tx,
+                    name,
+                    &table,
+                    unique,
+                    columns,
+                    where_clause,
+                    raw_sql,
+                )
                 .unwrap();
             tx.commit().unwrap();
         }

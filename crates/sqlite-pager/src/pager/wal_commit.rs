@@ -209,11 +209,11 @@ impl<S: WritablePageStore> Pager<S> {
             }
         }
         {
-            let mut guard = self
+            let guard = self
                 .cache
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.clear_all_frames(new_page_count)?;
+            guard.ensure_no_busy_frames()?;
         }
 
         let p1 = &pages[0];
@@ -232,9 +232,6 @@ impl<S: WritablePageStore> Pager<S> {
                 wal_index,
                 prev_generation,
             )?;
-        if need_reset_index {
-            wal_index.reset_generation(WalGeneration::from(header), header.checksum);
-        }
 
         let frame_stride = WAL_FRAME_HEADER_SIZE + page_size.as_usize();
         self.wal_frame_buf.clear();
@@ -265,6 +262,17 @@ impl<S: WritablePageStore> Pager<S> {
         wal_store.write_frames_at(start_frame, page_size, &self.wal_frame_buf)?;
         if sync_mode.sync_wal_on_commit() {
             wal_store.sync()?;
+        }
+
+        if need_reset_index {
+            wal_index.reset_generation(WalGeneration::from(header), header.checksum);
+        }
+        {
+            let mut guard = self
+                .cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.clear_all_frames(new_page_count)?;
         }
 
         let end_frame = wal_index.record_committed_transaction(

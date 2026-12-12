@@ -256,6 +256,7 @@ enum ColumnScope<'a> {
 ///
 /// # Errors
 /// Returns [`EngineError::Execution`] if a referenced column name cannot be resolved.
+#[cfg(test)]
 pub fn eval_expr(
     expr: &Expr,
     columns: &[ColumnSchema],
@@ -286,22 +287,6 @@ pub fn eval_expr_with_params(
         None,
     )
     .map(EvalVal::into_owned)
-}
-
-/// Evaluates an [`Expr`] against bound multi-table columns, projection aliases, and optional
-/// aggregate bindings.
-///
-/// # Errors
-/// Returns [`EngineError::Execution`] if a column reference is unresolved/ambiguous or an
-/// aggregate function has no computed binding.
-pub fn eval_bound_expr(
-    expr: &Expr,
-    columns: &[BoundColumn],
-    row: &[Value],
-    aliases: &[(&str, &Value)],
-    aggregates: &[AggregateBinding<'_>],
-) -> Result<Value, EngineError> {
-    eval_bound_expr_with_params(expr, columns, row, aliases, aggregates, &[])
 }
 
 /// Evaluates an [`Expr`] against bound multi-table columns, projection aliases, aggregate

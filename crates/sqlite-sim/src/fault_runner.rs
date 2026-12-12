@@ -8,9 +8,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use sqlite_core::__internal::TransactionManager;
 use sqlite_core::{
     Database, EngineError, ExecutionResult, FileJournalStore, JournalStore, PreparedStatement,
-    TransactionManager, TransactionSession, Value,
+    TransactionSession, Value,
 };
 use sqlite_journal::FileWalStore;
 use sqlite_storage::{DatabaseFile, LockableStore, PageSize, WritablePageStore};
@@ -681,7 +682,12 @@ fn verify_transient_io_fresh(
         crash_img_snapshot.journal_remove_completed
     };
 
-    if is_vacuum_tx && expected_post {
+    let vacuum_committed = if is_wal_db {
+        spec.op == FaultOp::WalSync && spec.position == FaultPosition::After
+    } else {
+        expected_post
+    };
+    if is_vacuum_tx && vacuum_committed {
         check_post_vacuum_freelist_zero(
             &mut fresh_db,
             spec,
@@ -800,7 +806,12 @@ fn verify_crash_image_recovery(
     } else {
         crash_img.journal_remove_completed
     };
-    if is_vacuum_tx && committed_post {
+    let vacuum_committed = if is_wal_db {
+        spec.op == FaultOp::WalSync && spec.position == FaultPosition::After
+    } else {
+        committed_post
+    };
+    if is_vacuum_tx && vacuum_committed {
         check_post_vacuum_freelist_zero(
             &mut recovered_db,
             spec,

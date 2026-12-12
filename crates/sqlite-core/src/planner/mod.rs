@@ -7,18 +7,17 @@ pub mod plan;
 
 use std::fmt;
 
-pub use cost::{AccessPathCost, CostModel, DEFAULT_UNANALYZED_ROWS};
+pub use cost::CostModel;
 pub use physical::{
     DmlAccessPlan, HashJoinKey, PhysicalCte, PhysicalInsertPlan, PhysicalInsertSource,
     PhysicalOperator, PhysicalPlan, PhysicalPlanner, PhysicalSubquery, RangeBoundExpr, TxControlOp,
     explain_physical_plan,
 };
 pub use plan::{
-    CachedIndexTarget, CompoundSelectPlan, ConstantSelectPlan, DeletePlan, InsertPlan,
-    InsertPlanCache, LogicalCte, LogicalJoin, LogicalPlan, LogicalSubquery, PlanBuilder,
-    PlannedInsertSource, PlannedUpsertAction, PlannedUpsertClause, ProjectedColumn,
-    ResolvedInsertTarget, SelectPlan, TableBinding, TableSource, UpdatePlan, UpsertConflictTarget,
-    WithQueryPlan, validate_insert_values,
+    CompoundSelectPlan, ConstantSelectPlan, DeletePlan, InsertPlanCache, LogicalCte, LogicalPlan,
+    LogicalSubquery, PlanBuilder, PlannedInsertSource, PlannedUpsertAction, PlannedUpsertClause,
+    ProjectedColumn, ResolvedInsertTarget, SelectPlan, TableBinding, TableSource, UpdatePlan,
+    UpsertConflictTarget, WithQueryPlan, validate_insert_values,
 };
 
 /// Errors produced while validating and planning SQL statements.

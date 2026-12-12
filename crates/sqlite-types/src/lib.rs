@@ -43,6 +43,7 @@ pub use value::{Affinity, Collation, IndexColumnSpec, Value, ValueRef, compare_i
 
 /// SQLite result/error code subset. Numeric values follow the public SQLite API.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 #[repr(i32)]
 pub enum ErrorCode {
     /// Successful result.

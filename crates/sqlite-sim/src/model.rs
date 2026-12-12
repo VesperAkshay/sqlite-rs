@@ -32,6 +32,19 @@ pub struct ShadowIndex {
     pub column: String,
     /// Whether `UNIQUE` was specified.
     pub unique: bool,
+    /// Optional partial index `WHERE` predicate.
+    pub partial_where: Option<String>,
+}
+
+/// Shadow metadata for a live SQL view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShadowView {
+    /// View name.
+    pub name: String,
+    /// Underlying source table name.
+    pub source_table: String,
+    /// Exposed column names.
+    pub columns: Vec<String>,
 }
 
 /// Shadow metadata for a prepared statement slot.
@@ -55,6 +68,7 @@ pub struct ShadowPrepared {
 struct ShadowSnapshot {
     tables: BTreeMap<String, ShadowTable>,
     indexes: BTreeMap<String, ShadowIndex>,
+    views: BTreeMap<String, ShadowView>,
     analyzed: bool,
     user_version: i32,
     application_id: i32,
@@ -65,15 +79,22 @@ struct ShadowSnapshot {
 /// Uses `BTreeMap` exclusively for cross-OS determinism and snapshots state upon
 /// entering `BEGIN` / `WithTransactionBatch` so `ROLLBACK` restores the exact pre-tx schema.
 #[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct ShadowState {
     /// Live tables keyed by lowercased name.
     pub tables: BTreeMap<String, ShadowTable>,
     /// Live explicit indexes keyed by lowercased name.
     pub indexes: BTreeMap<String, ShadowIndex>,
+    /// Live views keyed by lowercased name.
+    pub views: BTreeMap<String, ShadowView>,
     /// Prepared statement slots keyed by logical slot index.
     pub prepared: BTreeMap<usize, ShadowPrepared>,
-    /// Whether an explicit transaction (`BEGIN`) is currently open.
+    /// Whether an explicit transaction (`BEGIN` or auto-savepoint) is currently open.
     pub in_tx: bool,
+    /// Whether `in_tx` was auto-started by `SAVEPOINT` outside an explicit `BEGIN`.
+    pub savepoint_started_tx: bool,
+    /// Whether `PRAGMA foreign_keys = ON` is currently active.
+    pub foreign_keys_enabled: bool,
     /// Whether `ANALYZE` has populated `sqlite_stat1`.
     pub analyzed: bool,
     /// Tracked `user_version` header field.
@@ -84,7 +105,11 @@ pub struct ShadowState {
     pub next_ident_id: u64,
     /// Whether `ReopenMainHandle` has been emitted (resets `last_insert_rowid`/`changes` on Rust only).
     pub reopened_once: bool,
+    /// Whether `VACUUM` ran since the last `INSERT` (SQLite C `VACUUM` overwrites
+    /// `last_insert_rowid()` with its internal `sqlite_schema` copy row count).
+    pub vacuumed_since_dml: bool,
     checkpoint: Option<ShadowSnapshot>,
+    savepoints: Vec<(String, ShadowSnapshot)>,
 }
 
 impl Default for ShadowState {
@@ -100,14 +125,19 @@ impl ShadowState {
         Self {
             tables: BTreeMap::new(),
             indexes: BTreeMap::new(),
+            views: BTreeMap::new(),
             prepared: BTreeMap::new(),
             in_tx: false,
+            savepoint_started_tx: false,
+            foreign_keys_enabled: false,
             analyzed: false,
             user_version: 0,
             application_id: 0,
             next_ident_id: 1,
             reopened_once: false,
+            vacuumed_since_dml: false,
             checkpoint: None,
+            savepoints: Vec::new(),
         }
     }
 
@@ -118,34 +148,109 @@ impl ShadowState {
         id
     }
 
-    /// Enters a transaction checkpoint (called on `Begin` or `WithTransactionBatch`).
-    pub fn enter_tx(&mut self) {
-        self.checkpoint = Some(ShadowSnapshot {
+    fn take_snapshot(&self) -> ShadowSnapshot {
+        ShadowSnapshot {
             tables: self.tables.clone(),
             indexes: self.indexes.clone(),
+            views: self.views.clone(),
             analyzed: self.analyzed,
             user_version: self.user_version,
             application_id: self.application_id,
-        });
+        }
+    }
+
+    fn restore_snapshot(&mut self, snap: ShadowSnapshot) {
+        self.tables = snap.tables;
+        self.indexes = snap.indexes;
+        self.views = snap.views;
+        self.analyzed = snap.analyzed;
+        self.user_version = snap.user_version;
+        self.application_id = snap.application_id;
+    }
+
+    /// Enters a transaction checkpoint (called on `Begin` or `WithTransactionBatch`).
+    pub fn enter_tx(&mut self) {
+        self.checkpoint = Some(self.take_snapshot());
         self.in_tx = true;
+        self.savepoint_started_tx = false;
+        self.savepoints.clear();
     }
 
     /// Commits the active transaction checkpoint cleanly.
     pub fn commit_tx(&mut self) {
         self.checkpoint = None;
         self.in_tx = false;
+        self.savepoint_started_tx = false;
+        self.savepoints.clear();
     }
 
     /// Restores schema and sample state to the pre-transaction snapshot (`ROLLBACK` / aborted batch).
     pub fn rollback_tx(&mut self) {
         if let Some(snap) = self.checkpoint.take() {
-            self.tables = snap.tables;
-            self.indexes = snap.indexes;
-            self.analyzed = snap.analyzed;
-            self.user_version = snap.user_version;
-            self.application_id = snap.application_id;
+            self.restore_snapshot(snap);
         }
         self.in_tx = false;
+        self.savepoint_started_tx = false;
+        self.savepoints.clear();
+    }
+
+    /// Returns the number of active savepoints on the stack.
+    #[must_use]
+    pub fn savepoint_count(&self) -> usize {
+        self.savepoints.len()
+    }
+
+    /// Returns the name of the active savepoint at `idx`.
+    #[must_use]
+    pub fn savepoint_name(&self, idx: usize) -> Option<&str> {
+        self.savepoints.get(idx).map(|(n, _)| n.as_str())
+    }
+
+    /// Pushes a savepoint onto the stack, auto-starting a deferred transaction if outside `BEGIN`.
+    pub fn push_savepoint(&mut self, name: &str) {
+        if !self.in_tx {
+            self.enter_tx();
+            self.savepoint_started_tx = true;
+        }
+        self.savepoints
+            .push((name.to_owned(), self.take_snapshot()));
+    }
+
+    /// Releases the most recent matching savepoint (and any inner savepoints above it).
+    pub fn release_savepoint(&mut self, name: &str) {
+        if let Some(pos) = self
+            .savepoints
+            .iter()
+            .rposition(|(n, _)| n.eq_ignore_ascii_case(name))
+        {
+            self.savepoints.truncate(pos);
+            if self.savepoints.is_empty() && self.savepoint_started_tx {
+                self.commit_tx();
+            }
+        }
+    }
+
+    /// Rolls back to the most recent matching savepoint, keeping that savepoint active.
+    pub fn rollback_to_savepoint(&mut self, name: &str) {
+        if let Some(pos) = self
+            .savepoints
+            .iter()
+            .rposition(|(n, _)| n.eq_ignore_ascii_case(name))
+        {
+            let snap = self.savepoints[pos].1.clone();
+            self.restore_snapshot(snap);
+            self.savepoints.truncate(pos + 1);
+        }
+    }
+
+    /// Inserts a newly created view into shadow state.
+    pub fn create_view(&mut self, view: ShadowView) {
+        self.views.insert(view.name.to_ascii_lowercase(), view);
+    }
+
+    /// Drops a view from shadow state.
+    pub fn drop_view(&mut self, name: &str) {
+        self.views.remove(&name.to_ascii_lowercase());
     }
 
     /// Inserts a newly created table into shadow state.

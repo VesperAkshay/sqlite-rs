@@ -175,6 +175,38 @@ fn parent_has_key<S: LockableStore + WritablePageStore, J: JournalStore>(
     }))
 }
 
+/// Validates that all parent tables referenced by `child_schema`'s foreign keys exist
+/// and have a matching `PRIMARY KEY` or `UNIQUE` index.
+pub(super) fn validate_child_fk_parents(
+    catalog: &Catalog,
+    child_schema: &TableSchema,
+) -> Result<(), EngineError> {
+    validate_child_fk_parents_cols(catalog, child_schema, None)
+}
+
+/// Validates that parent tables referenced by `child_schema`'s foreign keys exist and have a
+/// matching `PRIMARY KEY` or `UNIQUE` index, optionally filtering to FKs touching `modified_cols`.
+pub(super) fn validate_child_fk_parents_cols(
+    catalog: &Catalog,
+    child_schema: &TableSchema,
+    modified_cols: Option<&[usize]>,
+) -> Result<(), EngineError> {
+    for fk in &child_schema.foreign_keys {
+        if let Some(mod_cols) = modified_cols {
+            let touches_fk = fk
+                .child_columns
+                .iter()
+                .filter_map(|c| child_schema.column_index(c))
+                .any(|ci| mod_cols.contains(&ci));
+            if !touches_fk {
+                continue;
+            }
+        }
+        let _ = resolve_parent_key(catalog, child_schema, fk)?;
+    }
+    Ok(())
+}
+
 /// Validates all `FOREIGN KEY` constraints on `child_schema` for a single inserted/updated row.
 pub(super) fn check_child_fks_for_row<S: LockableStore + WritablePageStore, J: JournalStore>(
     tx: &WriteTransaction<'_, S, J>,
@@ -183,6 +215,31 @@ pub(super) fn check_child_fks_for_row<S: LockableStore + WritablePageStore, J: J
     child_rowid: i64,
     child_row: &[Value],
     include_pending_self: bool,
+) -> Result<(), EngineError> {
+    check_child_fks_for_row_cols(
+        tx,
+        catalog,
+        child_schema,
+        child_rowid,
+        child_row,
+        include_pending_self,
+        None,
+    )
+}
+
+/// Validates `FOREIGN KEY` constraints on `child_schema` for a single row, optionally
+/// restricting checks to foreign keys whose `child_columns` intersect `modified_cols`.
+pub(super) fn check_child_fks_for_row_cols<
+    S: LockableStore + WritablePageStore,
+    J: JournalStore,
+>(
+    tx: &WriteTransaction<'_, S, J>,
+    catalog: &Catalog,
+    child_schema: &TableSchema,
+    child_rowid: i64,
+    child_row: &[Value],
+    include_pending_self: bool,
+    modified_cols: Option<&[usize]>,
 ) -> Result<(), EngineError> {
     if child_schema.foreign_keys.is_empty() {
         return Ok(());
@@ -197,12 +254,17 @@ pub(super) fn check_child_fks_for_row<S: LockableStore + WritablePageStore, J: J
         if child_indices.len() != fk.child_columns.len() {
             return Err(fk_mismatch_err(&child_schema.name, &fk.parent_table));
         }
+        if let Some(mod_cols) = modified_cols
+            && !child_indices.iter().any(|ci| mod_cols.contains(ci))
+        {
+            continue;
+        }
+        let resolved = resolve_parent_key(catalog, child_schema, fk)?;
         let child_key = extract_key(child_schema, child_rowid, child_row, &child_indices);
         // MATCH SIMPLE: any NULL column satisfies the foreign key immediately.
         if child_key.iter().any(|v| matches!(v, Value::Null)) {
             continue;
         }
-        let resolved = resolve_parent_key(catalog, child_schema, fk)?;
         if !parent_has_key(tx, &resolved, &child_key, pending_self)? {
             return Err(fk_constraint_err());
         }
@@ -212,39 +274,59 @@ pub(super) fn check_child_fks_for_row<S: LockableStore + WritablePageStore, J: J
 
 /// Enforces `FOREIGN KEY` rules before `DROP TABLE <table_name>`.
 pub(super) fn enforce_drop_table_fk<S: LockableStore + WritablePageStore, J: JournalStore>(
-    tx: &WriteTransaction<'_, S, J>,
+    tx: &mut WriteTransaction<'_, S, J>,
     catalog: &Catalog,
     target_table: &str,
-) -> Result<(), EngineError> {
+) -> Result<usize, EngineError> {
     let Some(parent) = catalog.get_table(target_table) else {
-        return Ok(());
+        return Ok(0);
     };
-    for child in catalog.tables() {
-        if child.name.eq_ignore_ascii_case(&parent.name) {
-            continue;
-        }
-        for fk in &child.foreign_keys {
-            if !fk.parent_table.eq_ignore_ascii_case(&parent.name) {
-                continue;
-            }
-            let child_indices: Vec<usize> = fk
-                .child_columns
+    let has_child_fk = catalog.tables().iter().any(|child| {
+        !child.name.eq_ignore_ascii_case(&parent.name)
+            && child
+                .foreign_keys
                 .iter()
-                .filter_map(|c| child.column_index(c))
-                .collect();
-            if child_indices.len() != fk.child_columns.len() {
-                continue;
-            }
-            let cells = tx.read_table(child.root_page)?;
-            for cell in &cells {
-                let key = extract_key(child, cell.rowid, &cell.values, &child_indices);
-                if !key.iter().any(|v| matches!(v, Value::Null)) {
-                    return Err(fk_constraint_err());
-                }
-            }
+                .any(|fk| fk.parent_table.eq_ignore_ascii_case(&parent.name))
+    });
+    if !has_child_fk {
+        return Ok(0);
+    }
+    let parent_cells = tx.read_table(parent.root_page)?;
+    if parent_cells.is_empty() {
+        return Ok(0);
+    }
+    let deleted_count = parent_cells.len();
+    let deleted_rows: Vec<(i64, Vec<Value>)> = parent_cells
+        .into_iter()
+        .map(|c| (c.rowid, c.values))
+        .collect();
+    let mut deferred = Vec::new();
+    let mut visited_deletes = HashSet::new();
+    tx.begin_statement_undo()?;
+    let res = (|| -> Result<(), EngineError> {
+        enforce_parent_deletes(
+            tx,
+            catalog,
+            parent,
+            &deleted_rows,
+            &mut deferred,
+            &mut visited_deletes,
+        )?;
+        if !deferred.is_empty() {
+            return Err(fk_constraint_err());
+        }
+        Ok(())
+    })();
+    match res {
+        Ok(()) => {
+            tx.commit_statement_undo();
+            Ok(deleted_count)
+        }
+        Err(err) => {
+            tx.rollback_statement_undo();
+            Err(err)
         }
     }
-    Ok(())
 }
 
 /// Enforces `ON DELETE` referential actions for deleted parent rows.

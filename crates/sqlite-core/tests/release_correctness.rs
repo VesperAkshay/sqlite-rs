@@ -14,8 +14,11 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sqlite_core::{
-    Database, EngineError, ExecutionResult, JournalHeader, PageId, PageSize, StorageError,
-    TransactionError, Value, encode_journal_header, encode_journal_record, journal_path_for,
+    Database, EngineError, ExecutionResult, PageId, PageSize, StorageError, TransactionError, Value,
+};
+use sqlite_journal::{
+    DEFAULT_SECTOR_SIZE, JournalHeader, encode_journal_header, encode_journal_record,
+    journal_path_for,
 };
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -318,7 +321,7 @@ fn randomized_crash_recovery_truncation_and_power_loss_stress() {
             record_count: 1,
             nonce: 0x1234_5678 + u32::try_from(round).expect("fit"),
             initial_db_pages: u32::try_from(db_before_round.len() / 512).expect("pages"),
-            sector_size: sqlite_core::DEFAULT_SECTOR_SIZE,
+            sector_size: DEFAULT_SECTOR_SIZE,
             page_size: 512,
         };
         let mut j_bytes = encode_journal_header(&hdr).expect("encode journal header");

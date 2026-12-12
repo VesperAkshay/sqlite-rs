@@ -3,7 +3,7 @@ use super::{
     WalChecksum, WalHeader, WalIndex, WalStore,
 };
 
-/// Error returned by [`Pager::visit_table_stream_with_metrics`].
+/// Error returned by [`super::Pager::visit_table_stream_with_metrics`].
 #[derive(Debug)]
 pub enum PagerStreamError<E> {
     /// Pager, storage, or B-tree corruption error.

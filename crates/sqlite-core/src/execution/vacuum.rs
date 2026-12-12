@@ -230,6 +230,7 @@ fn rebuild_explicit_indexes(
             table,
             unique,
             columns,
+            where_clause,
             raw_sql,
         } = parse_statement(&index.raw_sql)?
         else {
@@ -238,7 +239,7 @@ fn rebuild_explicit_indexes(
                 index.name
             )));
         };
-        shadow_catalog.create_index(tx, name, &table, unique, columns, raw_sql)?;
+        shadow_catalog.create_index(tx, name, &table, unique, columns, where_clause, raw_sql)?;
     }
     Ok(())
 }

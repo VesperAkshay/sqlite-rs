@@ -148,7 +148,7 @@ pub fn check_external_sqlite_integrity(db_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Stateful oracle driver that renders [`SimOp`] sequences into SQLite script epochs
+/// Stateful oracle driver that renders [`crate::op::SimOp`] sequences into SQLite script epochs
 /// and executes them via `.read <script>` (no Windows pipe deadlocks).
 pub struct SqliteOracle {
     db_target: Option<PathBuf>,
@@ -203,7 +203,7 @@ impl SqliteOracle {
         Some(render_bound_oracle_sql(tmpl, names, slots))
     }
 
-    /// Records a [`SimOp::Prepare`] template on success.
+    /// Records a [`crate::op::SimOp::Prepare`] template on success.
     pub fn record_prepare(&mut self, slot: usize, sql: &str, param_names: &[String], ok: bool) {
         if ok {
             self.templates

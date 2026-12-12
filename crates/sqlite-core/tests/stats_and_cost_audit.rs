@@ -7,8 +7,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use sqlite_core::planner::{CostModel, LogicalPlan, PhysicalPlan, PhysicalPlanner, PlanBuilder};
-use sqlite_core::sql::parse_statement;
+use sqlite_core::__internal::{
+    CostModel, LogicalPlan, PhysicalPlan, PhysicalPlanner, PlanBuilder, parse_statement,
+};
 use sqlite_core::{Database, PageSize, Value};
 
 fn sqlite_cli_path() -> PathBuf {

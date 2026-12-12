@@ -83,6 +83,7 @@ pub(super) fn eval_sort_with_ctx<R: QueryReader>(
     };
     let mut top_n_collector = top_n.map(|k| TopNCollector::new(k, order_by, &collations));
     let params = ctx.params;
+    let mut buffered_bytes = 0usize;
 
     for row in source_rows {
         let mut projected = Vec::with_capacity(projections.len());
@@ -127,6 +128,10 @@ pub(super) fn eval_sort_with_ctx<R: QueryReader>(
         if let Some(ref mut collector) = top_n_collector {
             collector.push(projected, sort_keys);
         } else {
+            buffered_bytes = buffered_bytes
+                .saturating_add(crate::execution::estimate_row_bytes(&projected))
+                .saturating_add(crate::execution::estimate_row_bytes(&sort_keys));
+            crate::execution::check_operator_memory("Sort", buffered_bytes)?;
             entries.push((projected, sort_keys));
         }
     }

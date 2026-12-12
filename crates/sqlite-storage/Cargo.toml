@@ -3,6 +3,7 @@ name = "sqlite-storage"
 description = "Random-access SQLite page stores and 5-state OS/in-memory locking for sqlite-rs"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 readme = "../../README.md"
@@ -14,7 +15,7 @@ default = []
 write-profile = ["sqlite-types/write-profile"]
 
 [dependencies]
-sqlite-types = { path = "../sqlite-types" }
+sqlite-types = { workspace = true }
 
 [lints]
 workspace = true

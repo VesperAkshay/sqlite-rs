@@ -223,6 +223,7 @@ pub(super) fn eval_streaming_sort<R: QueryReader>(
 
     let mut entries = Vec::new();
     let mut top_n_collector = top_n.map(|k| TopNCollector::new(k, order_by, &collations));
+    let mut buffered_bytes = 0usize;
     let mut scratch = RecordScratch::new();
     let decoded_cell = Cell::new(0_u64);
     let mut owned_allocs = 0_u64;
@@ -266,6 +267,10 @@ pub(super) fn eval_streaming_sort<R: QueryReader>(
         if let Some(ref mut collector) = top_n_collector {
             collector.push(projected, sort_keys);
         } else {
+            buffered_bytes = buffered_bytes
+                .saturating_add(crate::execution::estimate_row_bytes(&projected))
+                .saturating_add(crate::execution::estimate_row_bytes(&sort_keys));
+            crate::execution::check_operator_memory("Sort", buffered_bytes)?;
             entries.push((projected, sort_keys));
         }
         Ok(ScanControl::Continue)

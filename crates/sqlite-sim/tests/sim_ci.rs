@@ -817,3 +817,76 @@ fn ci_fault_wal_commit_and_checkpoint_boundaries() {
         );
     }
 }
+
+#[test]
+fn large_transaction_over_cache_capacity_commit_rollback_and_crash_recovery() {
+    let ps = PageSize::new(4096).expect("4096");
+    let oracle = resolve_sqlite3_bin().is_file();
+    let pad = "Z".repeat(3500);
+
+    for mode_prefix in [None, Some("PRAGMA journal_mode = WAL;")] {
+        // Build a single explicit transaction that dirties > 80 distinct pages (exceeding default 64).
+        let mut commit_ops = Vec::new();
+        if let Some(p) = mode_prefix {
+            commit_ops.push(sql_op(p));
+        }
+        commit_ops.push(sql_op(
+            "CREATE TABLE big_tx (id INTEGER PRIMARY KEY, body TEXT);",
+        ));
+        commit_ops.push(SimOp::Begin);
+        for i in 1_i64..=90 {
+            commit_ops.push(sql_op(&format!(
+                "INSERT INTO big_tx VALUES ({i}, '{pad}');"
+            )));
+        }
+        commit_ops.push(SimOp::Commit);
+        commit_ops.push(sql_op("SELECT COUNT(*) FROM big_tx;"));
+
+        let commit_step = commit_ops.len() - 2;
+        let rep = run_fault_sweep(
+            &commit_ops,
+            Some(commit_step),
+            true,
+            TornWritePolicy::DropUnsynced,
+            ps,
+            oracle,
+        );
+        assert!(
+            rep.failures.is_empty(),
+            "large-tx (>64 dirty pages) crash sweep failed ({mode_prefix:?}): {:?}",
+            rep.failures
+        );
+
+        // Also verify explicit ROLLBACK after dirtying > 80 pages leaves 0 rows.
+        let mut rb_ops = Vec::new();
+        if let Some(p) = mode_prefix {
+            rb_ops.push(sql_op(p));
+        }
+        rb_ops.push(sql_op(
+            "CREATE TABLE big_rb (id INTEGER PRIMARY KEY, body TEXT);",
+        ));
+        rb_ops.push(SimOp::Begin);
+        for i in 1_i64..=90 {
+            rb_ops.push(sql_op(&format!(
+                "INSERT INTO big_rb VALUES ({i}, '{pad}');"
+            )));
+        }
+        rb_ops.push(SimOp::Rollback);
+        rb_ops.push(sql_op("SELECT COUNT(*) FROM big_rb;"));
+
+        let rb_step = rb_ops.len() - 2;
+        let rb_rep = run_fault_sweep(
+            &rb_ops,
+            Some(rb_step),
+            false,
+            TornWritePolicy::DropUnsynced,
+            ps,
+            oracle,
+        );
+        assert!(
+            rb_rep.failures.is_empty(),
+            "large-tx (>64 dirty pages) rollback sweep failed ({mode_prefix:?}): {:?}",
+            rb_rep.failures
+        );
+    }
+}

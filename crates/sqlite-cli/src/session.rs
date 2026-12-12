@@ -5,12 +5,11 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 
-use sqlite_core::schema::{Catalog, DatabaseStats};
-use sqlite_core::sql::{Statement, parse_statements};
+use sqlite_core::__internal::{Catalog, Statement, parse_statements};
 use sqlite_core::{
-    Database, DatabaseFile, EngineError, ExecutionResult, ExecutionStats, FileJournalStore,
-    JournalStore, LockableStore, MemoryJournalStore, MemoryPageStore, PageSize, TransactionSession,
-    WritablePageStore,
+    Database, DatabaseFile, DatabaseStats, EngineError, ExecutionResult, ExecutionStats,
+    FileJournalStore, JournalStore, LockableStore, MemoryJournalStore, MemoryPageStore, PageSize,
+    TransactionSession, WritablePageStore,
 };
 
 use crate::dot::{

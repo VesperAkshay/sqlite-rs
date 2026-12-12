@@ -153,6 +153,157 @@ fn plan_reordered_inner_group(
     stats: &DatabaseStats,
 ) -> JoinStepResult {
     let n = tables.len();
+    if n <= 8 {
+        return plan_dp_inner_group(tables, pushed_single, inner_predicates, select, stats);
+    }
+    plan_greedy_inner_group(tables, pushed_single, inner_predicates, select, stats)
+}
+
+#[allow(clippy::too_many_lines)]
+fn plan_dp_inner_group(
+    tables: &[TableBinding],
+    pushed_single: &[Vec<Expr>],
+    inner_predicates: &[Expr],
+    select: &SelectPlan,
+    stats: &DatabaseStats,
+) -> JoinStepResult {
+    struct DpState {
+        result: JoinStepResult,
+        pred_used: Vec<bool>,
+        effective_cost: f64,
+    }
+
+    let n = tables.len();
+    let total_masks = 1usize << n;
+    let mut dp: Vec<Option<DpState>> = Vec::with_capacity(total_masks);
+    dp.resize_with(total_masks, || None);
+
+    for i in 0..n {
+        let tbl = &tables[i];
+        let (op, est_rows, est_cost, left_order_by_satisfied) =
+            plan_table_source_costed(tbl, &pushed_single[i], select, stats);
+        let result = JoinStepResult {
+            op,
+            columns: BoundColumn::from_table(&tbl.qualifier, &tbl.schema),
+            est_rows,
+            est_cost,
+            left_order_by_satisfied,
+        };
+        dp[1usize << i] = Some(DpState {
+            effective_cost: result.est_cost,
+            result,
+            pred_used: vec![false; inner_predicates.len()],
+        });
+    }
+
+    for size in 2..=n {
+        for mask in 1..total_masks {
+            if mask.count_ones() as usize != size {
+                continue;
+            }
+            // Check whether any transition into `mask` has a connecting join predicate.
+            let mut has_connected = false;
+            for (cand_idx, cand_tbl) in tables.iter().enumerate().take(n) {
+                if (mask & (1usize << cand_idx)) == 0 {
+                    continue;
+                }
+                let prev_mask = mask ^ (1usize << cand_idx);
+                if let Some(ref prev) = dp[prev_mask] {
+                    let (preds, _) = collect_applicable_predicates(
+                        inner_predicates,
+                        &prev.pred_used,
+                        &prev.result.columns,
+                        &cand_tbl.qualifier,
+                        select,
+                    );
+                    if !preds.is_empty() {
+                        has_connected = true;
+                        break;
+                    }
+                }
+            }
+
+            let mut best_for_mask: Option<DpState> = None;
+            for cand_idx in 0..n {
+                if (mask & (1usize << cand_idx)) == 0 {
+                    continue;
+                }
+                let prev_mask = mask ^ (1usize << cand_idx);
+                let Some(ref prev) = dp[prev_mask] else {
+                    continue;
+                };
+                let cand_tbl = &tables[cand_idx];
+                let (step_preds, step_pred_indices) = collect_applicable_predicates(
+                    inner_predicates,
+                    &prev.pred_used,
+                    &prev.result.columns,
+                    &cand_tbl.qualifier,
+                    select,
+                );
+                if has_connected && step_preds.is_empty() {
+                    continue;
+                }
+                let step = build_join_step_from_ref(
+                    &prev.result,
+                    cand_tbl,
+                    JoinType::Inner,
+                    &step_preds,
+                    &pushed_single[cand_idx],
+                    select,
+                    inner_predicates,
+                    stats,
+                );
+                let mut next_pred_used = prev.pred_used.clone();
+                for idx in step_pred_indices {
+                    next_pred_used[idx] = true;
+                }
+                let mut eff = step.est_cost;
+                if size == n && !select.order_by.is_empty() && !step.left_order_by_satisfied {
+                    let r = step.est_rows.max(1.0);
+                    eff += r * r.max(2.0).log2() * 0.08;
+                }
+                if best_for_mask
+                    .as_ref()
+                    .is_none_or(|b| eff < b.effective_cost)
+                {
+                    best_for_mask = Some(DpState {
+                        result: step,
+                        pred_used: next_pred_used,
+                        effective_cost: eff,
+                    });
+                }
+            }
+            dp[mask] = best_for_mask;
+        }
+    }
+
+    let mut final_state = dp[total_masks - 1]
+        .take()
+        .expect("at least one table in inner join group");
+    let leftover: Vec<Expr> = inner_predicates
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !final_state.pred_used[*i])
+        .map(|(_, e)| e.clone())
+        .collect();
+    if let Some(extra) = combine_conjuncts(&leftover) {
+        final_state.result.op = PhysicalOperator::Filter {
+            input: Box::new(final_state.result.op),
+            row_columns: final_state.result.columns.clone(),
+            predicate: extra,
+        };
+    }
+    final_state.result
+}
+
+fn plan_greedy_inner_group(
+    tables: &[TableBinding],
+    pushed_single: &[Vec<Expr>],
+    inner_predicates: &[Expr],
+    select: &SelectPlan,
+    stats: &DatabaseStats,
+) -> JoinStepResult {
+    let n = tables.len();
     let mut best_overall: Option<(JoinStepResult, f64)> = None;
 
     for start_idx in 0..n {
@@ -265,9 +416,7 @@ fn build_join_step_from_ref(
     let mut combined_cols = left.columns.clone();
     combined_cols.extend(right_cols.iter().cloned());
 
-    // Only attempt IndexNestedLoopJoin when `right` has no pushed non-join single-table filter
-    // (or include pushed filter in `residual_on` for INNER JOIN).
-    if let Some(indexed) = try_best_index_join(
+    let indexed = try_best_index_join(
         left,
         right,
         &right_cols,
@@ -277,11 +426,8 @@ fn build_join_step_from_ref(
         select,
         external_exprs,
         stats,
-    ) {
-        return indexed;
-    }
-
-    if let Some(hashed) = try_hash_join(
+    );
+    let hashed = try_hash_join(
         left,
         right,
         &right_cols,
@@ -291,8 +437,19 @@ fn build_join_step_from_ref(
         right_pushed_where,
         select,
         stats,
-    ) {
-        return hashed;
+    );
+
+    match (indexed, hashed) {
+        (Some(idx), Some(hsh)) => {
+            let has_stats = stats.table(&right.schema.name).is_some();
+            if !has_stats || idx.est_cost <= hsh.est_cost {
+                return idx;
+            }
+            return hsh;
+        }
+        (Some(idx), None) => return idx,
+        (None, Some(hsh)) => return hsh,
+        (None, None) => {}
     }
 
     // Fallback: materialized NestedLoopJoin (with index scan possible on `right` for its own pushed filter).
@@ -338,6 +495,15 @@ fn try_best_index_join(
     let mut best: Option<(JoinStepResult, f64)> = None;
 
     for index in &right.indexes {
+        if let Some(ref pred) = index.where_clause {
+            let mut available = on_conjuncts.to_vec();
+            if join_type != JoinType::Left {
+                available.extend(right_pushed_where.iter().cloned());
+            }
+            if !super::physical::expr_implies_partial_predicate(&available, pred) {
+                continue;
+            }
+        }
         if let Some(cand) = try_secondary_index_join(
             left,
             right,

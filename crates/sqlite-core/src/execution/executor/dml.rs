@@ -12,6 +12,7 @@ use super::{
 };
 use crate::schema::ColumnSchema;
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn try_execute_cached_insert<S: LockableStore + WritablePageStore, J: JournalStore>(
     tx: &mut WriteTransaction<'_, S, J>,
     catalog: &Catalog,
@@ -20,6 +21,7 @@ pub(super) fn try_execute_cached_insert<S: LockableStore + WritablePageStore, J:
     table: &str,
     columns: Option<&[String]>,
     values: &[Vec<Expr>],
+    last_rowid_out: &mut Option<i64>,
 ) -> Result<(usize, Option<i64>), EngineError> {
     #[cfg(feature = "write-profile")]
     let plan_started = std::time::Instant::now();
@@ -33,7 +35,7 @@ pub(super) fn try_execute_cached_insert<S: LockableStore + WritablePageStore, J:
             p.plan_calls += 1;
         });
     }
-    execute_insert_direct(tx, &target, values, insert_ops)
+    execute_insert_direct(tx, &target, values, insert_ops, Some(last_rowid_out))
 }
 
 fn coerce_values_row(
@@ -147,7 +149,7 @@ fn execute_insert_select_streaming<S: LockableStore + WritablePageStore, J: Jour
                 )?;
                 last_inserted_rowid = Some(rowid);
                 row_count += 1;
-                push_insert_row_ops(target, rowid, coerced, ops);
+                push_insert_row_ops(target, rowid, coerced, ops)?;
             }
         }
 
@@ -171,7 +173,10 @@ fn execute_insert_select_streaming<S: LockableStore + WritablePageStore, J: Jour
 fn is_ignorable_constraint_err(err: &EngineError) -> bool {
     matches!(
         err,
-        EngineError::Constraint { .. } | EngineError::Schema(SchemaError::NotNullViolation { .. })
+        EngineError::Constraint { kind, .. } if *kind != super::ConstraintKind::ForeignKey
+    ) || matches!(
+        err,
+        EngineError::Schema(SchemaError::NotNullViolation { .. })
     ) || is_unique_btree_err(err)
 }
 
@@ -317,6 +322,9 @@ fn push_replace_conflict_deletes<S: LockableStore + WritablePageStore, J: Journa
             rowid: rid,
         });
         for (idx_i, index) in indexes.iter().enumerate() {
+            if !row_matches_partial_index(index, schema, rowid_alias_idx, rid, &full_existing)? {
+                continue;
+            }
             ops.push(BtreeMutation::IndexDelete {
                 root_page: index.root_page,
                 specs: specs_by_index[idx_i].clone(),
@@ -335,8 +343,12 @@ pub(super) fn execute_insert_with_ops<S: LockableStore + WritablePageStore, J: J
     plan: &PhysicalInsertPlan,
     ops: &mut Vec<BtreeMutation>,
     params: &[Value],
+    last_rowid_out: &mut Option<i64>,
 ) -> Result<(usize, Option<i64>, Option<QueryResult>), EngineError> {
     let schema = &plan.target.schema;
+    if foreign_keys_enabled && !schema.foreign_keys.is_empty() {
+        super::fk::validate_child_fk_parents(catalog, schema)?;
+    }
     if plan.on_conflict.is_empty()
         && plan.conflict_action == ConflictAction::Abort
         && plan.returning.is_empty()
@@ -344,9 +356,14 @@ pub(super) fn execute_insert_with_ops<S: LockableStore + WritablePageStore, J: J
     {
         match &plan.source {
             PhysicalInsertSource::Values(rows) => {
-                let (n, rid) = execute_insert_rows(tx, &plan.target, rows.len(), ops, |row_idx| {
-                    coerce_values_row(schema, &rows[row_idx], params)
-                })?;
+                let (n, rid) = execute_insert_rows(
+                    tx,
+                    &plan.target,
+                    rows.len(),
+                    ops,
+                    Some(last_rowid_out),
+                    |row_idx| coerce_values_row(schema, &rows[row_idx], params),
+                )?;
                 return Ok((n, rid, None));
             }
             PhysicalInsertSource::Select(sel_op) if !plan.source_overlaps_target => {
@@ -361,12 +378,19 @@ pub(super) fn execute_insert_with_ops<S: LockableStore + WritablePageStore, J: J
                     q
                 };
                 let mut iter = query_res.rows.into_iter();
-                let (n, rid) = execute_insert_rows(tx, &plan.target, iter.len(), ops, |_| {
-                    let src_row = iter
-                        .next()
-                        .ok_or_else(|| EngineError::Execution("missing source row".to_owned()))?;
-                    Ok(coerce_select_row(&plan.target, src_row))
-                })?;
+                let (n, rid) = execute_insert_rows(
+                    tx,
+                    &plan.target,
+                    iter.len(),
+                    ops,
+                    Some(last_rowid_out),
+                    |_| {
+                        let src_row = iter.next().ok_or_else(|| {
+                            EngineError::Execution("missing source row".to_owned())
+                        })?;
+                        Ok(coerce_select_row(&plan.target, src_row))
+                    },
+                )?;
                 return Ok((n, rid, None));
             }
         }
@@ -403,6 +427,7 @@ pub(super) fn execute_insert_with_ops<S: LockableStore + WritablePageStore, J: J
             materialized_rows,
             ops,
             params,
+            last_rowid_out,
         )
     } else {
         execute_upsert_rows(
@@ -417,7 +442,7 @@ pub(super) fn execute_insert_with_ops<S: LockableStore + WritablePageStore, J: J
     }
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn execute_insert_rows_with_policy<S: LockableStore + WritablePageStore, J: JournalStore>(
     tx: &mut WriteTransaction<'_, S, J>,
     catalog: &super::Catalog,
@@ -426,6 +451,7 @@ fn execute_insert_rows_with_policy<S: LockableStore + WritablePageStore, J: Jour
     rows: Vec<Vec<Value>>,
     ops: &mut Vec<BtreeMutation>,
     params: &[Value],
+    last_rowid_out: &mut Option<i64>,
 ) -> Result<(usize, Option<i64>, Option<QueryResult>), EngineError> {
     let target = &plan.target;
     let schema = &target.schema;
@@ -452,6 +478,8 @@ fn execute_insert_rows_with_policy<S: LockableStore + WritablePageStore, J: Jour
         let mut ret_rows = (!plan.returning.is_empty()).then(|| Vec::with_capacity(row_count));
         let check_fk = foreign_keys_enabled && !schema.foreign_keys.is_empty();
         let mut fk_rows = check_fk.then(|| Vec::with_capacity(row_count));
+        let use_per_row_abort = row_count > 1 && !target.indexes.is_empty();
+        let mut row_op_ranges = use_per_row_abort.then(|| Vec::with_capacity(row_count));
         for mut coerced in rows {
             if next_auto_rowid.is_none() && fallback_rng_state == 0 {
                 fallback_rng_state = tx.next_fallback_rowid_seed(schema.root_page);
@@ -509,14 +537,27 @@ fn execute_insert_rows_with_policy<S: LockableStore + WritablePageStore, J: Jour
                 fk_list.push((rowid, coerced.clone()));
             }
             last_inserted_rowid = Some(rowid);
-            push_insert_row_ops(target, rowid, coerced, ops);
+            let op_start = ops.len();
+            push_insert_row_ops(target, rowid, coerced, ops)?;
+            if let Some(ref mut ranges) = row_op_ranges {
+                ranges.push((rowid, op_start, ops.len()));
+            }
         }
-        if check_fk {
+        let use_stmt_undo = check_fk || use_per_row_abort;
+        if use_stmt_undo {
             tx.begin_statement_undo()?;
         }
         let batch_res = (|| -> Result<(), EngineError> {
-            tx.execute_mutations(ops)
-                .map_err(|err| map_unique_btree_err(err.into()))?;
+            if let Some(ref ranges) = row_op_ranges {
+                for &(rowid, start, end) in ranges {
+                    tx.execute_mutations(&ops[start..end])
+                        .map_err(|err| map_unique_btree_err(err.into()))?;
+                    *last_rowid_out = Some(rowid);
+                }
+            } else {
+                tx.execute_mutations(ops)
+                    .map_err(|err| map_unique_btree_err(err.into()))?;
+            }
             if let Some(ref fk_list) = fk_rows {
                 for (rowid, row) in fk_list {
                     super::fk::check_child_fks_for_row(tx, catalog, schema, *rowid, row, false)?;
@@ -525,7 +566,7 @@ fn execute_insert_rows_with_policy<S: LockableStore + WritablePageStore, J: Jour
             Ok(())
         })();
         ops.clear();
-        if check_fk {
+        if use_stmt_undo {
             match batch_res {
                 Ok(()) => tx.commit_statement_undo(),
                 Err(err) => {
@@ -652,7 +693,7 @@ fn execute_insert_rows_with_policy<S: LockableStore + WritablePageStore, J: Jour
                     params,
                 )?)
             };
-            push_insert_row_ops(target, rowid, coerced, ops);
+            push_insert_row_ops(target, rowid, coerced, ops)?;
             match tx.execute_mutations(ops) {
                 Ok(()) => {
                     ops.clear();
@@ -668,6 +709,7 @@ fn execute_insert_rows_with_policy<S: LockableStore + WritablePageStore, J: Jour
                     }
                     changed += 1;
                     last_inserted_rowid = Some(rowid);
+                    *last_rowid_out = Some(rowid);
                     if let (Some(rr), Some(row)) = (&mut ret_rows, ret_row) {
                         rr.push(row);
                     }
@@ -715,9 +757,10 @@ pub(super) fn execute_insert_direct<S: LockableStore + WritablePageStore, J: Jou
     target: &ResolvedInsertTarget,
     rows: &[Vec<Expr>],
     ops: &mut Vec<BtreeMutation>,
+    last_rowid_out: Option<&mut Option<i64>>,
 ) -> Result<(usize, Option<i64>), EngineError> {
     let schema = &target.schema;
-    execute_insert_rows(tx, target, rows.len(), ops, |row_idx| {
+    execute_insert_rows(tx, target, rows.len(), ops, last_rowid_out, |row_idx| {
         let row_exprs = &rows[row_idx];
         let mut coerced: Vec<Value> = schema
             .columns
@@ -732,11 +775,13 @@ pub(super) fn execute_insert_direct<S: LockableStore + WritablePageStore, J: Jou
     })
 }
 
+#[allow(clippy::too_many_lines)]
 pub(super) fn execute_insert_rows<S, J, F>(
     tx: &mut WriteTransaction<'_, S, J>,
     target: &ResolvedInsertTarget,
     row_count: usize,
     ops: &mut Vec<BtreeMutation>,
+    mut last_rowid_out: Option<&mut Option<i64>>,
     mut eval_row: F,
 ) -> Result<(usize, Option<i64>), EngineError>
 where
@@ -765,6 +810,8 @@ where
         0
     };
     let mut last_inserted_rowid = None;
+    let use_per_row_abort = last_rowid_out.is_some() && row_count > 1 && !target.indexes.is_empty();
+    let mut row_op_ranges = use_per_row_abort.then(|| Vec::with_capacity(row_count));
 
     for row_idx in 0..row_count {
         let mut coerced = eval_row(row_idx)?;
@@ -812,7 +859,11 @@ where
         validate_not_null(&target.schema, target.rowid_alias_idx, &coerced)?;
         validate_check_constraints(&target.schema, target.rowid_alias_idx, rowid, &coerced)?;
         last_inserted_rowid = Some(rowid);
-        push_insert_row_ops(target, rowid, coerced, ops);
+        let op_start = ops.len();
+        push_insert_row_ops(target, rowid, coerced, ops)?;
+        if let Some(ref mut ranges) = row_op_ranges {
+            ranges.push((rowid, op_start, ops.len()));
+        }
     }
 
     #[cfg(feature = "write-profile")]
@@ -822,8 +873,29 @@ where
             p.row_prep_ns += prep_ns;
         });
     }
-    tx.execute_mutations(ops)?;
-    ops.clear();
+    if let Some(ref ranges) = row_op_ranges {
+        tx.begin_statement_undo()?;
+        let res = (|| -> Result<(), EngineError> {
+            for &(rowid, start, end) in ranges {
+                tx.execute_mutations(&ops[start..end])?;
+                if let Some(ref mut out) = last_rowid_out {
+                    **out = Some(rowid);
+                }
+            }
+            Ok(())
+        })();
+        ops.clear();
+        match res {
+            Ok(()) => tx.commit_statement_undo(),
+            Err(err) => {
+                tx.rollback_statement_undo();
+                return Err(err);
+            }
+        }
+    } else {
+        tx.execute_mutations(ops)?;
+        ops.clear();
+    }
     Ok((row_count, last_inserted_rowid))
 }
 
@@ -857,20 +929,52 @@ pub(super) fn validate_check_constraints(
     Ok(())
 }
 
+pub(super) fn row_matches_partial_index(
+    index: &IndexSchema,
+    schema: &TableSchema,
+    rowid_alias_idx: Option<usize>,
+    rowid: i64,
+    row: &[Value],
+) -> Result<bool, EngineError> {
+    let Some(ref pred) = index.where_clause else {
+        return Ok(true);
+    };
+    let full_row: Option<Vec<Value>>;
+    let eval_slice = if let Some(alias_idx) = rowid_alias_idx {
+        if row
+            .get(alias_idx)
+            .is_some_and(|v| matches!(v, Value::Integer(_)))
+        {
+            row
+        } else {
+            let mut owned = row.to_vec();
+            if alias_idx < owned.len() {
+                owned[alias_idx] = Value::Integer(rowid);
+            }
+            full_row = Some(owned);
+            full_row.as_deref().expect("just set")
+        }
+    } else {
+        row
+    };
+    let val = eval_expr_with_params(pred, &schema.columns, eval_slice, &[], &[])?;
+    Ok(super::is_truthy(&val))
+}
+
 #[allow(clippy::too_many_lines)]
 pub(super) fn push_insert_row_ops(
     target: &ResolvedInsertTarget,
     rowid: i64,
     coerced: Vec<Value>,
     ops: &mut Vec<BtreeMutation>,
-) {
+) -> Result<(), EngineError> {
     if target.indexes.is_empty() {
         ops.push(BtreeMutation::TableInsert {
             root_page: target.schema.root_page,
             rowid,
             values: coerced,
         });
-        return;
+        return Ok(());
     }
     let table_op_idx = ops.len();
     ops.push(BtreeMutation::TableInsert {
@@ -879,6 +983,15 @@ pub(super) fn push_insert_row_ops(
         values: Vec::new(),
     });
     for index in &target.indexes {
+        if !row_matches_partial_index(
+            &index.schema,
+            &target.schema,
+            target.rowid_alias_idx,
+            rowid,
+            &coerced,
+        )? {
+            continue;
+        }
         ops.push(BtreeMutation::IndexInsert {
             root_page: index.schema.root_page,
             specs: index.specs.clone(),
@@ -894,6 +1007,7 @@ pub(super) fn push_insert_row_ops(
     if let BtreeMutation::TableInsert { values, .. } = &mut ops[table_op_idx] {
         *values = coerced;
     }
+    Ok(())
 }
 
 pub(super) fn build_index_entry_without_row_clone(
@@ -938,6 +1052,10 @@ pub(super) fn execute_update<S: LockableStore + WritablePageStore, J: JournalSto
 ) -> Result<(usize, Option<QueryResult>), EngineError> {
     #[cfg(feature = "write-profile")]
     let prep_started = std::time::Instant::now();
+    let modified_cols: Vec<usize> = plan.assignments.iter().map(|(c, _)| *c).collect();
+    if foreign_keys_enabled && !plan.schema.foreign_keys.is_empty() {
+        super::fk::validate_child_fk_parents_cols(catalog, &plan.schema, Some(&modified_cols))?;
+    }
     let target_rows =
         collect_dml_target_rows(tx, &plan.schema, plan.filter.as_ref(), access, params)?;
     let rowid_alias_idx = plan.schema.rowid_alias_index();
@@ -1044,7 +1162,7 @@ pub(super) fn execute_update<S: LockableStore + WritablePageStore, J: JournalSto
         } else {
             Vec::new()
         };
-        let ops = build_update_ops(plan, &staged, touches_rowid_alias);
+        let ops = build_update_ops(plan, &staged, touches_rowid_alias)?;
         #[cfg(feature = "write-profile")]
         {
             let prep_ns = prep_started.elapsed().as_nanos();
@@ -1061,13 +1179,14 @@ pub(super) fn execute_update<S: LockableStore + WritablePageStore, J: JournalSto
             if foreign_keys_enabled {
                 if !plan.schema.foreign_keys.is_empty() {
                     for (_, _, new_rid, new_row) in &fk_updates {
-                        super::fk::check_child_fks_for_row(
+                        super::fk::check_child_fks_for_row_cols(
                             tx,
                             catalog,
                             &plan.schema,
                             *new_rid,
                             new_row,
                             false,
+                            Some(&modified_cols),
                         )?;
                     }
                 }
@@ -1194,13 +1313,14 @@ pub(super) fn execute_update<S: LockableStore + WritablePageStore, J: JournalSto
 
             if foreign_keys_enabled
                 && !plan.schema.foreign_keys.is_empty()
-                && let Err(err) = super::fk::check_child_fks_for_row(
+                && let Err(err) = super::fk::check_child_fks_for_row_cols(
                     tx,
                     catalog,
                     &plan.schema,
                     new_rowid,
                     &new_full_row,
                     true,
+                    Some(&modified_cols),
                 )
             {
                 if plan.conflict_action == ConflictAction::Ignore
@@ -1251,7 +1371,7 @@ pub(super) fn execute_update<S: LockableStore + WritablePageStore, J: JournalSto
                     table_values: updated,
                 }],
                 touches_rowid_alias,
-            ));
+            )?);
             match tx.execute_mutations(&row_ops) {
                 Ok(()) => {
                     if let Some(tuple) = fk_update_tuple {
@@ -1327,16 +1447,18 @@ pub(super) fn values_structurally_equal(a: &Value, b: &Value) -> bool {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 pub(super) fn build_update_ops(
     plan: &UpdatePlan,
     staged: &[PendingUpdate],
     touches_rowid_alias: bool,
-) -> Vec<BtreeMutation> {
+) -> Result<Vec<BtreeMutation>, EngineError> {
     if staged.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
 
     let index_count = plan.indexes.len();
+    let rowid_alias_idx = plan.schema.rowid_alias_index();
     let mut assigned_cols = vec![false; plan.schema.columns.len()];
     for (col_idx, _) in &plan.assignments {
         assigned_cols[*col_idx] = true;
@@ -1348,15 +1470,30 @@ pub(super) fn build_update_ops(
             .columns
             .iter()
             .any(|ic| assigned_cols[ic.column_index]);
-        index_touched.push(touches_rowid_alias || col_assigned);
+        index_touched.push(touches_rowid_alias || col_assigned || index.where_clause.is_some());
     }
 
-    let mut skip_index = vec![false; staged.len() * index_count];
+    let mut emit_delete = vec![false; staged.len() * index_count];
+    let mut emit_insert = vec![false; staged.len() * index_count];
     #[cfg(feature = "write-profile")]
     let mut skipped_index_ops = 0_u64;
     for (row_i, item) in staged.iter().enumerate() {
         for (idx_i, index) in plan.indexes.iter().enumerate() {
-            let is_unchanged = !index_touched[idx_i]
+            let old_in = row_matches_partial_index(
+                index,
+                &plan.schema,
+                rowid_alias_idx,
+                item.old_rowid,
+                &item.old_full_row,
+            )?;
+            let new_in = row_matches_partial_index(
+                index,
+                &plan.schema,
+                rowid_alias_idx,
+                item.new_rowid,
+                &item.new_full_row,
+            )?;
+            let keys_unchanged = !index_touched[idx_i]
                 || (item.old_rowid == item.new_rowid
                     && index.columns.iter().all(|ic| {
                         values_structurally_equal(
@@ -1364,8 +1501,10 @@ pub(super) fn build_update_ops(
                             &item.new_full_row[ic.column_index],
                         )
                     }));
-            if is_unchanged {
-                skip_index[row_i * index_count + idx_i] = true;
+            let slot = row_i * index_count + idx_i;
+            emit_delete[slot] = old_in && (!new_in || !keys_unchanged);
+            emit_insert[slot] = new_in && (!old_in || !keys_unchanged);
+            if !emit_delete[slot] && !emit_insert[slot] {
                 #[cfg(feature = "write-profile")]
                 {
                     skipped_index_ops += 1;
@@ -1387,7 +1526,7 @@ pub(super) fn build_update_ops(
     // Remove obsolete index entries first so unique-key swaps across rows execute cleanly.
     for (row_i, item) in staged.iter().enumerate() {
         for (idx_i, index) in plan.indexes.iter().enumerate() {
-            if skip_index[row_i * index_count + idx_i] {
+            if !emit_delete[row_i * index_count + idx_i] {
                 continue;
             }
             ops.push(BtreeMutation::IndexDelete {
@@ -1425,7 +1564,7 @@ pub(super) fn build_update_ops(
 
     for (row_i, item) in staged.iter().enumerate() {
         for (idx_i, index) in plan.indexes.iter().enumerate() {
-            if skip_index[row_i * index_count + idx_i] {
+            if !emit_insert[row_i * index_count + idx_i] {
                 continue;
             }
             ops.push(BtreeMutation::IndexInsert {
@@ -1437,7 +1576,7 @@ pub(super) fn build_update_ops(
         }
     }
 
-    ops
+    Ok(ops)
 }
 
 pub(super) fn execute_delete<S: LockableStore + WritablePageStore, J: JournalStore>(
@@ -1450,6 +1589,9 @@ pub(super) fn execute_delete<S: LockableStore + WritablePageStore, J: JournalSto
 ) -> Result<(usize, Option<QueryResult>), EngineError> {
     #[cfg(feature = "write-profile")]
     let prep_started = std::time::Instant::now();
+    if foreign_keys_enabled {
+        super::fk::validate_child_fk_parents(catalog, &plan.schema)?;
+    }
     let target_rows =
         collect_dml_target_rows(tx, &plan.schema, plan.filter.as_ref(), access, params)?;
     let deleted = target_rows.len();
@@ -1476,6 +1618,9 @@ pub(super) fn execute_delete<S: LockableStore + WritablePageStore, J: JournalSto
             rowid,
         });
         for (idx_i, index) in plan.indexes.iter().enumerate() {
+            if !row_matches_partial_index(index, &plan.schema, rowid_alias_idx, rowid, &row)? {
+                continue;
+            }
             ops.push(BtreeMutation::IndexDelete {
                 root_page: index.root_page,
                 specs: specs_by_index[idx_i].clone(),

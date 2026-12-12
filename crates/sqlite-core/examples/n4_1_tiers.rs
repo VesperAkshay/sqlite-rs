@@ -28,9 +28,9 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use sqlite_core::{
-    Database, DatabaseFile, FileJournalStore, PageSize, Pager, TransactionManager, Value,
-};
+use sqlite_core::__internal::TransactionManager;
+use sqlite_core::{Database, DatabaseFile, FileJournalStore, PageSize, Value};
+use sqlite_pager::Pager;
 use sqlite_types::{
     BtreePageType, BtreeScanMetrics, Collation, IndexColumnSpec, IndexRangeBound,
     decode_btree_page, plan_index_insert, seek_index_range_with_metrics,

@@ -86,8 +86,8 @@ use dml::{
     collect_dml_range_rows, collect_dml_target_rows, eval_returning_row, eval_rowid_bound,
     execute_delete, execute_insert_direct, execute_insert_rows, execute_insert_with_ops,
     execute_update, next_positive_candidate_rowid, next_splitmix64, push_insert_row_ops,
-    resolve_insert_rowid, try_execute_cached_insert, validate_check_constraints, validate_not_null,
-    values_structurally_equal,
+    resolve_insert_rowid, row_matches_partial_index, try_execute_cached_insert,
+    validate_check_constraints, validate_not_null, values_structurally_equal,
 };
 pub(in crate::execution) use fast_paths_agg::probe_index_nested_loop_row;
 #[allow(unused_imports)]

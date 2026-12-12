@@ -10,11 +10,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use sqlite_core::{
-    DEFAULT_SECTOR_SIZE, Database, EngineError, ExecutionResult, FileJournalStore, JournalStore,
-    LockLevel, LockableStore, MemoryJournalStore, MemoryPageStore, PageId, PageSize, PageStore,
-    StorageError, Value, WritablePageStore, encode_journal_header, encode_journal_record,
+    Database, EngineError, ExecutionResult, FileJournalStore, JournalStore, LockableStore,
+    MemoryJournalStore, MemoryPageStore, PageId, PageSize, StorageError, Value, WritablePageStore,
+};
+use sqlite_journal::{
+    DEFAULT_SECTOR_SIZE, JournalHeader, encode_journal_header, encode_journal_record,
     journal_path_for,
 };
+use sqlite_storage::{LockLevel, PageStore};
 use sqlite_types::DatabaseHeader;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -818,7 +821,7 @@ fn m24_11_hot_journal_recovery_invalidates_warm_cache() {
     {
         let mut js = FileJournalStore::for_database(&db_path);
         let nonce = 0x1234_5678_u32;
-        let hdr = encode_journal_header(&sqlite_core::JournalHeader {
+        let hdr = encode_journal_header(&JournalHeader {
             record_count: 2,
             nonce,
             initial_db_pages: 2,

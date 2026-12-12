@@ -8,7 +8,8 @@ use sqlite_types::{TableLeafCell, Value};
 use crate::schema::table::{
     parse_autoindex_ordinal, rewrite_add_column_sql, rewrite_fk_parent_table_in_table_sql,
     rewrite_rename_column_in_index_sql, rewrite_rename_column_in_table_sql,
-    rewrite_rename_table_in_index_sql, rewrite_rename_table_in_table_sql,
+    rewrite_rename_column_in_view_sql, rewrite_rename_table_in_index_sql,
+    rewrite_rename_table_in_table_sql, rewrite_rename_table_in_view_sql,
 };
 use crate::schema::{
     ColumnSchema, DatabaseStats, IndexSchema, SQLITE_STAT1_SQL, SQLITE_STAT1_TABLE, SchemaError,
@@ -21,7 +22,11 @@ use crate::transaction::{TransactionManager, WriteTransaction};
 
 const SQLITE_SCHEMA_ROOT_PAGE: u32 = 1;
 
-type RenameColumnOps = (Vec<BtreeMutation>, Vec<(usize, String)>);
+type RenameColumnOps = (
+    Vec<BtreeMutation>,
+    Vec<(usize, String)>,
+    Vec<(usize, String)>,
+);
 
 /// Catalog of user tables and indexes stored in `sqlite_schema` (rooted at page 1).
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -158,6 +163,7 @@ impl Catalog {
                 root_page,
                 unique: true,
                 columns: cols,
+                where_clause: None,
                 raw_sql: String::new(),
                 is_autoindex: true,
             });
@@ -414,6 +420,7 @@ impl Catalog {
                     root_page: idx_root,
                     unique: true,
                     columns: cols,
+                    where_clause: None,
                     raw_sql: String::new(),
                     is_autoindex: true,
                 });
@@ -434,7 +441,7 @@ impl Catalog {
     /// # Errors
     /// Returns [`SchemaError`] if the name is reserved/duplicate, `table_name` is missing,
     /// columns are invalid, existing data violates `UNIQUE`, or storage fails.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub fn create_index<S: LockableStore + WritablePageStore, J: JournalStore>(
         &mut self,
         tx: &mut WriteTransaction<'_, S, J>,
@@ -442,6 +449,7 @@ impl Catalog {
         table_name: &str,
         unique: bool,
         columns: Vec<IndexColumnDef>,
+        where_clause: Option<crate::sql::Expr>,
         raw_sql: String,
     ) -> Result<&IndexSchema, SchemaError> {
         if name.to_ascii_lowercase().starts_with("sqlite_") {
@@ -467,6 +475,7 @@ impl Catalog {
             unique,
             name.clone(),
             columns,
+            where_clause,
             raw_sql,
         )?;
         let specs = preview_schema.specs();
@@ -486,6 +495,19 @@ impl Catalog {
                             .cloned()
                             .unwrap_or_else(|| col.default_value.clone()),
                     );
+                }
+            }
+            if let Some(ref pred) = preview_schema.where_clause {
+                let val = crate::execution::expression::eval_expr_with_params(
+                    pred,
+                    &table.columns,
+                    &full_row,
+                    &[],
+                    &[],
+                )
+                .map_err(|e| SchemaError::InvalidIndexDefinition(e.to_string()))?;
+                if !crate::execution::expression::is_truthy(&val) {
+                    continue;
                 }
             }
             entries.push(preview_schema.build_entry(&full_row, cell.rowid));
@@ -1191,6 +1213,7 @@ impl Catalog {
         let mut rewritten_indexes: Vec<(usize, String)> = Vec::new();
         let mut rewritten_autoindexes: Vec<(usize, String)> = Vec::new();
         let mut rewritten_fk_tables: Vec<(usize, String)> = Vec::new();
+        let mut rewritten_views: Vec<(usize, String)> = Vec::new();
 
         for cell in &schema_cells {
             if cell.values.len() < 5 {
@@ -1276,6 +1299,26 @@ impl Catalog {
                     new_rowid: cell.rowid,
                     values: updated_row,
                 });
+            } else if obj_type.eq_ignore_ascii_case("view")
+                && let Value::Text(view_sql) = &cell.values[4]
+                && let Some(rewritten_view_sql) =
+                    rewrite_rename_table_in_view_sql(view_sql, &old_table.name, &new_name)?
+            {
+                let mut updated_row = cell.values.clone();
+                updated_row[4] = Value::Text(rewritten_view_sql.clone());
+                ops.push(BtreeMutation::TableUpdate {
+                    root_page: schema_root,
+                    old_rowid: cell.rowid,
+                    new_rowid: cell.rowid,
+                    values: updated_row,
+                });
+                if let Some(pos) = self
+                    .views
+                    .iter()
+                    .position(|v| v.name.eq_ignore_ascii_case(obj_name))
+                {
+                    rewritten_views.push((pos, rewritten_view_sql));
+                }
             }
         }
 
@@ -1307,26 +1350,42 @@ impl Catalog {
             }
         }
 
+        let mut candidate = self.clone();
+        candidate.tables[tbl_pos].name.clone_from(&new_name);
+        candidate.tables[tbl_pos].raw_sql.clone_from(&new_table_sql);
+        candidate.tables[tbl_pos].foreign_keys =
+            TableSchema::from_sql(candidate.tables[tbl_pos].root_page, &new_table_sql)?
+                .foreign_keys;
+        for (pos, child_sql) in &rewritten_fk_tables {
+            candidate.tables[*pos].foreign_keys =
+                TableSchema::from_sql(candidate.tables[*pos].root_page, child_sql)?.foreign_keys;
+            candidate.tables[*pos].raw_sql.clone_from(child_sql);
+        }
+        for (pos, idx_sql) in &rewritten_indexes {
+            candidate.indexes[*pos].table_name.clone_from(&new_name);
+            candidate.indexes[*pos].raw_sql.clone_from(idx_sql);
+        }
+        for (pos, new_auto) in &rewritten_autoindexes {
+            candidate.indexes[*pos].table_name.clone_from(&new_name);
+            candidate.indexes[*pos].name.clone_from(new_auto);
+        }
+        for (pos, view_sql) in &rewritten_views {
+            candidate.views[*pos] = ViewSchema::from_sql(view_sql)?;
+        }
+        for view in &candidate.views {
+            crate::planner::PlanBuilder::build(
+                crate::sql::Statement::Select(Box::new(view.query.clone())),
+                &candidate,
+            )
+            .map_err(|err| {
+                SchemaError::InvalidAlterTable(format!("error in view {}: {err}", view.name))
+            })?;
+        }
+
         tx.execute_mutations(&ops)?;
         tx.mark_schema_modified();
 
-        self.tables[tbl_pos].name.clone_from(&new_name);
-        self.tables[tbl_pos].raw_sql.clone_from(&new_table_sql);
-        self.tables[tbl_pos].foreign_keys =
-            TableSchema::from_sql(self.tables[tbl_pos].root_page, &new_table_sql)?.foreign_keys;
-        for (pos, child_sql) in rewritten_fk_tables {
-            self.tables[pos].foreign_keys =
-                TableSchema::from_sql(self.tables[pos].root_page, &child_sql)?.foreign_keys;
-            self.tables[pos].raw_sql = child_sql;
-        }
-        for (pos, idx_sql) in rewritten_indexes {
-            self.indexes[pos].table_name.clone_from(&new_name);
-            self.indexes[pos].raw_sql = idx_sql;
-        }
-        for (pos, new_auto) in rewritten_autoindexes {
-            self.indexes[pos].table_name.clone_from(&new_name);
-            self.indexes[pos].name = new_auto;
-        }
+        *self = candidate;
         self.version = self.version.wrapping_add(1);
         Ok(())
     }
@@ -1379,7 +1438,7 @@ impl Catalog {
             )?;
 
         let schema_cells = tx.read_table(PageId::new(SQLITE_SCHEMA_ROOT_PAGE)?)?;
-        let (ops, rewritten_indexes) = self.build_rename_column_ops(
+        let (ops, rewritten_indexes, rewritten_views) = self.build_rename_column_ops(
             &schema_cells,
             &table.name,
             &old_name,
@@ -1387,23 +1446,44 @@ impl Catalog {
             &new_table_sql,
         )?;
 
-        tx.execute_mutations(&ops)?;
-        tx.mark_schema_modified();
-
-        self.tables[tbl_pos].columns[old_idx]
+        let mut candidate = self.clone();
+        candidate.tables[tbl_pos].columns[old_idx]
             .name
             .clone_from(&new_name);
-        self.tables[tbl_pos].checks =
-            TableSchema::from_sql(self.tables[tbl_pos].root_page, &new_table_sql)?.checks;
-        self.tables[tbl_pos].raw_sql = new_table_sql;
+        let reparsed = TableSchema::from_sql(candidate.tables[tbl_pos].root_page, &new_table_sql)?;
+        candidate.tables[tbl_pos].checks = reparsed.checks;
+        candidate.tables[tbl_pos].foreign_keys = reparsed.foreign_keys;
+        candidate.tables[tbl_pos].raw_sql = new_table_sql;
         for (pos, idx_sql) in rewritten_indexes {
-            for col in &mut self.indexes[pos].columns {
+            for col in &mut candidate.indexes[pos].columns {
                 if col.column_index == old_idx {
                     col.column_name.clone_from(&new_name);
                 }
             }
-            self.indexes[pos].raw_sql = idx_sql;
+            if let Ok(crate::sql::Statement::CreateIndex { where_clause, .. }) =
+                parse_statement(&idx_sql)
+            {
+                candidate.indexes[pos].where_clause = where_clause;
+            }
+            candidate.indexes[pos].raw_sql = idx_sql;
         }
+        for (pos, view_sql) in rewritten_views {
+            candidate.views[pos] = ViewSchema::from_sql(&view_sql)?;
+        }
+        for view in &candidate.views {
+            crate::planner::PlanBuilder::build(
+                crate::sql::Statement::Select(Box::new(view.query.clone())),
+                &candidate,
+            )
+            .map_err(|err| {
+                SchemaError::InvalidAlterTable(format!("error in view {}: {err}", view.name))
+            })?;
+        }
+
+        tx.execute_mutations(&ops)?;
+        tx.mark_schema_modified();
+
+        *self = candidate;
         self.version = self.version.wrapping_add(1);
         Ok(())
     }
@@ -1419,6 +1499,7 @@ impl Catalog {
         let schema_root = PageId::new(SQLITE_SCHEMA_ROOT_PAGE)?;
         let mut ops: Vec<BtreeMutation> = Vec::new();
         let mut rewritten_indexes: Vec<(usize, String)> = Vec::new();
+        let mut rewritten_views: Vec<(usize, String)> = Vec::new();
 
         for cell in schema_cells {
             if cell.values.len() < 5 {
@@ -1466,10 +1547,30 @@ impl Catalog {
                         rewritten_indexes.push((pos, rewritten_idx_sql));
                     }
                 }
+            } else if obj_type.eq_ignore_ascii_case("view")
+                && let Value::Text(view_sql) = &cell.values[4]
+                && let Some(rewritten_view_sql) =
+                    rewrite_rename_column_in_view_sql(view_sql, table_name, old_name, new_name)?
+            {
+                let mut updated = cell.values.clone();
+                updated[4] = Value::Text(rewritten_view_sql.clone());
+                ops.push(BtreeMutation::TableUpdate {
+                    root_page: schema_root,
+                    old_rowid: cell.rowid,
+                    new_rowid: cell.rowid,
+                    values: updated,
+                });
+                if let Some(pos) = self
+                    .views
+                    .iter()
+                    .position(|v| v.name.eq_ignore_ascii_case(obj_name))
+                {
+                    rewritten_views.push((pos, rewritten_view_sql));
+                }
             }
         }
 
-        Ok((ops, rewritten_indexes))
+        Ok((ops, rewritten_indexes, rewritten_views))
     }
 
     fn alter_add_column<S: LockableStore + WritablePageStore, J: JournalStore>(

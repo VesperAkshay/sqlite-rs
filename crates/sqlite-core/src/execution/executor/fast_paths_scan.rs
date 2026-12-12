@@ -404,7 +404,7 @@ pub(super) fn eval_rowid_scan<R: QueryReader>(
         RowidScanBounds::Empty => Ok(Vec::new()),
         RowidScanBounds::Point(rowid) => Ok(reader
             .lookup_table_row_with_metrics(schema.root_page, rowid, stats)?
-            .map_or_default(|cell| vec![materialize_row(schema, &cell)])),
+            .map_or_else(Vec::new, |cell| vec![materialize_row(schema, &cell)])),
         RowidScanBounds::Range {
             lower,
             upper,

@@ -57,8 +57,9 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> WriteTransaction<'_,
                         .read()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     let mx = idx_guard.max_committed_frame();
-                    let wrap = coord.restart_pending
-                        || (mx > 0 && coord.n_backfill == mx && coord.active_readers.is_empty());
+                    let can_wrap =
+                        coord.active_readers.is_empty() && (mx == 0 || coord.n_backfill == mx);
+                    let wrap = can_wrap && (coord.restart_pending || mx > 0);
                     let need_new_header = idx_guard.generation().is_none() || wrap;
                     let target_gen = if need_new_header {
                         coord.generation_seq.wrapping_add(1).max(1)

@@ -8,11 +8,13 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use sqlite_core::__internal::{TransactionManager, TransactionState};
 use sqlite_core::{
-    DatabaseFile, FileJournalStore, JournalError, JournalStore, LockLevel, LockableStore,
-    MemoryJournalStore, MemoryPageStore, PageId, StorageError, TransactionError,
-    TransactionManager, TransactionState, Value, journal_path_for,
+    DatabaseFile, FileJournalStore, JournalError, JournalStore, LockableStore, MemoryJournalStore,
+    MemoryPageStore, PageId, StorageError, TransactionError, Value,
 };
+use sqlite_journal::journal_path_for;
+use sqlite_storage::{LockLevel, PageStore};
 
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -524,7 +526,7 @@ struct FailNextWriteStore {
     fail_next_write: bool,
 }
 
-impl sqlite_core::PageStore for FailNextWriteStore {
+impl PageStore for FailNextWriteStore {
     fn header(&self) -> &sqlite_types::DatabaseHeader {
         self.inner.header()
     }
@@ -587,7 +589,8 @@ impl LockableStore for FailNextWriteStore {
 
 #[test]
 fn fault_injection_multi_tree_and_flush_failures_preserve_atomic_state() {
-    use sqlite_core::{BtreeMutation, Database, PageSize, Pager, PagerError};
+    use sqlite_core::{Database, PageSize, PagerError};
+    use sqlite_pager::{BtreeMutation, Pager};
     use sqlite_types::{Collation, IndexColumnSpec};
 
     // 1. Table + 1st unique index succeed in overlay, 2nd unique index fails -> all unchanged.

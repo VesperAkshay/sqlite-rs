@@ -4,6 +4,7 @@ description = "Deterministic simulation, differential oracle, and trace-shrinkin
 publish = false
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 readme = "../../README.md"
@@ -15,10 +16,10 @@ name = "sqlite-sim"
 path = "src/main.rs"
 
 [dependencies]
-sqlite-core = { path = "../sqlite-core" }
-sqlite-journal = { path = "../sqlite-journal" }
-sqlite-storage = { path = "../sqlite-storage" }
-sqlite-types = { path = "../sqlite-types" }
+sqlite-core = { workspace = true }
+sqlite-journal = { workspace = true }
+sqlite-storage = { workspace = true }
+sqlite-types = { workspace = true }
 
 [lints]
 workspace = true

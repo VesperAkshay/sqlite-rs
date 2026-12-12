@@ -6,12 +6,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
+use sqlite_core::__internal::{TransactionManager, TransactionState};
 use sqlite_core::{
-    DatabaseFile, FileJournalStore, JournalError, JournalStore, LockLevel, LockableStore,
-    MemoryJournalStore, MemoryPageStore, PageId, PageSize, PageStore, StorageError,
-    TransactionManager, TransactionState, Value, WritablePageStore,
+    DatabaseFile, FileJournalStore, JournalError, JournalStore, LockableStore, MemoryJournalStore,
+    MemoryPageStore, PageId, PageSize, StorageError, Value, WritablePageStore,
 };
-use sqlite_types::DatabaseHeader;
+use sqlite_storage::{LockLevel, PageStore};
+use sqlite_types::{DatabaseHeader, TableLeafCell};
 
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -267,7 +268,7 @@ impl JournalStore for CrashJournalHandle {
     }
 }
 
-fn run_crash_scenario(crash_at: CrashAt) -> (Vec<sqlite_core::TableLeafCell>, u32, bool) {
+fn run_crash_scenario(crash_at: CrashAt) -> (Vec<TableLeafCell>, u32, bool) {
     let base_bytes = std::fs::read(oracle_path("record-oracle.db")).unwrap();
     let shared = Arc::new(Mutex::new(SharedCrashDisk {
         db: MemoryPageStore::from_bytes(base_bytes).unwrap(),

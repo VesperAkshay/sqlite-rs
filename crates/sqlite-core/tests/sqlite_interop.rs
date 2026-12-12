@@ -9,7 +9,8 @@ mod common;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use sqlite_core::{DatabaseFile, PageId, Pager, Value};
+use sqlite_core::{DatabaseFile, PageId, Value};
+use sqlite_pager::Pager;
 
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))

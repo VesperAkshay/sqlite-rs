@@ -10,8 +10,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use sqlite_core::{
     Database, DatabaseFile, EngineError, ExecutionResult, FileJournalStore, JournalStore, PageId,
-    PageSize, PageStore, QueryResult, Value,
+    PageSize, QueryResult, Value,
 };
+use sqlite_storage::PageStore;
 
 fn temp_db_path(label: &str) -> PathBuf {
     let nanos = SystemTime::now()

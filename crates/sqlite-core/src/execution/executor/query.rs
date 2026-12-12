@@ -65,7 +65,7 @@ pub(in crate::execution) fn eval_physical_query_with_ctx<R: QueryReader>(
         } => {
             let left_res = eval_physical_query_with_ctx(left, ctx, outer)?;
             let right_res = eval_physical_query_with_ctx(right, ctx, outer)?;
-            let mut rows = apply_compound_set_op(left_res.rows, *op, right_res.rows);
+            let mut rows = apply_compound_set_op(left_res.rows, *op, right_res.rows)?;
             if !order_by.is_empty() {
                 sort_compound_rows(&mut rows, output_columns, order_by, ctx.stats)?;
             }
@@ -264,7 +264,7 @@ pub(in crate::execution) fn eval_physical_query_with_ctx<R: QueryReader>(
         }
         PhysicalOperator::Distinct { input } => {
             let mut result = eval_physical_query_with_ctx(input, ctx, outer)?;
-            result.rows = deduplicate_rows(result.rows);
+            result.rows = deduplicate_rows(result.rows)?;
             Ok(result)
         }
         PhysicalOperator::ConstantRow
@@ -383,11 +383,11 @@ pub(super) fn apply_compound_set_op(
     mut left: Vec<Vec<Value>>,
     op: CompoundOp,
     right: Vec<Vec<Value>>,
-) -> Vec<Vec<Value>> {
+) -> Result<Vec<Vec<Value>>, EngineError> {
     match op {
         CompoundOp::UnionAll => {
             left.extend(right);
-            left
+            Ok(left)
         }
         CompoundOp::Union => {
             left.extend(right);

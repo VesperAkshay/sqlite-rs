@@ -27,7 +27,7 @@ pub struct PreparedParseResult {
 ///
 /// # Errors
 ///
-/// Returns [`SqlError`] on lexical or syntax errors.
+/// Returns `SqlError` on lexical or syntax errors.
 pub fn parse_statements(sql: &str) -> Result<Vec<Statement>, SqlError> {
     let tokens = tokenize(sql)?;
     let mut parser = Parser {
@@ -97,7 +97,7 @@ pub fn parse_statement_for_prepare(sql: &str) -> Result<PreparedParseResult, Sql
 ///
 /// # Errors
 ///
-/// Returns [`SqlError`] if the input does not contain exactly one valid statement.
+/// Returns `SqlError` if the input does not contain exactly one valid statement.
 pub fn parse_statement(sql: &str) -> Result<Statement, SqlError> {
     let mut stmts = parse_statements(sql)?;
     if stmts.len() != 1 {
@@ -415,6 +415,11 @@ impl Parser<'_> {
         }
 
         self.expect_kind(&TokenKind::RParen)?;
+        let where_clause = if self.consume_keyword(Keyword::Where) {
+            Some(self.parse_expr()?)
+        } else {
+            None
+        };
         let end_byte = self
             .pos
             .checked_sub(1)
@@ -427,6 +432,7 @@ impl Parser<'_> {
             table,
             unique,
             columns,
+            where_clause,
             raw_sql,
         })
     }

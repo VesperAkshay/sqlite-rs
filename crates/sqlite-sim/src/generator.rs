@@ -1,8 +1,10 @@
 //! Stateful deterministic workload generator producing [`SimOp`] sequences.
 
+use std::fmt::Write as _;
+
 use sqlite_types::Value;
 
-use crate::model::{ShadowIndex, ShadowPrepared, ShadowState, ShadowTable};
+use crate::model::{ShadowIndex, ShadowPrepared, ShadowState, ShadowTable, ShadowView};
 use crate::op::{
     ColumnSpec, ParityPolicy, PreparedBinding, SimOp, SimProfile, StoreMode, format_sql_literal,
 };
@@ -105,7 +107,7 @@ fn pick_next_op(
             6 => return gen_ddl_create_drop(rng, state),
             7 => return gen_alter_table(rng, state),
             8 => return gen_pragma(rng, state, mode),
-            9 if !state.in_tx => return gen_vacuum(rng, mode),
+            9 if !state.in_tx => return gen_vacuum(rng, state, mode),
             10 => return gen_tx_control(rng, state),
             11 if !state.in_tx => return gen_lifecycle(rng, state, mode),
             _ => {}
@@ -114,6 +116,7 @@ fn pick_next_op(
     gen_select(rng, state)
 }
 
+#[allow(clippy::too_many_lines)]
 fn gen_create_table(rng: &mut SimRng, state: &mut ShadowState) -> SimOp {
     let id = state.alloc_id();
     let table_name = format!("t_{id}");
@@ -122,7 +125,12 @@ fn gen_create_table(rng: &mut SimRng, state: &mut ShadowState) -> SimOp {
         1 => "-7".to_owned(),
         _ => "42".to_owned(),
     };
-    let cols = vec![
+    let parent_name = if !state.tables.is_empty() && rng.chance_pct(35) {
+        Some(pick_table(rng, state).name)
+    } else {
+        None
+    };
+    let mut cols = vec![
         ColumnSpec {
             name: "id".to_owned(),
             col_type: "INTEGER".to_owned(),
@@ -159,6 +167,15 @@ fn gen_create_table(rng: &mut SimRng, state: &mut ShadowState) -> SimOp {
             default_sql: Some("X'CAFE'".to_owned()),
         },
     ];
+    if parent_name.is_some() {
+        cols.push(ColumnSpec {
+            name: "parent_id".to_owned(),
+            col_type: "INTEGER".to_owned(),
+            not_null: false,
+            is_pk: false,
+            default_sql: None,
+        });
+    }
 
     let mut col_defs: Vec<String> = cols
         .iter()
@@ -176,6 +193,16 @@ fn gen_create_table(rng: &mut SimRng, state: &mut ShadowState) -> SimOp {
             if let Some(def) = &c.default_sql {
                 s.push_str(" DEFAULT ");
                 s.push_str(def);
+            }
+            if c.name == "parent_id"
+                && let Some(ref p_name) = parent_name
+            {
+                let on_del = ["CASCADE", "SET NULL", "RESTRICT", "NO ACTION"][rng.gen_usize(4)];
+                let on_upd = ["CASCADE", "SET NULL", "NO ACTION"][rng.gen_usize(3)];
+                let _ = write!(
+                    s,
+                    " REFERENCES {p_name}(id) ON DELETE {on_del} ON UPDATE {on_upd}"
+                );
             }
             s
         })
@@ -204,12 +231,18 @@ fn pick_table(rng: &mut SimRng, state: &ShadowState) -> ShadowTable {
     state.tables[key].clone()
 }
 
+#[allow(clippy::too_many_lines)]
 fn gen_insert(rng: &mut SimRng, state: &mut ShadowState) -> SimOp {
     let key = {
         let keys: Vec<String> = state.tables.keys().cloned().collect();
         keys[rng.gen_usize(keys.len())].clone()
     };
     let negative_probe = rng.chance_pct(10);
+    let has_partial_code_uniq = state.indexes.values().any(|idx| {
+        idx.table.eq_ignore_ascii_case(&key)
+            && idx.unique
+            && idx.partial_where.as_deref() == Some("code > 0")
+    });
 
     let Some(tbl) = state.tables.get_mut(&key) else {
         return SimOp::ExecSql {
@@ -217,6 +250,26 @@ fn gen_insert(rng: &mut SimRng, state: &mut ShadowState) -> SimOp {
             policy: ParityPolicy::Strict,
         };
     };
+
+    if has_partial_code_uniq && rng.chance_pct(25) {
+        let rid = pick_next_rowid(rng, tbl);
+        let code = 1 + i64::try_from(rng.gen_usize(4)).unwrap_or(1);
+        let sql = if rng.chance_pct(50) {
+            format!(
+                "INSERT INTO {} (id, code, label) VALUES ({rid}, {code}, 'p_upd') ON CONFLICT(code) WHERE code > 0 DO UPDATE SET label = UPPER(excluded.label) RETURNING id, code, label;",
+                tbl.name
+            )
+        } else {
+            format!(
+                "INSERT INTO {} (id, code, label) VALUES ({rid}, {code}, 'p_ign') ON CONFLICT(code) WHERE code > 0 DO NOTHING RETURNING id, code, label;",
+                tbl.name
+            )
+        };
+        return SimOp::ExecSql {
+            sql,
+            policy: ParityPolicy::Strict,
+        };
+    }
 
     if negative_probe && !tbl.sample_rowids.is_empty() && rng.chance_pct(65) {
         let dup_id = tbl.sample_rowids[rng.gen_usize(tbl.sample_rowids.len())];
@@ -272,18 +325,52 @@ fn gen_insert(rng: &mut SimRng, state: &mut ShadowState) -> SimOp {
         };
     }
 
+    // Mix DEFAULT VALUES, OR IGNORE / OR REPLACE / REPLACE INTO, and RETURNING clauses.
+    if rng.chance_pct(6) && !tbl.near_max_rowid {
+        let ret = if rng.chance_pct(50) {
+            " RETURNING id, code, label"
+        } else {
+            ""
+        };
+        return SimOp::ExecSql {
+            sql: format!("INSERT INTO {} DEFAULT VALUES{ret};", tbl.name),
+            policy: ParityPolicy::Strict,
+        };
+    }
+
+    let conflict_prefix = match rng.gen_usize(10) {
+        0 => "INSERT OR IGNORE INTO",
+        1 => "INSERT OR REPLACE INTO",
+        2 => "REPLACE INTO",
+        _ => "INSERT INTO",
+    };
+
     // Mix full-row, omitted-default, multi-row, extreme-rowid, and overflow inserts.
     let overflow = rng.chance_pct(8);
     let row_count = if overflow || rng.chance_pct(75) { 1 } else { 2 };
     let omit_trailing = row_count == 1 && tbl.columns.len() >= 3 && rng.chance_pct(30);
+    let returning = if rng.chance_pct(18) {
+        if rng.chance_pct(50) {
+            " RETURNING id, code, label"
+        } else {
+            " RETURNING *"
+        }
+    } else {
+        ""
+    };
+    let policy = if row_count > 1 && !returning.is_empty() {
+        ParityPolicy::Unordered
+    } else {
+        ParityPolicy::Strict
+    };
 
     if omit_trailing {
         let rid = pick_next_rowid(rng, tbl);
-        let sql = format!("INSERT INTO {} (id) VALUES ({rid});", tbl.name);
-        return SimOp::ExecSql {
-            sql,
-            policy: ParityPolicy::Strict,
-        };
+        let sql = format!(
+            "{conflict_prefix} {} (id) VALUES ({rid}){returning};",
+            tbl.name
+        );
+        return SimOp::ExecSql { sql, policy };
     }
 
     let col_names: Vec<String> = tbl.columns.iter().map(|c| c.name.clone()).collect();
@@ -304,15 +391,12 @@ fn gen_insert(rng: &mut SimRng, state: &mut ShadowState) -> SimOp {
     }
 
     let sql = format!(
-        "INSERT INTO {} ({}) VALUES {};",
+        "{conflict_prefix} {} ({}) VALUES {}{returning};",
         tbl.name,
         col_names.join(", "),
         tuple_sqls.join(", ")
     );
-    SimOp::ExecSql {
-        sql,
-        policy: ParityPolicy::Strict,
-    }
+    SimOp::ExecSql { sql, policy }
 }
 
 fn pick_next_rowid(rng: &mut SimRng, tbl: &mut ShadowTable) -> i64 {
@@ -345,33 +429,53 @@ fn gen_update(rng: &mut SimRng, state: &ShadowState) -> SimOp {
     } else {
         rng.gen_value_for_type(&target_col.col_type, !target_col.not_null, false)
     };
-    let where_clause = if let Some(&rid) = rng.choose(&tbl.sample_rowids) {
-        format!("WHERE id = {}", format_sql_literal(&Value::Integer(rid)))
+    let conflict_kw = match rng.gen_usize(8) {
+        0 => " OR IGNORE",
+        1 => " OR REPLACE",
+        _ => "",
+    };
+    let (where_clause, single_row) = if let Some(&rid) = rng.choose(&tbl.sample_rowids) {
+        (
+            format!("WHERE id = {}", format_sql_literal(&Value::Integer(rid))),
+            true,
+        )
     } else {
-        "WHERE id > 0".to_owned()
+        ("WHERE id > 0".to_owned(), false)
+    };
+    let returning = if rng.chance_pct(20) {
+        " RETURNING id, code, label"
+    } else {
+        ""
+    };
+    let policy = if !single_row && !returning.is_empty() {
+        ParityPolicy::Unordered
+    } else {
+        ParityPolicy::Strict
     };
     let sql = format!(
-        "UPDATE {} SET {} = {} {where_clause};",
+        "UPDATE{conflict_kw} {} SET {} = {} {where_clause}{returning};",
         tbl.name,
         target_col.name,
         format_sql_literal(&new_val)
     );
-    SimOp::ExecSql {
-        sql,
-        policy: ParityPolicy::Strict,
-    }
+    SimOp::ExecSql { sql, policy }
 }
 
 fn gen_delete(rng: &mut SimRng, state: &ShadowState) -> SimOp {
     let tbl = pick_table(rng, state);
+    let returning = if rng.chance_pct(20) {
+        " RETURNING id, code"
+    } else {
+        ""
+    };
     let sql = if let Some(&rid) = rng.choose(&tbl.sample_rowids) {
         format!(
-            "DELETE FROM {} WHERE id = {};",
+            "DELETE FROM {} WHERE id = {}{returning};",
             tbl.name,
             format_sql_literal(&Value::Integer(rid))
         )
     } else {
-        format!("DELETE FROM {} WHERE id < -999999;", tbl.name)
+        format!("DELETE FROM {} WHERE id < -999999{returning};", tbl.name)
     };
     SimOp::ExecSql {
         sql,
@@ -393,7 +497,7 @@ fn gen_select(rng: &mut SimRng, state: &ShadowState) -> SimOp {
     let col_list = proj.join(", ");
     let c1 = tbl.columns.get(1).map_or("id", |c| c.name.as_str());
 
-    match rng.gen_usize(18) {
+    match rng.gen_usize(22) {
         0 => {
             let limit = 1 + rng.gen_usize(8);
             let offset = rng.gen_usize(3);
@@ -546,7 +650,41 @@ fn gen_select(rng: &mut SimRng, state: &ShadowState) -> SimOp {
             policy: ParityPolicy::Strict,
         },
         17 if !state.reopened_once => SimOp::ExecSql {
-            sql: "SELECT last_insert_rowid(), changes();".to_owned(),
+            sql: if state.vacuumed_since_dml {
+                "SELECT changes();".to_owned()
+            } else {
+                "SELECT last_insert_rowid(), changes();".to_owned()
+            },
+            policy: ParityPolicy::Strict,
+        },
+        18 if !state.views.is_empty() => {
+            let v_keys: Vec<&String> = state.views.keys().collect();
+            let v = &state.views[v_keys[rng.gen_usize(v_keys.len())]];
+            let sql = match rng.gen_usize(3) {
+                0 => format!("SELECT * FROM {} ORDER BY id ASC LIMIT 10;", v.name),
+                1 => format!("SELECT COUNT(*) FROM {};", v.name),
+                _ => format!(
+                    "SELECT v.id, t.code FROM {} AS v JOIN {} AS t ON v.id = t.id ORDER BY v.id ASC LIMIT 10;",
+                    v.name, tbl.name
+                ),
+            };
+            SimOp::ExecSql {
+                sql,
+                policy: ParityPolicy::Strict,
+            }
+        }
+        19 => SimOp::ExecSql {
+            sql: format!(
+                "SELECT id, code FROM {} WHERE code > 5 ORDER BY code ASC, id ASC LIMIT 10;",
+                tbl.name
+            ),
+            policy: ParityPolicy::Strict,
+        },
+        20 => SimOp::ExecSql {
+            sql: format!(
+                "SELECT id, label FROM {} WHERE label IS NOT NULL AND label = 'init' ORDER BY id ASC LIMIT 10;",
+                tbl.name
+            ),
             policy: ParityPolicy::Strict,
         },
         _ => SimOp::ExecSql {
@@ -559,8 +697,9 @@ fn gen_select(rng: &mut SimRng, state: &ShadowState) -> SimOp {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn gen_ddl_create_drop(rng: &mut SimRng, state: &mut ShadowState) -> SimOp {
-    match rng.gen_usize(5) {
+    match rng.gen_usize(7) {
         0 if state.tables.len() < 5 => gen_create_table(rng, state),
         1 => {
             let tbl = pick_table(rng, state);
@@ -578,22 +717,34 @@ fn gen_ddl_create_drop(rng: &mut SimRng, state: &mut ShadowState) -> SimOp {
                 ""
             };
             let uniq_kw = if unique { "UNIQUE " } else { "" };
+            let partial_where = if rng.chance_pct(35) {
+                if rng.chance_pct(50) {
+                    Some("code > 0".to_owned())
+                } else {
+                    Some("label IS NOT NULL".to_owned())
+                }
+            } else {
+                None
+            };
+            let where_suffix = partial_where
+                .as_ref()
+                .map_or_else(String::new, |w| format!(" WHERE {w}"));
             let sql = if tbl.columns.len() >= 3 && rng.chance_pct(35) {
                 let col2 = &tbl.columns[1 + rng.gen_usize(tbl.columns.len() - 1)];
                 if col2.name == col.name {
                     format!(
-                        "CREATE {uniq_kw}INDEX {idx_name} ON {}({}{collate} {dir});",
+                        "CREATE {uniq_kw}INDEX {idx_name} ON {}({}{collate} {dir}){where_suffix};",
                         tbl.name, col.name
                     )
                 } else {
                     format!(
-                        "CREATE {uniq_kw}INDEX {idx_name} ON {}({}{collate} {dir}, {} DESC);",
+                        "CREATE {uniq_kw}INDEX {idx_name} ON {}({}{collate} {dir}, {} DESC){where_suffix};",
                         tbl.name, col.name, col2.name
                     )
                 }
             } else {
                 format!(
-                    "CREATE {uniq_kw}INDEX {idx_name} ON {}({}{collate} {dir});",
+                    "CREATE {uniq_kw}INDEX {idx_name} ON {}({}{collate} {dir}){where_suffix};",
                     tbl.name, col.name
                 )
             };
@@ -602,6 +753,7 @@ fn gen_ddl_create_drop(rng: &mut SimRng, state: &mut ShadowState) -> SimOp {
                 table: tbl.name,
                 column: col.name.clone(),
                 unique,
+                partial_where,
             });
             SimOp::ExecSql {
                 sql,
@@ -625,6 +777,38 @@ fn gen_ddl_create_drop(rng: &mut SimRng, state: &mut ShadowState) -> SimOp {
             state.drop_table(&tbl.name);
             SimOp::ExecSql {
                 sql: format!("DROP TABLE {if_exists}{};", tbl.name),
+                policy: ParityPolicy::Strict,
+            }
+        }
+        4 if state.views.len() < 4 => {
+            let tbl = pick_table(rng, state);
+            let vid = state.alloc_id();
+            let vname = format!("v_{vid}");
+            let if_not = if rng.chance_pct(30) {
+                "IF NOT EXISTS "
+            } else {
+                ""
+            };
+            state.create_view(ShadowView {
+                name: vname.clone(),
+                source_table: tbl.name.clone(),
+                columns: vec!["id".to_owned(), "code".to_owned(), "label".to_owned()],
+            });
+            SimOp::ExecSql {
+                sql: format!(
+                    "CREATE VIEW {if_not}{vname} AS SELECT id, code, label FROM {} WHERE code IS NOT NULL OR code IS NULL;",
+                    tbl.name
+                ),
+                policy: ParityPolicy::Strict,
+            }
+        }
+        5 if !state.views.is_empty() => {
+            let keys: Vec<String> = state.views.keys().cloned().collect();
+            let vname = state.views[&keys[rng.gen_usize(keys.len())]].name.clone();
+            let if_exists = if rng.chance_pct(50) { "IF EXISTS " } else { "" };
+            state.drop_view(&vname);
+            SimOp::ExecSql {
+                sql: format!("DROP VIEW {if_exists}{vname};"),
                 policy: ParityPolicy::Strict,
             }
         }
@@ -664,6 +848,38 @@ fn gen_alter_table(rng: &mut SimRng, state: &mut ShadowState) -> SimOp {
             state.rename_column(&tbl.name, &old_col, &new_col);
             SimOp::ExecSql {
                 sql,
+                policy: ParityPolicy::Strict,
+            }
+        }
+        4 if state.views.len() < 4 => {
+            let tbl = pick_table(rng, state);
+            let vid = state.alloc_id();
+            let vname = format!("v_{vid}");
+            let if_not = if rng.chance_pct(30) {
+                "IF NOT EXISTS "
+            } else {
+                ""
+            };
+            state.create_view(ShadowView {
+                name: vname.clone(),
+                source_table: tbl.name.clone(),
+                columns: vec!["id".to_owned(), "code".to_owned(), "label".to_owned()],
+            });
+            SimOp::ExecSql {
+                sql: format!(
+                    "CREATE VIEW {if_not}{vname} AS SELECT id, code, label FROM {} WHERE code IS NOT NULL OR code IS NULL;",
+                    tbl.name
+                ),
+                policy: ParityPolicy::Strict,
+            }
+        }
+        5 if !state.views.is_empty() => {
+            let keys: Vec<String> = state.views.keys().cloned().collect();
+            let vname = state.views[&keys[rng.gen_usize(keys.len())]].name.clone();
+            let if_exists = if rng.chance_pct(50) { "IF EXISTS " } else { "" };
+            state.drop_view(&vname);
+            SimOp::ExecSql {
+                sql: format!("DROP VIEW {if_exists}{vname};"),
                 policy: ParityPolicy::Strict,
             }
         }
@@ -842,9 +1058,10 @@ fn gen_bind_and_exec(rng: &mut SimRng, state: &mut ShadowState) -> SimOp {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn gen_pragma(rng: &mut SimRng, state: &mut ShadowState, mode: StoreMode) -> SimOp {
     let tbl = pick_table(rng, state);
-    match rng.gen_usize(13) {
+    match rng.gen_usize(15) {
         0 => SimOp::ExecSql {
             sql: format!("PRAGMA table_info({});", tbl.name),
             policy: ParityPolicy::Strict,
@@ -919,6 +1136,29 @@ fn gen_pragma(rng: &mut SimRng, state: &mut ShadowState, mode: StoreMode) -> Sim
             },
         },
         11 if mode == StoreMode::Disk && !state.in_tx => gen_wal_pragma(rng),
+        12 if !state.in_tx => {
+            let enable = rng.chance_pct(70);
+            state.foreign_keys_enabled = enable;
+            let val = if enable { "ON" } else { "OFF" };
+            SimOp::ExecSql {
+                sql: format!("PRAGMA foreign_keys = {val};"),
+                policy: ParityPolicy::Strict,
+            }
+        }
+        13 => match rng.gen_usize(3) {
+            0 => SimOp::ExecSql {
+                sql: "PRAGMA foreign_keys;".to_owned(),
+                policy: ParityPolicy::Strict,
+            },
+            1 => SimOp::ExecSql {
+                sql: format!("PRAGMA foreign_key_list({});", tbl.name),
+                policy: ParityPolicy::Strict,
+            },
+            _ => SimOp::ExecSql {
+                sql: "PRAGMA foreign_key_check;".to_owned(),
+                policy: ParityPolicy::Strict,
+            },
+        },
         _ => SimOp::ExecSql {
             sql: "PRAGMA integrity_check;".to_owned(),
             policy: ParityPolicy::IntegrityOk,
@@ -927,7 +1167,7 @@ fn gen_pragma(rng: &mut SimRng, state: &mut ShadowState, mode: StoreMode) -> Sim
 }
 
 fn gen_wal_pragma(rng: &mut SimRng) -> SimOp {
-    match rng.gen_usize(18) {
+    match rng.gen_usize(22) {
         0 => SimOp::ExecSql {
             sql: "PRAGMA wal_checkpoint(PASSIVE);".to_owned(),
             policy: ParityPolicy::OkOnly,
@@ -965,7 +1205,8 @@ fn gen_wal_pragma(rng: &mut SimRng) -> SimOp {
     }
 }
 
-fn gen_vacuum(rng: &mut SimRng, _mode: StoreMode) -> SimOp {
+fn gen_vacuum(rng: &mut SimRng, state: &mut ShadowState, _mode: StoreMode) -> SimOp {
+    state.vacuumed_since_dml = true;
     let schema_arg = if rng.chance_pct(35) { " main" } else { "" };
     SimOp::ExecSql {
         sql: format!("VACUUM{schema_arg};"),
@@ -975,7 +1216,44 @@ fn gen_vacuum(rng: &mut SimRng, _mode: StoreMode) -> SimOp {
 
 fn gen_tx_control(rng: &mut SimRng, state: &mut ShadowState) -> SimOp {
     if state.in_tx {
+        let sp_count = state.savepoint_count();
+        if sp_count > 0 && rng.chance_pct(45) {
+            let sp_name = state
+                .savepoint_name(rng.gen_usize(sp_count))
+                .expect("savepoint exists")
+                .to_owned();
+            return if rng.chance_pct(45) {
+                state.rollback_to_savepoint(&sp_name);
+                SimOp::ExecSql {
+                    sql: format!("ROLLBACK TO SAVEPOINT {sp_name};"),
+                    policy: ParityPolicy::Strict,
+                }
+            } else {
+                state.release_savepoint(&sp_name);
+                SimOp::ExecSql {
+                    sql: format!("RELEASE SAVEPOINT {sp_name};"),
+                    policy: ParityPolicy::Strict,
+                }
+            };
+        }
+        if sp_count < 3 && rng.chance_pct(35) {
+            let sp_name = if sp_count > 0 && rng.chance_pct(30) {
+                // Exercise duplicate nested savepoint names.
+                state
+                    .savepoint_name(0)
+                    .expect("savepoint 0 exists")
+                    .to_owned()
+            } else {
+                format!("sp_{}", state.alloc_id())
+            };
+            state.push_savepoint(&sp_name);
+            return SimOp::ExecSql {
+                sql: format!("SAVEPOINT {sp_name};"),
+                policy: ParityPolicy::Strict,
+            };
+        }
         if rng.chance_pct(15) {
+            state.vacuumed_since_dml = true;
             return SimOp::ExecSql {
                 sql: "VACUUM;".to_owned(),
                 policy: ParityPolicy::Strict,
@@ -1018,7 +1296,7 @@ fn gen_tx_control(rng: &mut SimRng, state: &mut ShadowState) -> SimOp {
 }
 
 fn gen_lifecycle(rng: &mut SimRng, state: &mut ShadowState, _mode: StoreMode) -> SimOp {
-    if rng.chance_pct(50) {
+    if !state.foreign_keys_enabled && rng.chance_pct(50) {
         state.reopened_once = true;
         SimOp::ReopenMainHandle
     } else {

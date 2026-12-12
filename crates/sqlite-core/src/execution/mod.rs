@@ -76,6 +76,7 @@ pub enum ExecutionResult {
 
 /// Kind of SQL constraint violated during DML execution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ConstraintKind {
     /// `UNIQUE` index or column/table constraint.
     Unique,
@@ -103,6 +104,7 @@ impl fmt::Display for ConstraintKind {
 
 /// Unified errors returned by the SQL engine across parsing, planning, schema, and storage.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum EngineError {
     /// SQL lexing or parsing failure.
     Sql(SqlError),
@@ -143,8 +145,66 @@ pub enum EngineError {
     },
     /// Column name passed to `Row::get_by_name` was not found in the result header.
     ColumnNotFound(String),
+    /// Buffered query operator (`HashJoin`, `Sort`, `Aggregate`, `Distinct`) exceeded `max_operator_memory`.
+    MemoryLimitExceeded {
+        /// Operator name that exceeded the configured memory budget.
+        operator: &'static str,
+        /// Configured limit in bytes.
+        limit_bytes: usize,
+    },
     /// Runtime execution error (e.g. transaction misuse or unsupported runtime operation).
     Execution(String),
+}
+
+/// Default per-operator memory budget (64 MiB) for buffered query operators.
+pub const DEFAULT_MAX_OPERATOR_MEMORY: usize = 64 * 1024 * 1024;
+
+std::thread_local! {
+    static OPERATOR_MEMORY_LIMIT: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(DEFAULT_MAX_OPERATOR_MEMORY) };
+}
+
+struct OperatorMemoryGuard(usize);
+
+impl Drop for OperatorMemoryGuard {
+    fn drop(&mut self) {
+        OPERATOR_MEMORY_LIMIT.with(|c| c.set(self.0));
+    }
+}
+
+pub(crate) fn with_operator_memory_budget<R>(limit_bytes: usize, f: impl FnOnce() -> R) -> R {
+    let prev = OPERATOR_MEMORY_LIMIT.with(|c| c.replace(limit_bytes));
+    let _guard = OperatorMemoryGuard(prev);
+    f()
+}
+
+pub(crate) fn check_operator_memory(
+    operator: &'static str,
+    used_bytes: usize,
+) -> Result<(), EngineError> {
+    let limit_bytes = OPERATOR_MEMORY_LIMIT.with(std::cell::Cell::get);
+    if limit_bytes > 0 && used_bytes > limit_bytes {
+        return Err(EngineError::MemoryLimitExceeded {
+            operator,
+            limit_bytes,
+        });
+    }
+    Ok(())
+}
+
+#[must_use]
+pub(crate) fn estimate_value_bytes(val: &Value) -> usize {
+    let base = std::mem::size_of::<Value>();
+    match val {
+        Value::Text(s) => base + s.len(),
+        Value::Blob(b) => base + b.len(),
+        _ => base,
+    }
+}
+
+#[must_use]
+pub(crate) fn estimate_row_bytes(row: &[Value]) -> usize {
+    std::mem::size_of::<Vec<Value>>() + row.iter().map(estimate_value_bytes).sum::<usize>()
 }
 
 impl EngineError {
@@ -165,6 +225,7 @@ impl EngineError {
         }
         match self {
             Self::TypeMismatch { .. } => ErrorCode::Mismatch,
+            Self::MemoryLimitExceeded { .. } => ErrorCode::NoMem,
             Self::ColumnOutOfBounds { .. }
             | Self::ColumnNotFound(_)
             | Self::QueryReturnedNoRows
@@ -289,6 +350,13 @@ impl fmt::Display for EngineError {
                 )
             }
             Self::ColumnNotFound(name) => write!(f, "column '{name}' not found"),
+            Self::MemoryLimitExceeded {
+                operator,
+                limit_bytes,
+            } => write!(
+                f,
+                "execution memory limit exceeded in {operator} (limit: {limit_bytes} bytes)"
+            ),
             Self::Execution(msg) => write!(f, "execution error: {msg}"),
         }
     }
@@ -308,6 +376,7 @@ impl std::error::Error for EngineError {
             | Self::TypeMismatch { .. }
             | Self::ColumnOutOfBounds { .. }
             | Self::ColumnNotFound(_)
+            | Self::MemoryLimitExceeded { .. }
             | Self::Execution(_) => None,
         }
     }

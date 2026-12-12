@@ -8,8 +8,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use sqlite_core::planner::{PhysicalOperator, PhysicalPlan, PhysicalPlanner, PlanBuilder};
-use sqlite_core::sql::parse_statement;
+use sqlite_core::__internal::{
+    PhysicalOperator, PhysicalPlan, PhysicalPlanner, PlanBuilder, parse_statement,
+};
 use sqlite_core::{Database, DatabaseFile, FileJournalStore, PageSize, Value};
 
 fn sqlite_cli_path() -> PathBuf {
@@ -1002,8 +1003,7 @@ fn leaf_scan_is_index(plan: &PhysicalPlan) -> Option<bool> {
 /// depending on whether ANALYZE statistics indicate high or low selectivity.
 #[test]
 fn cost_model_switches_between_index_and_table_scan_with_stats() {
-    use sqlite_core::planner::{PhysicalPlanner, PlanBuilder};
-    use sqlite_core::sql::parse_statement;
+    use sqlite_core::__internal::{PhysicalPlanner, PlanBuilder, parse_statement};
     use sqlite_core::{DatabaseStats, IndexStats, TableStats};
 
     // Build a minimal in-memory database with a schema that has an index.

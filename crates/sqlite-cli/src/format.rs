@@ -157,7 +157,7 @@ pub fn format_execution_stats(stats: &ExecutionStats) -> String {
     out
 }
 
-/// Formats an [`EngineError`] with line/column source context and a caret when a [`sqlite_core::sql::SqlError`]
+/// Formats an [`EngineError`] with line/column source context and a caret when a `SqlError`
 /// position is available.
 #[must_use]
 pub fn format_sql_diagnostic(sql: &str, err: &EngineError) -> String {

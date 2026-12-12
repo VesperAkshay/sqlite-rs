@@ -118,7 +118,7 @@ pub struct RightmostLeafHint {
 
 /// Page access and mutation workspace used by multi-page B-tree mutators.
 ///
-/// Implemented both by [`StagedPages`] (for standalone `plan_*` calls) and by
+/// Implemented both by `StagedPages` (for standalone `plan_*` calls) and by
 /// transaction-aware pager caches (for direct zero-copy read / in-place write execution).
 pub trait BtreeWorkspace {
     /// Usable byte count per page (`page_size - reserved_bytes`).
@@ -1151,68 +1151,27 @@ pub(super) fn commit_leaf_cell_delete_in_place(
         ));
     }
 
-    let (prev, curr) = find_enclosing_freeblocks(page, first_fb, start, cell_len)?;
-    let right_coalesce = curr != 0 && start + cell_len == curr;
-    let (merged_size, merged_next) = if right_coalesce {
-        let nn = usize::from(read_u16_be(page, curr)?);
-        let ns = usize::from(read_u16_be(page, curr + 2)?);
-        (cell_len + ns, nn)
-    } else {
-        (cell_len, curr)
-    };
-    let next_u16 = u16::try_from(merged_next).map_err(|_| BtreeError::PageFull)?;
-    let left_coalesce_total = if let Some((p_off, p_size)) = prev
-        && p_off + p_size == start
-    {
-        Some((
-            p_off,
-            u16::try_from(p_size + merged_size).map_err(|_| BtreeError::PageFull)?,
-        ))
-    } else {
-        None
-    };
-    let (merged_u16, start_u16) = (
-        u16::try_from(merged_size).map_err(|_| BtreeError::PageFull)?,
-        u16::try_from(start).map_err(|_| BtreeError::PageFull)?,
-    );
+    let existing_frag = view.fragmented_free_bytes();
+    if cell_len < 4 && usize::from(existing_frag) + cell_len > 60 {
+        return Ok(false);
+    }
 
-    recorder.save_range(page, header_offset + 1, 7);
-    recorder.save_range(page, start, cell_len);
+    recorder.save_range(page, header_offset + 3, 2);
     recorder.save_pointer_shift(del_shift);
-    if right_coalesce {
-        recorder.save_range(page, curr, 4);
-    }
-    if let Some((p_off, _)) = prev {
-        recorder.save_range(
-            page,
-            p_off,
-            if left_coalesce_total.is_some() { 4 } else { 2 },
-        );
-    }
-
     page.copy_within(del_ptr_off + 2..pointer_end, del_ptr_off);
     page[pointer_end - 2..pointer_end].fill(0);
     page[header_offset + 3..header_offset + 5].copy_from_slice(&new_count.to_be_bytes());
-    if right_coalesce {
-        page[curr..curr + 4].fill(0);
-    }
-    page[start..start + cell_len].fill(0);
 
-    if let Some((p_off, total_size)) = left_coalesce_total {
-        page[p_off..p_off + 2].copy_from_slice(&next_u16.to_be_bytes());
-        page[p_off + 2..p_off + 4].copy_from_slice(&total_size.to_be_bytes());
-    } else {
-        page[start..start + 2].copy_from_slice(&next_u16.to_be_bytes());
-        page[start + 2..start + 4].copy_from_slice(&merged_u16.to_be_bytes());
-        if let Some((p_off, _)) = prev {
-            page[p_off..p_off + 2].copy_from_slice(&start_u16.to_be_bytes());
-        } else {
-            page[header_offset + 1..header_offset + 3].copy_from_slice(&start_u16.to_be_bytes());
-        }
-    }
-
-    trim_leading_freeblock_if_at_content_start(page, header_offset, content_start, recorder)
-        .map(|()| true)
+    reclaim_free_span_in_page(
+        page,
+        header_offset,
+        content_start,
+        first_fb,
+        existing_frag,
+        start,
+        cell_len,
+        recorder,
+    )
 }
 
 pub(super) fn apply_leaf_cell_delete_in_place(
@@ -1271,7 +1230,7 @@ fn free_overflow_chain_from(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn reclaim_free_span_in_page(
     page: &mut [u8],
     header_offset: usize,
@@ -1300,24 +1259,46 @@ fn reclaim_free_span_in_page(
     }
 
     let (prev, curr) = find_enclosing_freeblocks(page, first_fb, span_start, span_len)?;
-    let right_coalesce = curr != 0 && span_start + span_len == curr;
+    let right_gap = if curr != 0 {
+        curr.saturating_sub(span_start + span_len)
+    } else {
+        usize::MAX
+    };
+    let right_coalesce = curr != 0 && right_gap <= 3;
     let (merged_size, merged_next) = if right_coalesce {
         let nn = usize::from(read_u16_be(page, curr)?);
         let ns = usize::from(read_u16_be(page, curr + 2)?);
-        (span_len + ns, nn)
+        (span_len + right_gap + ns, nn)
     } else {
         (span_len, curr)
     };
     let next_u16 = u16::try_from(merged_next).map_err(|_| BtreeError::PageFull)?;
+    let left_gap = if let Some((p_off, p_size)) = prev {
+        span_start.saturating_sub(p_off + p_size)
+    } else {
+        usize::MAX
+    };
     let left_coalesce_total = if let Some((p_off, p_size)) = prev
-        && p_off + p_size == span_start
+        && left_gap <= 3
     {
         Some((
             p_off,
-            u16::try_from(p_size + merged_size).map_err(|_| BtreeError::PageFull)?,
+            u16::try_from(p_size + left_gap + merged_size).map_err(|_| BtreeError::PageFull)?,
         ))
     } else {
         None
+    };
+    let absorbed_frag = (if right_coalesce { right_gap } else { 0 })
+        + (if left_coalesce_total.is_some() {
+            left_gap
+        } else {
+            0
+        });
+    let Ok(absorbed_frag_u8) = u8::try_from(absorbed_frag) else {
+        return Ok(false);
+    };
+    let Some(new_frag) = existing_frag.checked_sub(absorbed_frag_u8) else {
+        return Ok(false);
     };
     let (merged_u16, start_u16) = (
         u16::try_from(merged_size).map_err(|_| BtreeError::PageFull)?,
@@ -1325,8 +1306,14 @@ fn reclaim_free_span_in_page(
     );
 
     recorder.save_range(page, header_offset + 1, 2);
+    if absorbed_frag_u8 > 0 {
+        recorder.save_range(page, header_offset + 7, 1);
+    }
     recorder.save_range(page, span_start, span_len);
     if right_coalesce {
+        if right_gap > 0 {
+            recorder.save_range(page, span_start + span_len, right_gap);
+        }
         recorder.save_range(page, curr, 4);
     }
     if let Some((p_off, _)) = prev {
@@ -1335,10 +1322,22 @@ fn reclaim_free_span_in_page(
             p_off,
             if left_coalesce_total.is_some() { 4 } else { 2 },
         );
+        if left_coalesce_total.is_some() && left_gap > 0 {
+            recorder.save_range(page, span_start - left_gap, left_gap);
+        }
     }
 
+    if absorbed_frag_u8 > 0 {
+        page[header_offset + 7] = new_frag;
+    }
     if right_coalesce {
+        if right_gap > 0 {
+            page[span_start + span_len..curr].fill(0);
+        }
         page[curr..curr + 4].fill(0);
+    }
+    if left_coalesce_total.is_some() && left_gap > 0 {
+        page[span_start - left_gap..span_start].fill(0);
     }
     page[span_start..span_start + span_len].fill(0);
 

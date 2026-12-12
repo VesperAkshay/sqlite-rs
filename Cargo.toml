@@ -13,9 +13,17 @@ members = [
 [workspace.package]
 version = "0.6.0-dev"
 edition = "2024"
+rust-version = "1.89"
 license = "MIT"
 repository = "https://github.com/VesperAkshay/sqlite-rs"
 keywords = ["sqlite", "database", "sql", "btree", "embedded"]
+
+[workspace.dependencies]
+sqlite-types = { version = "0.6.0-dev", path = "crates/sqlite-types" }
+sqlite-storage = { version = "0.6.0-dev", path = "crates/sqlite-storage" }
+sqlite-journal = { version = "0.6.0-dev", path = "crates/sqlite-journal" }
+sqlite-pager = { version = "0.6.0-dev", path = "crates/sqlite-pager" }
+sqlite-core = { version = "0.6.0-dev", path = "crates/sqlite-core" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

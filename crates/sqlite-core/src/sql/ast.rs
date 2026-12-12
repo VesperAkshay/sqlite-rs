@@ -14,7 +14,7 @@ pub enum Statement {
         /// Original `CREATE TABLE` DDL snippet stored in `sqlite_schema.sql`.
         raw_sql: String,
     },
-    /// `CREATE [UNIQUE] INDEX <name> ON <table> (<columns...>)`
+    /// `CREATE [UNIQUE] INDEX <name> ON <table> (<columns...>) [WHERE <expr>]`
     CreateIndex {
         /// Index name.
         name: String,
@@ -24,6 +24,8 @@ pub enum Statement {
         unique: bool,
         /// Ordered indexed key columns.
         columns: Vec<IndexColumnDef>,
+        /// Optional partial-index `WHERE` predicate.
+        where_clause: Option<Expr>,
         /// Original `CREATE [UNIQUE] INDEX` DDL snippet stored in `sqlite_schema.sql`.
         raw_sql: String,
     },

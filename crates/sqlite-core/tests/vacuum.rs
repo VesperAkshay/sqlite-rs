@@ -12,11 +12,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use sqlite_core::__internal::TransactionManager;
 use sqlite_core::{
-    Database, DatabaseFile, EngineError, ExecutionResult, FileJournalStore, LockLevel,
-    LockableStore, PageId, PageSize, PageStore, StorageError, TransactionManager, Value,
-    WritablePageStore,
+    Database, DatabaseFile, EngineError, ExecutionResult, FileJournalStore, LockableStore, PageId,
+    PageSize, StorageError, Value, WritablePageStore,
 };
+use sqlite_storage::{LockLevel, PageStore};
 
 fn temp_db_path(label: &str) -> PathBuf {
     let nanos = SystemTime::now()

@@ -154,6 +154,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
         let schema = &mut self.schema;
         let tx_manager = &mut self.tx_manager;
         let counters = self.session_counters;
+        let mem_limit = self.max_operator_memory;
         let (outcome, exec_stats) =
             tx_manager.with_shared_read_validated(|pager, validation| {
                 schema.refresh_from_pager(pager, validation.schema_cookie)?;
@@ -167,8 +168,10 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
                 match physical {
                     PhysicalPlan::Query(op) => {
                         let (query, exec_stats) =
-                            with_session_counters(counters.0, counters.1, || {
-                                run_query_with_metrics(op, &mut &*pager, params)
+                            crate::execution::with_operator_memory_budget(mem_limit, || {
+                                with_session_counters(counters.0, counters.1, || {
+                                    run_query_with_metrics(op, &mut &*pager, params)
+                                })
                             })?;
                         Ok((ExecutionResult::Query(query), Some(exec_stats)))
                     }
@@ -340,6 +343,34 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
                     results.push(ExecutionResult::Ok);
                 }
                 Statement::Pragma {
+                    ref schema,
+                    ref name,
+                    ref arg,
+                } if name.eq_ignore_ascii_case("max_operator_memory") => {
+                    crate::execution::pragma::validate_pragma_schema(schema.as_deref())?;
+                    if let Some(arg) = arg {
+                        let bytes = match arg {
+                            crate::sql::PragmaArg::Integer(n) if *n >= 0 => {
+                                usize::try_from(*n).unwrap_or(usize::MAX)
+                            }
+                            _ => {
+                                return Err(EngineError::Execution(
+                                    "max_operator_memory must be a non-negative integer".to_owned(),
+                                ));
+                            }
+                        };
+                        self.max_operator_memory = bytes;
+                        results.push(ExecutionResult::Ok);
+                    } else {
+                        results.push(ExecutionResult::Query(QueryResult {
+                            columns: vec!["max_operator_memory".to_owned()],
+                            rows: vec![vec![super::Value::Integer(
+                                i64::try_from(self.max_operator_memory).unwrap_or(i64::MAX),
+                            )]],
+                        }));
+                    }
+                }
+                Statement::Pragma {
                     ref name, ref arg, ..
                 } if !is_mutating_pragma(name, arg.as_ref()) => {
                     results.push(self.execute_shared_read_statement(stmt)?);
@@ -461,6 +492,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
         let schema = &mut self.schema;
         let tx_manager = &mut self.tx_manager;
         let counters = self.session_counters;
+        let mem_limit = self.max_operator_memory;
         let (outcome, exec_stats) =
             tx_manager.with_shared_read_validated(|pager, validation| {
                 schema.refresh_from_pager(pager, validation.schema_cookie)?;
@@ -471,8 +503,10 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
                 match physical {
                     PhysicalPlan::Query(op) => {
                         let (query, exec_stats) =
-                            with_session_counters(counters.0, counters.1, || {
-                                run_query_with_metrics(&op, &mut &*pager, &[])
+                            crate::execution::with_operator_memory_budget(mem_limit, || {
+                                with_session_counters(counters.0, counters.1, || {
+                                    run_query_with_metrics(&op, &mut &*pager, &[])
+                                })
                             })?;
                         Ok((ExecutionResult::Query(query), Some(exec_stats)))
                     }
@@ -630,6 +664,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
                     && on_conflict.is_empty()
                     && returning.is_empty()
                 {
+                    let mut last_rowid_out = None;
                     let res = (|| -> Result<usize, EngineError> {
                         let tx = upgrade_deferred_to_write(&mut active, &mut self.schema)?;
                         let (inserted, last_rid) = try_execute_cached_insert(
@@ -640,6 +675,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
                             table,
                             columns.as_deref(),
                             values,
+                            &mut last_rowid_out,
                         )?;
                         counters.1 = inserted;
                         if let Some(rid) = last_rid {
@@ -653,7 +689,12 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
                             continue;
                         }
                         Err(err) => {
-                            counters.1 = 0;
+                            if !matches!(err, EngineError::Plan(_) | EngineError::Sql(_)) {
+                                counters.1 = 0;
+                            }
+                            if let Some(rid) = last_rowid_out {
+                                counters.0 = rid;
+                            }
                             end = BlockEnd::Failed(err);
                             break;
                         }

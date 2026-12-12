@@ -39,6 +39,7 @@ pub(super) fn execute_in_tx_ref<S: LockableStore + WritablePageStore, J: Journal
             table,
             unique,
             columns,
+            where_clause,
             raw_sql,
         } => {
             schema.catalog.create_index(
@@ -47,6 +48,7 @@ pub(super) fn execute_in_tx_ref<S: LockableStore + WritablePageStore, J: Journal
                 table,
                 *unique,
                 columns.clone(),
+                where_clause.clone(),
                 raw_sql.clone(),
             )?;
             schema.bump_generation();
@@ -58,6 +60,7 @@ pub(super) fn execute_in_tx_ref<S: LockableStore + WritablePageStore, J: Journal
             Ok(ExecutionResult::Ok)
         }
         PhysicalPlan::TableInsert(insert) => {
+            let mut last_rowid_out = None;
             let res = with_session_counters(session_counters.0, session_counters.1, || {
                 execute_insert_with_ops(
                     tx,
@@ -66,6 +69,7 @@ pub(super) fn execute_in_tx_ref<S: LockableStore + WritablePageStore, J: Journal
                     insert,
                     insert_ops,
                     params,
+                    &mut last_rowid_out,
                 )
             });
             match res {
@@ -81,6 +85,9 @@ pub(super) fn execute_in_tx_ref<S: LockableStore + WritablePageStore, J: Journal
                 }
                 Err(err) => {
                     session_counters.1 = 0;
+                    if let Some(rid) = last_rowid_out {
+                        session_counters.0 = rid;
+                    }
                     Err(err)
                 }
             }
@@ -173,12 +180,17 @@ pub(super) fn execute_in_tx_ref<S: LockableStore + WritablePageStore, J: Journal
             Ok(ExecutionResult::Ok)
         }
         PhysicalPlan::DropTable { name, if_exists } => {
-            if foreign_keys_enabled {
-                super::fk::enforce_drop_table_fk(tx, &schema.catalog, name)?;
-            }
+            let fk_deleted = if foreign_keys_enabled {
+                super::fk::enforce_drop_table_fk(tx, &schema.catalog, name)?
+            } else {
+                0
+            };
             let prev_version = schema.catalog.version();
             schema.catalog.drop_table(tx, name, *if_exists)?;
             if schema.catalog.version() != prev_version {
+                if fk_deleted > 0 {
+                    session_counters.1 = fk_deleted;
+                }
                 schema.stats = schema.catalog.load_stats_in_tx(tx)?;
                 schema.bump_generation();
             }
@@ -274,6 +286,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
 
         let schema = &mut self.schema;
         let result = self.tx_manager.run_vacuum(|pager, validation_cookie| {
+            schema.loaded_schema_cookie = None;
             schema.refresh_from_pager(pager, validation_cookie)?;
             build_vacuum_shadow_pages(pager, &schema.catalog)
         });

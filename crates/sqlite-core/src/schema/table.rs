@@ -524,8 +524,44 @@ pub struct IndexColumnSchema {
     pub descending: bool,
 }
 
+/// Validates a partial-index `WHERE` predicate (no parameters, no subqueries, valid columns).
+pub(crate) fn validate_partial_index_where(
+    expr: &Expr,
+    table: &TableSchema,
+) -> Result<(), SchemaError> {
+    crate::sql::try_visit_expr(expr, &mut |e| match e {
+        Expr::Parameter { .. } => Err(SchemaError::InvalidIndexDefinition(
+            "parameters are not allowed in partial index WHERE clauses".to_owned(),
+        )),
+        Expr::ScalarSubquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } => {
+            Err(SchemaError::InvalidIndexDefinition(
+                "subqueries are not allowed in partial index WHERE clauses".to_owned(),
+            ))
+        }
+        Expr::Column { table: qual, name } => {
+            if let Some(q) = qual
+                && !q.eq_ignore_ascii_case(&table.name)
+            {
+                return Err(SchemaError::InvalidIndexDefinition(format!(
+                    "no such column: {q}.{name}"
+                )));
+            }
+            let is_rowid = name.eq_ignore_ascii_case("rowid")
+                || name.eq_ignore_ascii_case("_rowid_")
+                || name.eq_ignore_ascii_case("oid");
+            if table.column_index(name).is_none() && !is_rowid {
+                return Err(SchemaError::InvalidIndexDefinition(format!(
+                    "no such column: {name}"
+                )));
+            }
+            Ok(true)
+        }
+        _ => Ok(true),
+    })
+}
+
 /// Resolved B-tree index metadata stored in `sqlite_schema`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct IndexSchema {
     /// Index name.
     pub name: String,
@@ -537,6 +573,8 @@ pub struct IndexSchema {
     pub unique: bool,
     /// Ordered indexed columns.
     pub columns: Vec<IndexColumnSchema>,
+    /// Optional partial-index `WHERE` predicate.
+    pub where_clause: Option<Expr>,
     /// Original `CREATE [UNIQUE] INDEX` SQL stored in `sqlite_schema.sql` (`""` for autoindexes).
     pub raw_sql: String,
     /// `true` when this index is a constraint-backed `sqlite_autoindex_*` (`sql IS NULL`).
@@ -548,13 +586,14 @@ impl IndexSchema {
     ///
     /// # Errors
     /// Returns [`SchemaError::InvalidIndexDefinition`] if the column list is empty, references
-    /// an unknown column, or specifies an unsupported collation.
+    /// an unknown column, or specifies an unsupported collation or invalid `WHERE` predicate.
     pub fn from_create_index(
         root_page: PageId,
         table: &TableSchema,
         unique: bool,
         name: String,
         columns: Vec<IndexColumnDef>,
+        where_clause: Option<Expr>,
         raw_sql: String,
     ) -> Result<Self, SchemaError> {
         if columns.is_empty() {
@@ -583,12 +622,17 @@ impl IndexSchema {
             });
         }
 
+        if let Some(ref pred) = where_clause {
+            validate_partial_index_where(pred, table)?;
+        }
+
         Ok(Self {
             name,
             table_name: table.name.clone(),
             root_page,
             unique,
             columns: resolved,
+            where_clause,
             raw_sql,
             is_autoindex: false,
         })
@@ -608,9 +652,18 @@ impl IndexSchema {
                 name,
                 unique,
                 columns,
+                where_clause,
                 raw_sql,
                 ..
-            } => Self::from_create_index(root_page, table, unique, name, columns, raw_sql),
+            } => Self::from_create_index(
+                root_page,
+                table,
+                unique,
+                name,
+                columns,
+                where_clause,
+                raw_sql,
+            ),
             _ => Err(SchemaError::InvalidCatalogRow(format!(
                 "expected CREATE INDEX SQL in sqlite_schema, found: {sql}"
             ))),
@@ -813,6 +866,126 @@ pub(crate) fn rewrite_rename_table_in_index_sql(
     let rewritten = apply_span_edits(raw_sql, vec![(target.start, target.end)], &formatted);
     validate_rewritten_index_ddl(&rewritten)?;
     Ok(rewritten)
+}
+
+/// Rewrites `old_table` -> `new_table` references inside a `CREATE VIEW ... AS <select>` body.
+pub(crate) fn rewrite_rename_table_in_view_sql(
+    raw_sql: &str,
+    old_table: &str,
+    new_table: &str,
+) -> Result<Option<String>, SchemaError> {
+    let tokens = tokenize(raw_sql)?;
+    let Some(as_pos) = tokens
+        .iter()
+        .position(|t| matches!(t.kind, TokenKind::Keyword(Keyword::As)))
+    else {
+        return Ok(None);
+    };
+
+    let mut edits = Vec::new();
+    for idx in (as_pos + 1)..tokens.len() {
+        let tok = &tokens[idx];
+        let prev_is_table_kw = idx > as_pos + 1
+            && matches!(
+                tokens[idx - 1].kind,
+                TokenKind::Keyword(Keyword::From | Keyword::Join)
+            );
+        let next_is_dot = tokens
+            .get(idx + 1)
+            .is_some_and(|next| matches!(next.kind, TokenKind::Dot));
+        if (prev_is_table_kw || next_is_dot)
+            && let Some(ident) = token_ident_name(raw_sql, tok)
+            && ident.eq_ignore_ascii_case(old_table)
+        {
+            edits.push((tok.start, tok.end));
+        }
+    }
+
+    if edits.is_empty() {
+        return Ok(None);
+    }
+
+    let formatted = format_sql_ident(new_table);
+    let rewritten = apply_span_edits(raw_sql, edits, &formatted);
+    match parse_statement(&rewritten)? {
+        Statement::CreateView { .. } => Ok(Some(rewritten)),
+        _ => Err(SchemaError::InvalidAlterTable(format!(
+            "rewritten DDL is not a valid CREATE VIEW statement: {rewritten}"
+        ))),
+    }
+}
+
+/// Rewrites `old_col` -> `new_col` in a `CREATE VIEW ... AS <select>` body when `table_name`
+/// is referenced by the view.
+pub(crate) fn rewrite_rename_column_in_view_sql(
+    raw_sql: &str,
+    table_name: &str,
+    old_col: &str,
+    new_col: &str,
+) -> Result<Option<String>, SchemaError> {
+    let tokens = tokenize(raw_sql)?;
+    let Some(as_pos) = tokens
+        .iter()
+        .position(|t| matches!(t.kind, TokenKind::Keyword(Keyword::As)))
+    else {
+        return Ok(None);
+    };
+
+    let mut references_table = false;
+    for idx in (as_pos + 1)..tokens.len() {
+        let prev_is_table_kw = idx > as_pos + 1
+            && matches!(
+                tokens[idx - 1].kind,
+                TokenKind::Keyword(Keyword::From | Keyword::Join)
+            );
+        if prev_is_table_kw
+            && let Some(ident) = token_ident_name(raw_sql, &tokens[idx])
+            && ident.eq_ignore_ascii_case(table_name)
+        {
+            references_table = true;
+            break;
+        }
+    }
+    if !references_table {
+        return Ok(None);
+    }
+
+    let mut edits = Vec::new();
+    for idx in (as_pos + 1)..tokens.len() {
+        let tok = &tokens[idx];
+        let prev_is_table_kw = idx > as_pos + 1
+            && matches!(
+                tokens[idx - 1].kind,
+                TokenKind::Keyword(Keyword::From | Keyword::Join | Keyword::As)
+            );
+        let followed_by_lparen = tokens
+            .get(idx + 1)
+            .is_some_and(|next| matches!(next.kind, TokenKind::LParen));
+        let followed_by_dot = tokens
+            .get(idx + 1)
+            .is_some_and(|next| matches!(next.kind, TokenKind::Dot));
+        if prev_is_table_kw || followed_by_lparen || followed_by_dot {
+            continue;
+        }
+        if let Some(ident) = token_ident_name(raw_sql, tok)
+            && ident.eq_ignore_ascii_case(old_col)
+        {
+            edits.push((tok.start, tok.end));
+        }
+    }
+
+    if edits.is_empty() {
+        return Ok(None);
+    }
+
+    let formatted = format_sql_ident(new_col);
+    let rewritten = apply_span_edits(raw_sql, edits, &formatted);
+    match parse_statement(&rewritten)? {
+        Statement::CreateView { .. } => Ok(Some(rewritten)),
+        _ => Err(SchemaError::InvalidAlterTable(format!(
+            "rewritten DDL is not a valid CREATE VIEW statement: {rewritten}"
+        ))),
+    }
 }
 
 /// Appends `, <raw_col_def>` before the closing `)` of `CREATE TABLE`, validating the rewritten
@@ -1044,7 +1217,8 @@ pub(crate) fn rewrite_rename_column_in_index_sql(
     let mut edits = Vec::new();
     let mut depth = 1_usize;
     let mut at_item_start = true;
-    for tok in &tokens[lparen_idx + 1..] {
+    let mut close_idx = None;
+    for (rel_idx, tok) in tokens[lparen_idx + 1..].iter().enumerate() {
         match &tok.kind {
             TokenKind::LParen => {
                 depth += 1;
@@ -1052,6 +1226,7 @@ pub(crate) fn rewrite_rename_column_in_index_sql(
             TokenKind::RParen => {
                 depth -= 1;
                 if depth == 0 {
+                    close_idx = Some(lparen_idx + 1 + rel_idx);
                     break;
                 }
             }
@@ -1067,6 +1242,32 @@ pub(crate) fn rewrite_rename_column_in_index_sql(
                 }
             }
             _ => {}
+        }
+    }
+
+    if let Some(rparen_idx) = close_idx
+        && tokens
+            .get(rparen_idx + 1)
+            .is_some_and(|t| matches!(t.kind, TokenKind::Keyword(Keyword::Where)))
+    {
+        for idx in (rparen_idx + 2)..tokens.len() {
+            let tok = &tokens[idx];
+            if matches!(tok.kind, TokenKind::Semicolon) {
+                break;
+            }
+            let followed_by_lparen = tokens
+                .get(idx + 1)
+                .is_some_and(|next| matches!(next.kind, TokenKind::LParen));
+            let followed_by_dot = tokens
+                .get(idx + 1)
+                .is_some_and(|next| matches!(next.kind, TokenKind::Dot));
+            if !followed_by_lparen
+                && !followed_by_dot
+                && let Some(ident) = token_ident_name(raw_sql, tok)
+                && ident.eq_ignore_ascii_case(old_col)
+            {
+                edits.push((tok.start, tok.end));
+            }
         }
     }
 

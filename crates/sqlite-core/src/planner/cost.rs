@@ -227,12 +227,13 @@ impl CostModel {
         let safe_outer = outer_rows.max(1.0);
         let safe_inner = inner_rows.max(1.0);
         let inner_scan = inner_pages * PAGE_SEQ_COST + safe_inner * CPU_ROW_COST;
-        let build_cost = safe_inner * 0.25;
-        let probe_cost = safe_outer * 0.12;
+        let build_setup = 50.0;
+        let build_cost = safe_inner * 0.80;
+        let probe_cost = safe_outer * 0.25;
         let out_rows = (safe_outer * safe_inner * UNANALYZED_EQ_SELECTIVITY).max(1.0);
         AccessPathCost {
             scan_rows: out_rows,
-            total_cost: inner_scan + build_cost + probe_cost,
+            total_cost: build_setup + inner_scan + build_cost + probe_cost,
         }
     }
 }

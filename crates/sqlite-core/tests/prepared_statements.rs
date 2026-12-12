@@ -9,9 +9,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use sqlite_core::planner::PlanError;
 use sqlite_core::{
-    Database, EngineError, ExecutionResult, PageSize, PreparedStatement, ToSql, Value,
+    Database, EngineError, ExecutionResult, PageSize, PlanError, PreparedStatement, ToSql, Value,
 };
 
 fn unique_db_path(label: &str) -> PathBuf {

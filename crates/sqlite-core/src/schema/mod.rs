@@ -14,8 +14,7 @@ use crate::transaction::TransactionError;
 pub use catalog::Catalog;
 pub use stats::{DatabaseStats, IndexStats, SQLITE_STAT1_SQL, SQLITE_STAT1_TABLE, TableStats};
 pub use table::{
-    BoundColumn, ColumnSchema, ForeignKeySchema, IndexColumnSchema, IndexSchema, TableSchema,
-    ViewSchema,
+    BoundColumn, ColumnSchema, ForeignKeySchema, IndexSchema, TableSchema, ViewSchema,
 };
 
 /// Errors returned while loading or mutating schema metadata.

@@ -783,6 +783,7 @@ pub(crate) struct StreamingAggregator<'a> {
     scalar_accs: Option<Vec<Accumulator>>,
     scalar_sample: Option<Vec<Value>>,
     group_table: BorrowedGroupTable,
+    buffered_bytes: usize,
 }
 
 impl<'a> StreamingAggregator<'a> {
@@ -834,6 +835,7 @@ impl<'a> StreamingAggregator<'a> {
             scalar_accs,
             scalar_sample: None,
             group_table: BorrowedGroupTable::new(),
+            buffered_bytes: 0,
         })
     }
 
@@ -868,6 +870,7 @@ impl<'a> StreamingAggregator<'a> {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     pub(crate) fn step_row<'r, R: BorrowedRowAccess<'r>>(
         &mut self,
         row: &R,
@@ -912,6 +915,12 @@ impl<'a> StreamingAggregator<'a> {
                         &self.sample_cols,
                         owned_allocs,
                     )?;
+                    self.buffered_bytes = self
+                        .buffered_bytes
+                        .saturating_add(std::mem::size_of::<GroupBucket>())
+                        .saturating_add(super::estimate_row_bytes(&sample_row))
+                        .saturating_add(64);
+                    super::check_operator_memory("Aggregate", self.buffered_bytes)?;
                     let idx = self.buckets.len();
                     self.buckets.push(GroupBucket {
                         key: owned_key,
@@ -953,6 +962,12 @@ impl<'a> StreamingAggregator<'a> {
                 &self.sample_cols,
                 owned_allocs,
             )?;
+            self.buffered_bytes = self
+                .buffered_bytes
+                .saturating_add(std::mem::size_of::<GroupBucket>())
+                .saturating_add(super::estimate_row_bytes(&sample_row))
+                .saturating_add(self.group_by.len() * std::mem::size_of::<Value>());
+            super::check_operator_memory("Aggregate", self.buffered_bytes)?;
             let idx = self.buckets.len();
             self.buckets.push(GroupBucket {
                 key: owned_key,
@@ -1289,13 +1304,16 @@ impl TopNCollector {
     }
 }
 
-pub(crate) fn deduplicate_rows(rows: Vec<Vec<Value>>) -> Vec<Vec<Value>> {
+pub(crate) fn deduplicate_rows(rows: Vec<Vec<Value>>) -> Result<Vec<Vec<Value>>, EngineError> {
     let mut seen: BTreeSet<SqliteGroupKey> = BTreeSet::new();
     let mut out = Vec::with_capacity(rows.len());
+    let mut buffered_bytes = 0usize;
     for row in rows {
         if seen.insert(SqliteGroupKey(row.clone())) {
+            buffered_bytes = buffered_bytes.saturating_add(super::estimate_row_bytes(&row) * 2);
+            super::check_operator_memory("Distinct", buffered_bytes)?;
             out.push(row);
         }
     }
-    out
+    Ok(out)
 }

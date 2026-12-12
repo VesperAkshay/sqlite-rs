@@ -3,6 +3,7 @@ name = "sqlite-journal"
 description = "SQLite DELETE-mode rollback journal serialization and hot-journal crash recovery for sqlite-rs"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 readme = "../../README.md"
@@ -14,8 +15,8 @@ default = []
 write-profile = ["sqlite-types/write-profile"]
 
 [dependencies]
-sqlite-storage = { path = "../sqlite-storage" }
-sqlite-types = { path = "../sqlite-types" }
+sqlite-storage = { workspace = true }
+sqlite-types = { workspace = true }
 
 [lints]
 workspace = true

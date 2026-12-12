@@ -1077,7 +1077,10 @@ fn policy_expects_rows(policy: ParityPolicy, sql: &str) -> bool {
         return true;
     }
     let upper = sql.trim_start().to_ascii_uppercase();
-    upper.starts_with("SELECT") || (upper.starts_with("PRAGMA") && !sql.contains('='))
+    upper.starts_with("SELECT")
+        || upper.starts_with("WITH")
+        || upper.contains(" RETURNING ")
+        || (upper.starts_with("PRAGMA") && !sql.contains('='))
 }
 
 fn maybe_run_periodic_integrity<S: LockableStore + WritablePageStore, J: JournalStore>(

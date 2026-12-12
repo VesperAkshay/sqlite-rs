@@ -268,7 +268,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> DeferredSession<'_, 
     ///
     /// # Errors
     /// Returns [`EngineError`] if parsing, planning, or execution fails, or
-    /// [`EngineError::Transaction`] with [`TransactionError::BusySnapshot`] when
+    /// [`EngineError::Transaction`] with [`crate::TransactionError::BusySnapshot`] when
     /// upgrading a stale WAL snapshot on write.
     #[allow(clippy::too_many_lines)]
     pub fn execute(&mut self, sql: &str) -> Result<Vec<ExecutionResult>, EngineError> {
@@ -294,10 +294,12 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> DeferredSession<'_, 
                 on_conflict,
                 returning,
             } = &stmt
+                && !self.foreign_keys_enabled
                 && on_conflict.is_empty()
                 && returning.is_empty()
             {
                 let tx = upgrade_deferred_to_write(&mut self.tx, self.schema)?;
+                let mut last_rowid_out = None;
                 match try_execute_cached_insert(
                     tx,
                     &self.schema.catalog,
@@ -306,6 +308,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> DeferredSession<'_, 
                     table,
                     columns.as_deref(),
                     values,
+                    &mut last_rowid_out,
                 ) {
                     Ok((inserted, last_rid)) => {
                         self.session_counters.1 = inserted;
@@ -315,7 +318,12 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> DeferredSession<'_, 
                         results.push(ExecutionResult::RowsAffected(inserted));
                     }
                     Err(err) => {
-                        self.session_counters.1 = 0;
+                        if !matches!(err, EngineError::Plan(_) | EngineError::Sql(_)) {
+                            self.session_counters.1 = 0;
+                        }
+                        if let Some(rid) = last_rowid_out {
+                            self.session_counters.0 = rid;
+                        }
                         return Err(err);
                     }
                 }
@@ -469,7 +477,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Drop for DeferredSes
     }
 }
 
-/// Interactive session holding an explicit write transaction over a [`Database`].
+/// Interactive session holding an explicit write transaction over a [`super::Database`].
 pub struct TransactionSession<'tx, S: LockableStore + WritablePageStore, J: JournalStore> {
     pub(super) db_id: u64,
     pub(super) tx: Option<WriteTransaction<'tx, S, J>>,
@@ -659,7 +667,7 @@ impl<'db, S: LockableStore + WritablePageStore, J: JournalStore> TransactionSess
     /// Executes a [`PreparedStatement`] inside this open write transaction with zero plan cloning.
     ///
     /// # Errors
-    /// Returns [`EngineError`] if the statement belongs to another [`Database`], the transaction
+    /// Returns [`EngineError`] if the statement belongs to another [`super::Database`], the transaction
     /// is closed, or planning/execution fails.
     #[allow(clippy::too_many_lines)]
     pub fn execute_prepared(
@@ -705,6 +713,8 @@ impl<'db, S: LockableStore + WritablePageStore, J: JournalStore> TransactionSess
                 })?;
                 self.savepoints.clear();
                 self.rolled_back = true;
+                self.schema.loaded_schema_cookie = None;
+                self.schema.bump_generation();
                 self.insert_cache.clear();
                 self.insert_ops.clear();
                 tx.rollback()?;
@@ -834,12 +844,14 @@ impl<'db, S: LockableStore + WritablePageStore, J: JournalStore> TransactionSess
                 on_conflict,
                 returning,
             } = &stmt
+                && !self.foreign_keys_enabled
                 && on_conflict.is_empty()
                 && returning.is_empty()
             {
                 let tx = self.tx.as_mut().ok_or_else(|| {
                     EngineError::Execution("transaction already closed".to_owned())
                 })?;
+                let mut last_rowid_out = None;
                 match try_execute_cached_insert(
                     tx,
                     &self.schema.catalog,
@@ -848,6 +860,7 @@ impl<'db, S: LockableStore + WritablePageStore, J: JournalStore> TransactionSess
                     table,
                     columns.as_deref(),
                     values,
+                    &mut last_rowid_out,
                 ) {
                     Ok((inserted, last_rid)) => {
                         self.session_counters.1 = inserted;
@@ -857,7 +870,12 @@ impl<'db, S: LockableStore + WritablePageStore, J: JournalStore> TransactionSess
                         results.push(ExecutionResult::RowsAffected(inserted));
                     }
                     Err(err) => {
-                        self.session_counters.1 = 0;
+                        if !matches!(err, EngineError::Plan(_) | EngineError::Sql(_)) {
+                            self.session_counters.1 = 0;
+                        }
+                        if let Some(rid) = last_rowid_out {
+                            self.session_counters.0 = rid;
+                        }
                         return Err(err);
                     }
                 }
@@ -900,6 +918,8 @@ impl<'db, S: LockableStore + WritablePageStore, J: JournalStore> TransactionSess
                     })?;
                     self.savepoints.clear();
                     self.rolled_back = true;
+                    self.schema.loaded_schema_cookie = None;
+                    self.schema.bump_generation();
                     self.insert_cache.clear();
                     self.insert_ops.clear();
                     tx.rollback()?;

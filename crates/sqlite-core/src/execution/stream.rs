@@ -1007,6 +1007,7 @@ impl<R: QueryReader> HashJoinStream<'_, R> {
         } else {
             &self.right_columns
         };
+        let mut buffered_bytes = 0usize;
         while let Some(brow) = bstream.next_row(ctx)? {
             let mut keys = Vec::with_capacity(self.hash_keys.len());
             let mut has_null = false;
@@ -1036,6 +1037,11 @@ impl<R: QueryReader> HashJoinStream<'_, R> {
             if has_null {
                 continue;
             }
+            buffered_bytes = buffered_bytes
+                .saturating_add(super::estimate_row_bytes(&brow))
+                .saturating_add(super::estimate_row_bytes(&keys))
+                .saturating_add(std::mem::size_of::<HashBuildEntry>());
+            super::check_operator_memory("HashJoin", buffered_bytes)?;
             let row_idx = self.build_rows.len();
             self.build_rows.push(brow);
             let hash = hash_join_keys(&keys, &self.hash_keys);

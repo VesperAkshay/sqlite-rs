@@ -17,6 +17,7 @@ pub struct Database<S: LockableStore, J> {
     pub(super) last_execution_stats: ExecutionStats,
     pub(super) session_counters: (i64, usize),
     pub(super) foreign_keys_enabled: bool,
+    pub(super) max_operator_memory: usize,
 }
 
 impl Database<DatabaseFile, FileJournalStore> {
@@ -121,6 +122,7 @@ pub struct OpenOptions {
     page_size: Option<PageSize>,
     cache_capacity: usize,
     busy_timeout: Duration,
+    max_operator_memory: usize,
 }
 
 impl Default for OpenOptions {
@@ -140,6 +142,7 @@ impl OpenOptions {
             page_size: None,
             cache_capacity: DEFAULT_CACHE_CAPACITY,
             busy_timeout: Duration::ZERO,
+            max_operator_memory: crate::execution::DEFAULT_MAX_OPERATOR_MEMORY,
         }
     }
 
@@ -178,6 +181,14 @@ impl OpenOptions {
         self
     }
 
+    /// Sets the per-operator memory budget (in bytes) for buffered query operators (`HashJoin`,
+    /// `Sort`, `Aggregate`, `Distinct`). `0` disables the limit.
+    #[must_use]
+    pub const fn max_operator_memory(mut self, bytes: usize) -> Self {
+        self.max_operator_memory = bytes;
+        self
+    }
+
     /// Opens or creates the database at `path` using the configured options.
     ///
     /// # Errors
@@ -203,6 +214,7 @@ impl OpenOptions {
         if !self.busy_timeout.is_zero() {
             db.set_busy_timeout(self.busy_timeout);
         }
+        db.set_max_operator_memory(self.max_operator_memory);
         Ok(db)
     }
 }
@@ -217,7 +229,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
         Self::from_tx_manager(tx_manager)
     }
 
-    /// Constructs a [`Database`] using an explicit [`WalStore`] implementation
+    /// Constructs a [`Database`] using an explicit [`sqlite_journal::WalStore`] implementation
     /// (e.g. a fault-injecting WAL wrapper in `sqlite-sim`).
     ///
     /// # Errors
@@ -243,7 +255,19 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
             last_execution_stats: ExecutionStats::default(),
             session_counters: (0, 0),
             foreign_keys_enabled: false,
+            max_operator_memory: crate::execution::DEFAULT_MAX_OPERATOR_MEMORY,
         })
+    }
+
+    /// Returns the configured per-operator memory budget in bytes (`0` = unlimited).
+    #[must_use]
+    pub const fn max_operator_memory(&self) -> usize {
+        self.max_operator_memory
+    }
+
+    /// Sets the per-operator memory budget in bytes (`0` = unlimited).
+    pub const fn set_max_operator_memory(&mut self, bytes: usize) {
+        self.max_operator_memory = bytes;
     }
 
     /// Returns the rowid of the most recent successful row `INSERT` on this connection.
@@ -579,7 +603,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
             .physical
             .clone();
         let bound_params = stmt.bound_values().to_vec();
-        open_rows_from_plan(
+        let mut rows = open_rows_from_plan(
             RowsReader::OwnedRead(rtx),
             &self.schema.catalog,
             &plan,
@@ -587,7 +611,9 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
             batch_hint,
             self.session_counters,
             Some(&mut self.last_execution_stats),
-        )
+        )?;
+        rows.set_max_operator_memory(self.max_operator_memory);
+        Ok(rows)
     }
 
     /// Executes a query expecting **exactly 1 row**, pulling at most 2 rows from the stream.

@@ -184,7 +184,7 @@ impl ParityPolicy {
     }
 }
 
-/// Single parameter binding passed to [`PreparedStatement::bind`] or [`PreparedStatement::bind_named`].
+/// Single parameter binding passed to `PreparedStatement::bind` or `PreparedStatement::bind_named`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PreparedBinding {
     /// 1-based positional slot binding.

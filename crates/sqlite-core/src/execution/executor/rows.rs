@@ -24,7 +24,7 @@ fn empty_cache_stats() -> CacheStats {
     }
 }
 
-/// Interactive read-only snapshot session passed to [`Database::read_transaction`].
+/// Interactive read-only snapshot session passed to [`super::Database::read_transaction`].
 pub struct ReadSession<'tx, S: LockableStore + WritablePageStore, J: JournalStore> {
     pub(super) db_id: u64,
     pub(super) tx: ReadTransaction<'tx, S, J>,
@@ -354,7 +354,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> QueryReader for Rows
 
 /// Streaming cursor over query result rows.
 ///
-/// Holds a read snapshot / shared lock (when created from [`Database`]) and releases it
+/// Holds a read snapshot / shared lock (when created from [`super::Database`]) and releases it
 /// immediately when dropped, including on early `break` or `?`.
 pub struct Rows<'tx, S: LockableStore + WritablePageStore, J: JournalStore> {
     reader: RowsReader<'tx, S, J>,
@@ -370,9 +370,14 @@ pub struct Rows<'tx, S: LockableStore + WritablePageStore, J: JournalStore> {
     session_counters: (i64, usize),
     last_execution_stats: Option<&'tx mut ExecutionStats>,
     before_cache_stats: CacheStats,
+    max_operator_memory: usize,
 }
 
 impl<'tx, S: LockableStore + WritablePageStore, J: JournalStore> Rows<'tx, S, J> {
+    pub(super) const fn set_max_operator_memory(&mut self, bytes: usize) {
+        self.max_operator_memory = bytes;
+    }
+
     /// Returns the result column headers.
     #[must_use]
     pub fn column_names(&self) -> &[String] {
@@ -395,8 +400,10 @@ impl<'tx, S: LockableStore + WritablePageStore, J: JournalStore> Rows<'tx, S, J>
             cache: std::mem::take(&mut self.cache),
             ctes: std::mem::take(&mut self.ctes),
         };
-        let res = with_session_counters(self.session_counters.0, self.session_counters.1, || {
-            self.stream.next_row(&mut ctx)
+        let res = crate::execution::with_operator_memory_budget(self.max_operator_memory, || {
+            with_session_counters(self.session_counters.0, self.session_counters.1, || {
+                self.stream.next_row(&mut ctx)
+            })
         });
         self.subqueries = ctx.subqueries;
         self.cache = ctx.cache;
@@ -452,6 +459,7 @@ impl<'tx, S: LockableStore + WritablePageStore, J: JournalStore> Rows<'tx, S, J>
             session_counters,
             last_execution_stats,
             before_cache_stats: empty_cache_stats(),
+            max_operator_memory: crate::execution::DEFAULT_MAX_OPERATOR_MEMORY,
         }
     }
 }
@@ -608,6 +616,7 @@ pub(super) fn open_rows_from_plan<
         session_counters,
         last_execution_stats,
         before_cache_stats,
+        max_operator_memory: crate::execution::DEFAULT_MAX_OPERATOR_MEMORY,
     })
 }
 

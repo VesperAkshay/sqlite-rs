@@ -3,6 +3,7 @@ name = "sqlite-pager"
 description = "Bounded LRU page cache, RAII page pins, and atomic B-tree mutation batches for sqlite-rs"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 readme = "../../README.md"
@@ -14,9 +15,9 @@ default = []
 write-profile = ["sqlite-types/write-profile"]
 
 [dependencies]
-sqlite-journal = { path = "../sqlite-journal" }
-sqlite-storage = { path = "../sqlite-storage" }
-sqlite-types = { path = "../sqlite-types" }
+sqlite-journal = { workspace = true }
+sqlite-storage = { workspace = true }
+sqlite-types = { workspace = true }
 
 [lints]
 workspace = true
