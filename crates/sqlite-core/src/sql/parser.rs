@@ -2,9 +2,10 @@
 
 use crate::sql::ast::{
     AlterTableAction, BinaryOp, ColumnDef, CompoundOp, ConflictAction, CteDef, Expr,
-    IndexColumnDef, InsertSource, JoinClause, JoinType, Literal, OrderByItem, PragmaArg, QueryBody,
-    QueryExpr, SelectItem, SelectStatement, SortDirection, Statement, TableConstraint, TableRef,
-    UnaryOp, UpsertAction, UpsertClause, UpsertTarget, UpsertTargetColumn, WithClause,
+    IndexColumnDef, InsertSource, JoinClause, JoinType, Literal, NullsOrder, OrderByItem,
+    PragmaArg, QueryBody, QueryExpr, SelectItem, SelectStatement, SortDirection, Statement,
+    TableConstraint, TableRef, UnaryOp, UpsertAction, UpsertClause, UpsertTarget,
+    UpsertTargetColumn, WithClause,
 };
 use crate::sql::error::SqlError;
 use crate::sql::lexer::{Keyword, ParameterToken, Token, TokenKind, tokenize};
@@ -229,15 +230,17 @@ impl Parser<'_> {
                 self.parse_insert(Some(with), None)
             } else if self.consume_keyword(Keyword::Replace) {
                 self.parse_insert(Some(with), Some(ConflictAction::Replace))
+            } else if self.consume_keyword(Keyword::Update) {
+                self.parse_update(Some(with))
             } else {
-                Err(self.error_here("expected SELECT or INSERT after WITH clause"))
+                Err(self.error_here("expected SELECT, INSERT, or UPDATE after WITH clause"))
             }
         } else if self.consume_keyword(Keyword::Insert) {
             self.parse_insert(None, None)
         } else if self.consume_keyword(Keyword::Replace) {
             self.parse_insert(None, Some(ConflictAction::Replace))
         } else if self.consume_keyword(Keyword::Update) {
-            self.parse_update()
+            self.parse_update(None)
         } else if self.consume_keyword(Keyword::Delete) {
             self.parse_delete()
         } else if self.consume_keyword(Keyword::Select) {
@@ -1322,7 +1325,22 @@ impl Parser<'_> {
                     let _ = self.consume_keyword(Keyword::Asc);
                     SortDirection::Asc
                 };
-                order_by.push(OrderByItem { expr, direction });
+                let nulls = if self.consume_ident_eq("NULLS") {
+                    if self.consume_ident_eq("FIRST") {
+                        Some(NullsOrder::First)
+                    } else if self.consume_ident_eq("LAST") {
+                        Some(NullsOrder::Last)
+                    } else {
+                        return Err(self.error_here("expected FIRST or LAST after NULLS"));
+                    }
+                } else {
+                    None
+                };
+                order_by.push(OrderByItem {
+                    expr,
+                    direction,
+                    nulls,
+                });
                 if !self.consume_kind(&TokenKind::Comma) {
                     break;
                 }
@@ -1357,21 +1375,32 @@ impl Parser<'_> {
 
     fn parse_joins(&mut self) -> Result<Vec<JoinClause>, SqlError> {
         let mut joins = Vec::new();
-        while let Some(join_type) = self.consume_join_prefix()? {
-            let table = self.parse_table_ref()?;
-            let on = if join_type == JoinType::Left {
-                self.expect_keyword(Keyword::On)?;
-                Some(self.parse_expr()?)
-            } else if self.consume_keyword(Keyword::On) {
-                Some(self.parse_expr()?)
+        loop {
+            if let Some(join_type) = self.consume_join_prefix()? {
+                let table = self.parse_table_ref()?;
+                let on = if join_type == JoinType::Left {
+                    self.expect_keyword(Keyword::On)?;
+                    Some(self.parse_expr()?)
+                } else if self.consume_keyword(Keyword::On) {
+                    Some(self.parse_expr()?)
+                } else {
+                    None
+                };
+                joins.push(JoinClause {
+                    join_type,
+                    table,
+                    on,
+                });
+            } else if self.consume_kind(&TokenKind::Comma) {
+                let table = self.parse_table_ref()?;
+                joins.push(JoinClause {
+                    join_type: JoinType::Inner,
+                    table,
+                    on: None,
+                });
             } else {
-                None
-            };
-            joins.push(JoinClause {
-                join_type,
-                table,
-                on,
-            });
+                break;
+            }
         }
         Ok(joins)
     }
@@ -1488,9 +1517,10 @@ impl Parser<'_> {
         Ok(None)
     }
 
-    fn parse_update(&mut self) -> Result<Statement, SqlError> {
+    fn parse_update(&mut self, with: Option<WithClause>) -> Result<Statement, SqlError> {
         let conflict_action = self.parse_optional_conflict_action()?;
         let table = self.expect_identifier()?;
+        let alias = self.parse_optional_alias()?;
         self.expect_keyword(Keyword::Set)?;
 
         let mut assignments = Vec::new();
@@ -1504,6 +1534,14 @@ impl Parser<'_> {
             }
         }
 
+        let (from, joins) = if self.consume_keyword(Keyword::From) {
+            let first = self.parse_table_ref()?;
+            let joins = self.parse_joins()?;
+            (Some(first), joins)
+        } else {
+            (None, Vec::new())
+        };
+
         let filter = if self.consume_keyword(Keyword::Where) {
             Some(self.parse_expr()?)
         } else {
@@ -1512,9 +1550,13 @@ impl Parser<'_> {
         let returning = self.parse_optional_returning()?;
 
         Ok(Statement::Update {
+            with,
             conflict_action,
             table,
+            alias,
             assignments,
+            from,
+            joins,
             filter,
             returning,
         })

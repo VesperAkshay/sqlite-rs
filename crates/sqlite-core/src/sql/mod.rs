@@ -7,9 +7,10 @@ pub mod parser;
 
 pub use ast::{
     AlterTableAction, BinaryOp, ColumnDef, CompoundOp, ConflictAction, Expr, ForeignKeyAction,
-    ForeignKeyDef, IndexColumnDef, InsertSource, JoinType, Literal, OrderByItem, PragmaArg,
-    QueryBody, QueryExpr, SelectItem, SelectStatement, SortDirection, Statement, TableConstraint,
-    TableRef, UnaryOp, UpsertAction, UpsertClause, WithClause, try_visit_expr, visit_expr,
+    ForeignKeyDef, IndexColumnDef, InsertSource, JoinType, Literal, NullsOrder, OrderByItem,
+    PragmaArg, QueryBody, QueryExpr, SelectItem, SelectStatement, SortDirection, Statement,
+    TableConstraint, TableRef, UnaryOp, UpsertAction, UpsertClause, WithClause, try_visit_expr,
+    visit_expr,
 };
 pub use error::SqlError;
 pub use lexer::{Keyword, Token, TokenKind, tokenize};

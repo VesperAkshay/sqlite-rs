@@ -276,8 +276,10 @@ pub(super) fn execute_upsert_rows<S: LockableStore + WritablePageStore, J: Journ
                         let dummy_update_plan = UpdatePlan {
                             conflict_action: ConflictAction::Abort,
                             schema: schema.clone(),
+                            alias: None,
                             indexes: target.indexes.iter().map(|i| i.schema.clone()).collect(),
                             assignments: assignments.clone(),
+                            from: None,
                             filter: None,
                             subqueries: Vec::new(),
                             returning: Vec::new(),

@@ -20,7 +20,7 @@ use crate::planner::ProjectedColumn;
 use crate::planner::plan::is_aggregate_function_name;
 use crate::schema::BoundColumn;
 use crate::schema::table::real_to_exact_i64;
-use crate::sql::{Expr, OrderByItem, SortDirection};
+use crate::sql::{Expr, NullsOrder, OrderByItem, SortDirection};
 
 #[derive(Clone)]
 pub(crate) struct SqliteGroupKey(pub(crate) Vec<Value>);
@@ -1189,9 +1189,22 @@ pub(crate) fn compare_sort_keys(
 ) -> Ordering {
     for (idx, item) in order_by.iter().enumerate() {
         let collation = collations.get(idx).copied().unwrap_or(Collation::Binary);
-        let cmp = match item.direction {
-            SortDirection::Asc => keys_a[idx].sqlite_cmp_collation(&keys_b[idx], collation),
-            SortDirection::Desc => keys_b[idx].sqlite_cmp_collation(&keys_a[idx], collation),
+        let a = &keys_a[idx];
+        let b = &keys_b[idx];
+        let cmp = match (matches!(a, Value::Null), matches!(b, Value::Null)) {
+            (true, true) => Ordering::Equal,
+            (true, false) => match item.effective_nulls() {
+                NullsOrder::First => Ordering::Less,
+                NullsOrder::Last => Ordering::Greater,
+            },
+            (false, true) => match item.effective_nulls() {
+                NullsOrder::First => Ordering::Greater,
+                NullsOrder::Last => Ordering::Less,
+            },
+            (false, false) => match item.direction {
+                SortDirection::Asc => a.sqlite_cmp_collation(b, collation),
+                SortDirection::Desc => b.sqlite_cmp_collation(a, collation),
+            },
         };
         if cmp != Ordering::Equal {
             return cmp;

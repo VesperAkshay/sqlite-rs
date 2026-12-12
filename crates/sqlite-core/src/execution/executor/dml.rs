@@ -6,9 +6,9 @@ use super::{
     ProjectedColumn, QueryResult, RangeBoundExpr, RecordScratch, ResolvedInsertTarget, ScanControl,
     SchemaError, TableLeafCell, TableSchema, UpdatePlan, Value, WritablePageStore,
     WriteTransaction, apply_value_affinity, check_constraint_passes, collect_expr_required_cols,
-    decode_record, eval_bound_expr_ref, eval_expr_with_params, execute_upsert_rows, is_truthy,
-    is_truthy_ref, materialize_row_owned, max_record_cols_needed, run_query_with_metrics,
-    validate_insert_values,
+    decode_record, eval_bound_expr_ref, eval_bound_expr_with_params, eval_expr_with_params,
+    execute_upsert_rows, is_truthy, is_truthy_ref, materialize_row_owned, max_record_cols_needed,
+    run_query_with_metrics, validate_insert_values,
 };
 use crate::schema::ColumnSchema;
 
@@ -1042,12 +1042,75 @@ pub(super) struct PendingUpdate {
 }
 
 #[allow(clippy::too_many_lines)]
+type UpdateTargetRow = (i64, Vec<Value>, Option<Vec<Value>>);
+
+fn collect_update_targets<S: LockableStore + WritablePageStore, J: JournalStore>(
+    tx: &WriteTransaction<'_, S, J>,
+    plan: &UpdatePlan,
+    access: &DmlAccessPlan,
+    from_op: Option<&PhysicalOperator>,
+    params: &[Value],
+) -> Result<(Vec<BoundColumn>, Vec<UpdateTargetRow>), EngineError> {
+    if let (Some(from_plan), Some(from_op)) = (&plan.from, from_op) {
+        let from_res = {
+            let mut reader = tx;
+            let (q, _) = run_query_with_metrics(from_op, &mut reader, params)?;
+            q
+        };
+        let target_rows = collect_dml_target_rows(tx, &plan.schema, None, access, params)?;
+        let mut combined_columns =
+            BoundColumn::from_table(&from_plan.target_qualifier, &plan.schema);
+        combined_columns.extend(from_plan.from_columns.iter().cloned());
+
+        let mut matched = Vec::with_capacity(target_rows.len());
+        let mut scratch = Vec::with_capacity(combined_columns.len());
+        for (old_rowid, old_row) in target_rows {
+            let mut matched_combined: Option<Vec<Value>> = None;
+            for from_row in &from_res.rows {
+                scratch.clear();
+                scratch.extend(old_row.iter().cloned());
+                scratch.extend(from_row.iter().cloned());
+                if let Some(ref pred) = plan.filter {
+                    let cond = eval_bound_expr_with_params(
+                        pred,
+                        &combined_columns,
+                        &scratch,
+                        &[],
+                        &[],
+                        params,
+                    )?;
+                    if !is_truthy(&cond) {
+                        continue;
+                    }
+                }
+                matched_combined = Some(scratch.clone());
+            }
+            if let Some(c_row) = matched_combined {
+                matched.push((old_rowid, old_row, Some(c_row)));
+            }
+        }
+        Ok((combined_columns, matched))
+    } else {
+        let target_rows =
+            collect_dml_target_rows(tx, &plan.schema, plan.filter.as_ref(), access, params)?;
+        let target_qualifier = plan.alias.as_deref().unwrap_or(&plan.schema.name);
+        let cols = BoundColumn::from_table(target_qualifier, &plan.schema);
+        let rows = target_rows
+            .into_iter()
+            .map(|(rid, row)| (rid, row, None))
+            .collect();
+        Ok((cols, rows))
+    }
+}
+
+#[allow(clippy::too_many_lines)]
 pub(super) fn execute_update<S: LockableStore + WritablePageStore, J: JournalStore>(
     tx: &mut WriteTransaction<'_, S, J>,
     catalog: &super::Catalog,
     foreign_keys_enabled: bool,
     plan: &UpdatePlan,
     access: &DmlAccessPlan,
+    from_op: Option<&PhysicalOperator>,
     params: &[Value],
 ) -> Result<(usize, Option<QueryResult>), EngineError> {
     #[cfg(feature = "write-profile")]
@@ -1056,8 +1119,7 @@ pub(super) fn execute_update<S: LockableStore + WritablePageStore, J: JournalSto
     if foreign_keys_enabled && !plan.schema.foreign_keys.is_empty() {
         super::fk::validate_child_fk_parents_cols(catalog, &plan.schema, Some(&modified_cols))?;
     }
-    let target_rows =
-        collect_dml_target_rows(tx, &plan.schema, plan.filter.as_ref(), access, params)?;
+    let (eval_columns, target_rows) = collect_update_targets(tx, plan, access, from_op, params)?;
     let rowid_alias_idx = plan.schema.rowid_alias_index();
     let touches_rowid_alias = rowid_alias_idx.is_some_and(|alias| {
         plan.assignments
@@ -1072,10 +1134,12 @@ pub(super) fn execute_update<S: LockableStore + WritablePageStore, J: JournalSto
         let mut staged = Vec::with_capacity(target_rows.len());
         let mut ret_rows =
             (!plan.returning.is_empty()).then(|| Vec::with_capacity(target_rows.len()));
-        for (old_rowid, old_row) in target_rows {
+        for (old_rowid, old_row, combined_row) in target_rows {
+            let eval_row = combined_row.as_deref().unwrap_or(&old_row);
             let mut updated = old_row.clone();
             for (col_idx, expr) in &plan.assignments {
-                let raw = eval_expr_with_params(expr, &plan.schema.columns, &old_row, &[], params)?;
+                let raw =
+                    eval_bound_expr_with_params(expr, &eval_columns, eval_row, &[], &[], params)?;
                 updated[*col_idx] = plan.schema.columns[*col_idx].apply_affinity(raw);
             }
 
@@ -1236,7 +1300,7 @@ pub(super) fn execute_update<S: LockableStore + WritablePageStore, J: JournalSto
         let mut deferred_fk = Vec::new();
         let mut visited_deletes = HashSet::new();
         let mut visited_updates = HashSet::new();
-        for (old_rowid, old_row) in target_rows {
+        for (old_rowid, old_row, combined_row) in target_rows {
             // In OR REPLACE / OR IGNORE / OR FAIL, verify the target row still exists (may have been
             // deleted by an earlier OR REPLACE iteration).
             if tx
@@ -1245,9 +1309,11 @@ pub(super) fn execute_update<S: LockableStore + WritablePageStore, J: JournalSto
             {
                 continue;
             }
+            let eval_row = combined_row.as_deref().unwrap_or(&old_row);
             let mut updated = old_row.clone();
             for (col_idx, expr) in &plan.assignments {
-                let raw = eval_expr_with_params(expr, &plan.schema.columns, &old_row, &[], params)?;
+                let raw =
+                    eval_bound_expr_with_params(expr, &eval_columns, eval_row, &[], &[], params)?;
                 updated[*col_idx] = plan.schema.columns[*col_idx].apply_affinity(raw);
             }
             if plan.conflict_action == ConflictAction::Replace {

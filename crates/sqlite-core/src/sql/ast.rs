@@ -89,12 +89,20 @@ pub enum Statement {
     },
     /// `UPDATE [OR <action>] <table> SET col = expr, ... [WHERE <expr>] [RETURNING ...]`
     Update {
+        /// Optional `WITH` CTE clause.
+        with: Option<WithClause>,
         /// Conflict resolution policy (`ABORT` by default).
         conflict_action: ConflictAction,
         /// Target table name.
         table: String,
+        /// Optional target table alias.
+        alias: Option<String>,
         /// Column assignments `(column_name, value_expr)`.
         assignments: Vec<(String, Expr)>,
+        /// Optional `FROM` source table or subquery.
+        from: Option<TableRef>,
+        /// Optional `JOIN` clauses in `FROM`.
+        joins: Vec<JoinClause>,
         /// Optional `WHERE` predicate.
         filter: Option<Expr>,
         /// Optional `RETURNING` projection list.
@@ -536,6 +544,15 @@ pub enum SortDirection {
     Desc,
 }
 
+/// Null ordering for `ORDER BY`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NullsOrder {
+    /// `NULL` values sort before non-`NULL` values (`NULLS FIRST`).
+    First,
+    /// `NULL` values sort after non-`NULL` values (`NULLS LAST`).
+    Last,
+}
+
 /// Single `ORDER BY` clause term.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OrderByItem {
@@ -543,6 +560,36 @@ pub struct OrderByItem {
     pub expr: Expr,
     /// Sort direction.
     pub direction: SortDirection,
+    /// Explicit null ordering (`None` uses SQLite's default: `FIRST` for `ASC`, `LAST` for `DESC`).
+    pub nulls: Option<NullsOrder>,
+}
+
+impl OrderByItem {
+    /// Returns the effective null ordering (`NullsOrder::First` for `ASC` by default,
+    /// `NullsOrder::Last` for `DESC` by default).
+    #[must_use]
+    pub const fn effective_nulls(&self) -> NullsOrder {
+        match self.nulls {
+            Some(nulls) => nulls,
+            None => match self.direction {
+                SortDirection::Asc => NullsOrder::First,
+                SortDirection::Desc => NullsOrder::Last,
+            },
+        }
+    }
+
+    /// Returns `true` when the effective null ordering matches SQLite's native index order
+    /// (`ASC` -> `NULLS FIRST`, `DESC` -> `NULLS LAST`).
+    #[must_use]
+    pub const fn nulls_match_default(&self) -> bool {
+        match (self.direction, self.nulls) {
+            (_, None)
+            | (SortDirection::Asc, Some(NullsOrder::First))
+            | (SortDirection::Desc, Some(NullsOrder::Last)) => true,
+            (SortDirection::Asc, Some(NullsOrder::Last))
+            | (SortDirection::Desc, Some(NullsOrder::First)) => false,
+        }
+    }
 }
 
 /// SQL expression AST node.

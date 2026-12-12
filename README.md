@@ -1,5 +1,9 @@
 <div align="center">
 
+<img src="./assets/logo.png" alt="sqlite-rs logo" width="260" />
+
+<br /><br />
+
 <img src="./assets/hero-banner.svg" alt="sqlite-rs — SQLite Format 3 B-Tree & WAL database engine in safe Rust" width="100%" />
 
 <br />

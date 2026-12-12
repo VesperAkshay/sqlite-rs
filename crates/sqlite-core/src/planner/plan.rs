@@ -402,6 +402,17 @@ pub struct InsertPlan {
     pub returning: Vec<ProjectedColumn>,
 }
 
+/// Validated `FROM` source plan for an `UPDATE ... FROM` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UpdateFromPlan {
+    /// Target table qualifier (alias if provided, otherwise target table name).
+    pub target_qualifier: String,
+    /// Logical `SELECT` plan producing the `FROM` + `JOIN` rows.
+    pub from_query: Box<LogicalPlan>,
+    /// Bound columns for the `FROM` + `JOIN` output.
+    pub from_columns: Vec<BoundColumn>,
+}
+
 /// Validated logical plan for an `UPDATE` statement.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UpdatePlan {
@@ -409,10 +420,14 @@ pub struct UpdatePlan {
     pub conflict_action: ConflictAction,
     /// Resolved schema of the target table.
     pub schema: TableSchema,
+    /// Optional target table alias.
+    pub alias: Option<String>,
     /// Secondary indexes maintained on the target table.
     pub indexes: Vec<IndexSchema>,
     /// Ordered `(column_index, assigned_expr)` pairs.
     pub assignments: Vec<(usize, Expr)>,
+    /// Optional `FROM` source plan for `UPDATE ... FROM`.
+    pub from: Option<UpdateFromPlan>,
     /// Optional `WHERE` predicate expression.
     pub filter: Option<Expr>,
     /// Planned subqueries appearing in `SET` or `WHERE` expressions.
@@ -701,15 +716,23 @@ impl PlanBuilder {
             )
             .map(LogicalPlan::Insert),
             Statement::Update {
+                with,
                 conflict_action,
                 table,
+                alias,
                 assignments,
+                from,
+                joins,
                 filter,
                 returning,
             } => Self::plan_update(
+                with,
                 conflict_action,
                 &table,
+                alias,
                 assignments,
+                from,
+                joins,
                 filter,
                 returning,
                 catalog,
@@ -800,10 +823,15 @@ impl PlanBuilder {
         })
     }
 
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn plan_update(
+        with: Option<WithClause>,
         conflict_action: ConflictAction,
         table: &str,
+        alias: Option<String>,
         assignments: Vec<(String, Expr)>,
+        from: Option<crate::sql::TableRef>,
+        joins: Vec<crate::sql::ast::JoinClause>,
         filter: Option<Expr>,
         returning: Vec<SelectItem>,
         catalog: &Catalog,
@@ -821,9 +849,80 @@ impl PlanBuilder {
             .cloned()
             .ok_or_else(|| PlanError::TableNotFound(table.to_owned()))?;
 
+        let mut cte_scope = Vec::new();
+        let mut planned_ctes = Vec::new();
+        if let Some(w) = with {
+            Self::plan_with_clause(w, catalog, &mut cte_scope, &mut planned_ctes)?;
+        }
+
+        let target_qualifier = alias.clone().unwrap_or_else(|| schema.name.clone());
+        let mut combined_columns = BoundColumn::from_table(&target_qualifier, &schema);
+
+        let update_from = if let Some(from_ref) = from {
+            let mut seen_qualifiers = vec![target_qualifier.clone()];
+            let (from_schema, _, from_qualifier, _) =
+                resolve_table_ref(from_ref.clone(), 0, catalog, &cte_scope)?;
+            if seen_qualifiers
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(&from_qualifier))
+            {
+                return Err(PlanError::DuplicateTableAlias(from_qualifier));
+            }
+            seen_qualifiers.push(from_qualifier.clone());
+            let mut from_columns = BoundColumn::from_table(&from_qualifier, &from_schema);
+
+            for (join_idx, join) in joins.iter().enumerate() {
+                let (join_schema, _, qualifier, _) =
+                    resolve_table_ref(join.table.clone(), join_idx + 1, catalog, &cte_scope)?;
+                if seen_qualifiers
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(&qualifier))
+                {
+                    return Err(PlanError::DuplicateTableAlias(qualifier));
+                }
+                seen_qualifiers.push(qualifier.clone());
+                from_columns.extend(BoundColumn::from_table(&qualifier, &join_schema));
+            }
+
+            combined_columns.extend(from_columns.iter().cloned());
+
+            let from_select = SelectStatement {
+                distinct: false,
+                columns: vec![SelectItem::Wildcard { table: None }],
+                from: Some(from_ref),
+                joins,
+                filter: None,
+                group_by: Vec::new(),
+                having: None,
+                order_by: Vec::new(),
+                limit: None,
+                offset: None,
+            };
+            let mut dummy_outer = false;
+            let body_plan =
+                Self::plan_select_arm(from_select, catalog, &cte_scope, &[], &mut dummy_outer)?;
+            let from_query = if planned_ctes.is_empty() {
+                body_plan
+            } else {
+                LogicalPlan::WithQuery(Box::new(WithQueryPlan {
+                    ctes: planned_ctes,
+                    body: Box::new(body_plan),
+                }))
+            };
+            Some(UpdateFromPlan {
+                target_qualifier,
+                from_query: Box::new(from_query),
+                from_columns,
+            })
+        } else {
+            None
+        };
+
         let mut resolved_assignments = Vec::with_capacity(assignments.len());
         let mut seen_cols = Vec::with_capacity(assignments.len());
         let mut subqueries = Vec::new();
+        let mut dummy_aggs = Vec::new();
+        let mut dummy_outer = false;
         for (col_name, value_expr) in assignments {
             let idx = schema
                 .column_index(&col_name)
@@ -838,12 +937,40 @@ impl PlanBuilder {
                 });
             }
             seen_cols.push(idx);
-            validate_expr_columns(&value_expr, &schema, &[], catalog, &mut subqueries)?;
+            let mut sq_ctx = SubqueryPlanCtx {
+                catalog,
+                ctes: &cte_scope,
+                outer_scopes: Vec::new(),
+                subqueries: &mut subqueries,
+                used_outer: &mut dummy_outer,
+            };
+            validate_select_expr(
+                &value_expr,
+                &combined_columns,
+                &[],
+                false,
+                &mut dummy_aggs,
+                Some(&mut sq_ctx),
+            )?;
             resolved_assignments.push((idx, value_expr));
         }
 
         if let Some(ref predicate) = filter {
-            validate_expr_columns(predicate, &schema, &[], catalog, &mut subqueries)?;
+            let mut sq_ctx = SubqueryPlanCtx {
+                catalog,
+                ctes: &cte_scope,
+                outer_scopes: Vec::new(),
+                subqueries: &mut subqueries,
+                used_outer: &mut dummy_outer,
+            };
+            validate_select_expr(
+                predicate,
+                &combined_columns,
+                &[],
+                false,
+                &mut dummy_aggs,
+                Some(&mut sq_ctx),
+            )?;
         }
         let resolved_returning = resolve_returning_items(&schema, None, returning, catalog)?;
 
@@ -851,7 +978,9 @@ impl PlanBuilder {
             conflict_action,
             indexes: catalog.indexes_for_table(&schema.name),
             schema,
+            alias,
             assignments: resolved_assignments,
+            from: update_from,
             filter,
             subqueries,
             returning: resolved_returning,

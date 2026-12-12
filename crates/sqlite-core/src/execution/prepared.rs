@@ -730,12 +730,22 @@ fn statement_contains_parameter(stmt: &Statement) -> bool {
                 })
         }
         Statement::Update {
+            with,
             assignments,
+            from,
+            joins,
             filter,
             returning,
             ..
         } => {
-            assignments.iter().any(|(_, e)| expr_contains_param(e))
+            with.as_ref()
+                .is_some_and(|w| w.ctes.iter().any(|c| query_contains_param(&c.query)))
+                || assignments.iter().any(|(_, e)| expr_contains_param(e))
+                || from.as_ref().is_some_and(table_ref_contains_param)
+                || joins.iter().any(|j| {
+                    table_ref_contains_param(&j.table)
+                        || j.on.as_ref().is_some_and(expr_contains_param)
+                })
                 || filter.as_ref().is_some_and(expr_contains_param)
                 || returning.iter().any(|item| match item {
                     crate::sql::SelectItem::Expr { expr, .. } => expr_contains_param(expr),

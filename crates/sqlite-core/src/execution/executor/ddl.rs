@@ -92,7 +92,11 @@ pub(super) fn execute_in_tx_ref<S: LockableStore + WritablePageStore, J: Journal
                 }
             }
         }
-        PhysicalPlan::TableUpdate { plan, access } => {
+        PhysicalPlan::TableUpdate {
+            plan,
+            access,
+            from_op,
+        } => {
             let res = with_session_counters(session_counters.0, session_counters.1, || {
                 execute_update(
                     tx,
@@ -100,6 +104,7 @@ pub(super) fn execute_in_tx_ref<S: LockableStore + WritablePageStore, J: Journal
                     foreign_keys_enabled,
                     plan,
                     access,
+                    from_op.as_deref(),
                     params,
                 )
             });

@@ -193,6 +193,8 @@ pub enum PhysicalPlan {
         plan: UpdatePlan,
         /// Selected access path for locating target rows.
         access: DmlAccessPlan,
+        /// Optional `FROM` source physical operator for `UPDATE ... FROM`.
+        from_op: Option<Box<PhysicalOperator>>,
     },
     /// Filtered B-tree table + index deletion with planned access path.
     TableDelete {
@@ -549,15 +551,20 @@ impl PhysicalPlanner {
                 })
             }
             LogicalPlan::Update(update) => {
-                let access = select_dml_access_plan(
-                    &update.schema,
-                    &update.indexes,
-                    update.filter.as_ref(),
-                    stats,
-                );
+                let dml_filter = if update.from.is_some() {
+                    None
+                } else {
+                    update.filter.as_ref()
+                };
+                let access =
+                    select_dml_access_plan(&update.schema, &update.indexes, dml_filter, stats);
+                let from_op = update.from.as_ref().map(|from_plan| {
+                    Box::new(Self::plan_query_op((*from_plan.from_query).clone(), stats))
+                });
                 PhysicalPlan::TableUpdate {
                     plan: update,
                     access,
+                    from_op,
                 }
             }
             LogicalPlan::Delete(delete) => {
@@ -915,7 +922,7 @@ pub fn explain_physical_plan(plan: &PhysicalPlan) -> Vec<Vec<Value>> {
         PhysicalPlan::DropView { name, .. } => lines.push(format!("DROP VIEW {name}")),
         PhysicalPlan::AlterTable { table, .. } => lines.push(format!("ALTER TABLE {table}")),
         PhysicalPlan::TableInsert(p) => lines.push(format!("INSERT INTO {}", p.target.schema.name)),
-        PhysicalPlan::TableUpdate { plan, access } => {
+        PhysicalPlan::TableUpdate { plan, access, .. } => {
             lines.push(format!("UPDATE {}", plan.schema.name));
             lines.push(format_dml_access_line(&plan.schema, access));
         }
@@ -2252,6 +2259,9 @@ fn check_order_by_alignment(
             .any(|c| c.column_index == col_idx);
         if fixed_by_eq {
             continue;
+        }
+        if !item.nulls_match_default() {
+            return (false, false);
         }
         suffix_terms.push((
             col_idx,
