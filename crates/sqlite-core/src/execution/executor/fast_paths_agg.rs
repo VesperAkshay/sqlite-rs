@@ -137,7 +137,7 @@ pub(super) fn collect_cols_with_aliases(
             needed.fill(true);
             Ok(())
         }
-        Expr::Exists { .. } | Expr::ScalarSubquery(_) => {
+        Expr::Exists { .. } | Expr::ScalarSubquery(_) | Expr::Window(_) => {
             needed.fill(true);
             Ok(())
         }

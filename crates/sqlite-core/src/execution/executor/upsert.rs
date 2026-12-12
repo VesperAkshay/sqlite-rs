@@ -437,7 +437,10 @@ pub(super) fn qualify_unqualified_columns(expr: &Expr, target_qual: &str) -> Exp
                 .collect(),
             negated: *negated,
         },
-        Expr::InSubquery { .. } | Expr::Exists { .. } | Expr::ScalarSubquery(_) => expr.clone(),
+        Expr::InSubquery { .. }
+        | Expr::Exists { .. }
+        | Expr::ScalarSubquery(_)
+        | Expr::Window(_) => expr.clone(),
         Expr::Case {
             operand,
             when_clauses,

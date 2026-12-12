@@ -262,6 +262,36 @@ pub(in crate::execution) fn eval_physical_query_with_ctx<R: QueryReader>(
             *ctx.stats = stats_placeholder;
             res
         }
+        PhysicalOperator::Window {
+            input,
+            row_columns,
+            aggregate,
+            windows,
+            projections,
+            order_by,
+        } => {
+            let rows = eval_row_stream_with_ctx(input, ctx, outer)?;
+            let params = ctx.params;
+            let mut stats_placeholder = std::mem::take(ctx.stats);
+            let sq = if ctx.has_active_scope(outer) {
+                Some(SubqueryEnv { driver: ctx, outer })
+            } else {
+                None
+            };
+            let res = crate::execution::window::eval_window_with_sq(
+                rows,
+                row_columns,
+                aggregate.as_ref(),
+                windows,
+                projections,
+                order_by,
+                params,
+                &mut stats_placeholder,
+                sq,
+            );
+            *ctx.stats = stats_placeholder;
+            res
+        }
         PhysicalOperator::Distinct { input } => {
             let mut result = eval_physical_query_with_ctx(input, ctx, outer)?;
             result.rows = deduplicate_rows(result.rows)?;
@@ -640,7 +670,8 @@ pub(super) fn operator_output_columns(op: &PhysicalOperator) -> Option<Vec<Strin
             Some(columns.iter().map(|c| c.name.clone()).collect())
         }
         PhysicalOperator::Sort { projections, .. }
-        | PhysicalOperator::Aggregate { projections, .. } => {
+        | PhysicalOperator::Aggregate { projections, .. }
+        | PhysicalOperator::Window { projections, .. } => {
             Some(projections.iter().map(|c| c.name.clone()).collect())
         }
         PhysicalOperator::Compound { output_columns, .. } => {

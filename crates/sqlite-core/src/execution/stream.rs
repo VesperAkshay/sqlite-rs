@@ -349,6 +349,7 @@ macro_rules! build_stream_body {
             | PhysicalOperator::Compound { .. }
             | PhysicalOperator::Sort { .. }
             | PhysicalOperator::Aggregate { .. }
+            | PhysicalOperator::Window { .. }
             | PhysicalOperator::Distinct { .. } => {
                 let res = eval_physical_query_with_ctx($op, $ctx, $outer)?;
                 Ok(Box::new(SliceStream {

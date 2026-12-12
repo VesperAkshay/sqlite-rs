@@ -986,6 +986,7 @@ fn leaf_scan_is_index(plan: &PhysicalPlan) -> Option<bool> {
             | PhysicalOperator::Filter { input, .. }
             | PhysicalOperator::Sort { input, .. }
             | PhysicalOperator::Aggregate { input, .. }
+            | PhysicalOperator::Window { input, .. }
             | PhysicalOperator::Distinct { input }
             | PhysicalOperator::Limit { input, .. }
             | PhysicalOperator::SubqueryScan { input, .. }

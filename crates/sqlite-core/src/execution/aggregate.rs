@@ -144,7 +144,7 @@ enum ArgSource {
     General,
 }
 
-enum Accumulator {
+pub(crate) enum Accumulator {
     CountAll(u64),
     CountExpr {
         count: u64,
@@ -173,7 +173,7 @@ enum Accumulator {
 }
 
 #[derive(Default)]
-struct DistinctSet {
+pub(crate) struct DistinctSet {
     values: Vec<Value>,
     buckets: HashMap<u64, Vec<usize>>,
 }
@@ -191,13 +191,21 @@ impl Accumulator {
                 "expected aggregate function, found {expr:?}"
             )));
         };
-        let distinct_seen = if *distinct {
+        Self::from_parts(name, *wildcard, *distinct)
+    }
+
+    pub(crate) fn from_parts(
+        name: &str,
+        wildcard: bool,
+        distinct: bool,
+    ) -> Result<Self, EngineError> {
+        let distinct_seen = if distinct {
             Some(DistinctSet::default())
         } else {
             None
         };
         match name.to_ascii_uppercase().as_str() {
-            "COUNT" if *wildcard => Ok(Self::CountAll(0)),
+            "COUNT" if wildcard => Ok(Self::CountAll(0)),
             "COUNT" => Ok(Self::CountExpr {
                 count: 0,
                 distinct_seen,
@@ -323,7 +331,42 @@ impl Accumulator {
         }
     }
 
-    fn step_borrowed(&mut self, val: ValueRef<'_>, owned_allocs: &mut u64) {
+    pub(crate) fn step_count_all(&mut self) {
+        if let Self::CountAll(n) = self {
+            *n = n.saturating_add(1);
+        }
+    }
+
+    pub(crate) fn step_group_concat(
+        &mut self,
+        val: ValueRef<'_>,
+        sep: Option<ValueRef<'_>>,
+        owned_allocs: &mut u64,
+    ) {
+        if let Self::GroupConcat { buf, distinct_seen } = self {
+            if matches!(val, ValueRef::Null) {
+                return;
+            }
+            if is_seen_distinct(distinct_seen.as_mut(), val, owned_allocs) {
+                return;
+            }
+            let item_text = value_to_text_cow(val);
+            if let Some(existing) = buf {
+                if let Some(sep_v) = sep {
+                    if !matches!(sep_v, ValueRef::Null) {
+                        existing.push_str(&value_to_text_cow(sep_v));
+                    }
+                } else {
+                    existing.push(',');
+                }
+                existing.push_str(&item_text);
+            } else {
+                *buf = Some(item_text.into_owned());
+            }
+        }
+    }
+
+    pub(crate) fn step_borrowed(&mut self, val: ValueRef<'_>, owned_allocs: &mut u64) {
         if matches!(val, ValueRef::Null) {
             return;
         }
@@ -417,7 +460,7 @@ impl Accumulator {
         }
     }
 
-    fn finalize(self) -> Result<Value, EngineError> {
+    pub(crate) fn finalize(self) -> Result<Value, EngineError> {
         match self {
             Self::CountAll(n) | Self::CountExpr { count: n, .. } => {
                 Ok(Value::Integer(i64::try_from(n).unwrap_or(i64::MAX)))
@@ -681,7 +724,7 @@ fn collect_non_agg_cols(
             needed.fill(true);
             Ok(())
         }
-        Expr::Exists { .. } | Expr::ScalarSubquery(_) => {
+        Expr::Exists { .. } | Expr::ScalarSubquery(_) | Expr::Window(_) => {
             needed.fill(true);
             Ok(())
         }
@@ -772,6 +815,8 @@ pub(crate) fn compute_aggregate_needed_cols(
 
 /// Streaming group-by and aggregate evaluator that feeds borrowed rows directly into
 /// accumulators without materializing an intermediate `Vec<Vec<Value>>` table.
+pub(crate) type AggregateGroup = (Vec<Value>, Vec<Value>);
+
 pub(crate) struct StreamingAggregator<'a> {
     row_columns: &'a [BoundColumn],
     group_by: &'a [Expr],
@@ -1102,6 +1147,62 @@ impl<'a> StreamingAggregator<'a> {
             columns: headers,
             rows: entries.into_iter().map(|(r, _)| r).collect(),
         })
+    }
+
+    pub(crate) fn finalize_groups_with_sq(
+        mut self,
+        having: Option<&Expr>,
+        params: &[Value],
+        mut sq: Option<SubqueryEnv<'_, '_>>,
+    ) -> Result<Vec<AggregateGroup>, EngineError> {
+        let buckets = if let Some(accs) = self.scalar_accs.take() {
+            let sample_row = if let Some(sample) = self.scalar_sample.take() {
+                sample
+            } else if self.sample_cols.is_empty() {
+                Vec::new()
+            } else {
+                vec![Value::Null; self.row_columns.len()]
+            };
+            vec![GroupBucket {
+                key: GroupKey::Multi(Vec::new()),
+                hash: 0,
+                sample_row,
+                accumulators: accs,
+            }]
+        } else {
+            self.buckets
+        };
+
+        let mut groups = Vec::with_capacity(buckets.len());
+        for bucket in buckets {
+            let values: Vec<Value> = bucket
+                .accumulators
+                .into_iter()
+                .map(Accumulator::finalize)
+                .collect::<Result<Vec<Value>, _>>()?;
+            if let Some(having_expr) = having {
+                let bindings: Vec<AggregateBinding<'_>> = self
+                    .aggregates
+                    .iter()
+                    .zip(&values)
+                    .map(|(expr, value)| AggregateBinding { expr, value })
+                    .collect();
+                let cond = eval_bound_expr_with_sq(
+                    having_expr,
+                    self.row_columns,
+                    &bucket.sample_row,
+                    &[],
+                    &bindings,
+                    params,
+                    sq.as_mut().map(SubqueryEnv::reborrow),
+                )?;
+                if !is_truthy(&cond) {
+                    continue;
+                }
+            }
+            groups.push((bucket.sample_row, values));
+        }
+        Ok(groups)
     }
 }
 

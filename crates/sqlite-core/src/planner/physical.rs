@@ -7,7 +7,7 @@ use sqlite_types::{Affinity, Collation, Value};
 use crate::planner::join::plan_join_pipeline;
 use crate::planner::{
     CompoundSelectPlan, ConstantSelectPlan, CostModel, DeletePlan, LogicalCte, LogicalPlan,
-    LogicalSubquery, PlannedInsertSource, PlannedUpsertClause, ProjectedColumn,
+    LogicalSubquery, PlannedInsertSource, PlannedUpsertClause, PlannedWindow, ProjectedColumn,
     ResolvedInsertTarget, SelectPlan, TableBinding, TableSource, UpdatePlan, WithQueryPlan,
 };
 use crate::schema::{BoundColumn, ColumnSchema, DatabaseStats, IndexSchema, TableSchema};
@@ -15,6 +15,17 @@ use crate::sql::{
     BinaryOp, ColumnDef, CompoundOp, ConflictAction, Expr, IndexColumnDef, JoinType, Literal,
     OrderByItem, QueryExpr, SortDirection, TableConstraint, UnaryOp, try_visit_expr, visit_expr,
 };
+
+/// Optional pre-window grouping/aggregation specification attached to [`PhysicalOperator::Window`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowAggregateSpec {
+    /// `GROUP BY` expressions.
+    pub group_by: Vec<Expr>,
+    /// Unique aggregate expressions to accumulate per group.
+    pub aggregates: Vec<Expr>,
+    /// Optional post-aggregation `HAVING` predicate.
+    pub having: Option<Expr>,
+}
 
 /// Transaction-control directive emitted by [`PhysicalPlanner`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -356,6 +367,21 @@ pub enum PhysicalOperator {
         /// Optional `ORDER BY` sort keys over groups/aggregates/aliases.
         order_by: Vec<OrderByItem>,
     },
+    /// Evaluates SQL window functions (optionally after grouping/aggregation), projects, and sorts.
+    Window {
+        /// Upstream row source.
+        input: Box<PhysicalOperator>,
+        /// Bound column metadata matching upstream row values.
+        row_columns: Vec<BoundColumn>,
+        /// Optional grouping/aggregation stage run before window evaluation.
+        aggregate: Option<WindowAggregateSpec>,
+        /// Unique resolved window calls referenced by projections or `ORDER BY`.
+        windows: Vec<PlannedWindow>,
+        /// Output column projections.
+        projections: Vec<ProjectedColumn>,
+        /// Optional `ORDER BY` sort keys.
+        order_by: Vec<OrderByItem>,
+    },
     /// Eliminates duplicate projected rows while preserving input order.
     Distinct {
         /// Upstream query operator.
@@ -681,7 +707,16 @@ impl PhysicalPlanner {
                 predicate,
             };
         }
-        op = if select.order_by.is_empty() {
+        op = if !select.windows.is_empty() {
+            PhysicalOperator::Window {
+                input: Box::new(op),
+                row_columns: Vec::new(),
+                aggregate: None,
+                windows: select.windows,
+                projections: select.projections,
+                order_by: select.order_by,
+            }
+        } else if select.order_by.is_empty() {
             PhysicalOperator::Projection {
                 input: Box::new(op),
                 row_columns: Vec::new(),
@@ -718,9 +753,11 @@ impl PhysicalPlanner {
 
     fn plan_select_op(mut select: SelectPlan, stats: &DatabaseStats) -> PhysicalOperator {
         let is_aggregate = !select.group_by.is_empty() || !select.aggregates.is_empty();
+        let has_windows = !select.windows.is_empty();
 
         if select.joins.is_empty()
             && !is_aggregate
+            && !has_windows
             && !select.distinct
             && matches!(select.from_source, TableSource::BaseTable)
         {
@@ -752,7 +789,20 @@ impl PhysicalPlanner {
         };
         let subqueries = std::mem::take(&mut select.subqueries);
 
-        let mut op = if is_aggregate {
+        let mut op = if has_windows {
+            PhysicalOperator::Window {
+                input: Box::new(source_op),
+                row_columns,
+                aggregate: is_aggregate.then_some(WindowAggregateSpec {
+                    group_by: select.group_by,
+                    aggregates: select.aggregates,
+                    having: select.having,
+                }),
+                windows: select.windows,
+                projections: select.projections,
+                order_by: select.order_by,
+            }
+        } else if is_aggregate {
             PhysicalOperator::Aggregate {
                 input: Box::new(source_op),
                 row_columns,
@@ -1068,6 +1118,28 @@ fn collect_op_lines(op: &PhysicalOperator, out: &mut Vec<String>) {
                 out.push("USE TEMP B-TREE FOR ORDER BY".to_owned());
             }
         }
+        PhysicalOperator::Window {
+            input,
+            aggregate,
+            order_by,
+            ..
+        } => {
+            collect_op_lines(input, out);
+            if let Some(agg) = aggregate {
+                if agg.group_by.is_empty() {
+                    out.push("AGGREGATE".to_owned());
+                } else {
+                    out.push("USE TEMP B-TREE FOR GROUP BY".to_owned());
+                }
+                if agg.having.is_some() {
+                    out.push("HAVING FILTER".to_owned());
+                }
+            }
+            out.push("WINDOW".to_owned());
+            if !order_by.is_empty() {
+                out.push("USE TEMP B-TREE FOR ORDER BY".to_owned());
+            }
+        }
         PhysicalOperator::Distinct { input } => {
             collect_op_lines(input, out);
             out.push("USE TEMP B-TREE FOR DISTINCT".to_owned());
@@ -1271,6 +1343,7 @@ fn select_dml_access_plan(
             group_by: Vec::new(),
             having: None,
             aggregates: Vec::new(),
+            windows: Vec::new(),
             order_by: Vec::new(),
             limit: None,
             offset: None,
@@ -1379,6 +1452,7 @@ pub(crate) fn plan_table_source_costed(
             None
         },
         aggregates: Vec::new(),
+        windows: Vec::new(),
         order_by: order_by_for_table,
         limit: None,
         offset: None,
@@ -1485,6 +1559,7 @@ pub(crate) fn plan_table_source_costed(
     (op, seq_cost.scan_rows, seq_cost.total_cost, false)
 }
 
+#[allow(clippy::too_many_lines)]
 fn estimate_physical_op_cardinality(op: &PhysicalOperator, stats: &DatabaseStats) -> (f64, f64) {
     match op {
         PhysicalOperator::TableScan { schema } => CostModel::estimate_table_size(schema, stats),
@@ -1559,6 +1634,20 @@ fn estimate_physical_op_cardinality(op: &PhysicalOperator, stats: &DatabaseStats
                 (1.0, c)
             } else {
                 ((r * 0.2).max(1.0), c)
+            }
+        }
+        PhysicalOperator::Window {
+            aggregate, input, ..
+        } => {
+            let (r, c) = estimate_physical_op_cardinality(input, stats);
+            if let Some(agg) = aggregate {
+                if agg.group_by.is_empty() {
+                    (1.0, c)
+                } else {
+                    ((r * 0.2).max(1.0), c)
+                }
+            } else {
+                (r, c)
             }
         }
         PhysicalOperator::HashJoin { left, right, .. }
@@ -2468,6 +2557,7 @@ fn is_bind_constant_expr(expr: &Expr) -> bool {
     try_visit_expr(expr, &mut |e| match e {
         Expr::Column { .. }
         | Expr::Function { .. }
+        | Expr::Window(_)
         | Expr::Collate { .. }
         | Expr::InSubquery { .. }
         | Expr::Exists { .. }

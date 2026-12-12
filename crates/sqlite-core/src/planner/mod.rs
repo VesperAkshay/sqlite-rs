@@ -11,13 +11,13 @@ pub use cost::CostModel;
 pub use physical::{
     DmlAccessPlan, HashJoinKey, PhysicalCte, PhysicalInsertPlan, PhysicalInsertSource,
     PhysicalOperator, PhysicalPlan, PhysicalPlanner, PhysicalSubquery, RangeBoundExpr, TxControlOp,
-    explain_physical_plan,
+    WindowAggregateSpec, explain_physical_plan,
 };
 pub use plan::{
     CompoundSelectPlan, ConstantSelectPlan, DeletePlan, InsertPlanCache, LogicalCte, LogicalPlan,
     LogicalSubquery, PlanBuilder, PlannedInsertSource, PlannedUpsertAction, PlannedUpsertClause,
-    ProjectedColumn, ResolvedInsertTarget, SelectPlan, TableBinding, TableSource, UpdatePlan,
-    UpsertConflictTarget, WithQueryPlan, validate_insert_values,
+    PlannedWindow, ProjectedColumn, ResolvedInsertTarget, SelectPlan, TableBinding, TableSource,
+    UpdatePlan, UpsertConflictTarget, WithQueryPlan, validate_insert_values,
 };
 
 /// Errors produced while validating and planning SQL statements.

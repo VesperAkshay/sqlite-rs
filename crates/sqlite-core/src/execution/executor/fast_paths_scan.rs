@@ -953,7 +953,8 @@ pub(super) fn expr_has_column_ref(expr: &Expr) -> bool {
         Expr::Column { .. }
         | Expr::InSubquery { .. }
         | Expr::Exists { .. }
-        | Expr::ScalarSubquery(_) => true,
+        | Expr::ScalarSubquery(_)
+        | Expr::Window(_) => true,
         Expr::Function { args, filter, .. } => {
             args.iter().any(expr_has_column_ref)
                 || filter.as_deref().is_some_and(expr_has_column_ref)

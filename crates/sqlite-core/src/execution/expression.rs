@@ -420,7 +420,7 @@ pub(crate) fn collect_expr_required_cols(
             needed.fill(true);
             Ok(())
         }
-        Expr::Exists { .. } | Expr::ScalarSubquery(_) => {
+        Expr::Exists { .. } | Expr::ScalarSubquery(_) | Expr::Window(_) => {
             needed.fill(true);
             Ok(())
         }
@@ -515,6 +515,16 @@ fn eval_expr_in_scope<'a, R: BorrowedRowAccess<'a>>(
                 )));
             }
             eval_scalar_function(name, args, columns, row, aliases, aggregates, params, sq)
+        }
+        Expr::Window(_) => {
+            for binding in aggregates {
+                if binding.expr == expr {
+                    return Ok(EvalVal::Borrowed(binding.value.as_ref()));
+                }
+            }
+            Err(EngineError::Execution(format!(
+                "unbound window expression: {expr:?}"
+            )))
         }
         Expr::Unary { op, expr } => {
             eval_unary(*op, expr, columns, row, aliases, aggregates, params, sq)

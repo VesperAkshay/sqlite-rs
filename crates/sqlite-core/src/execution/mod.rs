@@ -8,6 +8,7 @@ pub mod prepared;
 pub mod scan;
 mod stream;
 pub mod vacuum;
+pub mod window;
 
 use std::fmt;
 

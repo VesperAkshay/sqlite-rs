@@ -11,8 +11,9 @@ use crate::schema::table::parse_collation_name;
 use crate::schema::{BoundColumn, Catalog, ColumnSchema, IndexSchema, TableSchema};
 use crate::sql::{
     AlterTableAction, BinaryOp, ColumnDef, CompoundOp, ConflictAction, Expr, IndexColumnDef,
-    InsertSource, JoinType, Literal, OrderByItem, PragmaArg, QueryBody, QueryExpr, SelectItem,
-    SelectStatement, Statement, TableConstraint, TableRef, UpsertAction, UpsertClause, WithClause,
+    InsertSource, JoinType, Literal, NamedWindowDef, OrderByItem, PragmaArg, QueryBody, QueryExpr,
+    SelectItem, SelectStatement, Statement, TableConstraint, TableRef, UpsertAction, UpsertClause,
+    WindowCall, WindowFrame, WindowFrameBound, WindowFrameUnits, WindowRef, WindowSpec, WithClause,
     try_visit_expr, visit_expr,
 };
 
@@ -511,6 +512,15 @@ pub struct LogicalJoin {
 }
 
 /// Validated logical plan for a `SELECT` query.
+/// Resolved window call paired with its fully expanded [`WindowSpec`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlannedWindow {
+    /// Original [`Expr::Window`] AST node used as the expression-binding key.
+    pub expr: Expr,
+    /// Fully resolved window specification (named/chained windows expanded).
+    pub spec: WindowSpec,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct SelectPlan {
     /// Primary `FROM` table schema (synthesized for derived tables and CTEs).
@@ -537,6 +547,8 @@ pub struct SelectPlan {
     pub having: Option<Expr>,
     /// Unique aggregate function calls referenced by projections, `HAVING`, or `ORDER BY`.
     pub aggregates: Vec<Expr>,
+    /// Unique resolved window function calls referenced by projections or `ORDER BY`.
+    pub windows: Vec<PlannedWindow>,
     /// Optional `ORDER BY` sort keys.
     pub order_by: Vec<OrderByItem>,
     /// Optional `LIMIT` row count expression.
@@ -556,6 +568,8 @@ pub struct ConstantSelectPlan {
     pub projections: Vec<ProjectedColumn>,
     /// Optional `WHERE` predicate expression.
     pub filter: Option<Expr>,
+    /// Unique resolved window function calls referenced by projections or `ORDER BY`.
+    pub windows: Vec<PlannedWindow>,
     /// Optional `ORDER BY` sort keys.
     pub order_by: Vec<OrderByItem>,
     /// Optional `LIMIT` row count expression.
@@ -894,6 +908,7 @@ impl PlanBuilder {
                 filter: None,
                 group_by: Vec::new(),
                 having: None,
+                windows: Vec::new(),
                 order_by: Vec::new(),
                 limit: None,
                 offset: None,
@@ -1351,6 +1366,7 @@ impl PlanBuilder {
                 stmt.filter,
                 !stmt.group_by.is_empty(),
                 stmt.having.is_some(),
+                &stmt.windows,
                 stmt.order_by,
                 stmt.limit,
                 stmt.offset,
@@ -1412,6 +1428,7 @@ impl PlanBuilder {
         }
 
         let mut aggregates = Vec::new();
+        let mut window_exprs = Vec::new();
         let projections = {
             let mut sq_ctx = SubqueryPlanCtx {
                 catalog,
@@ -1425,6 +1442,7 @@ impl PlanBuilder {
                 &seen_qualifiers,
                 &output_columns,
                 &mut aggregates,
+                Some(&mut window_exprs),
                 Some(&mut sq_ctx),
             )?
         };
@@ -1502,15 +1520,33 @@ impl PlanBuilder {
                 subqueries: &mut subqueries,
                 used_outer,
             };
-            validate_select_expr(
+            validate_select_expr_with_windows(
                 &item.expr,
                 &output_columns,
                 &aliases,
                 true,
                 &mut aggregates,
+                Some(&mut window_exprs),
                 Some(&mut sq_ctx),
             )?;
         }
+        let named_windows = {
+            let mut sq_ctx = SubqueryPlanCtx {
+                catalog,
+                ctes: cte_scope,
+                outer_scopes: outer_scopes.to_vec(),
+                subqueries: &mut subqueries,
+                used_outer,
+            };
+            resolve_named_windows(
+                &stmt.windows,
+                &output_columns,
+                true,
+                &mut aggregates,
+                Some(&mut sq_ctx),
+            )?
+        };
+        let windows = resolve_planned_windows(window_exprs, &named_windows)?;
         if let Some(ref lim) = stmt.limit {
             ensure_no_column_refs(lim)?;
         }
@@ -1531,6 +1567,7 @@ impl PlanBuilder {
             group_by,
             having: stmt.having,
             aggregates,
+            windows,
             order_by: stmt.order_by,
             limit: stmt.limit,
             offset: stmt.offset,
@@ -1538,13 +1575,14 @@ impl PlanBuilder {
         })))
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn plan_constant_select(
         distinct: bool,
         columns: Vec<SelectItem>,
         filter: Option<Expr>,
         has_group_by: bool,
         has_having: bool,
+        named_window_defs: &[NamedWindowDef],
         order_by: Vec<OrderByItem>,
         limit: Option<Expr>,
         offset: Option<Expr>,
@@ -1555,6 +1593,7 @@ impl PlanBuilder {
         mut subqueries: Vec<LogicalSubquery>,
     ) -> Result<LogicalPlan, PlanError> {
         let mut dummy_aggs = Vec::new();
+        let mut window_exprs = Vec::new();
         let mut projections = Vec::with_capacity(columns.len());
         for item in columns {
             match item {
@@ -1569,12 +1608,13 @@ impl PlanBuilder {
                         subqueries: &mut subqueries,
                         used_outer,
                     };
-                    validate_select_expr(
+                    validate_select_expr_with_windows(
                         &expr,
                         &[],
                         &[],
                         false,
                         &mut dummy_aggs,
+                        Some(&mut window_exprs),
                         Some(&mut sq_ctx),
                     )?;
                     let name = alias.unwrap_or_else(|| infer_projection_name(&expr));
@@ -1599,6 +1639,13 @@ impl PlanBuilder {
         }
         let aliases: Vec<&str> = projections.iter().map(|p| p.name.as_str()).collect();
         for item in &order_by {
+            if matches!(
+                &item.expr,
+                Expr::Column { table: None, name }
+                    if aliases.iter().any(|alias| alias.eq_ignore_ascii_case(name))
+            ) {
+                continue;
+            }
             let mut sq_ctx = SubqueryPlanCtx {
                 catalog,
                 ctes: cte_scope,
@@ -1606,15 +1653,33 @@ impl PlanBuilder {
                 subqueries: &mut subqueries,
                 used_outer,
             };
-            validate_select_expr(
+            validate_select_expr_with_windows(
                 &item.expr,
                 &[],
                 &aliases,
                 false,
                 &mut dummy_aggs,
+                Some(&mut window_exprs),
                 Some(&mut sq_ctx),
             )?;
         }
+        let named_windows = {
+            let mut sq_ctx = SubqueryPlanCtx {
+                catalog,
+                ctes: cte_scope,
+                outer_scopes: outer_scopes.to_vec(),
+                subqueries: &mut subqueries,
+                used_outer,
+            };
+            resolve_named_windows(
+                named_window_defs,
+                &[],
+                false,
+                &mut dummy_aggs,
+                Some(&mut sq_ctx),
+            )?
+        };
+        let windows = resolve_planned_windows(window_exprs, &named_windows)?;
         if let Some(ref lim) = limit {
             ensure_no_column_refs(lim)?;
         }
@@ -1625,6 +1690,7 @@ impl PlanBuilder {
             distinct,
             projections,
             filter,
+            windows,
             order_by,
             limit,
             offset,
@@ -2117,6 +2183,7 @@ fn expand_select_items(
     seen_qualifiers: &[String],
     output_columns: &[BoundColumn],
     aggregates: &mut Vec<Expr>,
+    mut windows: Option<&mut Vec<Expr>>,
     mut sq_ctx: Option<&mut SubqueryPlanCtx<'_>>,
 ) -> Result<Vec<ProjectedColumn>, PlanError> {
     let mut projections = Vec::new();
@@ -2147,12 +2214,13 @@ fn expand_select_items(
                 }
             }
             SelectItem::Expr { expr, alias } => {
-                validate_select_expr(
+                validate_select_expr_with_windows(
                     &expr,
                     output_columns,
                     &[],
                     true,
                     aggregates,
+                    windows.as_deref_mut(),
                     sq_ctx.as_deref_mut(),
                 )?;
                 let name = alias.unwrap_or_else(|| infer_projection_name(&expr));
@@ -2287,6 +2355,10 @@ fn ensure_no_column_refs(expr: &Expr) -> Result<(), PlanError> {
             }
             Ok(())
         }
+        Expr::Window(call) => Err(PlanError::AggregateNotAllowed(format!(
+            "window function {} is not allowed here",
+            call.name
+        ))),
         Expr::Unary { expr, .. } | Expr::Collate { expr, .. } | Expr::Cast { expr, .. } => {
             ensure_no_column_refs(expr)
         }
@@ -2378,6 +2450,27 @@ fn validate_select_expr(
     projection_aliases: &[&str],
     allow_aggregates: bool,
     aggregates: &mut Vec<Expr>,
+    sq_ctx: Option<&mut SubqueryPlanCtx<'_>>,
+) -> Result<(), PlanError> {
+    validate_select_expr_with_windows(
+        expr,
+        columns,
+        projection_aliases,
+        allow_aggregates,
+        aggregates,
+        None,
+        sq_ctx,
+    )
+}
+
+#[allow(clippy::too_many_lines)]
+fn validate_select_expr_with_windows(
+    expr: &Expr,
+    columns: &[BoundColumn],
+    projection_aliases: &[&str],
+    allow_aggregates: bool,
+    aggregates: &mut Vec<Expr>,
+    mut windows: Option<&mut Vec<Expr>>,
     mut sq_ctx: Option<&mut SubqueryPlanCtx<'_>>,
 ) -> Result<(), PlanError> {
     match expr {
@@ -2410,92 +2503,115 @@ fn validate_select_expr(
             columns,
             allow_aggregates,
             aggregates,
+            windows,
             sq_ctx,
         ),
+        Expr::Window(call) => {
+            let Some(win_vec) = windows else {
+                return Err(PlanError::AggregateNotAllowed(format!(
+                    "misuse of window function {}()",
+                    call.name
+                )));
+            };
+            validate_window_call(call, columns, allow_aggregates, aggregates, sq_ctx)?;
+            if !win_vec.contains(expr) {
+                win_vec.push(expr.clone());
+            }
+            Ok(())
+        }
         Expr::Unary { expr, .. } | Expr::Collate { expr, .. } | Expr::Cast { expr, .. } => {
-            validate_select_expr(
+            validate_select_expr_with_windows(
                 expr,
                 columns,
                 projection_aliases,
                 allow_aggregates,
                 aggregates,
+                windows,
                 sq_ctx,
             )
         }
         Expr::Binary { left, right, .. } => {
-            validate_select_expr(
+            validate_select_expr_with_windows(
                 left,
                 columns,
                 projection_aliases,
                 allow_aggregates,
                 aggregates,
+                windows.as_deref_mut(),
                 sq_ctx.as_deref_mut(),
             )?;
-            validate_select_expr(
+            validate_select_expr_with_windows(
                 right,
                 columns,
                 projection_aliases,
                 allow_aggregates,
                 aggregates,
+                windows,
                 sq_ctx,
             )
         }
         Expr::Between {
             expr, low, high, ..
         } => {
-            validate_select_expr(
+            validate_select_expr_with_windows(
                 expr,
                 columns,
                 projection_aliases,
                 allow_aggregates,
                 aggregates,
+                windows.as_deref_mut(),
                 sq_ctx.as_deref_mut(),
             )?;
-            validate_select_expr(
+            validate_select_expr_with_windows(
                 low,
                 columns,
                 projection_aliases,
                 allow_aggregates,
                 aggregates,
+                windows.as_deref_mut(),
                 sq_ctx.as_deref_mut(),
             )?;
-            validate_select_expr(
+            validate_select_expr_with_windows(
                 high,
                 columns,
                 projection_aliases,
                 allow_aggregates,
                 aggregates,
+                windows,
                 sq_ctx,
             )
         }
         Expr::InList { expr, list, .. } => {
-            validate_select_expr(
+            validate_select_expr_with_windows(
                 expr,
                 columns,
                 projection_aliases,
                 allow_aggregates,
                 aggregates,
+                windows.as_deref_mut(),
                 sq_ctx.as_deref_mut(),
             )?;
             for item in list {
-                validate_select_expr(
+                validate_select_expr_with_windows(
                     item,
                     columns,
                     projection_aliases,
                     allow_aggregates,
                     aggregates,
+                    windows.as_deref_mut(),
                     sq_ctx.as_deref_mut(),
                 )?;
             }
             Ok(())
         }
         Expr::InSubquery { expr, query, .. } => {
-            validate_select_expr(
+            validate_select_expr_with_windows(
                 expr,
                 columns,
                 projection_aliases,
                 allow_aggregates,
                 aggregates,
+                windows,
                 sq_ctx.as_deref_mut(),
             )?;
             let Some(ctx) = sq_ctx else {
@@ -2527,40 +2643,44 @@ fn validate_select_expr(
             else_clause,
         } => {
             if let Some(op) = operand {
-                validate_select_expr(
+                validate_select_expr_with_windows(
                     op,
                     columns,
                     projection_aliases,
                     allow_aggregates,
                     aggregates,
+                    windows.as_deref_mut(),
                     sq_ctx.as_deref_mut(),
                 )?;
             }
             for (w, t) in when_clauses {
-                validate_select_expr(
+                validate_select_expr_with_windows(
                     w,
                     columns,
                     projection_aliases,
                     allow_aggregates,
                     aggregates,
+                    windows.as_deref_mut(),
                     sq_ctx.as_deref_mut(),
                 )?;
-                validate_select_expr(
+                validate_select_expr_with_windows(
                     t,
                     columns,
                     projection_aliases,
                     allow_aggregates,
                     aggregates,
+                    windows.as_deref_mut(),
                     sq_ctx.as_deref_mut(),
                 )?;
             }
             if let Some(el) = else_clause {
-                validate_select_expr(
+                validate_select_expr_with_windows(
                     el,
                     columns,
                     projection_aliases,
                     allow_aggregates,
                     aggregates,
+                    windows,
                     sq_ctx,
                 )?;
             }
@@ -2572,29 +2692,32 @@ fn validate_select_expr(
             escape,
             ..
         } => {
-            validate_select_expr(
+            validate_select_expr_with_windows(
                 expr,
                 columns,
                 projection_aliases,
                 allow_aggregates,
                 aggregates,
+                windows.as_deref_mut(),
                 sq_ctx.as_deref_mut(),
             )?;
-            validate_select_expr(
+            validate_select_expr_with_windows(
                 pattern,
                 columns,
                 projection_aliases,
                 allow_aggregates,
                 aggregates,
+                windows.as_deref_mut(),
                 sq_ctx.as_deref_mut(),
             )?;
             if let Some(esc) = escape {
-                validate_select_expr(
+                validate_select_expr_with_windows(
                     esc,
                     columns,
                     projection_aliases,
                     allow_aggregates,
                     aggregates,
+                    windows,
                     sq_ctx,
                 )?;
             }
@@ -2755,6 +2878,7 @@ fn validate_function_expr(
     columns: &[BoundColumn],
     allow_aggregates: bool,
     aggregates: &mut Vec<Expr>,
+    mut windows: Option<&mut Vec<Expr>>,
     mut sq_ctx: Option<&mut SubqueryPlanCtx<'_>>,
 ) -> Result<(), PlanError> {
     let upper = name.to_ascii_uppercase();
@@ -2810,14 +2934,364 @@ fn validate_function_expr(
 
     validate_scalar_function_signature(name, &upper, args.len(), wildcard, distinct, filter)?;
     for arg in args {
-        validate_select_expr(
+        validate_select_expr_with_windows(
             arg,
             columns,
             projection_aliases_empty(),
             allow_aggregates,
             aggregates,
+            windows.as_deref_mut(),
             sq_ctx.as_deref_mut(),
         )?;
+    }
+    Ok(())
+}
+
+fn validate_window_call(
+    call: &WindowCall,
+    columns: &[BoundColumn],
+    allow_aggregates: bool,
+    aggregates: &mut Vec<Expr>,
+    mut sq_ctx: Option<&mut SubqueryPlanCtx<'_>>,
+) -> Result<(), PlanError> {
+    let upper = call.name.to_ascii_uppercase();
+    if call.distinct {
+        return Err(PlanError::InvalidFunctionArgs {
+            name: call.name.clone(),
+            message: "DISTINCT is not supported for window functions".to_owned(),
+        });
+    }
+    if is_aggregate_function_name(&upper) {
+        if call.wildcard {
+            if upper != "COUNT" {
+                return Err(PlanError::InvalidFunctionArgs {
+                    name: call.name.clone(),
+                    message: "'*' is only valid with COUNT(*)".to_owned(),
+                });
+            }
+        } else if upper == "GROUP_CONCAT" {
+            if !(1..=2).contains(&call.args.len()) {
+                return Err(PlanError::InvalidFunctionArgs {
+                    name: call.name.clone(),
+                    message: format!("expected 1 or 2 arguments, found {}", call.args.len()),
+                });
+            }
+        } else if call.args.len() != 1 {
+            return Err(PlanError::InvalidFunctionArgs {
+                name: call.name.clone(),
+                message: format!("expected 1 argument, found {}", call.args.len()),
+            });
+        }
+        for arg in &call.args {
+            validate_select_expr(
+                arg,
+                columns,
+                &[],
+                allow_aggregates,
+                aggregates,
+                sq_ctx.as_deref_mut(),
+            )?;
+        }
+        if let Some(pred) = &call.filter {
+            validate_select_expr(
+                pred,
+                columns,
+                &[],
+                allow_aggregates,
+                aggregates,
+                sq_ctx.as_deref_mut(),
+            )?;
+        }
+    } else {
+        if call.filter.is_some() {
+            return Err(PlanError::InvalidFunctionArgs {
+                name: call.name.clone(),
+                message: "FILTER clause may only be used with aggregate window functions"
+                    .to_owned(),
+            });
+        }
+        if call.wildcard {
+            return Err(PlanError::InvalidFunctionArgs {
+                name: call.name.clone(),
+                message: "'*' is only valid with COUNT(*)".to_owned(),
+            });
+        }
+        let valid_arity = match upper.as_str() {
+            "ROW_NUMBER" | "RANK" | "DENSE_RANK" | "PERCENT_RANK" | "CUME_DIST" => {
+                call.args.is_empty()
+            }
+            "NTILE" | "FIRST_VALUE" | "LAST_VALUE" => call.args.len() == 1,
+            "LAG" | "LEAD" => (1..=3).contains(&call.args.len()),
+            "NTH_VALUE" => call.args.len() == 2,
+            _ => {
+                return Err(PlanError::InvalidFunctionArgs {
+                    name: call.name.clone(),
+                    message: format!("{}() may not be used as a window function", call.name),
+                });
+            }
+        };
+        if !valid_arity {
+            return Err(PlanError::InvalidFunctionArgs {
+                name: call.name.clone(),
+                message: format!("wrong number of arguments to function {}()", call.name),
+            });
+        }
+        for arg in &call.args {
+            validate_select_expr(
+                arg,
+                columns,
+                &[],
+                allow_aggregates,
+                aggregates,
+                sq_ctx.as_deref_mut(),
+            )?;
+        }
+    }
+
+    if let WindowRef::Inline(spec) = &call.over {
+        validate_window_spec_exprs(spec, columns, allow_aggregates, aggregates, sq_ctx)?;
+    }
+    Ok(())
+}
+
+fn validate_window_spec_exprs(
+    spec: &WindowSpec,
+    columns: &[BoundColumn],
+    allow_aggregates: bool,
+    aggregates: &mut Vec<Expr>,
+    mut sq_ctx: Option<&mut SubqueryPlanCtx<'_>>,
+) -> Result<(), PlanError> {
+    for expr in &spec.partition_by {
+        validate_select_expr(
+            expr,
+            columns,
+            &[],
+            allow_aggregates,
+            aggregates,
+            sq_ctx.as_deref_mut(),
+        )?;
+    }
+    for item in &spec.order_by {
+        validate_select_expr(
+            &item.expr,
+            columns,
+            &[],
+            allow_aggregates,
+            aggregates,
+            sq_ctx.as_deref_mut(),
+        )?;
+    }
+    if let Some(frame) = &spec.frame {
+        for bound in [&frame.start, &frame.end] {
+            if let WindowFrameBound::Preceding(e) | WindowFrameBound::Following(e) = bound {
+                ensure_no_column_refs(e)?;
+                validate_select_expr(e, &[], &[], false, aggregates, sq_ctx.as_deref_mut())?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn resolve_named_windows(
+    defs: &[NamedWindowDef],
+    columns: &[BoundColumn],
+    allow_aggregates: bool,
+    aggregates: &mut Vec<Expr>,
+    mut sq_ctx: Option<&mut SubqueryPlanCtx<'_>>,
+) -> Result<Vec<NamedWindowDef>, PlanError> {
+    let mut seen_names: Vec<&str> = Vec::with_capacity(defs.len());
+    for def in defs {
+        if seen_names.iter().any(|n| n.eq_ignore_ascii_case(&def.name)) {
+            return Err(PlanError::InvalidQuery(format!(
+                "window {} already defined",
+                def.name
+            )));
+        }
+        seen_names.push(def.name.as_str());
+        validate_window_spec_exprs(
+            &def.spec,
+            columns,
+            allow_aggregates,
+            aggregates,
+            sq_ctx.as_deref_mut(),
+        )?;
+    }
+
+    let mut resolved: Vec<Option<WindowSpec>> = vec![None; defs.len()];
+    for idx in 0..defs.len() {
+        let mut visiting = vec![false; defs.len()];
+        let spec = resolve_named_window_at(idx, defs, &mut resolved, &mut visiting)?;
+        validate_resolved_window_frame(&spec)?;
+    }
+
+    Ok(defs
+        .iter()
+        .zip(resolved)
+        .map(|(def, spec)| NamedWindowDef {
+            name: def.name.clone(),
+            spec: spec.unwrap_or_else(|| def.spec.clone()),
+        })
+        .collect())
+}
+
+fn resolve_named_window_at(
+    idx: usize,
+    defs: &[NamedWindowDef],
+    resolved: &mut [Option<WindowSpec>],
+    visiting: &mut [bool],
+) -> Result<WindowSpec, PlanError> {
+    if let Some(spec) = &resolved[idx] {
+        return Ok(spec.clone());
+    }
+    if visiting[idx] {
+        return Err(PlanError::InvalidQuery(format!(
+            "cyclic window definition involving {}",
+            defs[idx].name
+        )));
+    }
+    visiting[idx] = true;
+    let raw = &defs[idx].spec;
+    let out = if let Some(base_name) = &raw.base_window {
+        let Some(base_idx) = defs
+            .iter()
+            .position(|d| d.name.eq_ignore_ascii_case(base_name))
+        else {
+            return Err(PlanError::InvalidQuery(format!(
+                "no such window: {base_name}"
+            )));
+        };
+        let base_spec = resolve_named_window_at(base_idx, defs, resolved, visiting)?;
+        merge_derived_window_spec(base_name, &base_spec, raw)?
+    } else {
+        raw.clone()
+    };
+    visiting[idx] = false;
+    resolved[idx] = Some(out.clone());
+    Ok(out)
+}
+
+fn merge_derived_window_spec(
+    base_name: &str,
+    base: &WindowSpec,
+    derived: &WindowSpec,
+) -> Result<WindowSpec, PlanError> {
+    if base.frame.is_some() {
+        return Err(PlanError::InvalidQuery(format!(
+            "cannot override frame of window {base_name}"
+        )));
+    }
+    if !derived.partition_by.is_empty() {
+        return Err(PlanError::InvalidQuery(format!(
+            "cannot override PARTITION BY of window {base_name}"
+        )));
+    }
+    if !base.order_by.is_empty() && !derived.order_by.is_empty() {
+        return Err(PlanError::InvalidQuery(format!(
+            "cannot override ORDER BY of window {base_name}"
+        )));
+    }
+    Ok(WindowSpec {
+        base_window: None,
+        partition_by: base.partition_by.clone(),
+        order_by: if derived.order_by.is_empty() {
+            base.order_by.clone()
+        } else {
+            derived.order_by.clone()
+        },
+        frame: derived.frame.clone(),
+    })
+}
+
+fn resolve_planned_windows(
+    window_exprs: Vec<Expr>,
+    named_windows: &[NamedWindowDef],
+) -> Result<Vec<PlannedWindow>, PlanError> {
+    let mut out = Vec::with_capacity(window_exprs.len());
+    for expr in window_exprs {
+        let Expr::Window(ref call) = expr else {
+            continue;
+        };
+        let spec = match &call.over {
+            WindowRef::Named(name) => {
+                let Some(found) = named_windows
+                    .iter()
+                    .find(|d| d.name.eq_ignore_ascii_case(name))
+                else {
+                    return Err(PlanError::InvalidQuery(format!("no such window: {name}")));
+                };
+                found.spec.clone()
+            }
+            WindowRef::Inline(inline) => {
+                if let Some(base_name) = &inline.base_window {
+                    let Some(found) = named_windows
+                        .iter()
+                        .find(|d| d.name.eq_ignore_ascii_case(base_name))
+                    else {
+                        return Err(PlanError::InvalidQuery(format!(
+                            "no such window: {base_name}"
+                        )));
+                    };
+                    merge_derived_window_spec(base_name, &found.spec, inline)?
+                } else {
+                    inline.clone()
+                }
+            }
+        };
+        validate_resolved_window_frame(&spec)?;
+        out.push(PlannedWindow { expr, spec });
+    }
+    Ok(out)
+}
+
+fn validate_resolved_window_frame(spec: &WindowSpec) -> Result<(), PlanError> {
+    let Some(frame) = &spec.frame else {
+        return Ok(());
+    };
+    validate_frame_bounds(frame)?;
+    if frame.units == WindowFrameUnits::Range
+        && (matches!(
+            frame.start,
+            WindowFrameBound::Preceding(_) | WindowFrameBound::Following(_)
+        ) || matches!(
+            frame.end,
+            WindowFrameBound::Preceding(_) | WindowFrameBound::Following(_)
+        ))
+        && spec.order_by.len() != 1
+    {
+        return Err(PlanError::InvalidQuery(
+            "RANGE with offset PRECEDING/FOLLOWING requires one ORDER BY expression".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_frame_bounds(frame: &WindowFrame) -> Result<(), PlanError> {
+    if matches!(frame.start, WindowFrameBound::UnboundedFollowing) {
+        return Err(PlanError::InvalidQuery(
+            "frame start cannot be UNBOUNDED FOLLOWING".to_owned(),
+        ));
+    }
+    if matches!(frame.end, WindowFrameBound::UnboundedPreceding) {
+        return Err(PlanError::InvalidQuery(
+            "frame end cannot be UNBOUNDED PRECEDING".to_owned(),
+        ));
+    }
+    if matches!(frame.start, WindowFrameBound::CurrentRow)
+        && matches!(frame.end, WindowFrameBound::Preceding(_))
+    {
+        return Err(PlanError::InvalidQuery(
+            "unsupported frame specification".to_owned(),
+        ));
+    }
+    if matches!(frame.start, WindowFrameBound::Following(_))
+        && matches!(
+            frame.end,
+            WindowFrameBound::Preceding(_) | WindowFrameBound::CurrentRow
+        )
+    {
+        return Err(PlanError::InvalidQuery(
+            "unsupported frame specification".to_owned(),
+        ));
     }
     Ok(())
 }
@@ -3140,6 +3614,10 @@ fn validate_upsert_expr_inner(
                 }
             }
         },
+        Expr::Window(call) => Err(PlanError::AggregateNotAllowed(format!(
+            "window function {} is not allowed in DO UPDATE",
+            call.name
+        ))),
         Expr::Function {
             name,
             args,
@@ -3263,6 +3741,13 @@ fn infer_projection_name(expr: &Expr) -> String {
                 format!("{name}(*)")
             } else {
                 name.clone()
+            }
+        }
+        Expr::Window(call) => {
+            if call.wildcard {
+                format!("{}(*)", call.name)
+            } else {
+                call.name.clone()
             }
         }
         Expr::Parameter { name, index } => {

@@ -804,6 +804,10 @@ fn select_contains_param(sel: &crate::sql::SelectStatement) -> bool {
         || sel.filter.as_ref().is_some_and(expr_contains_param)
         || sel.group_by.iter().any(expr_contains_param)
         || sel.having.as_ref().is_some_and(expr_contains_param)
+        || sel
+            .windows
+            .iter()
+            .any(|w| window_spec_contains_param(&w.spec))
         || sel.order_by.iter().any(|o| expr_contains_param(&o.expr))
         || sel.limit.as_ref().is_some_and(expr_contains_param)
         || sel.offset.as_ref().is_some_and(expr_contains_param)
@@ -816,6 +820,14 @@ fn expr_contains_param(expr: &crate::sql::Expr) -> bool {
         crate::sql::Expr::Function { args, filter, .. } => {
             args.iter().any(expr_contains_param)
                 || filter.as_deref().is_some_and(expr_contains_param)
+        }
+        crate::sql::Expr::Window(call) => {
+            call.args.iter().any(expr_contains_param)
+                || call.filter.as_deref().is_some_and(expr_contains_param)
+                || match &call.over {
+                    crate::sql::WindowRef::Named(_) => false,
+                    crate::sql::WindowRef::Inline(spec) => window_spec_contains_param(spec),
+                }
         }
         crate::sql::Expr::Unary { expr, .. }
         | crate::sql::Expr::Collate { expr, .. }
@@ -857,4 +869,16 @@ fn expr_contains_param(expr: &crate::sql::Expr) -> bool {
                 || escape.as_deref().is_some_and(expr_contains_param)
         }
     }
+}
+
+fn window_spec_contains_param(spec: &crate::sql::WindowSpec) -> bool {
+    spec.partition_by.iter().any(expr_contains_param)
+        || spec.order_by.iter().any(|o| expr_contains_param(&o.expr))
+        || spec.frame.as_ref().is_some_and(|frame| {
+            [&frame.start, &frame.end].into_iter().any(|b| match b {
+                crate::sql::WindowFrameBound::Preceding(e)
+                | crate::sql::WindowFrameBound::Following(e) => expr_contains_param(e),
+                _ => false,
+            })
+        })
 }

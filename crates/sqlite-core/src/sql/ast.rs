@@ -471,6 +471,8 @@ pub struct SelectStatement {
     pub group_by: Vec<Expr>,
     /// Optional `HAVING` post-aggregation predicate.
     pub having: Option<Expr>,
+    /// Optional named `WINDOW <name> AS (...)` definitions.
+    pub windows: Vec<NamedWindowDef>,
     /// Optional `ORDER BY` sort keys.
     pub order_by: Vec<OrderByItem>,
     /// Optional `LIMIT` row count expression.
@@ -592,6 +594,106 @@ impl OrderByItem {
     }
 }
 
+/// Frame unit for a window specification (`ROWS`, `RANGE`, or `GROUPS`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowFrameUnits {
+    /// Physical row offset frame (`ROWS`).
+    Rows,
+    /// Logical value-range frame (`RANGE`).
+    Range,
+    /// Peer-group offset frame (`GROUPS`).
+    Groups,
+}
+
+/// Single frame boundary inside a window frame specification.
+#[derive(Debug, Clone, PartialEq)]
+pub enum WindowFrameBound {
+    /// `UNBOUNDED PRECEDING`.
+    UnboundedPreceding,
+    /// `<expr> PRECEDING`.
+    Preceding(Box<Expr>),
+    /// `CURRENT ROW`.
+    CurrentRow,
+    /// `<expr> FOLLOWING`.
+    Following(Box<Expr>),
+    /// `UNBOUNDED FOLLOWING`.
+    UnboundedFollowing,
+}
+
+/// Frame exclusion mode (`EXCLUDE ...`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowFrameExclude {
+    /// `EXCLUDE NO OTHERS` (default).
+    NoOthers,
+    /// `EXCLUDE CURRENT ROW`.
+    CurrentRow,
+    /// `EXCLUDE GROUP`.
+    Group,
+    /// `EXCLUDE TIES`.
+    Ties,
+}
+
+/// Window frame clause (`ROWS|RANGE|GROUPS ...`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowFrame {
+    /// Frame unit (`ROWS`, `RANGE`, `GROUPS`).
+    pub units: WindowFrameUnits,
+    /// Starting frame bound.
+    pub start: WindowFrameBound,
+    /// Ending frame bound (defaults to `CURRENT ROW` when `BETWEEN` is omitted).
+    pub end: WindowFrameBound,
+    /// Frame exclusion mode.
+    pub exclude: WindowFrameExclude,
+}
+
+/// Window specification inside `OVER (...)` or `WINDOW w AS (...)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowSpec {
+    /// Optional base window name for chaining (`OVER (w1 ORDER BY ...)`).
+    pub base_window: Option<String>,
+    /// `PARTITION BY` expressions.
+    pub partition_by: Vec<Expr>,
+    /// `ORDER BY` items.
+    pub order_by: Vec<OrderByItem>,
+    /// Optional explicit frame specification.
+    pub frame: Option<WindowFrame>,
+}
+
+/// Target of an `OVER` clause (`OVER w` or `OVER (...)`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum WindowRef {
+    /// Named window reference (`OVER w`).
+    Named(String),
+    /// Inline window specification (`OVER (...)`).
+    Inline(WindowSpec),
+}
+
+/// Named window definition (`WINDOW w AS (...)`) on a `SELECT` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NamedWindowDef {
+    /// Window identifier.
+    pub name: String,
+    /// Window specification.
+    pub spec: WindowSpec,
+}
+
+/// Window function call (`fn(...) [FILTER (WHERE ...)] OVER ...`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowCall {
+    /// Function name (ranking, value, or aggregate).
+    pub name: String,
+    /// Argument expressions (`empty` when `wildcard` is `true`).
+    pub args: Vec<Expr>,
+    /// `true` for `COUNT(*)`.
+    pub wildcard: bool,
+    /// `true` when `DISTINCT` modifier was supplied inside arguments.
+    pub distinct: bool,
+    /// Optional `FILTER (WHERE <expr>)` predicate.
+    pub filter: Option<Box<Expr>>,
+    /// `OVER` window reference or inline specification.
+    pub over: WindowRef,
+}
+
 /// SQL expression AST node.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
@@ -624,6 +726,8 @@ pub enum Expr {
         /// Optional aggregate `FILTER (WHERE <expr>)` predicate.
         filter: Option<Box<Expr>>,
     },
+    /// Window function invocation (`fn(...) [FILTER (...)] OVER ...`).
+    Window(Box<WindowCall>),
     /// Unary prefix/postfix expression.
     Unary {
         /// Unary operator.
@@ -786,6 +890,7 @@ pub enum BinaryOp {
 ///
 /// # Errors
 /// Returns the first error returned by `visitor`.
+#[allow(clippy::too_many_lines)]
 pub fn try_visit_expr<E, F>(expr: &Expr, visitor: &mut F) -> Result<(), E>
 where
     F: FnMut(&Expr) -> Result<bool, E>,
@@ -805,6 +910,32 @@ where
             }
             if let Some(f) = filter {
                 try_visit_expr(f, visitor)?;
+            }
+            Ok(())
+        }
+        Expr::Window(call) => {
+            for arg in &call.args {
+                try_visit_expr(arg, visitor)?;
+            }
+            if let Some(f) = &call.filter {
+                try_visit_expr(f, visitor)?;
+            }
+            if let WindowRef::Inline(spec) = &call.over {
+                for expr in &spec.partition_by {
+                    try_visit_expr(expr, visitor)?;
+                }
+                for item in &spec.order_by {
+                    try_visit_expr(&item.expr, visitor)?;
+                }
+                if let Some(frame) = &spec.frame {
+                    for bound in [&frame.start, &frame.end] {
+                        if let WindowFrameBound::Preceding(e) | WindowFrameBound::Following(e) =
+                            bound
+                        {
+                            try_visit_expr(e, visitor)?;
+                        }
+                    }
+                }
             }
             Ok(())
         }

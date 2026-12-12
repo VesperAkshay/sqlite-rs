@@ -2,10 +2,11 @@
 
 use crate::sql::ast::{
     AlterTableAction, BinaryOp, ColumnDef, CompoundOp, ConflictAction, CteDef, Expr,
-    IndexColumnDef, InsertSource, JoinClause, JoinType, Literal, NullsOrder, OrderByItem,
-    PragmaArg, QueryBody, QueryExpr, SelectItem, SelectStatement, SortDirection, Statement,
-    TableConstraint, TableRef, UnaryOp, UpsertAction, UpsertClause, UpsertTarget,
-    UpsertTargetColumn, WithClause,
+    IndexColumnDef, InsertSource, JoinClause, JoinType, Literal, NamedWindowDef, NullsOrder,
+    OrderByItem, PragmaArg, QueryBody, QueryExpr, SelectItem, SelectStatement, SortDirection,
+    Statement, TableConstraint, TableRef, UnaryOp, UpsertAction, UpsertClause, UpsertTarget,
+    UpsertTargetColumn, WindowCall, WindowFrame, WindowFrameBound, WindowFrameExclude,
+    WindowFrameUnits, WindowRef, WindowSpec, WithClause,
 };
 use crate::sql::error::SqlError;
 use crate::sql::lexer::{Keyword, ParameterToken, Token, TokenKind, tokenize};
@@ -167,6 +168,14 @@ impl Parser<'_> {
             true
         } else {
             false
+        }
+    }
+
+    fn expect_ident_eq(&mut self, expected: &str) -> Result<(), SqlError> {
+        if self.consume_ident_eq(expected) {
+            Ok(())
+        } else {
+            Err(self.error_here(format!("expected {expected}")))
         }
     }
 
@@ -1314,38 +1323,27 @@ impl Parser<'_> {
             None
         };
 
-        let mut order_by = Vec::new();
-        if self.consume_keyword(Keyword::Order) {
-            self.expect_keyword(Keyword::By)?;
+        let mut windows = Vec::new();
+        if self.consume_ident_eq("WINDOW") {
             loop {
-                let expr = self.parse_expr()?;
-                let direction = if self.consume_keyword(Keyword::Desc) {
-                    SortDirection::Desc
-                } else {
-                    let _ = self.consume_keyword(Keyword::Asc);
-                    SortDirection::Asc
-                };
-                let nulls = if self.consume_ident_eq("NULLS") {
-                    if self.consume_ident_eq("FIRST") {
-                        Some(NullsOrder::First)
-                    } else if self.consume_ident_eq("LAST") {
-                        Some(NullsOrder::Last)
-                    } else {
-                        return Err(self.error_here("expected FIRST or LAST after NULLS"));
-                    }
-                } else {
-                    None
-                };
-                order_by.push(OrderByItem {
-                    expr,
-                    direction,
-                    nulls,
-                });
+                let name = self.expect_identifier()?;
+                self.expect_keyword(Keyword::As)?;
+                self.expect_kind(&TokenKind::LParen)?;
+                let spec = self.parse_window_spec()?;
+                self.expect_kind(&TokenKind::RParen)?;
+                windows.push(NamedWindowDef { name, spec });
                 if !self.consume_kind(&TokenKind::Comma) {
                     break;
                 }
             }
         }
+
+        let order_by = if self.consume_keyword(Keyword::Order) {
+            self.expect_keyword(Keyword::By)?;
+            self.parse_order_by_list()?
+        } else {
+            Vec::new()
+        };
 
         let limit = if self.consume_keyword(Keyword::Limit) {
             Some(self.parse_expr()?)
@@ -1367,10 +1365,44 @@ impl Parser<'_> {
             filter,
             group_by,
             having,
+            windows,
             order_by,
             limit,
             offset,
         })
+    }
+
+    fn parse_order_by_list(&mut self) -> Result<Vec<OrderByItem>, SqlError> {
+        let mut order_by = Vec::new();
+        loop {
+            let expr = self.parse_expr()?;
+            let direction = if self.consume_keyword(Keyword::Desc) {
+                SortDirection::Desc
+            } else {
+                let _ = self.consume_keyword(Keyword::Asc);
+                SortDirection::Asc
+            };
+            let nulls = if self.consume_ident_eq("NULLS") {
+                if self.consume_ident_eq("FIRST") {
+                    Some(NullsOrder::First)
+                } else if self.consume_ident_eq("LAST") {
+                    Some(NullsOrder::Last)
+                } else {
+                    return Err(self.error_here("expected FIRST or LAST after NULLS"));
+                }
+            } else {
+                None
+            };
+            order_by.push(OrderByItem {
+                expr,
+                direction,
+                nulls,
+            });
+            if !self.consume_kind(&TokenKind::Comma) {
+                break;
+            }
+        }
+        Ok(order_by)
     }
 
     fn parse_joins(&mut self) -> Result<Vec<JoinClause>, SqlError> {
@@ -1463,6 +1495,18 @@ impl Parser<'_> {
     }
 
     fn parse_optional_alias(&mut self) -> Result<Option<String>, SqlError> {
+        let is_window_clause = self.peek_ident_eq("WINDOW")
+            && matches!(
+                self.tokens.get(self.pos + 1).map(|t| &t.kind),
+                Some(TokenKind::Identifier(_))
+            )
+            && matches!(
+                self.tokens.get(self.pos + 2).map(|t| &t.kind),
+                Some(TokenKind::Keyword(Keyword::As))
+            );
+        if is_window_clause {
+            return Ok(None);
+        }
         if self.consume_keyword(Keyword::As)
             || matches!(
                 self.peek(),
@@ -1938,6 +1982,29 @@ impl Parser<'_> {
         } else {
             None
         };
+        let has_over = self.peek_ident_eq("OVER")
+            && matches!(
+                self.tokens.get(self.pos + 1).map(|t| &t.kind),
+                Some(TokenKind::LParen | TokenKind::Identifier(_))
+            );
+        if has_over {
+            self.pos += 1;
+            let over = if self.consume_kind(&TokenKind::LParen) {
+                let spec = self.parse_window_spec()?;
+                self.expect_kind(&TokenKind::RParen)?;
+                WindowRef::Inline(spec)
+            } else {
+                WindowRef::Named(self.expect_identifier()?)
+            };
+            return Ok(Expr::Window(Box::new(WindowCall {
+                name,
+                args,
+                wildcard,
+                distinct,
+                filter,
+                over,
+            })));
+        }
         Ok(Expr::Function {
             name,
             args,
@@ -1945,6 +2012,123 @@ impl Parser<'_> {
             distinct,
             filter,
         })
+    }
+
+    fn parse_window_spec(&mut self) -> Result<WindowSpec, SqlError> {
+        let is_partition_by = self.peek_ident_eq("PARTITION")
+            && matches!(
+                self.tokens.get(self.pos + 1).map(|t| &t.kind),
+                Some(TokenKind::Keyword(Keyword::By))
+            );
+        let is_frame_unit = self.peek_ident_eq("ROWS")
+            || self.peek_ident_eq("RANGE")
+            || self.peek_ident_eq("GROUPS");
+        let base_window = if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::Identifier(_)))
+            && !is_partition_by
+            && !is_frame_unit
+        {
+            Some(self.expect_identifier()?)
+        } else {
+            None
+        };
+
+        let mut partition_by = Vec::new();
+        if self.consume_ident_eq("PARTITION") {
+            self.expect_keyword(Keyword::By)?;
+            loop {
+                partition_by.push(self.parse_expr()?);
+                if !self.consume_kind(&TokenKind::Comma) {
+                    break;
+                }
+            }
+        }
+
+        let order_by = if self.consume_keyword(Keyword::Order) {
+            self.expect_keyword(Keyword::By)?;
+            self.parse_order_by_list()?
+        } else {
+            Vec::new()
+        };
+
+        let units = if self.consume_ident_eq("ROWS") {
+            Some(WindowFrameUnits::Rows)
+        } else if self.consume_ident_eq("RANGE") {
+            Some(WindowFrameUnits::Range)
+        } else if self.consume_ident_eq("GROUPS") {
+            Some(WindowFrameUnits::Groups)
+        } else {
+            None
+        };
+
+        let frame = if let Some(units) = units {
+            let (start, end) = if self.consume_keyword(Keyword::Between) {
+                let s = self.parse_window_frame_bound()?;
+                self.expect_keyword(Keyword::And)?;
+                let e = self.parse_window_frame_bound()?;
+                (s, e)
+            } else {
+                let s = self.parse_window_frame_bound()?;
+                (s, WindowFrameBound::CurrentRow)
+            };
+            let exclude = if self.consume_ident_eq("EXCLUDE") {
+                if self.consume_keyword(Keyword::No) {
+                    self.expect_ident_eq("OTHERS")?;
+                    WindowFrameExclude::NoOthers
+                } else if self.consume_ident_eq("CURRENT") {
+                    self.expect_ident_eq("ROW")?;
+                    WindowFrameExclude::CurrentRow
+                } else if self.consume_keyword(Keyword::Group) {
+                    WindowFrameExclude::Group
+                } else if self.consume_ident_eq("TIES") {
+                    WindowFrameExclude::Ties
+                } else {
+                    return Err(self.error_here(
+                        "expected NO OTHERS, CURRENT ROW, GROUP, or TIES after EXCLUDE",
+                    ));
+                }
+            } else {
+                WindowFrameExclude::NoOthers
+            };
+            Some(WindowFrame {
+                units,
+                start,
+                end,
+                exclude,
+            })
+        } else {
+            None
+        };
+
+        Ok(WindowSpec {
+            base_window,
+            partition_by,
+            order_by,
+            frame,
+        })
+    }
+
+    fn parse_window_frame_bound(&mut self) -> Result<WindowFrameBound, SqlError> {
+        if self.consume_ident_eq("UNBOUNDED") {
+            if self.consume_ident_eq("PRECEDING") {
+                Ok(WindowFrameBound::UnboundedPreceding)
+            } else if self.consume_ident_eq("FOLLOWING") {
+                Ok(WindowFrameBound::UnboundedFollowing)
+            } else {
+                Err(self.error_here("expected PRECEDING or FOLLOWING after UNBOUNDED"))
+            }
+        } else if self.consume_ident_eq("CURRENT") {
+            self.expect_ident_eq("ROW")?;
+            Ok(WindowFrameBound::CurrentRow)
+        } else {
+            let offset = self.parse_expr()?;
+            if self.consume_ident_eq("PRECEDING") {
+                Ok(WindowFrameBound::Preceding(Box::new(offset)))
+            } else if self.consume_ident_eq("FOLLOWING") {
+                Ok(WindowFrameBound::Following(Box::new(offset)))
+            } else {
+                Err(self.error_here("expected PRECEDING or FOLLOWING after frame offset"))
+            }
+        }
     }
 
     fn parse_cast_type_name(&mut self) -> Result<String, SqlError> {
