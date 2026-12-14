@@ -88,7 +88,7 @@ pub(in crate::execution) fn eval_physical_query_with_ctx<R: QueryReader>(
             row_columns,
             columns,
         } => {
-            if !ctx.has_active_scope(outer) {
+            if !ctx.has_active_scope(outer) && !input_needs_materialized_row(input) {
                 if let Some((schema, filter)) = unwrap_table_scan_with_filter(input) {
                     return eval_streaming_projection(
                         schema,
@@ -136,6 +136,7 @@ pub(in crate::execution) fn eval_physical_query_with_ctx<R: QueryReader>(
             projections,
         } => {
             if !ctx.has_active_scope(outer)
+                && !input_needs_materialized_row(input)
                 && let Some((schema, filter)) = unwrap_table_scan_with_filter(input)
             {
                 return eval_streaming_sort(
@@ -170,7 +171,7 @@ pub(in crate::execution) fn eval_physical_query_with_ctx<R: QueryReader>(
             projections,
             order_by,
         } => {
-            if !ctx.has_active_scope(outer) {
+            if !ctx.has_active_scope(outer) && !input_needs_materialized_row(input) {
                 if let Some((schema, filter)) = unwrap_table_scan_with_filter(input) {
                     return eval_streaming_aggregate(
                         schema,
@@ -678,6 +679,18 @@ pub(super) fn operator_output_columns(op: &PhysicalOperator) -> Option<Vec<Strin
             Some(output_columns.iter().map(|c| c.name.clone()).collect())
         }
         _ => None,
+    }
+}
+
+fn input_needs_materialized_row(op: &PhysicalOperator) -> bool {
+    match op {
+        PhysicalOperator::TableScan { schema, .. }
+        | PhysicalOperator::RowidScan { schema, .. }
+        | PhysicalOperator::IndexRangeScan { schema, .. } => {
+            schema.strict || schema.has_virtual_columns()
+        }
+        PhysicalOperator::Filter { input, .. } => input_needs_materialized_row(input),
+        _ => false,
     }
 }
 

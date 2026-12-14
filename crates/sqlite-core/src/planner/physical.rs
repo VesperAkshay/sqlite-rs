@@ -137,6 +137,8 @@ pub enum PhysicalPlan {
         columns: Vec<ColumnDef>,
         /// Table-level constraints in declaration order.
         constraints: Vec<TableConstraint>,
+        /// Whether `STRICT` table mode is enabled.
+        strict: bool,
         /// Original `CREATE TABLE` DDL string.
         raw_sql: String,
     },
@@ -516,11 +518,13 @@ impl PhysicalPlanner {
                 name,
                 columns,
                 constraints,
+                strict,
                 raw_sql,
             } => PhysicalPlan::CreateTable {
                 name,
                 columns,
                 constraints,
+                strict,
                 raw_sql,
             },
             LogicalPlan::CreateIndex {
@@ -1716,12 +1720,14 @@ fn select_rowid_candidate(select: &SelectPlan, conjuncts: &[Expr]) -> Option<Row
 
     let (order_by_eliminated, reverse) = if eq_expr.is_some() {
         let only_pk = select.order_by.iter().all(|item| {
-            resolve_order_by_col(&select.schema, &select.projections, &item.expr)
-                .is_some_and(|(col_idx, col)| col_idx == pk_idx && col.is_none())
+            matches!(
+                resolve_order_by_target(&select.schema, &select.projections, &item.expr),
+                Some((OrderByTarget::Col(col_idx), None)) if col_idx == pk_idx
+            )
         });
         (!select.order_by.is_empty() && only_pk, false)
     } else if select.order_by.len() == 1 {
-        if let Some((col_idx, explicit_col)) = resolve_order_by_col(
+        if let Some((OrderByTarget::Col(col_idx), explicit_col)) = resolve_order_by_target(
             &select.schema,
             &select.projections,
             &select.order_by[0].expr,
@@ -2003,13 +2009,24 @@ fn evaluate_index_candidate(
     let mut eq_prefix = Vec::new();
 
     for idx_col in &index.columns {
-        if !col_is_index_compatible(&select.schema, idx_col.column_index, idx_col.collation) {
-            break;
-        }
-        let col_name = &select.schema.columns[idx_col.column_index].name;
-        if let Some((c_idx, rhs)) = find_eq_conjunct(conjuncts, &used, col_name) {
-            used[c_idx] = true;
-            eq_prefix.push(rhs);
+        if let Some(col_idx) = idx_col.column_index {
+            if !col_is_index_compatible(&select.schema, col_idx, idx_col.collation) {
+                break;
+            }
+            let col_name = &select.schema.columns[col_idx].name;
+            if let Some((c_idx, rhs)) = find_eq_conjunct(conjuncts, &used, col_name) {
+                used[c_idx] = true;
+                eq_prefix.push(rhs);
+            } else {
+                break;
+            }
+        } else if let Some(ref idx_expr) = idx_col.expr {
+            if let Some((c_idx, rhs)) = find_expr_eq_conjunct(conjuncts, &used, idx_expr) {
+                used[c_idx] = true;
+                eq_prefix.push(rhs);
+            } else {
+                break;
+            }
         } else {
             break;
         }
@@ -2020,8 +2037,10 @@ fn evaluate_index_candidate(
     let mut in_list: Option<Vec<Expr>> = None;
     if eq_prefix.len() < index.columns.len() {
         let range_col = &index.columns[eq_prefix.len()];
-        if col_is_index_compatible(&select.schema, range_col.column_index, range_col.collation) {
-            let col_name = &select.schema.columns[range_col.column_index].name;
+        if let Some(col_idx) = range_col.column_index
+            && col_is_index_compatible(&select.schema, col_idx, range_col.collation)
+        {
+            let col_name = &select.schema.columns[col_idx].name;
             for (c_idx, conj) in conjuncts.iter().enumerate() {
                 if used[c_idx] {
                     continue;
@@ -2049,6 +2068,16 @@ fn evaluate_index_candidate(
                         in_list = Some(list.clone());
                         break;
                     }
+                }
+            }
+        } else if let Some(ref idx_expr) = range_col.expr {
+            for (c_idx, conj) in conjuncts.iter().enumerate() {
+                if used[c_idx] {
+                    continue;
+                }
+                if try_apply_expr_range_conjunct(conj, idx_expr, &mut range_lower, &mut range_upper)
+                {
+                    used[c_idx] = true;
                 }
             }
         }
@@ -2137,6 +2166,152 @@ pub(crate) fn col_is_index_compatible(
         .columns
         .get(col_idx)
         .is_some_and(|col| col.collation == collation)
+}
+
+fn expr_matches_index_key(a: &Expr, b: &Expr) -> bool {
+    match (a, b) {
+        (Expr::Column { name: na, .. }, Expr::Column { name: nb, .. }) => {
+            na.eq_ignore_ascii_case(nb)
+        }
+        (
+            Expr::Function {
+                name: na,
+                args: aa,
+                wildcard: wa,
+                distinct: da,
+                filter: fa,
+            },
+            Expr::Function {
+                name: nb,
+                args: ab,
+                wildcard: wb,
+                distinct: db,
+                filter: fb,
+            },
+        ) => {
+            na.eq_ignore_ascii_case(nb)
+                && wa == wb
+                && da == db
+                && aa.len() == ab.len()
+                && aa.iter().zip(ab).all(|(x, y)| expr_matches_index_key(x, y))
+                && match (fa.as_deref(), fb.as_deref()) {
+                    (None, None) => true,
+                    (Some(x), Some(y)) => expr_matches_index_key(x, y),
+                    _ => false,
+                }
+        }
+        (
+            Expr::Binary {
+                left: la,
+                op: oa,
+                right: ra,
+            },
+            Expr::Binary {
+                left: lb,
+                op: ob,
+                right: rb,
+            },
+        ) => oa == ob && expr_matches_index_key(la, lb) && expr_matches_index_key(ra, rb),
+        (Expr::Unary { op: oa, expr: ea }, Expr::Unary { op: ob, expr: eb }) => {
+            oa == ob && expr_matches_index_key(ea, eb)
+        }
+        (
+            Expr::Cast {
+                expr: ea,
+                type_name: ta,
+            },
+            Expr::Cast {
+                expr: eb,
+                type_name: tb,
+            },
+        ) => ta.eq_ignore_ascii_case(tb) && expr_matches_index_key(ea, eb),
+        (
+            Expr::Collate {
+                expr: ea,
+                collation: ca,
+            },
+            Expr::Collate {
+                expr: eb,
+                collation: cb,
+            },
+        ) => ca.eq_ignore_ascii_case(cb) && expr_matches_index_key(ea, eb),
+        _ => a == b,
+    }
+}
+
+fn find_expr_eq_conjunct(
+    conjuncts: &[Expr],
+    used: &[bool],
+    idx_expr: &Expr,
+) -> Option<(usize, Expr)> {
+    for (idx, expr) in conjuncts.iter().enumerate() {
+        if used[idx] {
+            continue;
+        }
+        if let Expr::Binary {
+            left,
+            op: BinaryOp::Eq,
+            right,
+        } = expr
+        {
+            if expr_matches_index_key(left, idx_expr) && is_bind_constant_expr(right) {
+                return Some((idx, (**right).clone()));
+            }
+            if expr_matches_index_key(right, idx_expr) && is_bind_constant_expr(left) {
+                return Some((idx, (**left).clone()));
+            }
+        }
+    }
+    None
+}
+
+fn try_apply_expr_range_conjunct(
+    expr: &Expr,
+    idx_expr: &Expr,
+    range_lower: &mut Option<RangeBoundExpr>,
+    range_upper: &mut Option<RangeBoundExpr>,
+) -> bool {
+    if let Expr::Binary { left, op, right } = expr {
+        let mut set_lower = |val: &Expr, inclusive: bool| -> bool {
+            if !is_bind_constant_expr(val) || range_lower.is_some() {
+                return false;
+            }
+            *range_lower = Some(RangeBoundExpr {
+                expr: val.clone(),
+                inclusive,
+            });
+            true
+        };
+        let mut set_upper = |val: &Expr, inclusive: bool| -> bool {
+            if !is_bind_constant_expr(val) || range_upper.is_some() {
+                return false;
+            }
+            *range_upper = Some(RangeBoundExpr {
+                expr: val.clone(),
+                inclusive,
+            });
+            true
+        };
+        if expr_matches_index_key(left, idx_expr) {
+            return match op {
+                BinaryOp::Gt => set_lower(right, false),
+                BinaryOp::Gte => set_lower(right, true),
+                BinaryOp::Lt => set_upper(right, false),
+                BinaryOp::Lte => set_upper(right, true),
+                _ => false,
+            };
+        }
+        if expr_matches_index_key(right, idx_expr) {
+            return match op {
+                BinaryOp::Lt => set_lower(left, false),
+                BinaryOp::Lte => set_lower(left, true),
+                BinaryOp::Gt => set_upper(left, false),
+                BinaryOp::Gte => set_upper(left, true),
+                _ => false,
+            };
+        }
+    }
+    false
 }
 
 fn find_eq_conjunct(conjuncts: &[Expr], used: &[bool], col_name: &str) -> Option<(usize, Expr)> {
@@ -2289,39 +2464,41 @@ fn parse_collation_name(name: &str) -> Option<Collation> {
     }
 }
 
-fn resolve_order_by_col(
+#[derive(Clone)]
+enum OrderByTarget<'a> {
+    Col(usize),
+    Expr(&'a Expr),
+}
+
+fn resolve_order_by_target<'a>(
     schema: &TableSchema,
-    projections: &[ProjectedColumn],
-    expr: &Expr,
-) -> Option<(usize, Option<Collation>)> {
+    projections: &'a [ProjectedColumn],
+    expr: &'a Expr,
+) -> Option<(OrderByTarget<'a>, Option<Collation>)> {
     let (inner, explicit_collation) = match expr {
         Expr::Collate { expr, collation } => {
             (expr.as_ref(), Some(parse_collation_name(collation)?))
         }
         other => (other, None),
     };
-    let Expr::Column { table, name } = inner else {
-        return None;
-    };
-    let resolved_col_name = if table.is_none()
-        && let Some(proj) = projections
-            .iter()
-            .find(|p| p.name.eq_ignore_ascii_case(name))
-    {
-        let Expr::Column {
-            name: underlying_col,
-            ..
-        } = &proj.expr
-        else {
-            return None;
+    if let Expr::Column { table, name } = inner {
+        let resolved_expr = if table.is_none()
+            && let Some(proj) = projections
+                .iter()
+                .find(|p| p.name.eq_ignore_ascii_case(name))
+        {
+            &proj.expr
+        } else {
+            inner
         };
-        underlying_col.as_str()
-    } else {
-        name.as_str()
-    };
-    schema
-        .column_index(resolved_col_name)
-        .map(|idx| (idx, explicit_collation))
+        if let Expr::Column { name: col_name, .. } = resolved_expr {
+            return schema
+                .column_index(col_name)
+                .map(|idx| (OrderByTarget::Col(idx), explicit_collation));
+        }
+        return Some((OrderByTarget::Expr(resolved_expr), explicit_collation));
+    }
+    Some((OrderByTarget::Expr(inner), explicit_collation))
 }
 
 fn check_order_by_alignment(
@@ -2338,14 +2515,21 @@ fn check_order_by_alignment(
 
     let mut suffix_terms = Vec::with_capacity(order_by.len());
     for item in order_by {
-        let Some((col_idx, explicit_collation)) =
-            resolve_order_by_col(schema, projections, &item.expr)
+        let Some((target, explicit_collation)) =
+            resolve_order_by_target(schema, projections, &item.expr)
         else {
             return (false, false);
         };
-        let fixed_by_eq = index.columns[..eq_len]
-            .iter()
-            .any(|c| c.column_index == col_idx);
+        let fixed_by_eq =
+            index.columns[..eq_len]
+                .iter()
+                .any(|c| match (&target, c.column_index, &c.expr) {
+                    (OrderByTarget::Col(col_idx), Some(ic_idx), _) => *col_idx == ic_idx,
+                    (OrderByTarget::Expr(e), None, Some(ic_expr)) => {
+                        expr_matches_index_key(e, ic_expr)
+                    }
+                    _ => false,
+                });
         if fixed_by_eq {
             continue;
         }
@@ -2353,7 +2537,7 @@ fn check_order_by_alignment(
             return (false, false);
         }
         suffix_terms.push((
-            col_idx,
+            target,
             explicit_collation,
             item.direction == SortDirection::Desc,
         ));
@@ -2374,14 +2558,18 @@ fn check_order_by_alignment(
 
     let mut all_forward = true;
     let mut all_reverse = true;
-    for (idx_col, &(ord_col, explicit_col, ord_desc)) in remaining_index.iter().zip(&suffix_terms) {
-        if idx_col.column_index != ord_col
-            || !col_is_index_compatible(schema, idx_col.column_index, idx_col.collation)
-            || explicit_col.is_some_and(|c| c != idx_col.collation)
-        {
+    for (idx_col, (target, explicit_col, ord_desc)) in remaining_index.iter().zip(&suffix_terms) {
+        let matches = match (target, idx_col.column_index, &idx_col.expr) {
+            (OrderByTarget::Col(ord_col), Some(ic_idx), _) => {
+                *ord_col == ic_idx && col_is_index_compatible(schema, ic_idx, idx_col.collation)
+            }
+            (OrderByTarget::Expr(e), None, Some(ic_expr)) => expr_matches_index_key(e, ic_expr),
+            _ => false,
+        };
+        if !matches || explicit_col.is_some_and(|c| c != idx_col.collation) {
             return (false, false);
         }
-        if idx_col.descending == ord_desc {
+        if idx_col.descending == *ord_desc {
             all_reverse = false;
         } else {
             all_forward = false;
@@ -2432,7 +2620,11 @@ fn is_covering_index(
     }
 
     needed_cols.into_iter().all(|col_idx| {
-        Some(col_idx) == rowid_alias || index.columns.iter().any(|ic| ic.column_index == col_idx)
+        Some(col_idx) == rowid_alias
+            || index
+                .columns
+                .iter()
+                .any(|ic| ic.column_index == Some(col_idx))
     })
 }
 

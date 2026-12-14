@@ -173,9 +173,11 @@ pub(crate) fn execute_read_pragma<R: PragmaStoreReader>(
         "wal_checkpoint" => Err(EngineError::Execution(
             "cannot checkpoint from within a transaction".to_owned(),
         )),
-        "table_info" => handle_table_info_pragma(catalog, arg),
+        "table_info" => handle_table_info_pragma(catalog, arg, false),
+        "table_xinfo" => handle_table_info_pragma(catalog, arg, true),
         "index_list" => handle_index_list_pragma(reader, catalog, arg),
-        "index_info" => handle_index_info_pragma(reader, catalog, arg),
+        "index_info" => handle_index_info_pragma(reader, catalog, arg, false),
+        "index_xinfo" => handle_index_info_pragma(reader, catalog, arg, true),
         "integrity_check" => handle_integrity_pragma(reader, catalog, true, arg),
         "quick_check" => handle_integrity_pragma(reader, catalog, false, arg),
         _ => Ok(ExecutionResult::Query(QueryResult::default())),
@@ -514,9 +516,11 @@ fn handle_synchronous_pragma(
 fn handle_table_info_pragma(
     catalog: &Catalog,
     arg: Option<&PragmaArg>,
+    xinfo: bool,
 ) -> Result<ExecutionResult, EngineError> {
-    let table_name = extract_name_arg("table_info", arg)?;
-    let columns = vec![
+    let pragma_name = if xinfo { "table_xinfo" } else { "table_info" };
+    let table_name = extract_name_arg(pragma_name, arg)?;
+    let mut columns = vec![
         "cid".to_owned(),
         "name".to_owned(),
         "type".to_owned(),
@@ -524,6 +528,9 @@ fn handle_table_info_pragma(
         "dflt_value".to_owned(),
         "pk".to_owned(),
     ];
+    if xinfo {
+        columns.push("hidden".to_owned());
+    }
     let Some(table) = catalog.get_table(&table_name) else {
         if let Some(view) = catalog.get_view(&table_name)
             && let Ok(view_cols) = crate::planner::plan::plan_view_columns(view, catalog)
@@ -531,14 +538,18 @@ fn handle_table_info_pragma(
             let mut rows = Vec::with_capacity(view_cols.len());
             for (idx, col) in view_cols.iter().enumerate() {
                 let cid = i64::try_from(idx).unwrap_or(i64::MAX);
-                rows.push(vec![
+                let mut row = vec![
                     Value::Integer(cid),
                     Value::Text(col.name.clone()),
                     Value::Text(col.data_type.clone()),
                     Value::Integer(0),
                     Value::Null,
                     Value::Integer(0),
-                ]);
+                ];
+                if xinfo {
+                    row.push(Value::Integer(0));
+                }
+                rows.push(row);
             }
             return Ok(ExecutionResult::Query(QueryResult { columns, rows }));
         }
@@ -548,20 +559,34 @@ fn handle_table_info_pragma(
         }));
     };
     let mut rows = Vec::with_capacity(table.columns.len());
+    let mut visible_cid = 0i64;
     for (idx, col) in table.columns.iter().enumerate() {
-        let cid = i64::try_from(idx).unwrap_or(i64::MAX);
+        if !xinfo && col.is_generated() {
+            continue;
+        }
+        let cid = if xinfo {
+            i64::try_from(idx).unwrap_or(i64::MAX)
+        } else {
+            let cur = visible_cid;
+            visible_cid += 1;
+            cur
+        };
         let dflt = col
             .default_sql
             .as_ref()
             .map_or(Value::Null, |sql| Value::Text(sql.clone()));
-        rows.push(vec![
+        let mut row = vec![
             Value::Integer(cid),
             Value::Text(col.name.clone()),
             Value::Text(col.data_type.clone()),
             Value::Integer(i64::from(u8::from(col.not_null))),
             dflt,
             Value::Integer(i64::from(col.pk_ordinal)),
-        ]);
+        ];
+        if xinfo {
+            row.push(Value::Integer(col.hidden_kind()));
+        }
+        rows.push(row);
     }
     Ok(ExecutionResult::Query(QueryResult { columns, rows }))
 }
@@ -734,23 +759,70 @@ fn handle_index_info_pragma<R: PragmaStoreReader>(
     reader: &R,
     catalog: &Catalog,
     arg: Option<&PragmaArg>,
+    xinfo: bool,
 ) -> Result<ExecutionResult, EngineError> {
-    let index_name = extract_name_arg("index_info", arg)?;
-    let columns = vec!["seqno".to_owned(), "cid".to_owned(), "name".to_owned()];
+    let pragma_name = if xinfo { "index_xinfo" } else { "index_info" };
+    let index_name = extract_name_arg(pragma_name, arg)?;
+    let columns = if xinfo {
+        vec![
+            "seqno".to_owned(),
+            "cid".to_owned(),
+            "name".to_owned(),
+            "desc".to_owned(),
+            "coll".to_owned(),
+            "key".to_owned(),
+        ]
+    } else {
+        vec!["seqno".to_owned(), "cid".to_owned(), "name".to_owned()]
+    };
 
     if let Some(index) = catalog.get_index(&index_name) {
-        let rows = index
+        let mut rows: Vec<Vec<Value>> = index
             .columns
             .iter()
             .enumerate()
             .map(|(seqno, col)| {
-                vec![
-                    Value::Integer(i64::try_from(seqno).unwrap_or(i64::MAX)),
-                    Value::Integer(i64::try_from(col.column_index).unwrap_or(i64::MAX)),
-                    Value::Text(col.column_name.clone()),
-                ]
+                let (cid, name) = if let Some(idx) = col.column_index {
+                    (
+                        Value::Integer(i64::try_from(idx).unwrap_or(i64::MAX)),
+                        Value::Text(col.column_name.clone()),
+                    )
+                } else {
+                    (Value::Integer(-2), Value::Null)
+                };
+                if xinfo {
+                    let coll_name = match col.collation {
+                        sqlite_types::Collation::Binary => "BINARY",
+                        sqlite_types::Collation::NoCase => "NOCASE",
+                        sqlite_types::Collation::Rtrim => "RTRIM",
+                    };
+                    vec![
+                        Value::Integer(i64::try_from(seqno).unwrap_or(i64::MAX)),
+                        cid,
+                        name,
+                        Value::Integer(i64::from(u8::from(col.descending))),
+                        Value::Text(coll_name.to_owned()),
+                        Value::Integer(1),
+                    ]
+                } else {
+                    vec![
+                        Value::Integer(i64::try_from(seqno).unwrap_or(i64::MAX)),
+                        cid,
+                        name,
+                    ]
+                }
             })
             .collect();
+        if xinfo {
+            rows.push(vec![
+                Value::Integer(i64::try_from(index.columns.len()).unwrap_or(i64::MAX)),
+                Value::Integer(-1),
+                Value::Null,
+                Value::Integer(0),
+                Value::Text("BINARY".to_owned()),
+                Value::Integer(0),
+            ]);
+        }
         return Ok(ExecutionResult::Query(QueryResult { columns, rows }));
     }
 
@@ -1558,6 +1630,7 @@ fn verify_index_table_consistency<R: PragmaStoreReader>(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn check_single_index_against_table<R: PragmaStoreReader>(
     reader: &R,
     index: &IndexSchema,
@@ -1634,9 +1707,30 @@ fn check_single_index_against_table<R: PragmaStoreReader>(
             continue;
         };
         for (pos, col_schema) in index.columns.iter().enumerate() {
-            let expected = &row[col_schema.column_index];
+            let expected = if let Some(col_idx) = col_schema.column_index {
+                row[col_idx].clone()
+            } else if let Some(ref expr) = col_schema.expr {
+                match crate::execution::expression::eval_expr_with_params(
+                    expr,
+                    &table.columns,
+                    row,
+                    &[],
+                    &[],
+                ) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        ctx.push_error(format!(
+                            "Index '{}' expression evaluation failed for table '{}' rowid {rowid}: {e}",
+                            index.name, table.name
+                        ));
+                        continue;
+                    }
+                }
+            } else {
+                Value::Null
+            };
             let actual = &entry[pos];
-            if actual.sqlite_cmp(expected) != Ordering::Equal {
+            if actual.sqlite_cmp(&expected) != Ordering::Equal {
                 ctx.push_error(format!(
                     "Index '{}' key mismatch for table '{}' rowid {rowid} column '{}'",
                     index.name, table.name, col_schema.column_name

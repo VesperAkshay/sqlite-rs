@@ -28,6 +28,8 @@ pub enum LogicalPlan {
         columns: Vec<ColumnDef>,
         /// Table-level constraints in declaration order.
         constraints: Vec<TableConstraint>,
+        /// Whether `STRICT` table mode is enabled.
+        strict: bool,
         /// Original `CREATE TABLE` SQL text.
         raw_sql: String,
     },
@@ -639,6 +641,7 @@ impl PlanBuilder {
                 name,
                 columns,
                 constraints,
+                strict,
                 raw_sql,
             } => {
                 validate_create_table_checks(&name, &columns, &constraints)?;
@@ -646,6 +649,7 @@ impl PlanBuilder {
                     name,
                     columns,
                     constraints,
+                    strict,
                     raw_sql,
                 })
             }
@@ -945,6 +949,12 @@ impl PlanBuilder {
                     table: schema.name.clone(),
                     column: col_name.clone(),
                 })?;
+            if schema.columns[idx].is_generated() {
+                return Err(PlanError::InvalidQuery(format!(
+                    "cannot UPDATE generated column \"{}\"",
+                    schema.columns[idx].name
+                )));
+            }
             if seen_cols.contains(&idx) {
                 return Err(PlanError::DuplicateColumn {
                     table: schema.name.clone(),
@@ -1725,6 +1735,8 @@ fn synthesized_table_schema(name: &str, columns: Vec<ColumnSchema>) -> TableSche
         columns,
         checks: Vec::new(),
         foreign_keys: Vec::new(),
+        strict: false,
+        gen_eval_order: Vec::new(),
         raw_sql: String::new(),
     }
 }
@@ -1925,6 +1937,7 @@ fn infer_projected_column_schema(
         default_value: sqlite_types::Value::Null,
         default_sql: None,
         collation,
+        generated: None,
     }
 }
 
@@ -2258,6 +2271,7 @@ fn sqlite_schema_virtual_table() -> TableSchema {
         default_value: crate::Value::Null,
         default_sql: None,
         collation: sqlite_types::Collation::Binary,
+        generated: None,
     };
     TableSchema {
         name: "sqlite_schema".to_owned(),
@@ -2271,6 +2285,8 @@ fn sqlite_schema_virtual_table() -> TableSchema {
         ],
         checks: Vec::new(),
         foreign_keys: Vec::new(),
+        strict: false,
+        gen_eval_order: Vec::new(),
         raw_sql: "CREATE TABLE sqlite_schema(type text,name text,tbl_name text,rootpage integer,sql text)"
             .to_owned(),
     }
@@ -2306,7 +2322,9 @@ fn resolve_insert_mapping(
     target_columns: Option<&[String]>,
 ) -> Result<Vec<usize>, PlanError> {
     match target_columns {
-        None => Ok((0..schema.columns.len()).collect()),
+        None => Ok((0..schema.columns.len())
+            .filter(|&i| !schema.columns[i].is_generated())
+            .collect()),
         Some(cols) => {
             let mut indices = Vec::with_capacity(cols.len());
             for name in cols {
@@ -2316,6 +2334,12 @@ fn resolve_insert_mapping(
                         table: schema.name.clone(),
                         column: name.clone(),
                     })?;
+                if schema.columns[idx].is_generated() {
+                    return Err(PlanError::InvalidQuery(format!(
+                        "cannot INSERT into generated column \"{}\"",
+                        schema.columns[idx].name
+                    )));
+                }
                 if indices.contains(&idx) {
                     return Err(PlanError::DuplicateColumn {
                         table: schema.name.clone(),
@@ -3512,7 +3536,7 @@ fn resolve_upsert_clause(
                     && idx.schema.columns.len() == resolved_cols.len()
                     && resolved_cols.iter().all(|(col_idx, explicit_coll)| {
                         idx.schema.columns.iter().any(|ic| {
-                            ic.column_index == *col_idx
+                            ic.column_index == Some(*col_idx)
                                 && explicit_coll.is_none_or(|c| c == ic.collation)
                         })
                     })
@@ -3552,6 +3576,12 @@ fn resolve_upsert_clause(
                         column: col_name,
                     }
                 })?;
+                if target.schema.columns[col_idx].is_generated() {
+                    return Err(PlanError::InvalidQuery(format!(
+                        "cannot UPDATE generated column \"{}\"",
+                        target.schema.columns[col_idx].name
+                    )));
+                }
                 validate_upsert_expr(&expr, &target.schema, target_qual)?;
                 resolved_assignments.push((col_idx, expr));
             }
@@ -3680,6 +3710,7 @@ fn resolve_returning_items(
                 unique: false,
                 default_value: crate::Value::Null,
                 default_sql: None,
+                generated: None,
             });
         }
     }
@@ -3788,6 +3819,7 @@ mod tests {
                 name,
                 columns,
                 constraints,
+                strict,
                 raw_sql,
             } = crate::sql::parse_statement(
                 "CREATE TABLE Items (id INTEGER PRIMARY KEY, code TEXT NOT NULL);",
@@ -3798,7 +3830,7 @@ mod tests {
             };
             let _ = constraints;
             catalog
-                .create_table(&mut tx, name, columns, constraints, raw_sql)
+                .create_table(&mut tx, name, columns, constraints, strict, raw_sql)
                 .unwrap();
             tx.commit().unwrap();
         }

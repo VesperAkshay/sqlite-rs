@@ -738,8 +738,10 @@ pub(in crate::execution) fn materialize_index_entry<R: QueryReader>(
     if covering {
         let mut row = vec![Value::Null; schema.columns.len()];
         for (pos, idx_col) in index.columns.iter().enumerate() {
-            if let Some(val) = entry.get(pos) {
-                row[idx_col.column_index] = val.clone();
+            if let Some(col_idx) = idx_col.column_index
+                && let Some(val) = entry.get(pos)
+            {
+                row[col_idx] = val.clone();
             }
         }
         if let Some(alias_idx) = schema.rowid_alias_index()

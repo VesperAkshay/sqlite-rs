@@ -634,10 +634,12 @@ where
                         })?;
                         let mut rrow = vec![Value::Null; right_schema.columns.len()];
                         for (pos, idx_col) in index.columns.iter().enumerate() {
-                            if let Some(vr) = rec.get_column(pos).map_err(|e| {
-                                EngineError::Execution(format!("corrupt index column: {e}"))
-                            })? {
-                                rrow[idx_col.column_index] = vr.to_owned();
+                            if let Some(col_idx) = idx_col.column_index
+                                && let Some(vr) = rec.get_column(pos).map_err(|e| {
+                                    EngineError::Execution(format!("corrupt index column: {e}"))
+                                })?
+                            {
+                                rrow[col_idx] = vr.to_owned();
                             }
                         }
                         if let Some(alias_idx) = rowid_alias
@@ -701,10 +703,12 @@ where
                         rrow_buf.clear();
                         rrow_buf.resize(right_schema.columns.len(), Value::Null);
                         for (pos, idx_col) in index.columns.iter().enumerate() {
-                            if let Some(vr) = rec.get_column(pos).map_err(|e| {
-                                EngineError::Execution(format!("corrupt index column: {e}"))
-                            })? {
-                                rrow_buf[idx_col.column_index] = vr.to_owned();
+                            if let Some(col_idx) = idx_col.column_index
+                                && let Some(vr) = rec.get_column(pos).map_err(|e| {
+                                    EngineError::Execution(format!("corrupt index column: {e}"))
+                                })?
+                            {
+                                rrow_buf[col_idx] = vr.to_owned();
                             }
                         }
                         if let Some(alias_idx) = rowid_alias

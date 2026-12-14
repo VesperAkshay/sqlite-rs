@@ -95,7 +95,7 @@ fn resolve_parent_key<'a>(
                 .columns
                 .iter()
                 .zip(parent_indices.iter())
-                .all(|(ic, &pi)| ic.column_index == pi)
+                .all(|(ic, &pi)| ic.column_index == Some(pi))
     });
 
     if !is_rowid_pk && !matches_pk && unique_index.is_none() {
@@ -669,6 +669,7 @@ fn apply_child_fk_column_updates<S: LockableStore + WritablePageStore, J: Journa
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_lines)]
 fn apply_child_fk_column_updates_with_visited<
     S: LockableStore + WritablePageStore,
     J: JournalStore,
@@ -724,7 +725,8 @@ fn apply_child_fk_column_updates_with_visited<
         for (idx_i, index) in child_indexes.iter().enumerate() {
             let unchanged = new_rowid == *old_rowid
                 && index.columns.iter().all(|ic| {
-                    values_structurally_equal(&old_row[ic.column_index], &new_row[ic.column_index])
+                    ic.column_index
+                        .is_some_and(|idx| values_structurally_equal(&old_row[idx], &new_row[idx]))
                 });
             if unchanged {
                 continue;
@@ -732,7 +734,13 @@ fn apply_child_fk_column_updates_with_visited<
             ops.push(BtreeMutation::IndexDelete {
                 root_page: index.root_page,
                 specs: specs_by_index[idx_i].clone(),
-                entry: index.build_entry(old_row, *old_rowid),
+                entry: super::build_index_entry_for_row(
+                    index,
+                    child,
+                    old_row,
+                    child.rowid_alias_index(),
+                    *old_rowid,
+                )?,
             });
         }
         if new_rowid == *old_rowid {
@@ -740,7 +748,7 @@ fn apply_child_fk_column_updates_with_visited<
                 root_page: child.root_page,
                 old_rowid: *old_rowid,
                 new_rowid,
-                values: new_row.clone(),
+                values: super::strip_virtual_columns(child, &new_row),
             });
         } else {
             ops.push(BtreeMutation::TableDelete {
@@ -750,13 +758,14 @@ fn apply_child_fk_column_updates_with_visited<
             ops.push(BtreeMutation::TableInsert {
                 root_page: child.root_page,
                 rowid: new_rowid,
-                values: new_row.clone(),
+                values: super::strip_virtual_columns(child, &new_row),
             });
         }
         for (idx_i, index) in child_indexes.iter().enumerate() {
             let unchanged = new_rowid == *old_rowid
                 && index.columns.iter().all(|ic| {
-                    values_structurally_equal(&old_row[ic.column_index], &new_row[ic.column_index])
+                    ic.column_index
+                        .is_some_and(|idx| values_structurally_equal(&old_row[idx], &new_row[idx]))
                 });
             if unchanged {
                 continue;
@@ -765,7 +774,13 @@ fn apply_child_fk_column_updates_with_visited<
                 root_page: index.root_page,
                 specs: specs_by_index[idx_i].clone(),
                 unique: index.unique,
-                entry: index.build_entry(&new_row, new_rowid),
+                entry: super::build_index_entry_for_row(
+                    index,
+                    child,
+                    &new_row,
+                    child.rowid_alias_index(),
+                    new_rowid,
+                )?,
             });
         }
 

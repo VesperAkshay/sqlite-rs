@@ -449,7 +449,11 @@ pub(in crate::execution) fn eval_in_probe_keys(
     let Some(idx_col) = index.columns.get(eq_len) else {
         return Ok(Vec::new());
     };
-    let affinity = schema.columns[idx_col.column_index].affinity;
+    let affinity = idx_col
+        .column_index
+        .map_or(sqlite_types::Affinity::Blob, |idx| {
+            schema.columns[idx].affinity
+        });
     let collation = idx_col.collation;
     let scan_desc = idx_col.descending ^ reverse;
 
@@ -665,8 +669,10 @@ pub(super) fn eval_streaming_index_projection<R: QueryReader>(
         let rowid_alias = scan.schema.rowid_alias_index();
         let mut col_to_index_pos = vec![None; row_columns.len()];
         for (pos, idx_col) in scan.index.columns.iter().enumerate() {
-            if idx_col.column_index < col_to_index_pos.len() {
-                col_to_index_pos[idx_col.column_index] = Some(pos);
+            if let Some(col_idx) = idx_col.column_index
+                && col_idx < col_to_index_pos.len()
+            {
+                col_to_index_pos[col_idx] = Some(pos);
             }
         }
 
@@ -867,8 +873,10 @@ pub(super) fn eval_streaming_index_aggregate<R: QueryReader>(
     let rowid_pos = scan.index.columns.len();
     let mut col_to_index_pos = vec![None; row_columns.len()];
     for (pos, idx_col) in scan.index.columns.iter().enumerate() {
-        if idx_col.column_index < col_to_index_pos.len() {
-            col_to_index_pos[idx_col.column_index] = Some(pos);
+        if let Some(col_idx) = idx_col.column_index
+            && col_idx < col_to_index_pos.len()
+        {
+            col_to_index_pos[col_idx] = Some(pos);
         }
     }
 

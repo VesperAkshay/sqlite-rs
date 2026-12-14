@@ -7,8 +7,9 @@ use sqlite_types::{Affinity, Collation, IndexColumnSpec, Value};
 
 use crate::schema::SchemaError;
 use crate::sql::{
-    ColumnDef, Expr, ForeignKeyAction, IndexColumnDef, Keyword, Literal, QueryExpr, SortDirection,
-    Statement, TableConstraint, Token, TokenKind, parse_statement, tokenize,
+    ColumnDef, Expr, ForeignKeyAction, GeneratedColumnDef, GeneratedKind, IndexColumnDef, Keyword,
+    Literal, QueryExpr, SortDirection, Statement, TableConstraint, Token, TokenKind,
+    parse_statement, tokenize,
 };
 
 /// Column definition resolved with SQLite type affinity and rowid-alias status.
@@ -37,6 +38,8 @@ pub struct ColumnSchema {
     pub default_sql: Option<String>,
     /// Declared column collation (`BINARY` default, `NOCASE`, or `RTRIM`).
     pub collation: Collation,
+    /// Optional `GENERATED ALWAYS AS (...) [VIRTUAL | STORED]` definition.
+    pub generated: Option<GeneratedColumnDef>,
 }
 
 /// Parses an optional SQLite collation name (`BINARY`, `NOCASE`, `RTRIM`), returning
@@ -89,6 +92,53 @@ impl ColumnSchema {
             default_value,
             default_sql: def.default_sql,
             collation,
+            generated: def.generated,
+        }
+    }
+
+    /// Returns `true` if this column is a `GENERATED ALWAYS AS (...)` column (`VIRTUAL` or `STORED`).
+    #[must_use]
+    pub const fn is_generated(&self) -> bool {
+        self.generated.is_some()
+    }
+
+    /// Returns `true` if this column is a `VIRTUAL` generated column (omitted from on-disk records).
+    #[must_use]
+    pub const fn is_virtual_generated(&self) -> bool {
+        matches!(
+            self.generated,
+            Some(GeneratedColumnDef {
+                kind: GeneratedKind::Virtual,
+                ..
+            })
+        )
+    }
+
+    /// Returns `true` if this column is a `STORED` generated column.
+    #[must_use]
+    pub const fn is_stored_generated(&self) -> bool {
+        matches!(
+            self.generated,
+            Some(GeneratedColumnDef {
+                kind: GeneratedKind::Stored,
+                ..
+            })
+        )
+    }
+
+    /// Returns the `PRAGMA table_xinfo` `hidden` code (`0` = normal, `2` = virtual, `3` = stored).
+    #[must_use]
+    pub const fn hidden_kind(&self) -> i64 {
+        match self.generated {
+            None => 0,
+            Some(GeneratedColumnDef {
+                kind: GeneratedKind::Virtual,
+                ..
+            }) => 2,
+            Some(GeneratedColumnDef {
+                kind: GeneratedKind::Stored,
+                ..
+            }) => 3,
         }
     }
 
@@ -247,8 +297,141 @@ pub struct TableSchema {
     pub checks: Vec<Expr>,
     /// `FOREIGN KEY` constraints declared on columns or table.
     pub foreign_keys: Vec<ForeignKeySchema>,
+    /// Whether `STRICT` table mode is enabled.
+    pub strict: bool,
+    /// Topologically sorted indices of generated columns (`VIRTUAL` and `STORED`).
+    pub gen_eval_order: Vec<usize>,
     /// Original `CREATE TABLE` SQL stored in `sqlite_schema.sql`.
     pub raw_sql: String,
+}
+
+/// Validates that `data_type` is an allowed `STRICT` table column type (`INT`, `INTEGER`,
+/// `REAL`, `TEXT`, `BLOB`, or `ANY`).
+pub(crate) fn validate_strict_column_type(
+    col_name: &str,
+    data_type: &str,
+) -> Result<(), SchemaError> {
+    let upper = data_type.trim().to_ascii_uppercase();
+    if matches!(
+        upper.as_str(),
+        "INT" | "INTEGER" | "REAL" | "TEXT" | "BLOB" | "ANY"
+    ) {
+        Ok(())
+    } else if upper.is_empty() {
+        Err(SchemaError::InvalidTableDefinition(format!(
+            "missing datatype for {col_name} in STRICT table"
+        )))
+    } else {
+        Err(SchemaError::InvalidTableDefinition(format!(
+            "unknown datatype for {col_name}: \"{data_type}\""
+        )))
+    }
+}
+
+/// Validates all generated column definitions and returns their topological evaluation order.
+pub(crate) fn compute_generated_eval_order(
+    columns: &[ColumnSchema],
+) -> Result<Vec<usize>, SchemaError> {
+    fn dfs(
+        u: usize,
+        columns: &[ColumnSchema],
+        deps: &[Vec<usize>],
+        state: &mut [u8],
+        order: &mut Vec<usize>,
+    ) -> Result<(), SchemaError> {
+        if state[u] == 2 {
+            return Ok(());
+        }
+        if state[u] == 1 {
+            return Err(SchemaError::InvalidTableDefinition(format!(
+                "generated column loop on '{}'",
+                columns[u].name
+            )));
+        }
+        state[u] = 1;
+        for &d in &deps[u] {
+            dfs(d, columns, deps, state, order)?;
+        }
+        state[u] = 2;
+        if columns[u].is_generated() {
+            order.push(u);
+        }
+        Ok(())
+    }
+
+    let mut deps: Vec<Vec<usize>> = vec![Vec::new(); columns.len()];
+    for (idx, col) in columns.iter().enumerate() {
+        let Some(ref gen_def) = col.generated else {
+            continue;
+        };
+        if col.default_sql.is_some() {
+            return Err(SchemaError::InvalidTableDefinition(format!(
+                "cannot use DEFAULT on generated column '{}'",
+                col.name
+            )));
+        }
+        if col.primary_key || col.pk_ordinal > 0 {
+            return Err(SchemaError::InvalidTableDefinition(format!(
+                "cannot use PRIMARY KEY on generated column '{}'",
+                col.name
+            )));
+        }
+        crate::sql::try_visit_expr(&gen_def.expr, &mut |e| match e {
+            Expr::Parameter { .. } => Err(SchemaError::InvalidTableDefinition(
+                "parameters are not allowed in generated column expressions".to_owned(),
+            )),
+            Expr::ScalarSubquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } => {
+                Err(SchemaError::InvalidTableDefinition(
+                    "subqueries are not allowed in generated column expressions".to_owned(),
+                ))
+            }
+            Expr::Window(_) => Err(SchemaError::InvalidTableDefinition(
+                "window functions are not allowed in generated column expressions".to_owned(),
+            )),
+            Expr::Function { name, .. }
+                if crate::planner::plan::is_aggregate_function_name(name) =>
+            {
+                Err(SchemaError::InvalidTableDefinition(format!(
+                    "misuse of aggregate: {name}()"
+                )))
+            }
+            Expr::Column { table: qual, name } => {
+                if qual.is_some() {
+                    return Err(SchemaError::InvalidTableDefinition(format!(
+                        "qualified column '{name}' is not allowed in generated column"
+                    )));
+                }
+                let Some(dep_idx) = columns
+                    .iter()
+                    .position(|c| c.name.eq_ignore_ascii_case(name))
+                else {
+                    return Err(SchemaError::InvalidTableDefinition(format!(
+                        "no such column: {name}"
+                    )));
+                };
+                if dep_idx == idx {
+                    return Err(SchemaError::InvalidTableDefinition(format!(
+                        "generated column loop on '{}'",
+                        col.name
+                    )));
+                }
+                if !deps[idx].contains(&dep_idx) {
+                    deps[idx].push(dep_idx);
+                }
+                Ok(true)
+            }
+            _ => Ok(true),
+        })?;
+    }
+
+    let mut state = vec![0u8; columns.len()];
+    let mut order = Vec::new();
+    for idx in 0..columns.len() {
+        if columns[idx].is_generated() {
+            dfs(idx, columns, &deps, &mut state, &mut order)?;
+        }
+    }
+    Ok(order)
 }
 
 impl TableSchema {
@@ -263,6 +446,7 @@ impl TableSchema {
         name: String,
         columns: Vec<ColumnDef>,
         constraints: Vec<TableConstraint>,
+        strict: bool,
         raw_sql: String,
     ) -> Result<Self, SchemaError> {
         if columns.is_empty() {
@@ -284,6 +468,9 @@ impl TableSchema {
                     "duplicate column name '{}' in table '{name}'",
                     def.name
                 )));
+            }
+            if strict {
+                validate_strict_column_type(&def.name, &def.data_type)?;
             }
             if def.primary_key {
                 pk_count += 1;
@@ -368,12 +555,16 @@ impl TableSchema {
             }
         }
 
+        let gen_eval_order = compute_generated_eval_order(&resolved)?;
+
         Ok(Self {
             name,
             root_page,
             columns: resolved,
             checks,
             foreign_keys,
+            strict,
+            gen_eval_order,
             raw_sql,
         })
     }
@@ -388,8 +579,9 @@ impl TableSchema {
                 name,
                 columns,
                 constraints,
+                strict,
                 raw_sql,
-            } => Self::from_create_table(root_page, name, columns, constraints, raw_sql),
+            } => Self::from_create_table(root_page, name, columns, constraints, strict, raw_sql),
             _ => Err(SchemaError::InvalidCatalogRow(format!(
                 "expected CREATE TABLE SQL in sqlite_schema, found: {sql}"
             ))),
@@ -425,7 +617,8 @@ impl TableSchema {
                     &mut defs,
                     vec![IndexColumnSchema {
                         column_name: col.name.clone(),
-                        column_index: col_idx,
+                        column_index: Some(col_idx),
+                        expr: None,
                         collation: col.collation,
                         descending: false,
                     }],
@@ -436,7 +629,8 @@ impl TableSchema {
                     &mut defs,
                     vec![IndexColumnSchema {
                         column_name: col.name.clone(),
-                        column_index: col_idx,
+                        column_index: Some(col_idx),
+                        expr: None,
                         collation: col.collation,
                         descending: false,
                     }],
@@ -488,7 +682,8 @@ impl TableSchema {
             let collation = parse_collation_name(col_def.collation.as_deref(), col.collation)?;
             resolved.push(IndexColumnSchema {
                 column_name: col.name.clone(),
-                column_index: col_idx,
+                column_index: Some(col_idx),
+                expr: None,
                 collation,
                 descending: col_def.direction == SortDirection::Desc,
             });
@@ -502,6 +697,12 @@ impl TableSchema {
         self.columns.iter().position(|col| col.is_rowid_alias)
     }
 
+    /// Returns `true` if any column in this table is `VIRTUAL` generated.
+    #[must_use]
+    pub fn has_virtual_columns(&self) -> bool {
+        self.columns.iter().any(ColumnSchema::is_virtual_generated)
+    }
+
     /// Resolves a column name case-insensitively to its ordinal index.
     #[must_use]
     pub fn column_index(&self, name: &str) -> Option<usize> {
@@ -511,17 +712,58 @@ impl TableSchema {
     }
 }
 
-/// Single key column metadata inside a resolved [`IndexSchema`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Single key column or expression metadata inside a resolved [`IndexSchema`].
+#[derive(Debug, Clone, PartialEq)]
 pub struct IndexColumnSchema {
-    /// Column name on the indexed table.
+    /// Column name on the indexed table (empty for expression keys).
     pub column_name: String,
-    /// Zero-based ordinal index in `TableSchema::columns`.
-    pub column_index: usize,
+    /// Zero-based ordinal index in `TableSchema::columns` (`None` for expression keys).
+    pub column_index: Option<usize>,
+    /// Optional indexed expression (`None` for plain column keys).
+    pub expr: Option<Expr>,
     /// String collation used for comparing key values.
     pub collation: Collation,
     /// Whether this key column sorts descending (`DESC`).
     pub descending: bool,
+}
+
+/// Validates an expression-index key expression (no parameters, subqueries, aggregates,
+/// window functions, or unknown columns).
+fn validate_index_key_expr(expr: &Expr, table: &TableSchema) -> Result<(), SchemaError> {
+    crate::sql::try_visit_expr(expr, &mut |e| match e {
+        Expr::Parameter { .. } => Err(SchemaError::InvalidIndexDefinition(
+            "parameters are not allowed in index expressions".to_owned(),
+        )),
+        Expr::ScalarSubquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } => {
+            Err(SchemaError::InvalidIndexDefinition(
+                "subqueries are not allowed in index expressions".to_owned(),
+            ))
+        }
+        Expr::Window(_) => Err(SchemaError::InvalidIndexDefinition(
+            "window functions are not allowed in index expressions".to_owned(),
+        )),
+        Expr::Function { name, .. } if crate::planner::plan::is_aggregate_function_name(name) => {
+            Err(SchemaError::InvalidIndexDefinition(format!(
+                "misuse of aggregate: {name}()"
+            )))
+        }
+        Expr::Column { table: qual, name } => {
+            if let Some(q) = qual
+                && !q.eq_ignore_ascii_case(&table.name)
+            {
+                return Err(SchemaError::InvalidIndexDefinition(format!(
+                    "no such column: {q}.{name}"
+                )));
+            }
+            if table.column_index(name).is_none() {
+                return Err(SchemaError::InvalidIndexDefinition(format!(
+                    "no such column: {name}"
+                )));
+            }
+            Ok(true)
+        }
+        _ => Ok(true),
+    })
 }
 
 /// Validates a partial-index `WHERE` predicate (no parameters, no subqueries, valid columns).
@@ -604,22 +846,36 @@ impl IndexSchema {
 
         let mut resolved = Vec::with_capacity(columns.len());
         for col_def in columns {
-            let col_idx = table.column_index(&col_def.column).ok_or_else(|| {
-                SchemaError::InvalidIndexDefinition(format!(
-                    "table '{}' has no column named '{}'",
-                    table.name, col_def.column
-                ))
-            })?;
-            let collation = parse_collation_name(
-                col_def.collation.as_deref(),
-                table.columns[col_idx].collation,
-            )?;
-            resolved.push(IndexColumnSchema {
-                column_name: table.columns[col_idx].name.clone(),
-                column_index: col_idx,
-                collation,
-                descending: col_def.direction == SortDirection::Desc,
-            });
+            if let Some(expr) = col_def.expr {
+                validate_index_key_expr(&expr, table)?;
+                let collation =
+                    parse_collation_name(col_def.collation.as_deref(), Collation::Binary)?;
+                resolved.push(IndexColumnSchema {
+                    column_name: String::new(),
+                    column_index: None,
+                    expr: Some(expr),
+                    collation,
+                    descending: col_def.direction == SortDirection::Desc,
+                });
+            } else {
+                let col_idx = table.column_index(&col_def.column).ok_or_else(|| {
+                    SchemaError::InvalidIndexDefinition(format!(
+                        "table '{}' has no column named '{}'",
+                        table.name, col_def.column
+                    ))
+                })?;
+                let collation = parse_collation_name(
+                    col_def.collation.as_deref(),
+                    table.columns[col_idx].collation,
+                )?;
+                resolved.push(IndexColumnSchema {
+                    column_name: table.columns[col_idx].name.clone(),
+                    column_index: Some(col_idx),
+                    expr: None,
+                    collation,
+                    descending: col_def.direction == SortDirection::Desc,
+                });
+            }
         }
 
         if let Some(ref pred) = where_clause {
@@ -688,8 +944,8 @@ impl IndexSchema {
         let mut entry = Vec::with_capacity(self.columns.len() + 1);
         for col in &self.columns {
             entry.push(
-                materialized_row
-                    .get(col.column_index)
+                col.column_index
+                    .and_then(|idx| materialized_row.get(idx))
                     .cloned()
                     .unwrap_or(Value::Null),
             );
@@ -1307,6 +1563,7 @@ fn push_unique_autoindex(
         existing.len() == candidate.len()
             && existing.iter().zip(&candidate).all(|(a, b)| {
                 a.column_index == b.column_index
+                    && a.expr == b.expr
                     && a.collation == b.collation
                     && a.descending == b.descending
             })

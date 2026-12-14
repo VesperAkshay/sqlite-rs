@@ -184,6 +184,7 @@ fn rebuild_tables_and_rows<S: PageStore>(
             name,
             columns,
             constraints,
+            strict,
             raw_sql,
         } = parse_statement(&table.raw_sql)?
         else {
@@ -194,7 +195,7 @@ fn rebuild_tables_and_rows<S: PageStore>(
         };
 
         let created_root = shadow_catalog
-            .create_table_for_vacuum(tx, name, columns, constraints, raw_sql)?
+            .create_table_for_vacuum(tx, name, columns, constraints, strict, raw_sql)?
             .root_page;
 
         let raw_cells = src_pager

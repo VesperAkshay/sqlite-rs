@@ -38,7 +38,9 @@ use crate::execution::prepared::{
     CompiledPreparedPlan, Params, PlanSchemaStamp, PreparedStatement, Row,
     validate_preparable_statement,
 };
-use crate::execution::scan::{materialize_row, materialize_row_owned};
+use crate::execution::scan::{
+    materialize_row, materialize_row_owned, populate_generated_columns, strip_virtual_columns,
+};
 use crate::execution::vacuum::build_vacuum_shadow_pages;
 use crate::execution::{
     ConstraintKind, EngineError, ExecutionResult, ExecutionStats, QueryResult, stream,
@@ -82,12 +84,13 @@ pub(in crate::execution) use dml::eval_index_seek_bounds;
 #[allow(unused_imports)]
 use dml::{
     EvalIndexSeekBounds, PendingUpdate, RowidBoundEval, allocate_auto_rowid,
-    build_index_entry_without_row_clone, build_update_ops, collect_dml_index_seek_rows,
+    build_index_entry_for_row, build_update_ops, coerce_column_value, collect_dml_index_seek_rows,
     collect_dml_range_rows, collect_dml_target_rows, eval_returning_row, eval_rowid_bound,
     execute_delete, execute_insert_direct, execute_insert_rows, execute_insert_with_ops,
-    execute_update, next_positive_candidate_rowid, next_splitmix64, push_insert_row_ops,
-    resolve_insert_rowid, row_matches_partial_index, try_execute_cached_insert,
-    validate_check_constraints, validate_not_null, values_structurally_equal,
+    execute_update, finalize_and_validate_insert_row, finalize_generated_for_row,
+    next_positive_candidate_rowid, next_splitmix64, push_insert_row_ops, resolve_insert_rowid,
+    row_matches_partial_index, try_execute_cached_insert, validate_check_constraints,
+    validate_not_null, values_structurally_equal,
 };
 pub(in crate::execution) use fast_paths_agg::probe_index_nested_loop_row;
 #[allow(unused_imports)]

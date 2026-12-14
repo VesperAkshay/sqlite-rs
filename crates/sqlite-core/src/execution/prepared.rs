@@ -672,11 +672,36 @@ pub(crate) fn validate_preparable_statement(stmt: &Statement) -> Result<(), Engi
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn statement_contains_parameter(stmt: &Statement) -> bool {
     match stmt {
-        Statement::CreateTable { .. }
-        | Statement::CreateIndex { .. }
-        | Statement::CreateView { .. }
+        Statement::CreateTable { columns, .. } => columns.iter().any(|c| {
+            c.generated
+                .as_ref()
+                .is_some_and(|g| expr_contains_param(&g.expr))
+                || c.checks.iter().any(expr_contains_param)
+        }),
+        Statement::CreateIndex {
+            columns,
+            where_clause,
+            ..
+        } => {
+            columns
+                .iter()
+                .any(|c| c.expr.as_ref().is_some_and(expr_contains_param))
+                || where_clause.as_ref().is_some_and(expr_contains_param)
+        }
+        Statement::AlterTable {
+            action: crate::sql::AlterTableAction::AddColumn { column, .. },
+            ..
+        } => {
+            column
+                .generated
+                .as_ref()
+                .is_some_and(|g| expr_contains_param(&g.expr))
+                || column.checks.iter().any(expr_contains_param)
+        }
+        Statement::CreateView { .. }
         | Statement::DropTable { .. }
         | Statement::DropIndex { .. }
         | Statement::DropView { .. }

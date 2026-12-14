@@ -2,11 +2,11 @@
 
 use crate::sql::ast::{
     AlterTableAction, BinaryOp, ColumnDef, CompoundOp, ConflictAction, CteDef, Expr,
-    IndexColumnDef, InsertSource, JoinClause, JoinType, Literal, NamedWindowDef, NullsOrder,
-    OrderByItem, PragmaArg, QueryBody, QueryExpr, SelectItem, SelectStatement, SortDirection,
-    Statement, TableConstraint, TableRef, UnaryOp, UpsertAction, UpsertClause, UpsertTarget,
-    UpsertTargetColumn, WindowCall, WindowFrame, WindowFrameBound, WindowFrameExclude,
-    WindowFrameUnits, WindowRef, WindowSpec, WithClause,
+    GeneratedColumnDef, GeneratedKind, IndexColumnDef, InsertSource, JoinClause, JoinType, Literal,
+    NamedWindowDef, NullsOrder, OrderByItem, PragmaArg, QueryBody, QueryExpr, SelectItem,
+    SelectStatement, SortDirection, Statement, TableConstraint, TableRef, UnaryOp, UpsertAction,
+    UpsertClause, UpsertTarget, UpsertTargetColumn, WindowCall, WindowFrame, WindowFrameBound,
+    WindowFrameExclude, WindowFrameUnits, WindowRef, WindowSpec, WithClause,
 };
 use crate::sql::error::SqlError;
 use crate::sql::lexer::{Keyword, ParameterToken, Token, TokenKind, tokenize};
@@ -404,20 +404,30 @@ impl Parser<'_> {
 
         let mut columns = Vec::new();
         loop {
-            let column = self.expect_identifier()?;
-            let collation = if self.consume_keyword(Keyword::Collate) {
+            let parsed = self.parse_expr()?;
+            let (inner, expr_collation) = match parsed {
+                Expr::Collate { expr, collation } => (*expr, Some(collation)),
+                other => (other, None),
+            };
+            let explicit_collation = if self.consume_keyword(Keyword::Collate) {
                 Some(self.expect_identifier()?)
             } else {
                 None
             };
+            let collation = explicit_collation.or(expr_collation);
             let direction = if self.consume_keyword(Keyword::Desc) {
                 SortDirection::Desc
             } else {
                 let _ = self.consume_keyword(Keyword::Asc);
                 SortDirection::Asc
             };
+            let (column, expr) = match inner {
+                Expr::Column { table: None, name } => (name, None),
+                other => (String::new(), Some(other)),
+            };
             columns.push(IndexColumnDef {
                 column,
+                expr,
                 collation,
                 direction,
             });
@@ -545,6 +555,17 @@ impl Parser<'_> {
         }
 
         self.expect_kind(&TokenKind::RParen)?;
+        let mut strict = false;
+        loop {
+            if self.consume_ident_eq("STRICT") {
+                strict = true;
+            } else {
+                break;
+            }
+            if !self.consume_kind(&TokenKind::Comma) {
+                break;
+            }
+        }
         let end_byte = self
             .pos
             .checked_sub(1)
@@ -556,6 +577,7 @@ impl Parser<'_> {
             name,
             columns,
             constraints,
+            strict,
             raw_sql,
         })
     }
@@ -578,6 +600,7 @@ impl Parser<'_> {
             };
             cols.push(IndexColumnDef {
                 column,
+                expr: None,
                 collation,
                 direction,
             });
@@ -602,6 +625,7 @@ impl Parser<'_> {
         let mut collation = None;
         let mut checks = Vec::new();
         let mut foreign_keys = Vec::new();
+        let mut generated = None;
 
         while let Some(tok) = self.peek() {
             match &tok.kind {
@@ -645,6 +669,42 @@ impl Parser<'_> {
                 TokenKind::Keyword(Keyword::References) => {
                     self.advance();
                     foreign_keys.push(self.parse_foreign_key_def()?);
+                }
+                TokenKind::Keyword(Keyword::As) => {
+                    self.advance();
+                    self.expect_kind(&TokenKind::LParen)?;
+                    let expr = self.parse_expr()?;
+                    self.expect_kind(&TokenKind::RParen)?;
+                    let kind = if self.consume_ident_eq("STORED") {
+                        GeneratedKind::Stored
+                    } else {
+                        let _ = self.consume_ident_eq("VIRTUAL");
+                        GeneratedKind::Virtual
+                    };
+                    generated = Some(GeneratedColumnDef { expr, kind });
+                }
+                TokenKind::Identifier(part)
+                    if part.eq_ignore_ascii_case("GENERATED")
+                        && matches!(
+                            self.tokens.get(self.pos + 1).map(|t| &t.kind),
+                            Some(TokenKind::Identifier(a)) if a.eq_ignore_ascii_case("ALWAYS")
+                        )
+                        && matches!(
+                            self.tokens.get(self.pos + 2).map(|t| &t.kind),
+                            Some(TokenKind::Keyword(Keyword::As))
+                        ) =>
+                {
+                    self.pos += 3;
+                    self.expect_kind(&TokenKind::LParen)?;
+                    let expr = self.parse_expr()?;
+                    self.expect_kind(&TokenKind::RParen)?;
+                    let kind = if self.consume_ident_eq("STORED") {
+                        GeneratedKind::Stored
+                    } else {
+                        let _ = self.consume_ident_eq("VIRTUAL");
+                        GeneratedKind::Virtual
+                    };
+                    generated = Some(GeneratedColumnDef { expr, kind });
                 }
                 TokenKind::Identifier(part) => {
                     type_parts.push(part.clone());
@@ -703,6 +763,7 @@ impl Parser<'_> {
                 collation,
                 checks,
                 foreign_keys,
+                generated,
             },
             raw_col_def,
         ))

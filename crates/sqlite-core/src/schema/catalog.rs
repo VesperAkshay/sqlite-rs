@@ -296,12 +296,13 @@ impl Catalog {
         name: String,
         columns: Vec<ColumnDef>,
         constraints: Vec<TableConstraint>,
+        strict: bool,
         raw_sql: String,
     ) -> Result<&TableSchema, SchemaError> {
         if name.to_ascii_lowercase().starts_with("sqlite_") {
             return Err(SchemaError::ReservedTableName(name));
         }
-        self.create_table_inner(tx, name, columns, constraints, raw_sql, true)
+        self.create_table_inner(tx, name, columns, constraints, strict, raw_sql, true)
     }
 
     /// Creates a table inside a shadow `VACUUM` rebuild database, preserving `sqlite_*`
@@ -312,9 +313,10 @@ impl Catalog {
         name: String,
         columns: Vec<ColumnDef>,
         constraints: Vec<TableConstraint>,
+        strict: bool,
         raw_sql: String,
     ) -> Result<&TableSchema, SchemaError> {
-        self.create_table_inner(tx, name, columns, constraints, raw_sql, false)
+        self.create_table_inner(tx, name, columns, constraints, strict, raw_sql, false)
     }
 
     /// Reconstructs an existing `sql IS NULL` constraint auto-index into a shadow `VACUUM`
@@ -361,12 +363,14 @@ impl Catalog {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn create_table_inner<S: LockableStore + WritablePageStore, J: JournalStore>(
         &mut self,
         tx: &mut WriteTransaction<'_, S, J>,
         name: String,
         columns: Vec<ColumnDef>,
         constraints: Vec<TableConstraint>,
+        strict: bool,
         raw_sql: String,
         materialize_autoindexes: bool,
     ) -> Result<&TableSchema, SchemaError> {
@@ -382,7 +386,7 @@ impl Catalog {
 
         let root_page = tx.allocate_table_leaf_page()?;
         let schema =
-            TableSchema::from_create_table(root_page, name, columns, constraints, raw_sql)?;
+            TableSchema::from_create_table(root_page, name, columns, constraints, strict, raw_sql)?;
 
         let mut rowid = self.next_schema_rowid;
         let schema_row = [
@@ -480,23 +484,10 @@ impl Catalog {
         )?;
         let specs = preview_schema.specs();
         let existing_rows = tx.read_table(table.root_page)?;
-        let rowid_alias_idx = table.rowid_alias_index();
         let mut entries = Vec::with_capacity(existing_rows.len());
 
         for cell in existing_rows {
-            let mut full_row = Vec::with_capacity(table.columns.len());
-            for (idx, col) in table.columns.iter().enumerate() {
-                if Some(idx) == rowid_alias_idx {
-                    full_row.push(Value::Integer(cell.rowid));
-                } else {
-                    full_row.push(
-                        cell.values
-                            .get(idx)
-                            .cloned()
-                            .unwrap_or_else(|| col.default_value.clone()),
-                    );
-                }
-            }
+            let full_row = crate::execution::scan::materialize_row(&table, &cell);
             if let Some(ref pred) = preview_schema.where_clause {
                 let val = crate::execution::expression::eval_expr_with_params(
                     pred,
@@ -510,7 +501,26 @@ impl Catalog {
                     continue;
                 }
             }
-            entries.push(preview_schema.build_entry(&full_row, cell.rowid));
+            let mut entry = Vec::with_capacity(preview_schema.columns.len() + 1);
+            for col_schema in &preview_schema.columns {
+                if let Some(col_idx) = col_schema.column_index {
+                    entry.push(full_row.get(col_idx).cloned().unwrap_or(Value::Null));
+                } else if let Some(ref expr) = col_schema.expr {
+                    let val = crate::execution::expression::eval_expr_with_params(
+                        expr,
+                        &table.columns,
+                        &full_row,
+                        &[],
+                        &[],
+                    )
+                    .map_err(|e| SchemaError::InvalidIndexDefinition(e.to_string()))?;
+                    entry.push(val);
+                } else {
+                    entry.push(Value::Null);
+                }
+            }
+            entry.push(Value::Integer(cell.rowid));
+            entries.push(entry);
         }
 
         if unique {
@@ -742,6 +752,7 @@ impl Catalog {
             name,
             columns,
             constraints,
+            strict,
             raw_sql,
         } = parse_statement(SQLITE_STAT1_SQL)?
         else {
@@ -749,7 +760,8 @@ impl Catalog {
                 "invalid internal sqlite_stat1 DDL".to_owned(),
             ));
         };
-        let created = self.create_table_inner(tx, name, columns, constraints, raw_sql, false)?;
+        let created =
+            self.create_table_inner(tx, name, columns, constraints, strict, raw_sql, false)?;
         Ok(created.root_page)
     }
 
@@ -1456,7 +1468,7 @@ impl Catalog {
         candidate.tables[tbl_pos].raw_sql = new_table_sql;
         for (pos, idx_sql) in rewritten_indexes {
             for col in &mut candidate.indexes[pos].columns {
-                if col.column_index == old_idx {
+                if col.column_index == Some(old_idx) {
                     col.column_name.clone_from(&new_name);
                 }
             }
@@ -1605,7 +1617,21 @@ impl Catalog {
         }
 
         let col_schema = ColumnSchema::from_def(column);
-        if col_schema.not_null && matches!(col_schema.default_value, Value::Null) {
+        if col_schema.is_stored_generated() {
+            return Err(SchemaError::InvalidAlterTable(
+                "cannot add a STORED column".to_owned(),
+            ));
+        }
+        if self.tables[tbl_pos].strict {
+            crate::schema::table::validate_strict_column_type(
+                &col_schema.name,
+                &col_schema.data_type,
+            )?;
+        }
+        if col_schema.not_null
+            && !col_schema.is_generated()
+            && matches!(col_schema.default_value, Value::Null)
+        {
             return Err(SchemaError::InvalidAlterTable(
                 "Cannot add a NOT NULL column with default value NULL".to_owned(),
             ));
@@ -1645,6 +1671,7 @@ impl Catalog {
         self.tables[tbl_pos].columns.push(col_schema);
         self.tables[tbl_pos].checks = parsed_updated.checks;
         self.tables[tbl_pos].foreign_keys = parsed_updated.foreign_keys;
+        self.tables[tbl_pos].gen_eval_order = parsed_updated.gen_eval_order;
         self.tables[tbl_pos].raw_sql = new_table_sql;
         self.version = self.version.wrapping_add(1);
         Ok(())

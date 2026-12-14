@@ -1728,6 +1728,7 @@ mod tests {
                 default_value: Value::Null,
                 default_sql: None,
                 collation: sqlite_types::Collation::Binary,
+                generated: None,
             },
             ColumnSchema {
                 name: "note".to_owned(),
@@ -1741,6 +1742,7 @@ mod tests {
                 default_value: Value::Null,
                 default_sql: None,
                 collation: sqlite_types::Collation::Binary,
+                generated: None,
             },
         ]
     }

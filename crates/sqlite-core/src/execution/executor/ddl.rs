@@ -22,6 +22,7 @@ pub(super) fn execute_in_tx_ref<S: LockableStore + WritablePageStore, J: Journal
             name,
             columns,
             constraints,
+            strict,
             raw_sql,
         } => {
             schema.catalog.create_table(
@@ -29,6 +30,7 @@ pub(super) fn execute_in_tx_ref<S: LockableStore + WritablePageStore, J: Journal
                 name.clone(),
                 columns.clone(),
                 constraints.clone(),
+                *strict,
                 raw_sql.clone(),
             )?;
             schema.bump_generation();

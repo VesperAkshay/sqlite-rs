@@ -200,10 +200,13 @@ pub fn format_indexes(catalog: &Catalog, table_filter: Option<&str>) -> String {
                 .columns
                 .iter()
                 .map(|c| {
-                    let name = table
-                        .columns
-                        .get(c.column_index)
-                        .map_or("?", |col| col.name.as_str());
+                    let name = match c.column_index {
+                        Some(col_idx) => table
+                            .columns
+                            .get(col_idx)
+                            .map_or("?", |col| col.name.as_str()),
+                        None => "<expr>",
+                    };
                     if c.descending {
                         format!("{name} DESC")
                     } else {

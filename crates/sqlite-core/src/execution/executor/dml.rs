@@ -8,7 +8,8 @@ use super::{
     WriteTransaction, apply_value_affinity, check_constraint_passes, collect_expr_required_cols,
     decode_record, eval_bound_expr_ref, eval_bound_expr_with_params, eval_expr_with_params,
     execute_upsert_rows, is_truthy, is_truthy_ref, materialize_row_owned, max_record_cols_needed,
-    run_query_with_metrics, validate_insert_values,
+    populate_generated_columns, run_query_with_metrics, strip_virtual_columns,
+    validate_insert_values,
 };
 use crate::schema::ColumnSchema;
 
@@ -38,23 +39,107 @@ pub(super) fn try_execute_cached_insert<S: LockableStore + WritablePageStore, J:
     execute_insert_direct(tx, &target, values, insert_ops, Some(last_rowid_out))
 }
 
+fn value_type_name(val: &Value) -> &'static str {
+    match val {
+        Value::Null => "NULL",
+        Value::Integer(_) => "INT",
+        Value::Real(_) => "REAL",
+        Value::Text(_) => "TEXT",
+        Value::Blob(_) => "BLOB",
+    }
+}
+
+pub(super) fn coerce_column_value(
+    schema: &TableSchema,
+    col_idx: usize,
+    raw_val: Value,
+) -> Result<Value, EngineError> {
+    let col = &schema.columns[col_idx];
+    if schema.strict && col.data_type.trim().eq_ignore_ascii_case("ANY") {
+        return Ok(raw_val);
+    }
+    let coerced = col.apply_affinity(raw_val);
+    if schema.strict && !matches!(coerced, Value::Null) {
+        let upper = col.data_type.trim().to_ascii_uppercase();
+        let ok = match upper.as_str() {
+            "INT" | "INTEGER" => matches!(coerced, Value::Integer(_)),
+            "REAL" => matches!(coerced, Value::Real(_)),
+            "TEXT" => matches!(coerced, Value::Text(_)),
+            "BLOB" => matches!(coerced, Value::Blob(_)),
+            _ => false,
+        };
+        if !ok {
+            return Err(EngineError::Constraint {
+                kind: super::ConstraintKind::Datatype,
+                message: format!(
+                    "cannot store {} value in {} column {}.{}",
+                    value_type_name(&coerced),
+                    col.data_type,
+                    schema.name,
+                    col.name
+                ),
+            });
+        }
+    }
+    Ok(coerced)
+}
+
+pub(super) fn finalize_generated_for_row(
+    schema: &TableSchema,
+    rowid_alias_idx: Option<usize>,
+    rowid: i64,
+    row: &mut [Value],
+) -> Result<(), EngineError> {
+    if schema.gen_eval_order.is_empty() {
+        return Ok(());
+    }
+    let saved_alias = rowid_alias_idx.map(|idx| {
+        let prev = row[idx].clone();
+        row[idx] = Value::Integer(rowid);
+        (idx, prev)
+    });
+    populate_generated_columns(schema, row, false)?;
+    for &idx in &schema.gen_eval_order {
+        let checked = coerce_column_value(schema, idx, row[idx].clone())?;
+        row[idx] = checked;
+    }
+    if let Some((idx, prev)) = saved_alias {
+        row[idx] = prev;
+    }
+    Ok(())
+}
+
+pub(super) fn finalize_and_validate_insert_row(
+    schema: &TableSchema,
+    rowid_alias_idx: Option<usize>,
+    rowid: i64,
+    coerced: &mut [Value],
+) -> Result<(), EngineError> {
+    finalize_generated_for_row(schema, rowid_alias_idx, rowid, coerced)?;
+    validate_not_null(schema, rowid_alias_idx, coerced)?;
+    validate_check_constraints(schema, rowid_alias_idx, rowid, coerced)
+}
+
 fn coerce_values_row(
     schema: &TableSchema,
     row_exprs: &[Option<Expr>],
     params: &[Value],
 ) -> Result<Vec<Value>, EngineError> {
     let mut coerced = Vec::with_capacity(schema.columns.len());
-    for (col, maybe_expr) in schema.columns.iter().zip(row_exprs) {
+    for (col_idx, (col, maybe_expr)) in schema.columns.iter().zip(row_exprs).enumerate() {
         let raw_val = match maybe_expr {
             Some(expr) => eval_expr_with_params(expr, &schema.columns, &[], &[], params)?,
             None => col.default_value.clone(),
         };
-        coerced.push(col.apply_affinity(raw_val));
+        coerced.push(coerce_column_value(schema, col_idx, raw_val)?);
     }
     Ok(coerced)
 }
 
-fn coerce_select_row(target: &ResolvedInsertTarget, src_row: Vec<Value>) -> Vec<Value> {
+fn coerce_select_row(
+    target: &ResolvedInsertTarget,
+    src_row: Vec<Value>,
+) -> Result<Vec<Value>, EngineError> {
     let schema = &target.schema;
     let mut coerced: Vec<Value> = schema
         .columns
@@ -62,9 +147,9 @@ fn coerce_select_row(target: &ResolvedInsertTarget, src_row: Vec<Value>) -> Vec<
         .map(|col| col.default_value.clone())
         .collect();
     for (&col_idx, raw_val) in target.column_mapping.iter().zip(src_row) {
-        coerced[col_idx] = schema.columns[col_idx].apply_affinity(raw_val);
+        coerced[col_idx] = coerce_column_value(schema, col_idx, raw_val)?;
     }
-    coerced
+    Ok(coerced)
 }
 
 fn execute_insert_select_streaming<S: LockableStore + WritablePageStore, J: JournalStore>(
@@ -102,7 +187,7 @@ fn execute_insert_select_streaming<S: LockableStore + WritablePageStore, J: Jour
             };
             let mut stream = super::super::stream::build_row_stream(sel_op, &mut ctx, &[], 64)?;
             while let Some(src_row) = stream.next_row(&mut ctx)? {
-                let mut coerced = coerce_select_row(target, src_row);
+                let mut coerced = coerce_select_row(target, src_row)?;
                 let (rowid, checked_non_duplicate) = resolve_insert_rowid(
                     &target.schema,
                     target.rowid_alias_idx,
@@ -140,12 +225,11 @@ fn execute_insert_select_streaming<S: LockableStore + WritablePageStore, J: Jour
                     });
                 }
 
-                validate_not_null(&target.schema, target.rowid_alias_idx, &coerced)?;
-                validate_check_constraints(
+                finalize_and_validate_insert_row(
                     &target.schema,
                     target.rowid_alias_idx,
                     rowid,
-                    &coerced,
+                    &mut coerced,
                 )?;
                 last_inserted_rowid = Some(rowid);
                 row_count += 1;
@@ -173,7 +257,11 @@ fn execute_insert_select_streaming<S: LockableStore + WritablePageStore, J: Jour
 fn is_ignorable_constraint_err(err: &EngineError) -> bool {
     matches!(
         err,
-        EngineError::Constraint { kind, .. } if *kind != super::ConstraintKind::ForeignKey
+        EngineError::Constraint { kind, .. }
+            if !matches!(
+                kind,
+                super::ConstraintKind::ForeignKey | super::ConstraintKind::Datatype
+            )
     ) || matches!(
         err,
         EngineError::Schema(SchemaError::NotNullViolation { .. })
@@ -246,6 +334,7 @@ pub(super) fn eval_returning_row(
                 unique: false,
                 default_value: Value::Null,
                 default_sql: None,
+                generated: None,
             });
             eval_row.push(Value::Integer(rowid));
         }
@@ -288,21 +377,13 @@ fn push_replace_conflict_deletes<S: LockableStore + WritablePageStore, J: Journa
         if !index.unique {
             continue;
         }
-        let key_prefix: Vec<Value> = index
-            .columns
-            .iter()
-            .map(|ic| {
-                if Some(ic.column_index) == rowid_alias_idx {
-                    Value::Integer(candidate_rowid)
-                } else {
-                    row.get(ic.column_index).cloned().unwrap_or(Value::Null)
-                }
-            })
-            .collect();
+        let entry =
+            build_index_entry_for_row(index, schema, row, rowid_alias_idx, candidate_rowid)?;
+        let key_prefix = &entry[..index.columns.len()];
         if key_prefix.iter().any(|v| matches!(v, Value::Null)) {
             continue;
         }
-        for rid in tx.seek_index_eq(index.root_page, &specs_by_index[idx_i], &key_prefix)? {
+        for rid in tx.seek_index_eq(index.root_page, &specs_by_index[idx_i], key_prefix)? {
             if skip_rowid != Some(rid) && !conflict_rids.contains(&rid) {
                 conflict_rids.push(rid);
             }
@@ -328,7 +409,13 @@ fn push_replace_conflict_deletes<S: LockableStore + WritablePageStore, J: Journa
             ops.push(BtreeMutation::IndexDelete {
                 root_page: index.root_page,
                 specs: specs_by_index[idx_i].clone(),
-                entry: index.build_entry(&full_existing, rid),
+                entry: build_index_entry_for_row(
+                    index,
+                    schema,
+                    &full_existing,
+                    rowid_alias_idx,
+                    rid,
+                )?,
             });
         }
         deleted_rows.push((rid, full_existing));
@@ -336,6 +423,7 @@ fn push_replace_conflict_deletes<S: LockableStore + WritablePageStore, J: Journa
     Ok(deleted_rows)
 }
 
+#[allow(clippy::too_many_lines)]
 pub(super) fn execute_insert_with_ops<S: LockableStore + WritablePageStore, J: JournalStore>(
     tx: &mut WriteTransaction<'_, S, J>,
     catalog: &super::Catalog,
@@ -388,7 +476,7 @@ pub(super) fn execute_insert_with_ops<S: LockableStore + WritablePageStore, J: J
                         let src_row = iter.next().ok_or_else(|| {
                             EngineError::Execution("missing source row".to_owned())
                         })?;
-                        Ok(coerce_select_row(&plan.target, src_row))
+                        coerce_select_row(&plan.target, src_row)
                     },
                 )?;
                 return Ok((n, rid, None));
@@ -400,7 +488,13 @@ pub(super) fn execute_insert_with_ops<S: LockableStore + WritablePageStore, J: J
         PhysicalInsertSource::Values(rows) => {
             let mut out = Vec::with_capacity(rows.len());
             for row_exprs in rows {
-                out.push(coerce_values_row(schema, row_exprs, params)?);
+                match coerce_values_row(schema, row_exprs, params) {
+                    Ok(row) => out.push(row),
+                    Err(err)
+                        if plan.conflict_action == ConflictAction::Ignore
+                            && is_ignorable_constraint_err(&err) => {}
+                    Err(err) => return Err(err),
+                }
             }
             out
         }
@@ -412,7 +506,13 @@ pub(super) fn execute_insert_with_ops<S: LockableStore + WritablePageStore, J: J
             };
             let mut out = Vec::with_capacity(query_res.rows.len());
             for src_row in query_res.rows {
-                out.push(coerce_select_row(&plan.target, src_row));
+                match coerce_select_row(&plan.target, src_row) {
+                    Ok(row) => out.push(row),
+                    Err(err)
+                        if plan.conflict_action == ConflictAction::Ignore
+                            && is_ignorable_constraint_err(&err) => {}
+                    Err(err) => return Err(err),
+                }
             }
             out
         }
@@ -521,8 +621,7 @@ fn execute_insert_rows_with_policy<S: LockableStore + WritablePageStore, J: Jour
                     ),
                 });
             }
-            validate_not_null(schema, target.rowid_alias_idx, &coerced)?;
-            validate_check_constraints(schema, target.rowid_alias_idx, rowid, &coerced)?;
+            finalize_and_validate_insert_row(schema, target.rowid_alias_idx, rowid, &mut coerced)?;
             if let Some(ref mut rr) = ret_rows {
                 rr.push(eval_returning_row(
                     &plan.returning,
@@ -639,11 +738,12 @@ fn execute_insert_rows_with_policy<S: LockableStore + WritablePageStore, J: Jour
                 });
             }
 
-            if let Err(err) =
-                validate_not_null(schema, target.rowid_alias_idx, &coerced).and_then(|()| {
-                    validate_check_constraints(schema, target.rowid_alias_idx, rowid, &coerced)
-                })
-            {
+            if let Err(err) = finalize_and_validate_insert_row(
+                schema,
+                target.rowid_alias_idx,
+                rowid,
+                &mut coerced,
+            ) {
                 if plan.conflict_action == ConflictAction::Ignore
                     && is_ignorable_constraint_err(&err)
                 {
@@ -769,7 +869,7 @@ pub(super) fn execute_insert_direct<S: LockableStore + WritablePageStore, J: Jou
             .collect();
         for (&col_idx, expr) in target.column_mapping.iter().zip(row_exprs) {
             let raw_val = eval_expr_with_params(expr, &schema.columns, &[], &[], &[])?;
-            coerced[col_idx] = schema.columns[col_idx].apply_affinity(raw_val);
+            coerced[col_idx] = coerce_column_value(schema, col_idx, raw_val)?;
         }
         Ok(coerced)
     })
@@ -856,8 +956,12 @@ where
             });
         }
 
-        validate_not_null(&target.schema, target.rowid_alias_idx, &coerced)?;
-        validate_check_constraints(&target.schema, target.rowid_alias_idx, rowid, &coerced)?;
+        finalize_and_validate_insert_row(
+            &target.schema,
+            target.rowid_alias_idx,
+            rowid,
+            &mut coerced,
+        )?;
         last_inserted_rowid = Some(rowid);
         let op_start = ops.len();
         push_insert_row_ops(target, rowid, coerced, ops)?;
@@ -969,10 +1073,15 @@ pub(super) fn push_insert_row_ops(
     ops: &mut Vec<BtreeMutation>,
 ) -> Result<(), EngineError> {
     if target.indexes.is_empty() {
+        let table_values = if target.schema.has_virtual_columns() {
+            strip_virtual_columns(&target.schema, &coerced)
+        } else {
+            coerced
+        };
         ops.push(BtreeMutation::TableInsert {
             root_page: target.schema.root_page,
             rowid,
-            values: coerced,
+            values: table_values,
         });
         return Ok(());
     }
@@ -996,41 +1105,68 @@ pub(super) fn push_insert_row_ops(
             root_page: index.schema.root_page,
             specs: index.specs.clone(),
             unique: index.schema.unique,
-            entry: build_index_entry_without_row_clone(
+            entry: build_index_entry_for_row(
                 &index.schema,
+                &target.schema,
                 &coerced,
                 target.rowid_alias_idx,
                 rowid,
-            ),
+            )?,
         });
     }
+    let table_values = if target.schema.has_virtual_columns() {
+        strip_virtual_columns(&target.schema, &coerced)
+    } else {
+        coerced
+    };
     if let BtreeMutation::TableInsert { values, .. } = &mut ops[table_op_idx] {
-        *values = coerced;
+        *values = table_values;
     }
     Ok(())
 }
 
-pub(super) fn build_index_entry_without_row_clone(
+pub(super) fn build_index_entry_for_row(
     index: &IndexSchema,
+    schema: &TableSchema,
     table_values: &[Value],
     rowid_alias_idx: Option<usize>,
     rowid: i64,
-) -> Vec<Value> {
+) -> Result<Vec<Value>, EngineError> {
     let mut entry = Vec::with_capacity(index.columns.len() + 1);
+    let mut full_row_storage: Option<Vec<Value>> = None;
     for col in &index.columns {
-        if Some(col.column_index) == rowid_alias_idx {
-            entry.push(Value::Integer(rowid));
-        } else {
-            entry.push(
+        if let Some(col_idx) = col.column_index {
+            if Some(col_idx) == rowid_alias_idx {
+                entry.push(Value::Integer(rowid));
+            } else {
+                entry.push(table_values.get(col_idx).cloned().unwrap_or(Value::Null));
+            }
+        } else if let Some(ref expr) = col.expr {
+            let eval_slice: &[Value] = if let Some(alias_idx) = rowid_alias_idx
+                && !matches!(table_values.get(alias_idx), Some(Value::Integer(_)))
+            {
+                let buf = full_row_storage.get_or_insert_with(|| {
+                    let mut owned = table_values.to_vec();
+                    owned[alias_idx] = Value::Integer(rowid);
+                    owned
+                });
+                buf.as_slice()
+            } else {
                 table_values
-                    .get(col.column_index)
-                    .cloned()
-                    .unwrap_or(Value::Null),
-            );
+            };
+            entry.push(eval_expr_with_params(
+                expr,
+                &schema.columns,
+                eval_slice,
+                &[],
+                &[],
+            )?);
+        } else {
+            entry.push(Value::Null);
         }
     }
     entry.push(Value::Integer(rowid));
-    entry
+    Ok(entry)
 }
 
 pub(super) struct PendingUpdate {
@@ -1140,10 +1276,9 @@ pub(super) fn execute_update<S: LockableStore + WritablePageStore, J: JournalSto
             for (col_idx, expr) in &plan.assignments {
                 let raw =
                     eval_bound_expr_with_params(expr, &eval_columns, eval_row, &[], &[], params)?;
-                updated[*col_idx] = plan.schema.columns[*col_idx].apply_affinity(raw);
+                updated[*col_idx] = coerce_column_value(&plan.schema, *col_idx, raw)?;
             }
 
-            let new_full_row = updated.clone();
             let new_rowid = if let Some(alias_idx) = rowid_alias_idx {
                 match updated[alias_idx] {
                     Value::Integer(id) => {
@@ -1168,6 +1303,11 @@ pub(super) fn execute_update<S: LockableStore + WritablePageStore, J: JournalSto
                 old_rowid
             };
 
+            finalize_generated_for_row(&plan.schema, rowid_alias_idx, new_rowid, &mut updated)?;
+            let mut new_full_row = updated.clone();
+            if let Some(alias_idx) = rowid_alias_idx {
+                new_full_row[alias_idx] = Value::Integer(new_rowid);
+            }
             validate_not_null(&plan.schema, rowid_alias_idx, &updated)?;
             validate_check_constraints(&plan.schema, rowid_alias_idx, new_rowid, &updated)?;
             if let Some(ref mut rr) = ret_rows {
@@ -1185,7 +1325,7 @@ pub(super) fn execute_update<S: LockableStore + WritablePageStore, J: JournalSto
                 new_rowid,
                 old_full_row: old_row,
                 new_full_row,
-                table_values: updated,
+                table_values: strip_virtual_columns(&plan.schema, &updated),
             });
         }
 
@@ -1311,15 +1451,29 @@ pub(super) fn execute_update<S: LockableStore + WritablePageStore, J: JournalSto
             }
             let eval_row = combined_row.as_deref().unwrap_or(&old_row);
             let mut updated = old_row.clone();
+            let mut strict_err: Option<EngineError> = None;
             for (col_idx, expr) in &plan.assignments {
                 let raw =
                     eval_bound_expr_with_params(expr, &eval_columns, eval_row, &[], &[], params)?;
-                updated[*col_idx] = plan.schema.columns[*col_idx].apply_affinity(raw);
+                match coerce_column_value(&plan.schema, *col_idx, raw) {
+                    Ok(v) => updated[*col_idx] = v,
+                    Err(err) => {
+                        strict_err = Some(err);
+                        break;
+                    }
+                }
+            }
+            if let Some(err) = strict_err {
+                if plan.conflict_action == ConflictAction::Ignore
+                    && is_ignorable_constraint_err(&err)
+                {
+                    continue;
+                }
+                return Err(err);
             }
             if plan.conflict_action == ConflictAction::Replace {
                 substitute_not_null_defaults(&plan.schema, rowid_alias_idx, &mut updated);
             }
-            let new_full_row = updated.clone();
             let new_rowid = if let Some(alias_idx) = rowid_alias_idx {
                 match updated[alias_idx] {
                     Value::Integer(id) => {
@@ -1348,9 +1502,16 @@ pub(super) fn execute_update<S: LockableStore + WritablePageStore, J: JournalSto
             };
 
             if let Err(err) =
-                validate_not_null(&plan.schema, rowid_alias_idx, &updated).and_then(|()| {
-                    validate_check_constraints(&plan.schema, rowid_alias_idx, new_rowid, &updated)
-                })
+                finalize_generated_for_row(&plan.schema, rowid_alias_idx, new_rowid, &mut updated)
+                    .and_then(|()| validate_not_null(&plan.schema, rowid_alias_idx, &updated))
+                    .and_then(|()| {
+                        validate_check_constraints(
+                            &plan.schema,
+                            rowid_alias_idx,
+                            new_rowid,
+                            &updated,
+                        )
+                    })
             {
                 if plan.conflict_action == ConflictAction::Ignore
                     && is_ignorable_constraint_err(&err)
@@ -1358,6 +1519,10 @@ pub(super) fn execute_update<S: LockableStore + WritablePageStore, J: JournalSto
                     continue;
                 }
                 return Err(err);
+            }
+            let mut new_full_row = updated.clone();
+            if let Some(alias_idx) = rowid_alias_idx {
+                new_full_row[alias_idx] = Value::Integer(new_rowid);
             }
 
             if plan.conflict_action != ConflictAction::Replace
@@ -1434,7 +1599,7 @@ pub(super) fn execute_update<S: LockableStore + WritablePageStore, J: JournalSto
                     new_rowid,
                     old_full_row: old_row,
                     new_full_row,
-                    table_values: updated,
+                    table_values: strip_virtual_columns(&plan.schema, &updated),
                 }],
                 touches_rowid_alias,
             )?);
@@ -1532,10 +1697,10 @@ pub(super) fn build_update_ops(
 
     let mut index_touched = Vec::with_capacity(index_count);
     for index in &plan.indexes {
-        let col_assigned = index
-            .columns
-            .iter()
-            .any(|ic| assigned_cols[ic.column_index]);
+        let col_assigned = index.columns.iter().any(|ic| {
+            ic.column_index
+                .is_none_or(|idx| assigned_cols[idx] || !plan.schema.gen_eval_order.is_empty())
+        });
         index_touched.push(touches_rowid_alias || col_assigned || index.where_clause.is_some());
     }
 
@@ -1562,10 +1727,12 @@ pub(super) fn build_update_ops(
             let keys_unchanged = !index_touched[idx_i]
                 || (item.old_rowid == item.new_rowid
                     && index.columns.iter().all(|ic| {
-                        values_structurally_equal(
-                            &item.old_full_row[ic.column_index],
-                            &item.new_full_row[ic.column_index],
-                        )
+                        ic.column_index.is_some_and(|idx| {
+                            values_structurally_equal(
+                                &item.old_full_row[idx],
+                                &item.new_full_row[idx],
+                            )
+                        })
                     }));
             let slot = row_i * index_count + idx_i;
             emit_delete[slot] = old_in && (!new_in || !keys_unchanged);
@@ -1598,7 +1765,13 @@ pub(super) fn build_update_ops(
             ops.push(BtreeMutation::IndexDelete {
                 root_page: index.root_page,
                 specs: specs_by_index[idx_i].clone(),
-                entry: index.build_entry(&item.old_full_row, item.old_rowid),
+                entry: build_index_entry_for_row(
+                    index,
+                    &plan.schema,
+                    &item.old_full_row,
+                    rowid_alias_idx,
+                    item.old_rowid,
+                )?,
             });
         }
     }
@@ -1637,7 +1810,13 @@ pub(super) fn build_update_ops(
                 root_page: index.root_page,
                 specs: specs_by_index[idx_i].clone(),
                 unique: index.unique,
-                entry: index.build_entry(&item.new_full_row, item.new_rowid),
+                entry: build_index_entry_for_row(
+                    index,
+                    &plan.schema,
+                    &item.new_full_row,
+                    rowid_alias_idx,
+                    item.new_rowid,
+                )?,
             });
         }
     }
@@ -1690,7 +1869,13 @@ pub(super) fn execute_delete<S: LockableStore + WritablePageStore, J: JournalSto
             ops.push(BtreeMutation::IndexDelete {
                 root_page: index.root_page,
                 specs: specs_by_index[idx_i].clone(),
-                entry: index.build_entry(&row, rowid),
+                entry: build_index_entry_for_row(
+                    index,
+                    &plan.schema,
+                    &row,
+                    rowid_alias_idx,
+                    rowid,
+                )?,
             });
         }
         if let Some(ref mut fk_list) = fk_deleted {
@@ -1863,12 +2048,18 @@ pub(in crate::execution) fn eval_index_seek_bounds(
         if matches!(raw, Value::Null) {
             return Ok(None);
         }
-        let col = &schema.columns[index.columns[idx].column_index];
-        eq_vals.push(apply_value_affinity(col.affinity, raw));
+        let affinity = index.columns[idx]
+            .column_index
+            .map_or(Affinity::Blob, |col_idx| schema.columns[col_idx].affinity);
+        eq_vals.push(apply_value_affinity(affinity, raw));
     }
 
     let range_col_affinity = if eq_prefix.len() < index.columns.len() {
-        Some(schema.columns[index.columns[eq_prefix.len()].column_index].affinity)
+        Some(
+            index.columns[eq_prefix.len()]
+                .column_index
+                .map_or(Affinity::Blob, |col_idx| schema.columns[col_idx].affinity),
+        )
     } else {
         None
     };

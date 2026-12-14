@@ -89,6 +89,8 @@ pub enum ConstraintKind {
     Check,
     /// `FOREIGN KEY (...) REFERENCES ...` constraint.
     ForeignKey,
+    /// `STRICT` table datatype constraint.
+    Datatype,
 }
 
 impl fmt::Display for ConstraintKind {
@@ -99,6 +101,7 @@ impl fmt::Display for ConstraintKind {
             Self::NotNull => f.write_str("NOT NULL"),
             Self::Check => f.write_str("CHECK"),
             Self::ForeignKey => f.write_str("FOREIGN KEY"),
+            Self::Datatype => f.write_str("DATATYPE"),
         }
     }
 }

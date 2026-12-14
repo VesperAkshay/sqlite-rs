@@ -673,21 +673,24 @@ fn try_secondary_index_join(
     let mut lookup_keys = Vec::new();
 
     for idx_col in &index.columns {
-        if !col_is_index_compatible(&right.schema, idx_col.column_index, idx_col.collation) {
+        let Some(col_idx) = idx_col.column_index else {
+            break;
+        };
+        if !col_is_index_compatible(&right.schema, col_idx, idx_col.collation) {
             break;
         }
-        let right_col_name = &right.schema.columns[idx_col.column_index].name;
+        let right_col_name = &right.schema.columns[col_idx].name;
         if let Some((c_idx, outer_expr)) = find_join_eq_for_col(
             on_conjuncts,
             &used,
             &left.columns,
             &right.qualifier,
             &right.schema,
-            idx_col.column_index,
+            col_idx,
             right_col_name,
         ) {
             used[c_idx] = true;
-            lookup_keys.push((outer_expr, idx_col.column_index));
+            lookup_keys.push((outer_expr, col_idx));
         } else {
             break;
         }
@@ -950,7 +953,11 @@ fn is_covering_for_join(
 
     let rowid_alias = right.schema.rowid_alias_index();
     needed_cols.into_iter().all(|col_idx| {
-        Some(col_idx) == rowid_alias || index.columns.iter().any(|ic| ic.column_index == col_idx)
+        Some(col_idx) == rowid_alias
+            || index
+                .columns
+                .iter()
+                .any(|ic| ic.column_index == Some(col_idx))
     })
 }
 

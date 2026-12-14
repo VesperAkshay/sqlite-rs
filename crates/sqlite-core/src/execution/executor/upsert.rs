@@ -2,9 +2,11 @@ use super::{
     BoundColumn, BtreeMutation, ConflictAction, EngineError, ExecutionStats, Expr,
     IndexSeekRequest, JournalStore, LockableStore, PendingUpdate, PhysicalInsertPlan,
     PlannedUpsertAction, QueryReader, QueryResult, ScanControl, UpdatePlan, UpsertConflictTarget,
-    Value, WritablePageStore, WriteTransaction, build_update_ops, decode_record,
-    eval_bound_expr_with_params, eval_returning_row, is_truthy, push_insert_row_ops,
-    resolve_insert_rowid, row_matches_partial_index, validate_check_constraints, validate_not_null,
+    Value, WritablePageStore, WriteTransaction, build_index_entry_for_row, build_update_ops,
+    coerce_column_value, decode_record, eval_bound_expr_with_params, eval_returning_row,
+    finalize_and_validate_insert_row, finalize_generated_for_row, is_truthy, push_insert_row_ops,
+    resolve_insert_rowid, row_matches_partial_index, strip_virtual_columns,
+    validate_check_constraints, validate_not_null,
 };
 
 #[allow(clippy::too_many_lines)]
@@ -77,21 +79,16 @@ pub(super) fn execute_upsert_rows<S: LockableStore + WritablePageStore, J: Journ
                 )? {
                     continue;
                 }
-                let mut key_vals = Vec::with_capacity(idx_target.schema.columns.len());
-                let mut has_null = false;
-                for ic in &idx_target.schema.columns {
-                    let v = if Some(ic.column_index) == target.rowid_alias_idx {
-                        Value::Integer(rowid)
-                    } else {
-                        coerced[ic.column_index].clone()
-                    };
-                    if matches!(v, Value::Null) {
-                        has_null = true;
-                        break;
-                    }
-                    key_vals.push(v);
-                }
-                if has_null {
+                let entry = build_index_entry_for_row(
+                    &idx_target.schema,
+                    schema,
+                    &coerced,
+                    target.rowid_alias_idx,
+                    rowid,
+                )?;
+                let key_len = idx_target.schema.columns.len();
+                let key_vals = &entry[..key_len];
+                if key_vals.iter().any(|v| matches!(v, Value::Null)) {
                     continue;
                 }
                 let mut found_rid = None;
@@ -110,7 +107,7 @@ pub(super) fn execute_upsert_rows<S: LockableStore + WritablePageStore, J: Journ
                     IndexSeekRequest {
                         root_page: idx_target.schema.root_page,
                         specs: &idx_target.specs,
-                        eq_prefix: &key_vals,
+                        eq_prefix: key_vals,
                         range_lower: None,
                         range_upper: None,
                         reverse: false,
@@ -124,8 +121,12 @@ pub(super) fn execute_upsert_rows<S: LockableStore + WritablePageStore, J: Journ
             }
 
             if conflicts.is_empty() {
-                validate_not_null(schema, target.rowid_alias_idx, &coerced)?;
-                validate_check_constraints(schema, target.rowid_alias_idx, rowid, &coerced)?;
+                finalize_and_validate_insert_row(
+                    schema,
+                    target.rowid_alias_idx,
+                    rowid,
+                    &mut coerced,
+                )?;
                 if let Some(ref mut ret_rows) = returning_rows {
                     ret_rows.push(eval_returning_row(
                         &plan.returning,
@@ -223,7 +224,7 @@ pub(super) fn execute_upsert_rows<S: LockableStore + WritablePageStore, J: Journ
                                 &combined_row,
                                 params,
                             )?;
-                            updated[*col_idx] = schema.columns[*col_idx].apply_affinity(val);
+                            updated[*col_idx] = coerce_column_value(schema, *col_idx, val)?;
                         }
 
                         let new_rowid = if let Some(alias_idx) = target.rowid_alias_idx {
@@ -259,6 +260,12 @@ pub(super) fn execute_upsert_rows<S: LockableStore + WritablePageStore, J: Journ
                             });
                         }
 
+                        finalize_generated_for_row(
+                            schema,
+                            target.rowid_alias_idx,
+                            new_rowid,
+                            &mut updated,
+                        )?;
                         validate_not_null(schema, target.rowid_alias_idx, &updated)?;
                         validate_check_constraints(
                             schema,
@@ -312,7 +319,7 @@ pub(super) fn execute_upsert_rows<S: LockableStore + WritablePageStore, J: Journ
                                 new_rowid,
                                 old_full_row: existing_row,
                                 new_full_row,
-                                table_values: updated,
+                                table_values: strip_virtual_columns(schema, &updated),
                             }],
                             touches_rowid_alias,
                         )?;

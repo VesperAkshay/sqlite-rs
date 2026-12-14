@@ -11,6 +11,8 @@ pub enum Statement {
         columns: Vec<ColumnDef>,
         /// Table-level constraints in declaration order.
         constraints: Vec<TableConstraint>,
+        /// Whether `STRICT` table mode is enabled.
+        strict: bool,
         /// Original `CREATE TABLE` DDL snippet stored in `sqlite_schema.sql`.
         raw_sql: String,
     },
@@ -174,11 +176,13 @@ pub enum PragmaArg {
     Integer(i64),
 }
 
-/// Single indexed column specification inside a `CREATE INDEX` statement.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Single indexed column or expression specification inside a `CREATE INDEX` statement.
+#[derive(Debug, Clone, PartialEq)]
 pub struct IndexColumnDef {
-    /// Column name on the target table.
+    /// Column name on the target table (empty when `expr` is `Some`).
     pub column: String,
+    /// Optional indexed expression (`None` for plain column keys).
+    pub expr: Option<Expr>,
     /// Optional collation name (`BINARY`, `NOCASE`, `RTRIM`).
     pub collation: Option<String>,
     /// Sort direction (`ASC` default, or `DESC`).
@@ -187,6 +191,7 @@ pub struct IndexColumnDef {
 
 /// Action inside an `ALTER TABLE` statement.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum AlterTableAction {
     /// `RENAME TO <new_name>`
     RenameTable {
@@ -207,6 +212,24 @@ pub enum AlterTableAction {
         /// Original SQL fragment for the added column definition.
         raw_col_def: String,
     },
+}
+
+/// Storage mode for a `GENERATED ALWAYS AS (...)` column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GeneratedKind {
+    /// Computed on read and omitted from on-disk table record payloads (`VIRTUAL`, default).
+    Virtual,
+    /// Computed on write and stored in on-disk table record payloads (`STORED`).
+    Stored,
+}
+
+/// Generated column expression and storage mode (`[GENERATED ALWAYS] AS (<expr>) [VIRTUAL|STORED]`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct GeneratedColumnDef {
+    /// Expression evaluated for this generated column.
+    pub expr: Expr,
+    /// `VIRTUAL` (default) or `STORED`.
+    pub kind: GeneratedKind,
 }
 
 /// Column definition inside a `CREATE TABLE` or `ALTER TABLE ... ADD COLUMN` statement.
@@ -234,6 +257,8 @@ pub struct ColumnDef {
     pub checks: Vec<Expr>,
     /// Column-level `REFERENCES ...` foreign key constraints.
     pub foreign_keys: Vec<ForeignKeyDef>,
+    /// Optional `GENERATED ALWAYS AS (...) [VIRTUAL | STORED]` definition.
+    pub generated: Option<GeneratedColumnDef>,
 }
 
 /// Referential action for `ON DELETE` or `ON UPDATE` in a `FOREIGN KEY` constraint.
