@@ -174,22 +174,8 @@ pub(super) fn execute_upsert_rows<S: LockableStore + WritablePageStore, J: Journ
                                     "conflicting row {existing_rid} disappeared"
                                 ))
                             })?;
-                        let existing_row: Vec<Value> = schema
-                            .columns
-                            .iter()
-                            .enumerate()
-                            .map(|(idx, col)| {
-                                if Some(idx) == target.rowid_alias_idx {
-                                    Value::Integer(existing_rid)
-                                } else {
-                                    existing_cell
-                                        .values
-                                        .get(idx)
-                                        .cloned()
-                                        .unwrap_or_else(|| col.default_value.clone())
-                                }
-                            })
-                            .collect();
+                        let existing_row: Vec<Value> =
+                            super::materialize_row_owned(schema, existing_cell);
                         if let Some(alias_idx) = target.rowid_alias_idx
                             && alias_idx < coerced.len()
                         {

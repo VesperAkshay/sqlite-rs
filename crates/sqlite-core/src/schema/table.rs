@@ -306,20 +306,15 @@ impl TriggerSchema {
     }
 }
 
-/// Validates `OLD.*` / `NEW.*` references and `UPDATE OF` columns for a trigger on `table`.
+/// Validates `OLD.*` / `NEW.*` qualifier direction for a trigger on `table`.
+///
+/// Matches SQLite Format 3: `OLD.*` is rejected on `INSERT` triggers and `NEW.*` is
+/// rejected on `DELETE` triggers at DDL time, while individual column names in `OLD.<col>`,
+/// `NEW.<col>`, and `UPDATE OF <col>` are validated lazily when the trigger fires.
 pub(crate) fn validate_trigger_def(
     def: &TriggerDef,
-    table: &TableSchema,
+    _table: &TableSchema,
 ) -> Result<(), SchemaError> {
-    if let TriggerEvent::Update { ref columns } = def.event {
-        for col in columns {
-            if table.column_index(col).is_none() {
-                return Err(SchemaError::InvalidTableDefinition(format!(
-                    "no such column: {col}"
-                )));
-            }
-        }
-    }
     let allow_old = !matches!(def.event, TriggerEvent::Insert);
     let allow_new = !matches!(def.event, TriggerEvent::Delete);
     let check_expr = |expr: &Expr| -> Result<(), SchemaError> {
@@ -329,31 +324,16 @@ pub(crate) fn validate_trigger_def(
                 name,
             } = e
             {
-                let is_rowid = name.eq_ignore_ascii_case("rowid")
-                    || name.eq_ignore_ascii_case("_rowid_")
-                    || name.eq_ignore_ascii_case("oid");
                 if qual.eq_ignore_ascii_case("OLD") {
                     if !allow_old {
                         return Err(SchemaError::InvalidTableDefinition(format!(
                             "no such column: OLD.{name}"
                         )));
                     }
-                    if !is_rowid && table.column_index(name).is_none() {
-                        return Err(SchemaError::InvalidTableDefinition(format!(
-                            "no such column: OLD.{name}"
-                        )));
-                    }
-                } else if qual.eq_ignore_ascii_case("NEW") {
-                    if !allow_new {
-                        return Err(SchemaError::InvalidTableDefinition(format!(
-                            "no such column: NEW.{name}"
-                        )));
-                    }
-                    if !is_rowid && table.column_index(name).is_none() {
-                        return Err(SchemaError::InvalidTableDefinition(format!(
-                            "no such column: NEW.{name}"
-                        )));
-                    }
+                } else if qual.eq_ignore_ascii_case("NEW") && !allow_new {
+                    return Err(SchemaError::InvalidTableDefinition(format!(
+                        "no such column: NEW.{name}"
+                    )));
                 }
             }
             Ok(true)
@@ -1539,7 +1519,7 @@ pub(crate) fn rewrite_rename_column_in_table_sql(
             continue;
         }
 
-        if depth == 1 && matches!(tok.kind, TokenKind::Keyword(Keyword::Check)) {
+        if depth == 1 && matches!(tok.kind, TokenKind::Keyword(Keyword::Check | Keyword::As)) {
             in_check_expr = true;
             at_item_start = false;
             idx += 1;
@@ -1625,7 +1605,6 @@ pub(crate) fn rewrite_rename_column_in_index_sql(
 
     let mut edits = Vec::new();
     let mut depth = 1_usize;
-    let mut at_item_start = true;
     let mut close_idx = None;
     for (rel_idx, tok) in tokens[lparen_idx + 1..].iter().enumerate() {
         match &tok.kind {
@@ -1639,18 +1618,29 @@ pub(crate) fn rewrite_rename_column_in_index_sql(
                     break;
                 }
             }
-            TokenKind::Comma if depth == 1 => {
-                at_item_start = true;
-            }
-            _ if depth == 1 && at_item_start => {
-                at_item_start = false;
-                if let Some(ident) = token_ident_name(raw_sql, tok)
+            TokenKind::Comma if depth == 1 => {}
+            _ => {
+                let abs_idx = lparen_idx + 1 + rel_idx;
+                let followed_by_lparen = tokens
+                    .get(abs_idx + 1)
+                    .is_some_and(|next| matches!(next.kind, TokenKind::LParen));
+                let followed_by_dot = tokens
+                    .get(abs_idx + 1)
+                    .is_some_and(|next| matches!(next.kind, TokenKind::Dot));
+                let preceded_by_collate = abs_idx > 0
+                    && matches!(
+                        tokens[abs_idx - 1].kind,
+                        TokenKind::Keyword(Keyword::Collate)
+                    );
+                if !followed_by_lparen
+                    && !followed_by_dot
+                    && !preceded_by_collate
+                    && let Some(ident) = token_ident_name(raw_sql, tok)
                     && ident.eq_ignore_ascii_case(old_col)
                 {
                     edits.push((tok.start, tok.end));
                 }
             }
-            _ => {}
         }
     }
 

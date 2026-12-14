@@ -245,15 +245,23 @@ pub(crate) fn eval_window_with_sq(
 
         let mut sort_keys = Vec::with_capacity(order_by.len());
         for item in order_by {
-            sort_keys.push(eval_bound_expr_with_sq(
-                &item.expr,
-                row_columns,
-                &input.row,
-                &aliases,
-                &bindings,
-                params,
-                sq.as_mut().map(SubqueryEnv::reborrow),
-            )?);
+            let key = if let Expr::Literal(crate::sql::Literal::Integer(n)) = item.expr
+                && let Ok(ord) = usize::try_from(n)
+                && (1..=projected.len()).contains(&ord)
+            {
+                projected[ord - 1].clone()
+            } else {
+                eval_bound_expr_with_sq(
+                    &item.expr,
+                    row_columns,
+                    &input.row,
+                    &aliases,
+                    &bindings,
+                    params,
+                    sq.as_mut().map(SubqueryEnv::reborrow),
+                )?
+            };
+            sort_keys.push(key);
         }
         out_entries.push((projected, sort_keys));
     }

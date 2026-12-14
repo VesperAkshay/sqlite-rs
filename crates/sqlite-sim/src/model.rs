@@ -19,6 +19,10 @@ pub struct ShadowTable {
     /// Set once a rowid `>= i64::MAX - 1024` has been assigned so differential traces avoid
     /// `NULL`/auto-rowid inserts that trigger SQLite's nondeterministic `sqlite3_randomness()`.
     pub near_max_rowid: bool,
+    /// Whether this table was created with `STRICT`.
+    pub strict: bool,
+    /// Optional generated column name (excluded from direct INSERT/UPDATE target lists).
+    pub has_generated: bool,
 }
 
 /// Shadow metadata for an explicit secondary index.
@@ -69,6 +73,7 @@ struct ShadowSnapshot {
     tables: BTreeMap<String, ShadowTable>,
     indexes: BTreeMap<String, ShadowIndex>,
     views: BTreeMap<String, ShadowView>,
+    triggers: BTreeMap<String, String>,
     analyzed: bool,
     user_version: i32,
     application_id: i32,
@@ -87,6 +92,8 @@ pub struct ShadowState {
     pub indexes: BTreeMap<String, ShadowIndex>,
     /// Live views keyed by lowercased name.
     pub views: BTreeMap<String, ShadowView>,
+    /// Live triggers keyed by lowercased trigger name, mapped to owning table name.
+    pub triggers: BTreeMap<String, String>,
     /// Prepared statement slots keyed by logical slot index.
     pub prepared: BTreeMap<usize, ShadowPrepared>,
     /// Whether an explicit transaction (`BEGIN` or auto-savepoint) is currently open.
@@ -126,6 +133,7 @@ impl ShadowState {
             tables: BTreeMap::new(),
             indexes: BTreeMap::new(),
             views: BTreeMap::new(),
+            triggers: BTreeMap::new(),
             prepared: BTreeMap::new(),
             in_tx: false,
             savepoint_started_tx: false,
@@ -153,6 +161,7 @@ impl ShadowState {
             tables: self.tables.clone(),
             indexes: self.indexes.clone(),
             views: self.views.clone(),
+            triggers: self.triggers.clone(),
             analyzed: self.analyzed,
             user_version: self.user_version,
             application_id: self.application_id,
@@ -163,6 +172,7 @@ impl ShadowState {
         self.tables = snap.tables;
         self.indexes = snap.indexes;
         self.views = snap.views;
+        self.triggers = snap.triggers;
         self.analyzed = snap.analyzed;
         self.user_version = snap.user_version;
         self.application_id = snap.application_id;
@@ -258,12 +268,24 @@ impl ShadowState {
         self.tables.insert(table.name.to_ascii_lowercase(), table);
     }
 
-    /// Drops a table and any owning indexes from shadow state.
+    /// Inserts a newly created trigger into shadow state.
+    pub fn create_trigger(&mut self, name: &str, table: String) {
+        self.triggers.insert(name.to_ascii_lowercase(), table);
+    }
+
+    /// Drops a trigger from shadow state.
+    pub fn drop_trigger(&mut self, name: &str) {
+        self.triggers.remove(&name.to_ascii_lowercase());
+    }
+
+    /// Drops a table and any owning indexes/triggers from shadow state.
     pub fn drop_table(&mut self, name: &str) {
         let key = name.to_ascii_lowercase();
         self.tables.remove(&key);
         self.indexes
             .retain(|_, idx| !idx.table.eq_ignore_ascii_case(name));
+        self.triggers
+            .retain(|_, tbl| !tbl.eq_ignore_ascii_case(name));
     }
 
     /// Inserts an explicit index into shadow state.
@@ -286,6 +308,11 @@ impl ShadowState {
         for idx in self.indexes.values_mut() {
             if idx.table.eq_ignore_ascii_case(old_name) {
                 new_name.clone_into(&mut idx.table);
+            }
+        }
+        for tbl in self.triggers.values_mut() {
+            if tbl.eq_ignore_ascii_case(old_name) {
+                new_name.clone_into(tbl);
             }
         }
     }

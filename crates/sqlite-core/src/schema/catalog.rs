@@ -1428,7 +1428,17 @@ impl Catalog {
         }
         for tr in &mut candidate.triggers {
             if tr.def.table.eq_ignore_ascii_case(&old_table.name) {
-                tr.def.table.clone_from(&new_name);
+                let rewritten = rewrite_rename_table_in_trigger_sql(
+                    &tr.def.raw_sql,
+                    &old_table.name,
+                    &new_name,
+                );
+                if let Ok(reparsed_tr) = TriggerSchema::from_sql(&rewritten) {
+                    *tr = reparsed_tr;
+                } else {
+                    tr.def.table.clone_from(&new_name);
+                    tr.def.raw_sql = rewritten;
+                }
             }
         }
         for view in &candidate.views {
@@ -1449,6 +1459,7 @@ impl Catalog {
         Ok(())
     }
 
+    #[allow(clippy::too_many_lines)]
     fn alter_rename_column<S: LockableStore + WritablePageStore, J: JournalStore>(
         &mut self,
         tx: &mut WriteTransaction<'_, S, J>,
@@ -1506,10 +1517,9 @@ impl Catalog {
         )?;
 
         let mut candidate = self.clone();
-        candidate.tables[tbl_pos].columns[old_idx]
-            .name
-            .clone_from(&new_name);
         let reparsed = TableSchema::from_sql(candidate.tables[tbl_pos].root_page, &new_table_sql)?;
+        candidate.tables[tbl_pos].columns = reparsed.columns;
+        candidate.tables[tbl_pos].gen_eval_order = reparsed.gen_eval_order;
         candidate.tables[tbl_pos].checks = reparsed.checks;
         candidate.tables[tbl_pos].foreign_keys = reparsed.foreign_keys;
         candidate.tables[tbl_pos].raw_sql = new_table_sql;
@@ -1519,12 +1529,32 @@ impl Catalog {
                     col.column_name.clone_from(&new_name);
                 }
             }
-            if let Ok(crate::sql::Statement::CreateIndex { where_clause, .. }) =
-                parse_statement(&idx_sql)
+            if let Ok(crate::sql::Statement::CreateIndex {
+                columns: idx_cols,
+                where_clause,
+                ..
+            }) = parse_statement(&idx_sql)
             {
+                for (i, col_schema) in candidate.indexes[pos].columns.iter_mut().enumerate() {
+                    if col_schema.expr.is_some()
+                        && let Some(def) = idx_cols.get(i)
+                        && def.expr.is_some()
+                    {
+                        col_schema.expr.clone_from(&def.expr);
+                    }
+                }
                 candidate.indexes[pos].where_clause = where_clause;
             }
             candidate.indexes[pos].raw_sql = idx_sql;
+        }
+        for tr in &mut candidate.triggers {
+            if tr.def.table.eq_ignore_ascii_case(&table.name) {
+                let rewritten =
+                    rewrite_rename_column_in_trigger_sql(&tr.def.raw_sql, &old_name, &new_name);
+                if let Ok(reparsed_tr) = TriggerSchema::from_sql(&rewritten) {
+                    *tr = reparsed_tr;
+                }
+            }
         }
         for (pos, view_sql) in rewritten_views {
             candidate.views[pos] = ViewSchema::from_sql(&view_sql)?;
@@ -1625,6 +1655,21 @@ impl Catalog {
                     .position(|v| v.name.eq_ignore_ascii_case(obj_name))
                 {
                     rewritten_views.push((pos, rewritten_view_sql));
+                }
+            } else if obj_type.eq_ignore_ascii_case("trigger")
+                && tbl_name.eq_ignore_ascii_case(table_name)
+                && let Value::Text(tr_sql) = &cell.values[4]
+            {
+                let rewritten_tr = rewrite_rename_column_in_trigger_sql(tr_sql, old_name, new_name);
+                if rewritten_tr != *tr_sql {
+                    let mut updated = cell.values.clone();
+                    updated[4] = Value::Text(rewritten_tr);
+                    ops.push(BtreeMutation::TableUpdate {
+                        root_page: schema_root,
+                        old_rowid: cell.rowid,
+                        new_rowid: cell.rowid,
+                        values: updated,
+                    });
                 }
             }
         }
@@ -2133,4 +2178,94 @@ fn rewrite_rename_table_in_trigger_sql(sql: &str, old_table: &str, new_table: &s
         i += 1;
     }
     sql.to_owned()
+}
+
+fn rewrite_rename_column_in_trigger_sql(sql: &str, old_col: &str, new_col: &str) -> String {
+    // Token-aware identifier rewrite for `UPDATE OF <old_col>`, `NEW.<old_col>`, `OLD.<old_col>`
+    // inside a trigger's SQL while leaving string literals and function names untouched.
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len());
+    let mut i = 0;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut after_dot = false;
+    let mut in_update_of_list = false;
+    let mut prev_word = String::new();
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            out.push(b as char);
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    out.push('\'');
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            out.push(b as char);
+            if b == b'"' {
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\'' {
+            in_single = true;
+            after_dot = false;
+            out.push('\'');
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_double = true;
+            after_dot = false;
+            out.push('"');
+            i += 1;
+            continue;
+        }
+        if b == b'.' {
+            after_dot = true;
+            out.push('.');
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let word = &sql[start..i];
+            if in_update_of_list && word.eq_ignore_ascii_case("on") {
+                in_update_of_list = false;
+                out.push_str(word);
+            } else if (in_update_of_list
+                || (after_dot
+                    && (prev_word.eq_ignore_ascii_case("new")
+                        || prev_word.eq_ignore_ascii_case("old"))))
+                && word.eq_ignore_ascii_case(old_col)
+            {
+                out.push_str(new_col);
+            } else {
+                out.push_str(word);
+            }
+            if word.eq_ignore_ascii_case("of") && prev_word.eq_ignore_ascii_case("update") {
+                in_update_of_list = true;
+            }
+            prev_word.clear();
+            prev_word.push_str(word);
+            after_dot = false;
+            continue;
+        }
+        if !b.is_ascii_whitespace() && b != b',' {
+            after_dot = false;
+        }
+        out.push(b as char);
+        i += 1;
+    }
+    out
 }

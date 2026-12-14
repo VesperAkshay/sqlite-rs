@@ -33,7 +33,6 @@ pub(super) struct ActiveSavepoint {
     pub(super) pager_idx: usize,
     pub(super) catalog: Catalog,
     pub(super) stats: DatabaseStats,
-    pub(super) generation: u64,
 }
 
 pub(super) fn push_savepoint_on_tx<S: LockableStore + WritablePageStore, J: JournalStore>(
@@ -48,7 +47,6 @@ pub(super) fn push_savepoint_on_tx<S: LockableStore + WritablePageStore, J: Jour
         pager_idx,
         catalog: schema.catalog.clone(),
         stats: schema.stats.clone(),
-        generation: schema.catalog_generation,
     });
 }
 
@@ -85,7 +83,9 @@ pub(super) fn rollback_to_savepoint_on_tx<S: LockableStore + WritablePageStore, 
     let pager_idx = savepoints[pos].pager_idx;
     schema.catalog = savepoints[pos].catalog.clone();
     schema.stats = savepoints[pos].stats.clone();
-    schema.catalog_generation = savepoints[pos].generation;
+    // Keep catalog_generation strictly monotonic so cached PreparedStatements can never
+    // ABA-collide after ROLLBACK TO SAVEPOINT followed by subsequent DDL.
+    schema.bump_generation();
     insert_cache.clear();
     savepoints.truncate(pos + 1);
     tx.rollback_to_savepoint_undo(pager_idx);

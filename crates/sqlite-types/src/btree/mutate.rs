@@ -24,6 +24,7 @@ pub struct BtreeWritePlan {
     pub freed_pages: Vec<u32>,
 }
 
+#[derive(Clone)]
 pub(super) struct PathEntry {
     pub(super) page_num: u32,
     pub(super) child_index: Option<usize>,
@@ -1558,7 +1559,13 @@ fn write_or_split_leaf(
     #[cfg(feature = "write-profile")]
     crate::write_profile::with_write_profile_mut(|p| p.table_splits += 1);
 
-    let split_idx = find_table_leaf_split_index(&cells, usable_size, 0)?;
+    let split_idx = match find_table_leaf_split_index(&cells, usable_size, 0) {
+        Ok(idx) => idx,
+        Err(BtreeError::PageFull) if cells.len() >= 3 => {
+            return split_leaf_multiway(staged, leaf_page, leaf_buf, cells, path);
+        }
+        Err(err) => return Err(err),
+    };
     let right_cells = cells.split_off(split_idx);
     let left_cells = cells;
     let promoted_key = left_cells.last().ok_or(BtreeError::InvalidPageHeader)?.0;
@@ -1602,6 +1609,82 @@ fn write_or_split_leaf(
     )?;
 
     propagate_interior_splits(staged, path, leaf_page, right_id, promoted_key)
+}
+
+/// Fallback when a leaf with 3+ cells (typically multiple large overflow-head cells) cannot be
+/// balanced into 2 pages: partitions `cells` greedily into `k >= 3` valid leaf pages.
+fn split_leaf_multiway(
+    staged: &mut dyn BtreeWorkspace,
+    leaf_page: u32,
+    mut leaf_buf: Vec<u8>,
+    cells: Vec<(i64, Vec<u8>)>,
+    path: &[PathEntry],
+) -> Result<(), BtreeError> {
+    let usable_size = staged.usable_size();
+    let mut chunks: Vec<Vec<(i64, Vec<u8>)>> = Vec::new();
+    let mut cur: Vec<(i64, Vec<u8>)> = Vec::new();
+    let mut cur_bytes = 8usize;
+    for item in cells {
+        let add = 2 + item.1.len();
+        if !cur.is_empty() && cur_bytes + add > usable_size {
+            chunks.push(cur);
+            cur = Vec::new();
+            cur_bytes = 8;
+        }
+        cur_bytes += add;
+        cur.push(item);
+    }
+    if !cur.is_empty() {
+        chunks.push(cur);
+    }
+    if chunks.len() < 2 {
+        return Err(BtreeError::PageFull);
+    }
+
+    if path.is_empty() {
+        let last_chunk = chunks.pop().ok_or(BtreeError::InvalidPageHeader)?;
+        let mut interior_entries: Vec<(u32, i64)> = Vec::with_capacity(chunks.len());
+        for chunk in chunks {
+            let promoted = chunk.last().ok_or(BtreeError::InvalidPageHeader)?.0;
+            let cid = staged.allocate_blank()?;
+            pack_table_leaf_page(staged.allocated_mut(cid)?, cid, usable_size, &chunk)?;
+            interior_entries.push((cid, promoted));
+        }
+        let right_id = staged.allocate_blank()?;
+        pack_table_leaf_page(
+            staged.allocated_mut(right_id)?,
+            right_id,
+            usable_size,
+            &last_chunk,
+        )?;
+        pack_table_interior_page(
+            &mut leaf_buf,
+            leaf_page,
+            usable_size,
+            &interior_entries,
+            right_id,
+        )?;
+        staged.put_modified(leaf_page, leaf_buf);
+        return Ok(());
+    }
+
+    let mut iter = chunks.into_iter();
+    let first_chunk = iter.next().ok_or(BtreeError::InvalidPageHeader)?;
+    let mut prev_id = leaf_page;
+    let mut prev_key = first_chunk.last().ok_or(BtreeError::InvalidPageHeader)?.0;
+    pack_table_leaf_page(&mut leaf_buf, leaf_page, usable_size, &first_chunk)?;
+    staged.put_modified(leaf_page, leaf_buf);
+
+    for chunk in iter {
+        let next_key = chunk.last().ok_or(BtreeError::InvalidPageHeader)?.0;
+        let next_id = staged.allocate_blank()?;
+        pack_table_leaf_page(staged.allocated_mut(next_id)?, next_id, usable_size, &chunk)?;
+        let mut path_copy = path.to_vec();
+        propagate_interior_splits(staged, &mut path_copy, prev_id, next_id, prev_key)?;
+        prev_id = next_id;
+        prev_key = next_key;
+    }
+    Ok(())
 }
 
 fn delete_in_staged(

@@ -519,6 +519,7 @@ pub(super) fn eval_limit_operator<R: QueryReader>(
             row_columns,
             columns,
         } = input
+            && !input_needs_materialized_row(proj_input)
         {
             if let Some((schema, filter)) = unwrap_table_scan_with_filter(proj_input) {
                 let window = eval_limit_window(limit, offset, params)?;
@@ -575,23 +576,24 @@ pub(super) fn eval_limit_operator<R: QueryReader>(
                 });
             }
             let top_n = take_u.map(|l| skip_u.saturating_add(l));
-            let mut result =
-                if let Some((schema, filter)) = unwrap_table_scan_with_filter(sort_input) {
-                    eval_streaming_sort(
-                        schema,
-                        filter,
-                        row_columns,
-                        order_by,
-                        projections,
-                        top_n,
-                        params,
-                        ctx.reader,
-                        ctx.stats,
-                    )?
-                } else {
-                    let rows = eval_row_stream_with_ctx(sort_input, ctx, outer)?;
-                    eval_sort_with_ctx(rows, row_columns, order_by, projections, top_n, ctx, outer)?
-                };
+            let mut result = if !input_needs_materialized_row(sort_input)
+                && let Some((schema, filter)) = unwrap_table_scan_with_filter(sort_input)
+            {
+                eval_streaming_sort(
+                    schema,
+                    filter,
+                    row_columns,
+                    order_by,
+                    projections,
+                    top_n,
+                    params,
+                    ctx.reader,
+                    ctx.stats,
+                )?
+            } else {
+                let rows = eval_row_stream_with_ctx(sort_input, ctx, outer)?;
+                eval_sort_with_ctx(rows, row_columns, order_by, projections, top_n, ctx, outer)?
+            };
             if skip_u > 0 {
                 result.rows = result.rows.into_iter().skip(skip_u).collect();
             }

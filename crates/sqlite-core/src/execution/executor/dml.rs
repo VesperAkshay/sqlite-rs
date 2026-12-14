@@ -393,11 +393,7 @@ fn push_replace_conflict_deletes<S: LockableStore + WritablePageStore, J: Journa
         let Some(cell) = tx.lookup_table_row(schema.root_page, rid)? else {
             continue;
         };
-        let mut full_existing = cell.values;
-        while full_existing.len() < schema.columns.len() {
-            let idx = full_existing.len();
-            full_existing.push(schema.columns[idx].default_value.clone());
-        }
+        let full_existing = super::materialize_row_owned(schema, cell);
         ops.push(BtreeMutation::TableDelete {
             root_page: schema.root_page,
             rowid: rid,
@@ -1042,6 +1038,9 @@ where
             rowid,
             &mut coerced,
         )?;
+        if let Some(ref mut out) = last_rowid_out {
+            **out = Some(rowid);
+        }
         last_inserted_rowid = Some(rowid);
         let op_start = ops.len();
         push_insert_row_ops(target, rowid, coerced, ops)?;

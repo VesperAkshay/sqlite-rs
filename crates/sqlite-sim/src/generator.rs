@@ -207,17 +207,35 @@ fn gen_create_table(rng: &mut SimRng, state: &mut ShadowState) -> SimOp {
             s
         })
         .collect();
+    let has_generated = rng.chance_pct(25);
+    if has_generated {
+        let gen_kind = if rng.chance_pct(50) {
+            "VIRTUAL"
+        } else {
+            "STORED"
+        };
+        col_defs.push(format!(
+            "code_dbl INT GENERATED ALWAYS AS (COALESCE(code, 0) * 2) {gen_kind}"
+        ));
+    }
     if rng.chance_pct(40) {
         col_defs.push("CHECK (code IS NULL OR code >= -1000000)".to_owned());
     }
+    let strict = rng.chance_pct(25);
+    let strict_suffix = if strict { " STRICT" } else { "" };
 
-    let sql = format!("CREATE TABLE {table_name} ({});", col_defs.join(", "));
+    let sql = format!(
+        "CREATE TABLE {table_name} ({}){strict_suffix};",
+        col_defs.join(", ")
+    );
     state.create_table(ShadowTable {
         name: table_name,
         columns: cols,
         next_rowid: 1,
         sample_rowids: Vec::new(),
         near_max_rowid: false,
+        strict,
+        has_generated,
     });
     SimOp::ExecSql {
         sql,
@@ -423,9 +441,27 @@ fn gen_update(rng: &mut SimRng, state: &ShadowState) -> SimOp {
     if tbl.columns.len() < 2 {
         return gen_select(rng, state);
     }
+    // Exercise UPDATE ... FROM (including self-join alias & cross-table join).
+    if rng.chance_pct(20) {
+        let src = if state.tables.len() >= 2 && rng.chance_pct(50) {
+            pick_table(rng, state)
+        } else {
+            tbl.clone()
+        };
+        let sql = format!(
+            "UPDATE {} SET code = s.code FROM (SELECT id, code FROM {} ORDER BY id ASC LIMIT 5) AS s WHERE {}.id = s.id;",
+            tbl.name, src.name, tbl.name
+        );
+        return SimOp::ExecSql {
+            sql,
+            policy: ParityPolicy::Strict,
+        };
+    }
     let target_col = &tbl.columns[1 + rng.gen_usize(tbl.columns.len() - 1)];
     let new_val = if target_col.name == "code" && rng.chance_pct(15) {
         Value::Integer(-2_000_000)
+    } else if tbl.strict && target_col.name == "code" && rng.chance_pct(15) {
+        Value::Text("not_an_int".to_owned())
     } else {
         rng.gen_value_for_type(&target_col.col_type, !target_col.not_null, false)
     };
@@ -497,7 +533,7 @@ fn gen_select(rng: &mut SimRng, state: &ShadowState) -> SimOp {
     let col_list = proj.join(", ");
     let c1 = tbl.columns.get(1).map_or("id", |c| c.name.as_str());
 
-    match rng.gen_usize(22) {
+    match rng.gen_usize(30) {
         0 => {
             let limit = 1 + rng.gen_usize(8);
             let offset = rng.gen_usize(3);
@@ -687,19 +723,82 @@ fn gen_select(rng: &mut SimRng, state: &ShadowState) -> SimOp {
             ),
             policy: ParityPolicy::Strict,
         },
-        _ => SimOp::ExecSql {
+        21 => SimOp::ExecSql {
             sql: format!(
                 "WITH cte AS (SELECT id, {c1} AS v FROM {} WHERE id <= 20) SELECT id, v FROM cte WHERE id IN (SELECT id FROM cte) ORDER BY id ASC;",
                 tbl.name
             ),
             policy: ParityPolicy::Strict,
         },
+        22 => SimOp::ExecSql {
+            sql: format!(
+                "SELECT id, code, label FROM {} ORDER BY code ASC NULLS LAST, label DESC NULLS FIRST, id ASC LIMIT 12;",
+                tbl.name
+            ),
+            policy: ParityPolicy::Strict,
+        },
+        23 => SimOp::ExecSql {
+            sql: format!(
+                "SELECT COUNT(*) FILTER (WHERE code > 0), SUM(code) FILTER (WHERE code IS NOT NULL), TOTAL(score) FILTER (WHERE label IS NOT NULL), MAX(code) FILTER (WHERE code < 100) FROM {};",
+                tbl.name
+            ),
+            policy: ParityPolicy::Strict,
+        },
+        24 => SimOp::ExecSql {
+            sql: format!(
+                "SELECT id, ROW_NUMBER() OVER (ORDER BY code ASC NULLS LAST, id ASC), RANK() OVER (ORDER BY code ASC NULLS LAST), DENSE_RANK() OVER (ORDER BY code ASC NULLS LAST), PERCENT_RANK() OVER (ORDER BY code ASC NULLS LAST), CUME_DIST() OVER (ORDER BY code ASC NULLS LAST) FROM {} ORDER BY id ASC LIMIT 12;",
+                tbl.name
+            ),
+            policy: ParityPolicy::Strict,
+        },
+        25 => SimOp::ExecSql {
+            sql: format!(
+                "SELECT id, LAG(code, 1, -1) OVER (ORDER BY id ASC), LEAD(code, 1, 999) OVER (ORDER BY id ASC), FIRST_VALUE(code) OVER (ORDER BY id ASC ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING), LAST_VALUE(code) OVER (ORDER BY id ASC ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) FROM {} ORDER BY id ASC LIMIT 12;",
+                tbl.name
+            ),
+            policy: ParityPolicy::Strict,
+        },
+        26 => SimOp::ExecSql {
+            sql: format!(
+                "SELECT id, SUM(code) OVER w, COUNT(*) OVER (w ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW) FROM {} WINDOW w AS (PARTITION BY label ORDER BY code ASC, id ASC) ORDER BY id ASC LIMIT 12;",
+                tbl.name
+            ),
+            policy: ParityPolicy::Strict,
+        },
+        27 => SimOp::ExecSql {
+            sql: format!(
+                "SELECT id, COUNT(*) OVER w2, TOTAL(code) OVER (w2 GROUPS BETWEEN 0 PRECEDING AND 0 FOLLOWING EXCLUDE TIES) FROM {} WINDOW w1 AS (PARTITION BY label), w2 AS (w1 ORDER BY code ASC, id ASC) ORDER BY id ASC LIMIT 12;",
+                tbl.name
+            ),
+            policy: ParityPolicy::Strict,
+        },
+        28 => SimOp::ExecSql {
+            sql: format!(
+                "SELECT label, SUM(code), RANK() OVER (ORDER BY SUM(code) DESC NULLS LAST, label ASC) FROM {} GROUP BY label ORDER BY 3 ASC, label ASC LIMIT 10;",
+                tbl.name
+            ),
+            policy: ParityPolicy::Strict,
+        },
+        _ => {
+            let gen_col = if tbl.has_generated {
+                ", code_dbl"
+            } else {
+                ""
+            };
+            SimOp::ExecSql {
+                sql: format!(
+                    "SELECT id, LOWER(label), code{gen_col} FROM {} WHERE LOWER(label) = 'init' ORDER BY LOWER(label) ASC NULLS LAST, id ASC LIMIT 10;",
+                    tbl.name
+                ),
+                policy: ParityPolicy::Strict,
+            }
+        }
     }
 }
 
 #[allow(clippy::too_many_lines)]
 fn gen_ddl_create_drop(rng: &mut SimRng, state: &mut ShadowState) -> SimOp {
-    match rng.gen_usize(7) {
+    match rng.gen_usize(10) {
         0 if state.tables.len() < 5 => gen_create_table(rng, state),
         1 => {
             let tbl = pick_table(rng, state);
@@ -782,6 +881,11 @@ fn gen_ddl_create_drop(rng: &mut SimRng, state: &mut ShadowState) -> SimOp {
         }
         4 if state.views.len() < 4 => {
             let tbl = pick_table(rng, state);
+            if tbl.columns.len() < 3 {
+                return gen_select(rng, state);
+            }
+            let c1 = &tbl.columns[1].name;
+            let c2 = &tbl.columns[2].name;
             let vid = state.alloc_id();
             let vname = format!("v_{vid}");
             let if_not = if rng.chance_pct(30) {
@@ -792,11 +896,11 @@ fn gen_ddl_create_drop(rng: &mut SimRng, state: &mut ShadowState) -> SimOp {
             state.create_view(ShadowView {
                 name: vname.clone(),
                 source_table: tbl.name.clone(),
-                columns: vec!["id".to_owned(), "code".to_owned(), "label".to_owned()],
+                columns: vec!["id".to_owned(), c1.clone(), c2.clone()],
             });
             SimOp::ExecSql {
                 sql: format!(
-                    "CREATE VIEW {if_not}{vname} AS SELECT id, code, label FROM {} WHERE code IS NOT NULL OR code IS NULL;",
+                    "CREATE VIEW {if_not}{vname} AS SELECT id, {c1}, {c2} FROM {} WHERE {c1} IS NOT NULL OR {c1} IS NULL;",
                     tbl.name
                 ),
                 policy: ParityPolicy::Strict,
@@ -812,6 +916,72 @@ fn gen_ddl_create_drop(rng: &mut SimRng, state: &mut ShadowState) -> SimOp {
                 policy: ParityPolicy::Strict,
             }
         }
+        6 => {
+            // Expression index (LOWER(label) or code + 1).
+            let tbl = pick_table(rng, state);
+            let idx_id = state.alloc_id();
+            let idx_name = format!("idx_expr_{}_{}", tbl.name, idx_id);
+            let expr = if rng.chance_pct(50) {
+                "LOWER(SUBSTR(label, 1, 32))"
+            } else {
+                "code + 1"
+            };
+            state.create_index(ShadowIndex {
+                name: idx_name.clone(),
+                table: tbl.name.clone(),
+                column: "label".to_owned(),
+                unique: false,
+                partial_where: None,
+            });
+            SimOp::ExecSql {
+                sql: format!("CREATE INDEX {idx_name} ON {}({expr});", tbl.name),
+                policy: ParityPolicy::Strict,
+            }
+        }
+        7 if state.triggers.len() < 6 => {
+            // Deterministic triggers (RAISE(IGNORE) / RAISE(ABORT) on sentinel values).
+            let tbl = pick_table(rng, state);
+            let Some(col) = tbl.columns.get(1) else {
+                return gen_select(rng, state);
+            };
+            if !col.col_type.eq_ignore_ascii_case("INT")
+                && !col.col_type.eq_ignore_ascii_case("INTEGER")
+            {
+                return gen_select(rng, state);
+            }
+            let cname = &col.name;
+            let tid = state.alloc_id();
+            let tname = format!("tr_{tid}");
+            let sql = match rng.gen_usize(3) {
+                0 => format!(
+                    "CREATE TRIGGER {tname} BEFORE INSERT ON {} WHEN NEW.{cname} = -12345 BEGIN SELECT RAISE(IGNORE); END;",
+                    tbl.name
+                ),
+                1 => format!(
+                    "CREATE TRIGGER {tname} BEFORE UPDATE OF {cname} ON {} WHEN NEW.{cname} = -54321 BEGIN SELECT RAISE(ABORT, 'sim trigger abort'); END;",
+                    tbl.name
+                ),
+                _ => format!(
+                    "CREATE TRIGGER {tname} AFTER DELETE ON {} WHEN OLD.{cname} = -99999 BEGIN SELECT RAISE(IGNORE); END;",
+                    tbl.name
+                ),
+            };
+            state.create_trigger(&tname, tbl.name);
+            SimOp::ExecSql {
+                sql,
+                policy: ParityPolicy::Strict,
+            }
+        }
+        8 if !state.triggers.is_empty() => {
+            let keys: Vec<String> = state.triggers.keys().cloned().collect();
+            let tname = keys[rng.gen_usize(keys.len())].clone();
+            let if_exists = if rng.chance_pct(50) { "IF EXISTS " } else { "" };
+            state.drop_trigger(&tname);
+            SimOp::ExecSql {
+                sql: format!("DROP TRIGGER {if_exists}{tname};"),
+                policy: ParityPolicy::Strict,
+            }
+        }
         _ => {
             let if_exists = if rng.chance_pct(65) { "IF EXISTS " } else { "" };
             let kind = if rng.chance_pct(50) { "TABLE" } else { "INDEX" };
@@ -823,6 +993,7 @@ fn gen_ddl_create_drop(rng: &mut SimRng, state: &mut ShadowState) -> SimOp {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn gen_alter_table(rng: &mut SimRng, state: &mut ShadowState) -> SimOp {
     let tbl = pick_table(rng, state);
     match rng.gen_usize(3) {
@@ -853,6 +1024,11 @@ fn gen_alter_table(rng: &mut SimRng, state: &mut ShadowState) -> SimOp {
         }
         4 if state.views.len() < 4 => {
             let tbl = pick_table(rng, state);
+            if tbl.columns.len() < 3 {
+                return gen_select(rng, state);
+            }
+            let c1 = &tbl.columns[1].name;
+            let c2 = &tbl.columns[2].name;
             let vid = state.alloc_id();
             let vname = format!("v_{vid}");
             let if_not = if rng.chance_pct(30) {
@@ -863,11 +1039,11 @@ fn gen_alter_table(rng: &mut SimRng, state: &mut ShadowState) -> SimOp {
             state.create_view(ShadowView {
                 name: vname.clone(),
                 source_table: tbl.name.clone(),
-                columns: vec!["id".to_owned(), "code".to_owned(), "label".to_owned()],
+                columns: vec!["id".to_owned(), c1.clone(), c2.clone()],
             });
             SimOp::ExecSql {
                 sql: format!(
-                    "CREATE VIEW {if_not}{vname} AS SELECT id, code, label FROM {} WHERE code IS NOT NULL OR code IS NULL;",
+                    "CREATE VIEW {if_not}{vname} AS SELECT id, {c1}, {c2} FROM {} WHERE {c1} IS NOT NULL OR {c1} IS NULL;",
                     tbl.name
                 ),
                 policy: ParityPolicy::Strict,
@@ -880,6 +1056,72 @@ fn gen_alter_table(rng: &mut SimRng, state: &mut ShadowState) -> SimOp {
             state.drop_view(&vname);
             SimOp::ExecSql {
                 sql: format!("DROP VIEW {if_exists}{vname};"),
+                policy: ParityPolicy::Strict,
+            }
+        }
+        6 => {
+            // Expression index (LOWER(label) or code + 1).
+            let tbl = pick_table(rng, state);
+            let idx_id = state.alloc_id();
+            let idx_name = format!("idx_expr_{}_{}", tbl.name, idx_id);
+            let expr = if rng.chance_pct(50) {
+                "LOWER(SUBSTR(label, 1, 32))"
+            } else {
+                "code + 1"
+            };
+            state.create_index(ShadowIndex {
+                name: idx_name.clone(),
+                table: tbl.name.clone(),
+                column: "label".to_owned(),
+                unique: false,
+                partial_where: None,
+            });
+            SimOp::ExecSql {
+                sql: format!("CREATE INDEX {idx_name} ON {}({expr});", tbl.name),
+                policy: ParityPolicy::Strict,
+            }
+        }
+        7 if state.triggers.len() < 6 => {
+            // Deterministic triggers (RAISE(IGNORE) / RAISE(ABORT) on sentinel values).
+            let tbl = pick_table(rng, state);
+            let Some(col) = tbl.columns.get(1) else {
+                return gen_select(rng, state);
+            };
+            if !col.col_type.eq_ignore_ascii_case("INT")
+                && !col.col_type.eq_ignore_ascii_case("INTEGER")
+            {
+                return gen_select(rng, state);
+            }
+            let cname = &col.name;
+            let tid = state.alloc_id();
+            let tname = format!("tr_{tid}");
+            let sql = match rng.gen_usize(3) {
+                0 => format!(
+                    "CREATE TRIGGER {tname} BEFORE INSERT ON {} WHEN NEW.{cname} = -12345 BEGIN SELECT RAISE(IGNORE); END;",
+                    tbl.name
+                ),
+                1 => format!(
+                    "CREATE TRIGGER {tname} BEFORE UPDATE OF {cname} ON {} WHEN NEW.{cname} = -54321 BEGIN SELECT RAISE(ABORT, 'sim trigger abort'); END;",
+                    tbl.name
+                ),
+                _ => format!(
+                    "CREATE TRIGGER {tname} AFTER DELETE ON {} WHEN OLD.{cname} = -99999 BEGIN SELECT RAISE(IGNORE); END;",
+                    tbl.name
+                ),
+            };
+            state.create_trigger(&tname, tbl.name);
+            SimOp::ExecSql {
+                sql,
+                policy: ParityPolicy::Strict,
+            }
+        }
+        8 if !state.triggers.is_empty() => {
+            let keys: Vec<String> = state.triggers.keys().cloned().collect();
+            let tname = keys[rng.gen_usize(keys.len())].clone();
+            let if_exists = if rng.chance_pct(50) { "IF EXISTS " } else { "" };
+            state.drop_trigger(&tname);
+            SimOp::ExecSql {
+                sql: format!("DROP TRIGGER {if_exists}{tname};"),
                 policy: ParityPolicy::Strict,
             }
         }
@@ -1159,6 +1401,13 @@ fn gen_pragma(rng: &mut SimRng, state: &mut ShadowState, mode: StoreMode) -> Sim
                 policy: ParityPolicy::Strict,
             },
         },
+        14 => {
+            let val = if rng.chance_pct(50) { "ON" } else { "OFF" };
+            SimOp::ExecSql {
+                sql: format!("PRAGMA recursive_triggers = {val};"),
+                policy: ParityPolicy::Strict,
+            }
+        }
         _ => SimOp::ExecSql {
             sql: "PRAGMA integrity_check;".to_owned(),
             policy: ParityPolicy::IntegrityOk,
@@ -1167,7 +1416,7 @@ fn gen_pragma(rng: &mut SimRng, state: &mut ShadowState, mode: StoreMode) -> Sim
 }
 
 fn gen_wal_pragma(rng: &mut SimRng) -> SimOp {
-    match rng.gen_usize(22) {
+    match rng.gen_usize(30) {
         0 => SimOp::ExecSql {
             sql: "PRAGMA wal_checkpoint(PASSIVE);".to_owned(),
             policy: ParityPolicy::OkOnly,

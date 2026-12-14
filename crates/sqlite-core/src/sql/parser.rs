@@ -733,6 +733,7 @@ impl Parser<'_> {
                     self.expect_keyword(Keyword::Key)?;
                     let _ =
                         self.consume_keyword(Keyword::Asc) || self.consume_keyword(Keyword::Desc);
+                    let _ = self.consume_ident_eq("AUTOINCREMENT");
                     primary_key = true;
                 }
                 TokenKind::Keyword(Keyword::Collate) => {
