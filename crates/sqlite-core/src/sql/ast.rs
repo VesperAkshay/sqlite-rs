@@ -65,6 +65,15 @@ pub enum Statement {
         /// Whether `IF EXISTS` was specified.
         if_exists: bool,
     },
+    /// `CREATE TRIGGER [IF NOT EXISTS] <name> [BEFORE|AFTER] <event> ON <table> [FOR EACH ROW] [WHEN <expr>] BEGIN <stmts>; END`
+    CreateTrigger(Box<TriggerDef>),
+    /// `DROP TRIGGER [IF EXISTS] <name>`
+    DropTrigger {
+        /// Trigger name.
+        name: String,
+        /// Whether `IF EXISTS` was specified.
+        if_exists: bool,
+    },
     /// `ALTER TABLE <table> RENAME ... | ADD [COLUMN] ...`
     AlterTable {
         /// Target table name.
@@ -187,6 +196,63 @@ pub struct IndexColumnDef {
     pub collation: Option<String>,
     /// Sort direction (`ASC` default, or `DESC`).
     pub direction: SortDirection,
+}
+
+/// Trigger firing timing (`BEFORE` or `AFTER`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TriggerTiming {
+    /// Fires before the triggering DML row mutation (`BEFORE`, default).
+    Before,
+    /// Fires after the triggering DML row mutation (`AFTER`).
+    After,
+}
+
+/// Trigger DML event (`INSERT`, `DELETE`, or `UPDATE [OF <cols>]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TriggerEvent {
+    /// `INSERT`.
+    Insert,
+    /// `DELETE`.
+    Delete,
+    /// `UPDATE` (empty `columns`) or `UPDATE OF <col1>, ...`.
+    Update {
+        /// Optional column list from `UPDATE OF ...`.
+        columns: Vec<String>,
+    },
+}
+
+/// Parsed `CREATE TRIGGER` definition.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TriggerDef {
+    /// Whether `IF NOT EXISTS` was specified.
+    pub if_not_exists: bool,
+    /// Trigger name.
+    pub name: String,
+    /// Firing timing (`BEFORE` or `AFTER`).
+    pub timing: TriggerTiming,
+    /// Firing event (`INSERT`, `DELETE`, or `UPDATE [OF ...]`).
+    pub event: TriggerEvent,
+    /// Target table name.
+    pub table: String,
+    /// Optional `WHEN <expr>` guard evaluated per row.
+    pub when: Option<Expr>,
+    /// Ordered DML statements inside `BEGIN ... END`.
+    pub body: Vec<Statement>,
+    /// Original `CREATE TRIGGER ... END` SQL persisted in `sqlite_schema.sql`.
+    pub raw_sql: String,
+}
+
+/// Action inside a trigger `RAISE(...)` expression.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RaiseAction {
+    /// `RAISE(IGNORE)`.
+    Ignore,
+    /// `RAISE(ROLLBACK, <msg>)`.
+    Rollback(String),
+    /// `RAISE(ABORT, <msg>)`.
+    Abort(String),
+    /// `RAISE(FAIL, <msg>)`.
+    Fail(String),
 }
 
 /// Action inside an `ALTER TABLE` statement.
@@ -753,6 +819,8 @@ pub enum Expr {
     },
     /// Window function invocation (`fn(...) [FILTER (...)] OVER ...`).
     Window(Box<WindowCall>),
+    /// Trigger `RAISE(...)` control-flow expression.
+    Raise(RaiseAction),
     /// Unary prefix/postfix expression.
     Unary {
         /// Unary operator.
@@ -928,7 +996,8 @@ where
         | Expr::Parameter { .. }
         | Expr::Column { .. }
         | Expr::Exists { .. }
-        | Expr::ScalarSubquery(_) => Ok(()),
+        | Expr::ScalarSubquery(_)
+        | Expr::Raise(_) => Ok(()),
         Expr::Function { args, filter, .. } => {
             for arg in args {
                 try_visit_expr(arg, visitor)?;

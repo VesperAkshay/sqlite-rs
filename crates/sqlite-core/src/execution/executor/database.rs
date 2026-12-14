@@ -17,6 +17,7 @@ pub struct Database<S: LockableStore, J> {
     pub(super) last_execution_stats: ExecutionStats,
     pub(super) session_counters: (i64, usize),
     pub(super) foreign_keys_enabled: bool,
+    pub(super) recursive_triggers: bool,
     pub(super) max_operator_memory: usize,
 }
 
@@ -255,6 +256,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
             last_execution_stats: ExecutionStats::default(),
             session_counters: (0, 0),
             foreign_keys_enabled: false,
+            recursive_triggers: false,
             max_operator_memory: crate::execution::DEFAULT_MAX_OPERATOR_MEMORY,
         })
     }

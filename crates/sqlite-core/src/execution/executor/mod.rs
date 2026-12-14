@@ -72,7 +72,12 @@ mod query_eval;
 mod reader;
 mod rows;
 mod session;
+mod trigger;
 mod upsert;
+
+pub(crate) use trigger::{
+    in_trigger_body as trigger_in_body, record_raise as trigger_record_raise,
+};
 
 pub use database::{Database, OpenOptions};
 pub use rows::{MappedRows, ReadSession, Rows};

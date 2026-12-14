@@ -170,6 +170,15 @@ pub enum PhysicalPlan {
         /// Original `CREATE VIEW` DDL string.
         raw_sql: String,
     },
+    /// Create a new trigger and register it in `sqlite_schema`.
+    CreateTrigger(Box<crate::sql::TriggerDef>),
+    /// Drop a trigger by name.
+    DropTrigger {
+        /// Trigger name.
+        name: String,
+        /// Whether `IF EXISTS` was specified.
+        if_exists: bool,
+    },
     /// Drop a table and dependent indexes by name, freeing all pages onto the freelist.
     DropTable {
         /// Target table name.
@@ -555,6 +564,10 @@ impl PhysicalPlanner {
                 query,
                 raw_sql,
             },
+            LogicalPlan::CreateTrigger(def) => PhysicalPlan::CreateTrigger(def),
+            LogicalPlan::DropTrigger { name, if_exists } => {
+                PhysicalPlan::DropTrigger { name, if_exists }
+            }
             LogicalPlan::DropTable { name, if_exists } => {
                 PhysicalPlan::DropTable { name, if_exists }
             }
@@ -971,6 +984,8 @@ pub fn explain_physical_plan(plan: &PhysicalPlan) -> Vec<Vec<Value>> {
             lines.push(format!("CREATE INDEX {name} ON {table}"));
         }
         PhysicalPlan::CreateView { name, .. } => lines.push(format!("CREATE VIEW {name}")),
+        PhysicalPlan::CreateTrigger(def) => lines.push(format!("CREATE TRIGGER {}", def.name)),
+        PhysicalPlan::DropTrigger { name, .. } => lines.push(format!("DROP TRIGGER {name}")),
         PhysicalPlan::DropTable { name, .. } => lines.push(format!("DROP TABLE {name}")),
         PhysicalPlan::DropIndex { name, .. } => lines.push(format!("DROP INDEX {name}")),
         PhysicalPlan::DropView { name, .. } => lines.push(format!("DROP VIEW {name}")),

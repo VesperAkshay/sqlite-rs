@@ -441,6 +441,7 @@ pub(super) fn execute_insert_with_ops<S: LockableStore + WritablePageStore, J: J
         && plan.conflict_action == ConflictAction::Abort
         && plan.returning.is_empty()
         && (!foreign_keys_enabled || schema.foreign_keys.is_empty())
+        && !catalog.has_triggers_on_table(&schema.name)
     {
         match &plan.source {
             PhysicalInsertSource::Values(rows) => {
@@ -559,11 +560,15 @@ fn execute_insert_rows_with_policy<S: LockableStore + WritablePageStore, J: Jour
     let specs_by_index: Vec<Vec<IndexColumnSpec>> =
         target.indexes.iter().map(|i| i.specs.clone()).collect();
 
+    let has_triggers = catalog.has_triggers_on_table(&schema.name);
+
     // Fast batched path for Abort/Rollback with RETURNING (atomic single batch).
-    if matches!(
-        plan.conflict_action,
-        ConflictAction::Abort | ConflictAction::Rollback
-    ) {
+    if !has_triggers
+        && matches!(
+            plan.conflict_action,
+            ConflictAction::Abort | ConflictAction::Rollback
+        )
+    {
         ops.clear();
         let row_count = rows.len();
         let highest_existing = tx.max_table_rowid(schema.root_page)?;
@@ -697,6 +702,28 @@ fn execute_insert_rows_with_policy<S: LockableStore + WritablePageStore, J: Jour
         let mut visited_deletes = HashSet::new();
 
         for mut coerced in rows {
+            if has_triggers {
+                let before_rowid = target
+                    .rowid_alias_idx
+                    .and_then(|idx| match coerced.get(idx) {
+                        Some(Value::Integer(id)) => Some(*id),
+                        _ => None,
+                    })
+                    .unwrap_or(-1);
+                let outcome = super::trigger::fire_triggers(
+                    tx,
+                    catalog,
+                    foreign_keys_enabled,
+                    schema,
+                    crate::sql::TriggerTiming::Before,
+                    super::trigger::TriggerFireEvent::Insert,
+                    None,
+                    Some((before_rowid, &coerced)),
+                )?;
+                if outcome == super::trigger::TriggerOutcome::IgnoreRow {
+                    continue;
+                }
+            }
             if plan.conflict_action == ConflictAction::Replace {
                 substitute_not_null_defaults(schema, target.rowid_alias_idx, &mut coerced);
             }
@@ -793,10 +820,47 @@ fn execute_insert_rows_with_policy<S: LockableStore + WritablePageStore, J: Jour
                     params,
                 )?)
             };
+            let after_row_opt = has_triggers.then(|| {
+                let mut r = coerced.clone();
+                if let Some(alias_idx) = target.rowid_alias_idx
+                    && alias_idx < r.len()
+                {
+                    r[alias_idx] = Value::Integer(rowid);
+                }
+                r
+            });
             push_insert_row_ops(target, rowid, coerced, ops)?;
             match tx.execute_mutations(ops) {
                 Ok(()) => {
                     ops.clear();
+                    if has_triggers
+                        && plan.conflict_action == ConflictAction::Replace
+                        && !replaced_rows.is_empty()
+                        && super::trigger::recursive_triggers_enabled()
+                    {
+                        for (del_rid, del_row) in &replaced_rows {
+                            let _ = super::trigger::fire_triggers(
+                                tx,
+                                catalog,
+                                foreign_keys_enabled,
+                                schema,
+                                crate::sql::TriggerTiming::Before,
+                                super::trigger::TriggerFireEvent::Delete,
+                                Some((*del_rid, del_row)),
+                                None,
+                            )?;
+                            let _ = super::trigger::fire_triggers(
+                                tx,
+                                catalog,
+                                foreign_keys_enabled,
+                                schema,
+                                crate::sql::TriggerTiming::After,
+                                super::trigger::TriggerFireEvent::Delete,
+                                Some((*del_rid, del_row)),
+                                None,
+                            )?;
+                        }
+                    }
                     if foreign_keys_enabled && !replaced_rows.is_empty() {
                         super::fk::enforce_parent_deletes(
                             tx,
@@ -805,6 +869,18 @@ fn execute_insert_rows_with_policy<S: LockableStore + WritablePageStore, J: Jour
                             &replaced_rows,
                             &mut deferred_fk,
                             &mut visited_deletes,
+                        )?;
+                    }
+                    if let Some(ref after_row) = after_row_opt {
+                        let _ = super::trigger::fire_triggers(
+                            tx,
+                            catalog,
+                            foreign_keys_enabled,
+                            schema,
+                            crate::sql::TriggerTiming::After,
+                            super::trigger::TriggerFireEvent::Insert,
+                            None,
+                            Some((rowid, after_row)),
                         )?;
                     }
                     changed += 1;
@@ -843,7 +919,11 @@ fn execute_insert_rows_with_policy<S: LockableStore + WritablePageStore, J: Jour
                 Ok(out)
             }
             Err(err) => {
-                tx.rollback_statement_undo();
+                if super::trigger::is_raise_fail() {
+                    tx.commit_statement_undo();
+                } else {
+                    tx.rollback_statement_undo();
+                }
                 Err(err)
             }
         }
@@ -1263,10 +1343,14 @@ pub(super) fn execute_update<S: LockableStore + WritablePageStore, J: JournalSto
             .any(|(col_idx, _)| *col_idx == alias)
     });
 
-    if matches!(
-        plan.conflict_action,
-        ConflictAction::Abort | ConflictAction::Rollback
-    ) {
+    let has_triggers = catalog.has_triggers_on_table(&plan.schema.name);
+
+    if !has_triggers
+        && matches!(
+            plan.conflict_action,
+            ConflictAction::Abort | ConflictAction::Rollback
+        )
+    {
         let mut staged = Vec::with_capacity(target_rows.len());
         let mut ret_rows =
             (!plan.returning.is_empty()).then(|| Vec::with_capacity(target_rows.len()));
@@ -1471,6 +1555,39 @@ pub(super) fn execute_update<S: LockableStore + WritablePageStore, J: JournalSto
                 }
                 return Err(err);
             }
+            let before_new_rowid = rowid_alias_idx
+                .and_then(|idx| match updated.get(idx) {
+                    Some(Value::Integer(id)) => Some(*id),
+                    _ => None,
+                })
+                .unwrap_or(old_rowid);
+            if has_triggers {
+                let mut before_new_full = updated.clone();
+                if let Some(alias_idx) = rowid_alias_idx
+                    && alias_idx < before_new_full.len()
+                {
+                    before_new_full[alias_idx] = Value::Integer(before_new_rowid);
+                }
+                let _ = finalize_generated_for_row(
+                    &plan.schema,
+                    rowid_alias_idx,
+                    before_new_rowid,
+                    &mut before_new_full,
+                );
+                let outcome = super::trigger::fire_triggers(
+                    tx,
+                    catalog,
+                    foreign_keys_enabled,
+                    &plan.schema,
+                    crate::sql::TriggerTiming::Before,
+                    super::trigger::TriggerFireEvent::Update(&modified_cols),
+                    Some((old_rowid, &old_row)),
+                    Some((before_new_rowid, &before_new_full)),
+                )?;
+                if outcome == super::trigger::TriggerOutcome::IgnoreRow {
+                    continue;
+                }
+            }
             if plan.conflict_action == ConflictAction::Replace {
                 substitute_not_null_defaults(&plan.schema, rowid_alias_idx, &mut updated);
             }
@@ -1592,6 +1709,8 @@ pub(super) fn execute_update<S: LockableStore + WritablePageStore, J: JournalSto
             };
             let fk_update_tuple = foreign_keys_enabled
                 .then(|| (old_rowid, old_row.clone(), new_rowid, new_full_row.clone()));
+            let after_old_opt = has_triggers.then(|| (old_rowid, old_row.clone()));
+            let after_new_opt = has_triggers.then(|| (new_rowid, new_full_row.clone()));
             row_ops.extend(build_update_ops(
                 plan,
                 &[PendingUpdate {
@@ -1623,6 +1742,20 @@ pub(super) fn execute_update<S: LockableStore + WritablePageStore, J: JournalSto
                             &[tuple],
                             &mut deferred_fk,
                             &mut visited_updates,
+                        )?;
+                    }
+                    if let (Some((o_rid, o_row)), Some((n_rid, n_row))) =
+                        (after_old_opt, after_new_opt)
+                    {
+                        let _ = super::trigger::fire_triggers(
+                            tx,
+                            catalog,
+                            foreign_keys_enabled,
+                            &plan.schema,
+                            crate::sql::TriggerTiming::After,
+                            super::trigger::TriggerFireEvent::Update(&modified_cols),
+                            Some((o_rid, &o_row)),
+                            Some((n_rid, &n_row)),
                         )?;
                     }
                     updated_count += 1;
@@ -1658,7 +1791,11 @@ pub(super) fn execute_update<S: LockableStore + WritablePageStore, J: JournalSto
                 Ok(out)
             }
             Err(err) => {
-                tx.rollback_statement_undo();
+                if super::trigger::is_raise_fail() {
+                    tx.commit_statement_undo();
+                } else {
+                    tx.rollback_statement_undo();
+                }
                 Err(err)
             }
         }
@@ -1824,6 +1961,7 @@ pub(super) fn build_update_ops(
     Ok(ops)
 }
 
+#[allow(clippy::too_many_lines)]
 pub(super) fn execute_delete<S: LockableStore + WritablePageStore, J: JournalStore>(
     tx: &mut WriteTransaction<'_, S, J>,
     catalog: &super::Catalog,
@@ -1839,11 +1977,129 @@ pub(super) fn execute_delete<S: LockableStore + WritablePageStore, J: JournalSto
     }
     let target_rows =
         collect_dml_target_rows(tx, &plan.schema, plan.filter.as_ref(), access, params)?;
-    let deleted = target_rows.len();
+    let has_triggers = catalog.has_triggers_on_table(&plan.schema.name);
     let rowid_alias_idx = plan.schema.rowid_alias_index();
-    let mut ret_rows = (!plan.returning.is_empty()).then(|| Vec::with_capacity(deleted));
     let specs_by_index: Vec<Vec<IndexColumnSpec>> =
         plan.indexes.iter().map(IndexSchema::specs).collect();
+    if has_triggers {
+        tx.begin_statement_undo()?;
+        let res = (|| -> Result<(usize, Option<QueryResult>), EngineError> {
+            let mut deleted_count = 0usize;
+            let mut ret_rows =
+                (!plan.returning.is_empty()).then(|| Vec::with_capacity(target_rows.len()));
+            let mut deferred_fk = Vec::new();
+            let mut visited_deletes = HashSet::new();
+            for (rowid, row) in target_rows {
+                if tx.lookup_table_row(plan.schema.root_page, rowid)?.is_none() {
+                    continue;
+                }
+                let outcome = super::trigger::fire_triggers(
+                    tx,
+                    catalog,
+                    foreign_keys_enabled,
+                    &plan.schema,
+                    crate::sql::TriggerTiming::Before,
+                    super::trigger::TriggerFireEvent::Delete,
+                    Some((rowid, &row)),
+                    None,
+                )?;
+                if outcome == super::trigger::TriggerOutcome::IgnoreRow {
+                    continue;
+                }
+                if tx.lookup_table_row(plan.schema.root_page, rowid)?.is_none() {
+                    continue;
+                }
+                let ret_row = if plan.returning.is_empty() {
+                    None
+                } else {
+                    Some(eval_returning_row(
+                        &plan.returning,
+                        &plan.schema,
+                        rowid_alias_idx,
+                        rowid,
+                        &row,
+                        params,
+                    )?)
+                };
+                let mut row_ops = Vec::with_capacity(1 + plan.indexes.len());
+                row_ops.push(BtreeMutation::TableDelete {
+                    root_page: plan.schema.root_page,
+                    rowid,
+                });
+                for (idx_i, index) in plan.indexes.iter().enumerate() {
+                    if !row_matches_partial_index(
+                        index,
+                        &plan.schema,
+                        rowid_alias_idx,
+                        rowid,
+                        &row,
+                    )? {
+                        continue;
+                    }
+                    row_ops.push(BtreeMutation::IndexDelete {
+                        root_page: index.root_page,
+                        specs: specs_by_index[idx_i].clone(),
+                        entry: build_index_entry_for_row(
+                            index,
+                            &plan.schema,
+                            &row,
+                            rowid_alias_idx,
+                            rowid,
+                        )?,
+                    });
+                }
+                tx.execute_mutations(&row_ops)?;
+                if foreign_keys_enabled {
+                    super::fk::enforce_parent_deletes(
+                        tx,
+                        catalog,
+                        &plan.schema,
+                        &[(rowid, row.clone())],
+                        &mut deferred_fk,
+                        &mut visited_deletes,
+                    )?;
+                }
+                let _ = super::trigger::fire_triggers(
+                    tx,
+                    catalog,
+                    foreign_keys_enabled,
+                    &plan.schema,
+                    crate::sql::TriggerTiming::After,
+                    super::trigger::TriggerFireEvent::Delete,
+                    Some((rowid, &row)),
+                    None,
+                )?;
+                deleted_count += 1;
+                if let (Some(rr), Some(r)) = (&mut ret_rows, ret_row) {
+                    rr.push(r);
+                }
+            }
+            if foreign_keys_enabled && !deferred_fk.is_empty() {
+                super::fk::verify_deferred_parent_checks(tx, catalog, &deferred_fk)?;
+            }
+            let ret = ret_rows.map(|rows| QueryResult {
+                columns: plan.returning.iter().map(|p| p.name.clone()).collect(),
+                rows,
+            });
+            Ok((deleted_count, ret))
+        })();
+        return match res {
+            Ok(out) => {
+                tx.commit_statement_undo();
+                Ok(out)
+            }
+            Err(err) => {
+                if super::trigger::is_raise_fail() {
+                    tx.commit_statement_undo();
+                } else {
+                    tx.rollback_statement_undo();
+                }
+                Err(err)
+            }
+        };
+    }
+    let deleted = target_rows.len();
+    let mut ret_rows = (!plan.returning.is_empty()).then(|| Vec::with_capacity(deleted));
     let mut ops = Vec::with_capacity(deleted * (1 + plan.indexes.len()));
     let mut fk_deleted = foreign_keys_enabled.then(|| Vec::with_capacity(deleted));
 

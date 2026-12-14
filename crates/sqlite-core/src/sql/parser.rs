@@ -3,10 +3,11 @@
 use crate::sql::ast::{
     AlterTableAction, BinaryOp, ColumnDef, CompoundOp, ConflictAction, CteDef, Expr,
     GeneratedColumnDef, GeneratedKind, IndexColumnDef, InsertSource, JoinClause, JoinType, Literal,
-    NamedWindowDef, NullsOrder, OrderByItem, PragmaArg, QueryBody, QueryExpr, SelectItem,
-    SelectStatement, SortDirection, Statement, TableConstraint, TableRef, UnaryOp, UpsertAction,
-    UpsertClause, UpsertTarget, UpsertTargetColumn, WindowCall, WindowFrame, WindowFrameBound,
-    WindowFrameExclude, WindowFrameUnits, WindowRef, WindowSpec, WithClause,
+    NamedWindowDef, NullsOrder, OrderByItem, PragmaArg, QueryBody, QueryExpr, RaiseAction,
+    SelectItem, SelectStatement, SortDirection, Statement, TableConstraint, TableRef, TriggerDef,
+    TriggerEvent, TriggerTiming, UnaryOp, UpsertAction, UpsertClause, UpsertTarget,
+    UpsertTargetColumn, WindowCall, WindowFrame, WindowFrameBound, WindowFrameExclude,
+    WindowFrameUnits, WindowRef, WindowSpec, WithClause,
 };
 use crate::sql::error::SqlError;
 use crate::sql::lexer::{Keyword, ParameterToken, Token, TokenKind, tokenize};
@@ -323,7 +324,96 @@ impl Parser<'_> {
         if self.consume_keyword(Keyword::View) {
             return self.parse_create_view(start_byte);
         }
+        if self.consume_ident_eq("TRIGGER") {
+            return self.parse_create_trigger(start_byte);
+        }
         self.parse_create_table(start_byte)
+    }
+
+    fn parse_create_trigger(&mut self, start_byte: usize) -> Result<Statement, SqlError> {
+        let if_not_exists = if self.consume_keyword(Keyword::If) {
+            self.expect_keyword(Keyword::Not)?;
+            self.expect_keyword(Keyword::Exists)?;
+            true
+        } else {
+            false
+        };
+        let name = self.expect_identifier()?;
+        let timing = if self.consume_ident_eq("BEFORE") {
+            TriggerTiming::Before
+        } else if self.consume_ident_eq("AFTER") {
+            TriggerTiming::After
+        } else if self.consume_ident_eq("INSTEAD") {
+            return Err(self.error_here("INSTEAD OF triggers are not supported"));
+        } else {
+            TriggerTiming::Before
+        };
+        let event = if self.consume_keyword(Keyword::Insert) {
+            TriggerEvent::Insert
+        } else if self.consume_keyword(Keyword::Delete) {
+            TriggerEvent::Delete
+        } else if self.consume_keyword(Keyword::Update) {
+            let mut columns = Vec::new();
+            if self.consume_ident_eq("OF") {
+                loop {
+                    columns.push(self.expect_identifier()?);
+                    if !self.consume_kind(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+            }
+            TriggerEvent::Update { columns }
+        } else {
+            return Err(self.error_here("expected INSERT, UPDATE, or DELETE in CREATE TRIGGER"));
+        };
+        self.expect_keyword(Keyword::On)?;
+        let table = self.expect_identifier()?;
+        if self.consume_ident_eq("FOR") {
+            self.expect_ident_eq("EACH")?;
+            self.expect_ident_eq("ROW")?;
+        }
+        let when = if self.consume_keyword(Keyword::When) {
+            Some(self.parse_expr()?)
+        } else {
+            None
+        };
+        self.expect_keyword(Keyword::Begin)?;
+        let mut body = Vec::new();
+        while !self.consume_keyword(Keyword::End) {
+            let stmt = self.parse_statement()?;
+            match &stmt {
+                Statement::Insert { .. }
+                | Statement::Update { .. }
+                | Statement::Delete { .. }
+                | Statement::Select(_) => {}
+                _ => {
+                    return Err(self.error_here(
+                        "only INSERT, UPDATE, DELETE, and SELECT are allowed in trigger body",
+                    ));
+                }
+            }
+            self.expect_kind(&TokenKind::Semicolon)?;
+            body.push(stmt);
+        }
+        if body.is_empty() {
+            return Err(self.error_here("trigger body cannot be empty"));
+        }
+        let end_byte = self
+            .pos
+            .checked_sub(1)
+            .and_then(|idx| self.tokens.get(idx))
+            .map_or(self.sql.len(), |t| t.end);
+        let raw_sql = self.sql[start_byte..end_byte].trim().to_owned();
+        Ok(Statement::CreateTrigger(Box::new(TriggerDef {
+            if_not_exists,
+            name,
+            timing,
+            event,
+            table,
+            when,
+            body,
+            raw_sql,
+        })))
     }
 
     fn parse_drop(&mut self) -> Result<Statement, SqlError> {
@@ -331,6 +421,7 @@ impl Parser<'_> {
             Table,
             Index,
             View,
+            Trigger,
         }
         let kind = if self.consume_keyword(Keyword::Table) {
             DropKind::Table
@@ -338,8 +429,10 @@ impl Parser<'_> {
             DropKind::Index
         } else if self.consume_keyword(Keyword::View) {
             DropKind::View
+        } else if self.consume_ident_eq("TRIGGER") {
+            DropKind::Trigger
         } else {
-            return Err(self.error_here("expected TABLE, INDEX, or VIEW after DROP"));
+            return Err(self.error_here("expected TABLE, INDEX, VIEW, or TRIGGER after DROP"));
         };
         let if_exists = if self.consume_keyword(Keyword::If) {
             self.expect_keyword(Keyword::Exists)?;
@@ -352,6 +445,7 @@ impl Parser<'_> {
             DropKind::Table => Statement::DropTable { name, if_exists },
             DropKind::Index => Statement::DropIndex { name, if_exists },
             DropKind::View => Statement::DropView { name, if_exists },
+            DropKind::Trigger => Statement::DropTrigger { name, if_exists },
         })
     }
 
@@ -2017,6 +2111,27 @@ impl Parser<'_> {
     }
 
     fn parse_function_call(&mut self, name: String) -> Result<Expr, SqlError> {
+        if name.eq_ignore_ascii_case("RAISE") {
+            if self.consume_keyword(Keyword::Ignore) {
+                self.expect_kind(&TokenKind::RParen)?;
+                return Ok(Expr::Raise(RaiseAction::Ignore));
+            }
+            let ctor: fn(String) -> RaiseAction = if self.consume_keyword(Keyword::Rollback) {
+                RaiseAction::Rollback
+            } else if self.consume_keyword(Keyword::Abort) {
+                RaiseAction::Abort
+            } else if self.consume_keyword(Keyword::Fail) {
+                RaiseAction::Fail
+            } else {
+                return Err(self.error_here("expected IGNORE, ROLLBACK, ABORT, or FAIL in RAISE()"));
+            };
+            self.expect_kind(&TokenKind::Comma)?;
+            let Some(TokenKind::String(msg)) = self.advance().map(|t| t.kind.clone()) else {
+                return Err(self.error_here("expected string message in RAISE()"));
+            };
+            self.expect_kind(&TokenKind::RParen)?;
+            return Ok(Expr::Raise(ctor(msg)));
+        }
         let (args, wildcard, distinct) = if self.consume_kind(&TokenKind::Star) {
             self.expect_kind(&TokenKind::RParen)?;
             (Vec::new(), true, false)

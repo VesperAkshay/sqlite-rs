@@ -61,6 +61,15 @@ pub enum LogicalPlan {
         /// Original `CREATE VIEW` SQL text.
         raw_sql: String,
     },
+    /// Create a new trigger and register it in `sqlite_schema`.
+    CreateTrigger(Box<crate::sql::TriggerDef>),
+    /// Drop an existing trigger by name.
+    DropTrigger {
+        /// Trigger name.
+        name: String,
+        /// Whether `IF EXISTS` was specified.
+        if_exists: bool,
+    },
     /// Drop an existing table and all dependent indexes, reclaiming all pages onto the freelist.
     DropTable {
         /// Target table name.
@@ -674,6 +683,10 @@ impl PlanBuilder {
                     where_clause,
                     raw_sql,
                 })
+            }
+            Statement::CreateTrigger(def) => Ok(LogicalPlan::CreateTrigger(def)),
+            Statement::DropTrigger { name, if_exists } => {
+                Ok(LogicalPlan::DropTrigger { name, if_exists })
             }
             Statement::CreateView {
                 if_not_exists,
@@ -2355,7 +2368,10 @@ fn resolve_insert_mapping(
 
 fn ensure_no_column_refs(expr: &Expr) -> Result<(), PlanError> {
     match expr {
-        Expr::Literal(_) | Expr::Parameter { .. } => Ok(()),
+        Expr::Raise(_) if !crate::execution::executor::trigger_in_body() => Err(
+            PlanError::InvalidQuery("RAISE() may only be used within a trigger-program".to_owned()),
+        ),
+        Expr::Literal(_) | Expr::Parameter { .. } | Expr::Raise(_) => Ok(()),
         Expr::Column { table, name } => {
             let full = match table {
                 Some(t) => format!("{t}.{name}"),
@@ -2498,7 +2514,10 @@ fn validate_select_expr_with_windows(
     mut sq_ctx: Option<&mut SubqueryPlanCtx<'_>>,
 ) -> Result<(), PlanError> {
     match expr {
-        Expr::Literal(_) | Expr::Parameter { .. } => Ok(()),
+        Expr::Raise(_) if !crate::execution::executor::trigger_in_body() => Err(
+            PlanError::InvalidQuery("RAISE() may only be used within a trigger-program".to_owned()),
+        ),
+        Expr::Literal(_) | Expr::Parameter { .. } | Expr::Raise(_) => Ok(()),
         Expr::Column { table, name } => {
             let (outer_scopes, used_outer): (&[&[BoundColumn]], Option<&mut bool>) =
                 match &mut sq_ctx {
@@ -3616,6 +3635,9 @@ fn validate_upsert_expr_inner(
     target_qual: &str,
 ) -> Result<(), PlanError> {
     try_visit_expr(expr, &mut |e| match e {
+        Expr::Raise(_) if !crate::execution::executor::trigger_in_body() => Err(
+            PlanError::InvalidQuery("RAISE() may only be used within a trigger-program".to_owned()),
+        ),
         Expr::Column { table, name } => match table.as_deref() {
             Some(q)
                 if q.eq_ignore_ascii_case("excluded") || q.eq_ignore_ascii_case(target_qual) =>
@@ -3795,7 +3817,8 @@ fn infer_projection_name(expr: &Expr) -> String {
         | Expr::Like { .. }
         | Expr::InSubquery { .. }
         | Expr::Exists { .. }
-        | Expr::ScalarSubquery(_) => "expr".to_owned(),
+        | Expr::ScalarSubquery(_)
+        | Expr::Raise(_) => "expr".to_owned(),
     }
 }
 

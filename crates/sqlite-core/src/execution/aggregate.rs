@@ -679,7 +679,7 @@ fn collect_non_agg_cols(
     needed: &mut [bool],
 ) -> Result<(), EngineError> {
     match expr {
-        Expr::Literal(_) | Expr::Parameter { .. } => Ok(()),
+        Expr::Literal(_) | Expr::Parameter { .. } | Expr::Raise(_) => Ok(()),
         Expr::Function { name, args, .. } => {
             if !is_aggregate_function_name(name) {
                 for arg in args {

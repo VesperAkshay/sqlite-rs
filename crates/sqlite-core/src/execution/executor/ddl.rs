@@ -186,6 +186,16 @@ pub(super) fn execute_in_tx_ref<S: LockableStore + WritablePageStore, J: Journal
             }
             Ok(ExecutionResult::Ok)
         }
+        PhysicalPlan::CreateTrigger(def) => {
+            schema.catalog.create_trigger(tx, (**def).clone())?;
+            schema.bump_generation();
+            Ok(ExecutionResult::Ok)
+        }
+        PhysicalPlan::DropTrigger { name, if_exists } => {
+            schema.catalog.drop_trigger(tx, name, *if_exists)?;
+            schema.bump_generation();
+            Ok(ExecutionResult::Ok)
+        }
         PhysicalPlan::DropTable { name, if_exists } => {
             let fk_deleted = if foreign_keys_enabled {
                 super::fk::enforce_drop_table_fk(tx, &schema.catalog, name)?

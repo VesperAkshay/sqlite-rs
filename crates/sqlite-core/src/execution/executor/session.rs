@@ -295,6 +295,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> DeferredSession<'_, 
                 returning,
             } = &stmt
                 && !self.foreign_keys_enabled
+                && !self.schema.catalog.has_triggers_on_table(table)
                 && on_conflict.is_empty()
                 && returning.is_empty()
             {
@@ -845,6 +846,7 @@ impl<'db, S: LockableStore + WritablePageStore, J: JournalStore> TransactionSess
                 returning,
             } = &stmt
                 && !self.foreign_keys_enabled
+                && !self.schema.catalog.has_triggers_on_table(table)
                 && on_conflict.is_empty()
                 && returning.is_empty()
             {

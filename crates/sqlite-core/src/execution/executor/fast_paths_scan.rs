@@ -957,7 +957,7 @@ pub(super) fn eval_streaming_index_aggregate<R: QueryReader>(
 
 pub(super) fn expr_has_column_ref(expr: &Expr) -> bool {
     match expr {
-        Expr::Literal(_) | Expr::Parameter { .. } => false,
+        Expr::Literal(_) | Expr::Parameter { .. } | Expr::Raise(_) => false,
         Expr::Column { .. }
         | Expr::InSubquery { .. }
         | Expr::Exists { .. }

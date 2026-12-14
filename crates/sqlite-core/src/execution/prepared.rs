@@ -650,9 +650,11 @@ pub(crate) fn validate_preparable_statement(stmt: &Statement) -> Result<(), Engi
         Statement::CreateTable { .. }
         | Statement::CreateIndex { .. }
         | Statement::CreateView { .. }
+        | Statement::CreateTrigger(_)
         | Statement::DropTable { .. }
         | Statement::DropIndex { .. }
         | Statement::DropView { .. }
+        | Statement::DropTrigger { .. }
         | Statement::AlterTable { .. } => {
             if statement_contains_parameter(stmt) {
                 return Err(EngineError::Execution(
@@ -702,9 +704,11 @@ fn statement_contains_parameter(stmt: &Statement) -> bool {
                 || column.checks.iter().any(expr_contains_param)
         }
         Statement::CreateView { .. }
+        | Statement::CreateTrigger(_)
         | Statement::DropTable { .. }
         | Statement::DropIndex { .. }
         | Statement::DropView { .. }
+        | Statement::DropTrigger { .. }
         | Statement::AlterTable { .. }
         | Statement::Begin
         | Statement::Commit
@@ -841,7 +845,9 @@ fn select_contains_param(sel: &crate::sql::SelectStatement) -> bool {
 fn expr_contains_param(expr: &crate::sql::Expr) -> bool {
     match expr {
         crate::sql::Expr::Parameter { .. } => true,
-        crate::sql::Expr::Literal(_) | crate::sql::Expr::Column { .. } => false,
+        crate::sql::Expr::Literal(_)
+        | crate::sql::Expr::Column { .. }
+        | crate::sql::Expr::Raise(_) => false,
         crate::sql::Expr::Function { args, filter, .. } => {
             args.iter().any(expr_contains_param)
                 || filter.as_deref().is_some_and(expr_contains_param)

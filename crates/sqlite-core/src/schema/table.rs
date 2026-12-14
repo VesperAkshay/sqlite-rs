@@ -8,8 +8,8 @@ use sqlite_types::{Affinity, Collation, IndexColumnSpec, Value};
 use crate::schema::SchemaError;
 use crate::sql::{
     ColumnDef, Expr, ForeignKeyAction, GeneratedColumnDef, GeneratedKind, IndexColumnDef, Keyword,
-    Literal, QueryExpr, SortDirection, Statement, TableConstraint, Token, TokenKind,
-    parse_statement, tokenize,
+    Literal, QueryExpr, SortDirection, Statement, TableConstraint, Token, TokenKind, TriggerDef,
+    TriggerEvent, parse_statement, tokenize,
 };
 
 /// Column definition resolved with SQLite type affinity and rowid-alias status.
@@ -282,6 +282,159 @@ impl ViewSchema {
             ))),
         }
     }
+}
+
+/// Trigger metadata loaded from `sqlite_schema` (`type = 'trigger'`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TriggerSchema {
+    /// Parsed `CREATE TRIGGER` definition.
+    pub def: TriggerDef,
+}
+
+impl TriggerSchema {
+    /// Parses a `CREATE TRIGGER` SQL statement into a [`TriggerSchema`].
+    ///
+    /// # Errors
+    /// Returns [`SchemaError`] if `sql` does not parse as a `CREATE TRIGGER` statement.
+    pub fn from_sql(sql: &str) -> Result<Self, SchemaError> {
+        match parse_statement(sql)? {
+            Statement::CreateTrigger(def) => Ok(Self { def: *def }),
+            _ => Err(SchemaError::InvalidCatalogRow(format!(
+                "expected CREATE TRIGGER SQL in sqlite_schema, found: {sql}"
+            ))),
+        }
+    }
+}
+
+/// Validates `OLD.*` / `NEW.*` references and `UPDATE OF` columns for a trigger on `table`.
+pub(crate) fn validate_trigger_def(
+    def: &TriggerDef,
+    table: &TableSchema,
+) -> Result<(), SchemaError> {
+    if let TriggerEvent::Update { ref columns } = def.event {
+        for col in columns {
+            if table.column_index(col).is_none() {
+                return Err(SchemaError::InvalidTableDefinition(format!(
+                    "no such column: {col}"
+                )));
+            }
+        }
+    }
+    let allow_old = !matches!(def.event, TriggerEvent::Insert);
+    let allow_new = !matches!(def.event, TriggerEvent::Delete);
+    let check_expr = |expr: &Expr| -> Result<(), SchemaError> {
+        crate::sql::try_visit_expr(expr, &mut |e| {
+            if let Expr::Column {
+                table: Some(qual),
+                name,
+            } = e
+            {
+                let is_rowid = name.eq_ignore_ascii_case("rowid")
+                    || name.eq_ignore_ascii_case("_rowid_")
+                    || name.eq_ignore_ascii_case("oid");
+                if qual.eq_ignore_ascii_case("OLD") {
+                    if !allow_old {
+                        return Err(SchemaError::InvalidTableDefinition(format!(
+                            "no such column: OLD.{name}"
+                        )));
+                    }
+                    if !is_rowid && table.column_index(name).is_none() {
+                        return Err(SchemaError::InvalidTableDefinition(format!(
+                            "no such column: OLD.{name}"
+                        )));
+                    }
+                } else if qual.eq_ignore_ascii_case("NEW") {
+                    if !allow_new {
+                        return Err(SchemaError::InvalidTableDefinition(format!(
+                            "no such column: NEW.{name}"
+                        )));
+                    }
+                    if !is_rowid && table.column_index(name).is_none() {
+                        return Err(SchemaError::InvalidTableDefinition(format!(
+                            "no such column: NEW.{name}"
+                        )));
+                    }
+                }
+            }
+            Ok(true)
+        })
+    };
+
+    if let Some(ref when_expr) = def.when {
+        check_expr(when_expr)?;
+    }
+    for stmt in &def.body {
+        visit_trigger_stmt_exprs(stmt, &check_expr)?;
+    }
+    Ok(())
+}
+
+fn visit_trigger_stmt_exprs(
+    stmt: &Statement,
+    check_expr: &impl Fn(&Expr) -> Result<(), SchemaError>,
+) -> Result<(), SchemaError> {
+    match stmt {
+        Statement::Insert {
+            source, returning, ..
+        } => {
+            if let crate::sql::InsertSource::Values(rows) = source {
+                for row in rows {
+                    for e in row {
+                        check_expr(e)?;
+                    }
+                }
+            }
+            for item in returning {
+                if let crate::sql::SelectItem::Expr { expr, .. } = item {
+                    check_expr(expr)?;
+                }
+            }
+        }
+        Statement::Update {
+            assignments,
+            filter,
+            returning,
+            ..
+        } => {
+            for (_, e) in assignments {
+                check_expr(e)?;
+            }
+            if let Some(f) = filter {
+                check_expr(f)?;
+            }
+            for item in returning {
+                if let crate::sql::SelectItem::Expr { expr, .. } = item {
+                    check_expr(expr)?;
+                }
+            }
+        }
+        Statement::Delete {
+            filter, returning, ..
+        } => {
+            if let Some(f) = filter {
+                check_expr(f)?;
+            }
+            for item in returning {
+                if let crate::sql::SelectItem::Expr { expr, .. } = item {
+                    check_expr(expr)?;
+                }
+            }
+        }
+        Statement::Select(q) => {
+            if let crate::sql::QueryBody::Select(sel) = &q.body {
+                for item in &sel.columns {
+                    if let crate::sql::SelectItem::Expr { expr, .. } = item {
+                        check_expr(expr)?;
+                    }
+                }
+                if let Some(f) = &sel.filter {
+                    check_expr(f)?;
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 /// Resolved table metadata stored in `sqlite_schema`.

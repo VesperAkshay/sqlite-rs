@@ -386,7 +386,7 @@ pub(crate) fn collect_expr_required_cols(
     needed: &mut [bool],
 ) -> Result<(), EngineError> {
     match expr {
-        Expr::Literal(_) | Expr::Parameter { .. } => Ok(()),
+        Expr::Literal(_) | Expr::Parameter { .. } | Expr::Raise(_) => Ok(()),
         Expr::Column { table, name } => {
             let idx = resolve_bound_column_index(table.as_deref(), name, columns)?;
             if let Some(slot) = needed.get_mut(idx) {
@@ -516,6 +516,7 @@ fn eval_expr_in_scope<'a, R: BorrowedRowAccess<'a>>(
             }
             eval_scalar_function(name, args, columns, row, aliases, aggregates, params, sq)
         }
+        Expr::Raise(action) => Err(crate::execution::executor::trigger_record_raise(action)),
         Expr::Window(_) => {
             for binding in aggregates {
                 if binding.expr == expr {

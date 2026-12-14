@@ -97,16 +97,21 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
                 let plan = ensure_compiled_parts(statement, cached, &self.schema, None)?;
                 #[cfg(feature = "write-profile")]
                 let exec_started = std::time::Instant::now();
-                let res = execute_in_tx_ref(
-                    &mut tx,
-                    &mut self.schema,
-                    &mut self.last_execution_stats,
-                    &mut counters,
-                    plan,
-                    &mut ops,
-                    params,
-                    self.foreign_keys_enabled,
-                );
+                let res = super::trigger::with_recursive_triggers(self.recursive_triggers, || {
+                    execute_in_tx_ref(
+                        &mut tx,
+                        &mut self.schema,
+                        &mut self.last_execution_stats,
+                        &mut counters,
+                        plan,
+                        &mut ops,
+                        params,
+                        self.foreign_keys_enabled,
+                    )
+                });
+                if res.is_err() {
+                    super::trigger::clear_pending_raise();
+                }
                 #[cfg(feature = "write-profile")]
                 {
                     let exec_ns = exec_started.elapsed().as_nanos();
@@ -115,7 +120,13 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
                         p.exec_stmt_calls += 1;
                     });
                 }
-                if let Err(ref err) = res
+                if res.is_err() && super::trigger::is_raise_rollback() {
+                    super::trigger::clear_pending_raise();
+                    commit_on_fail_err = false;
+                } else if res.is_err() && super::trigger::is_raise_fail() {
+                    super::trigger::clear_pending_raise();
+                    commit_on_fail_err = true;
+                } else if let Err(ref err) = res
                     && is_or_fail_constraint_err(plan, err)
                 {
                     commit_on_fail_err = true;
@@ -346,6 +357,25 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
                     ref schema,
                     ref name,
                     ref arg,
+                } if name.eq_ignore_ascii_case("recursive_triggers") => {
+                    crate::execution::pragma::validate_pragma_schema(schema.as_deref())?;
+                    if let Some(arg) = arg {
+                        self.recursive_triggers =
+                            crate::execution::pragma::parse_foreign_keys_arg(arg)?;
+                        results.push(ExecutionResult::Ok);
+                    } else {
+                        results.push(ExecutionResult::Query(QueryResult {
+                            columns: vec!["recursive_triggers".to_owned()],
+                            rows: vec![vec![sqlite_types::Value::Integer(i64::from(u8::from(
+                                self.recursive_triggers,
+                            )))]],
+                        }));
+                    }
+                }
+                Statement::Pragma {
+                    ref schema,
+                    ref name,
+                    ref arg,
                 } if name.eq_ignore_ascii_case("max_operator_memory") => {
                     crate::execution::pragma::validate_pragma_schema(schema.as_deref())?;
                     if let Some(arg) = arg {
@@ -570,17 +600,25 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
                         p.plan_calls += 1;
                     });
                 }
-                let res = execute_in_tx_ref(
-                    &mut tx,
-                    &mut self.schema,
-                    &mut self.last_execution_stats,
-                    &mut counters,
-                    &plan,
-                    &mut ops,
-                    &[],
-                    self.foreign_keys_enabled,
-                );
-                if let Err(ref err) = res
+                let res = super::trigger::with_recursive_triggers(self.recursive_triggers, || {
+                    execute_in_tx_ref(
+                        &mut tx,
+                        &mut self.schema,
+                        &mut self.last_execution_stats,
+                        &mut counters,
+                        &plan,
+                        &mut ops,
+                        &[],
+                        self.foreign_keys_enabled,
+                    )
+                });
+                if res.is_err() && super::trigger::is_raise_rollback() {
+                    super::trigger::clear_pending_raise();
+                    commit_on_fail_err = false;
+                } else if res.is_err() && super::trigger::is_raise_fail() {
+                    super::trigger::clear_pending_raise();
+                    commit_on_fail_err = true;
+                } else if let Err(ref err) = res
                     && is_or_fail_constraint_err(&plan, err)
                 {
                     commit_on_fail_err = true;
@@ -661,6 +699,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
                     on_conflict,
                     returning,
                 } = &inner_stmt
+                    && !self.schema.catalog.has_triggers_on_table(table)
                     && on_conflict.is_empty()
                     && returning.is_empty()
                 {

@@ -75,6 +75,9 @@ pub(crate) fn build_vacuum_shadow_pages<S: PageStore>(
                 view.raw_sql.clone(),
             )?;
         }
+        for trigger in target_catalog.triggers() {
+            shadow_catalog.create_trigger(&mut tx, trigger.def.clone())?;
+        }
         tx.commit()?;
     }
 

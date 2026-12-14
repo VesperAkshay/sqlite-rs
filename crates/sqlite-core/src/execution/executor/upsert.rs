@@ -279,6 +279,24 @@ pub(super) fn execute_upsert_rows<S: LockableStore + WritablePageStore, J: Journ
                             new_full_row[alias_idx] = Value::Integer(new_rowid);
                             updated[alias_idx] = Value::Null;
                         }
+                        let has_triggers = catalog.has_triggers_on_table(&schema.name);
+                        let modified_cols: Vec<usize> =
+                            assignments.iter().map(|(c, _)| *c).collect();
+                        if has_triggers {
+                            let outcome = super::trigger::fire_triggers(
+                                tx,
+                                catalog,
+                                foreign_keys_enabled,
+                                schema,
+                                crate::sql::TriggerTiming::Before,
+                                super::trigger::TriggerFireEvent::Update(&modified_cols),
+                                Some((existing_rid, &existing_row)),
+                                Some((new_rowid, &new_full_row)),
+                            )?;
+                            if outcome == super::trigger::TriggerOutcome::IgnoreRow {
+                                continue;
+                            }
+                        }
 
                         let dummy_update_plan = UpdatePlan {
                             conflict_action: ConflictAction::Abort,
@@ -312,6 +330,9 @@ pub(super) fn execute_upsert_rows<S: LockableStore + WritablePageStore, J: Journ
                                 new_full_row.clone(),
                             )
                         });
+                        let after_old_opt =
+                            has_triggers.then(|| (existing_rid, existing_row.clone()));
+                        let after_new_opt = has_triggers.then(|| (new_rowid, new_full_row.clone()));
                         let update_ops = build_update_ops(
                             &dummy_update_plan,
                             &[PendingUpdate {
@@ -341,6 +362,20 @@ pub(super) fn execute_upsert_rows<S: LockableStore + WritablePageStore, J: Journ
                                 &mut visited_updates,
                             )?;
                             super::fk::verify_deferred_parent_checks(tx, catalog, &deferred_fk)?;
+                        }
+                        if let (Some((o_rid, o_row)), Some((n_rid, n_row))) =
+                            (after_old_opt, after_new_opt)
+                        {
+                            let _ = super::trigger::fire_triggers(
+                                tx,
+                                catalog,
+                                foreign_keys_enabled,
+                                schema,
+                                crate::sql::TriggerTiming::After,
+                                super::trigger::TriggerFireEvent::Update(&modified_cols),
+                                Some((o_rid, &o_row)),
+                                Some((n_rid, &n_row)),
+                            )?;
                         }
                         changed += 1;
                     }
@@ -447,7 +482,8 @@ pub(super) fn qualify_unqualified_columns(expr: &Expr, target_qual: &str) -> Exp
         Expr::InSubquery { .. }
         | Expr::Exists { .. }
         | Expr::ScalarSubquery(_)
-        | Expr::Window(_) => expr.clone(),
+        | Expr::Window(_)
+        | Expr::Raise(_) => expr.clone(),
         Expr::Case {
             operand,
             when_clauses,

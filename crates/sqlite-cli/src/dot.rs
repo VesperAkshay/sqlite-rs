@@ -181,6 +181,15 @@ pub fn format_schema(catalog: &Catalog, table_filter: Option<&str>) -> String {
         }
         statements.push(format!("{};", view.raw_sql.trim_end_matches(';')));
     }
+    for trigger in catalog.triggers() {
+        if let Some(target) = table_filter
+            && !trigger.def.table.eq_ignore_ascii_case(target)
+            && !trigger.def.name.eq_ignore_ascii_case(target)
+        {
+            continue;
+        }
+        statements.push(format!("{};", trigger.def.raw_sql.trim_end_matches(';')));
+    }
     statements.join("\n")
 }
 

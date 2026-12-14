@@ -100,7 +100,7 @@ pub(super) fn collect_cols_with_aliases(
     needed: &mut [bool],
 ) -> Result<(), EngineError> {
     match expr {
-        Expr::Literal(_) | Expr::Parameter { .. } => Ok(()),
+        Expr::Literal(_) | Expr::Parameter { .. } | Expr::Raise(_) => Ok(()),
         Expr::Column { table, name } => {
             if table.is_none() && aliases.iter().any(|a| a.eq_ignore_ascii_case(name)) {
                 return Ok(());

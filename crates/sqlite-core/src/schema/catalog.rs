@@ -9,11 +9,11 @@ use crate::schema::table::{
     parse_autoindex_ordinal, rewrite_add_column_sql, rewrite_fk_parent_table_in_table_sql,
     rewrite_rename_column_in_index_sql, rewrite_rename_column_in_table_sql,
     rewrite_rename_column_in_view_sql, rewrite_rename_table_in_index_sql,
-    rewrite_rename_table_in_table_sql, rewrite_rename_table_in_view_sql,
+    rewrite_rename_table_in_table_sql, rewrite_rename_table_in_view_sql, validate_trigger_def,
 };
 use crate::schema::{
     ColumnSchema, DatabaseStats, IndexSchema, SQLITE_STAT1_SQL, SQLITE_STAT1_TABLE, SchemaError,
-    TableSchema, ViewSchema,
+    TableSchema, TriggerSchema, ViewSchema,
 };
 use crate::sql::{
     AlterTableAction, ColumnDef, IndexColumnDef, QueryExpr, TableConstraint, parse_statement,
@@ -34,6 +34,7 @@ pub struct Catalog {
     tables: Vec<TableSchema>,
     indexes: Vec<IndexSchema>,
     views: Vec<ViewSchema>,
+    triggers: Vec<TriggerSchema>,
     next_schema_rowid: i64,
     version: u64,
 }
@@ -48,6 +49,7 @@ impl Catalog {
     pub fn load_from_cells(cells: &[TableLeafCell]) -> Result<Self, SchemaError> {
         let mut tables = Vec::new();
         let mut views = Vec::new();
+        let mut triggers = Vec::new();
         let mut deferred_indexes: Vec<(PageId, String, String)> = Vec::new();
         let mut deferred_autoindexes: Vec<(PageId, String, String)> = Vec::new();
         let mut max_rowid = 0i64;
@@ -76,6 +78,12 @@ impl Catalog {
             if obj_type.eq_ignore_ascii_case("view") {
                 if let Value::Text(sql) = &cell.values[4] {
                     views.push(ViewSchema::from_sql(sql)?);
+                }
+                continue;
+            }
+            if obj_type.eq_ignore_ascii_case("trigger") {
+                if let Value::Text(sql) = &cell.values[4] {
+                    triggers.push(TriggerSchema::from_sql(sql)?);
                 }
                 continue;
             }
@@ -177,6 +185,7 @@ impl Catalog {
             tables,
             indexes,
             views,
+            triggers,
             next_schema_rowid,
             version: 0,
         })
@@ -1066,6 +1075,21 @@ impl Catalog {
             });
         }
 
+        // Delete dependent trigger sqlite_schema rows (SQLite drops triggers with their table).
+        for cell in &schema_cells {
+            if cell.values.len() >= 3
+                && let Value::Text(obj_type) = &cell.values[0]
+                && obj_type.eq_ignore_ascii_case("trigger")
+                && let Value::Text(tbl_name) = &cell.values[2]
+                && tbl_name.eq_ignore_ascii_case(name)
+            {
+                ops.push(BtreeMutation::TableDelete {
+                    root_page: PageId::new(SQLITE_SCHEMA_ROOT_PAGE)?,
+                    rowid: cell.rowid,
+                });
+            }
+        }
+
         // Delete sqlite_stat1 rows.
         if let Some(stat1_root_page) = stat1_root {
             for rowid in &stat1_rowids {
@@ -1087,6 +1111,8 @@ impl Catalog {
             .collect();
         self.indexes
             .retain(|i| !dep_names_lower.contains(&i.name.to_ascii_lowercase()));
+        self.triggers
+            .retain(|tr| !tr.def.table.eq_ignore_ascii_case(name));
         self.version = self.version.wrapping_add(1);
         Ok(())
     }
@@ -1311,6 +1337,22 @@ impl Catalog {
                     new_rowid: cell.rowid,
                     values: updated_row,
                 });
+            } else if obj_type.eq_ignore_ascii_case("trigger")
+                && tbl_name.eq_ignore_ascii_case(&old_table.name)
+            {
+                let mut updated_row = cell.values.clone();
+                updated_row[2] = Value::Text(new_name.clone());
+                if let Value::Text(tr_sql) = &cell.values[4] {
+                    let rewritten =
+                        rewrite_rename_table_in_trigger_sql(tr_sql, &old_table.name, &new_name);
+                    updated_row[4] = Value::Text(rewritten);
+                }
+                ops.push(BtreeMutation::TableUpdate {
+                    root_page: schema_root,
+                    old_rowid: cell.rowid,
+                    new_rowid: cell.rowid,
+                    values: updated_row,
+                });
             } else if obj_type.eq_ignore_ascii_case("view")
                 && let Value::Text(view_sql) = &cell.values[4]
                 && let Some(rewritten_view_sql) =
@@ -1383,6 +1425,11 @@ impl Catalog {
         }
         for (pos, view_sql) in &rewritten_views {
             candidate.views[*pos] = ViewSchema::from_sql(view_sql)?;
+        }
+        for tr in &mut candidate.triggers {
+            if tr.def.table.eq_ignore_ascii_case(&old_table.name) {
+                tr.def.table.clone_from(&new_name);
+            }
         }
         for view in &candidate.views {
             crate::planner::PlanBuilder::build(
@@ -1784,6 +1831,149 @@ impl Catalog {
         Ok(())
     }
 
+    /// Returns all triggers loaded from `sqlite_schema`.
+    #[must_use]
+    pub fn triggers(&self) -> &[TriggerSchema] {
+        &self.triggers
+    }
+
+    /// Looks up a trigger by name (case-insensitive).
+    #[must_use]
+    pub fn get_trigger(&self, name: &str) -> Option<&TriggerSchema> {
+        self.triggers
+            .iter()
+            .find(|t| t.def.name.eq_ignore_ascii_case(name))
+    }
+
+    /// Returns triggers attached to `table` for `timing` in **reverse creation order (LIFO)**,
+    /// matching SQLite's exact firing order.
+    #[must_use]
+    pub fn triggers_for_table(
+        &self,
+        table: &str,
+        timing: crate::sql::TriggerTiming,
+    ) -> Vec<&TriggerSchema> {
+        self.triggers
+            .iter()
+            .rev()
+            .filter(|t| t.def.table.eq_ignore_ascii_case(table) && t.def.timing == timing)
+            .collect()
+    }
+
+    /// Returns `true` if `table` has any trigger attached to it.
+    #[must_use]
+    pub fn has_triggers_on_table(&self, table: &str) -> bool {
+        self.triggers
+            .iter()
+            .any(|t| t.def.table.eq_ignore_ascii_case(table))
+    }
+
+    /// Registers a `CREATE TRIGGER` in `sqlite_schema` (`rootpage = 0`) and updates the catalog.
+    ///
+    /// # Errors
+    /// Returns [`SchemaError`] if the name is reserved/duplicate, target table is missing or a
+    /// view, `OLD.*`/`NEW.*`/`UPDATE OF` validation fails, or writing fails.
+    pub fn create_trigger<S: LockableStore + WritablePageStore, J: JournalStore>(
+        &mut self,
+        tx: &mut WriteTransaction<'_, S, J>,
+        mut def: crate::sql::TriggerDef,
+    ) -> Result<(), SchemaError> {
+        let lower = def.name.to_ascii_lowercase();
+        if lower.starts_with("sqlite_") {
+            return Err(SchemaError::ReservedTableName(def.name));
+        }
+        if self.get_trigger(&def.name).is_some() {
+            if def.if_not_exists {
+                return Ok(());
+            }
+            return Err(SchemaError::InvalidTableDefinition(format!(
+                "trigger {} already exists",
+                def.name
+            )));
+        }
+        let Some(table) = self.get_table(&def.table).cloned() else {
+            if self.get_view(&def.table).is_some() {
+                return Err(SchemaError::InvalidTableDefinition(format!(
+                    "cannot create trigger on view: {}",
+                    def.table
+                )));
+            }
+            return Err(SchemaError::TableNotFound(def.table));
+        };
+        validate_trigger_def(&def, &table)?;
+        def.table.clone_from(&table.name);
+
+        let schema_rowid = self.next_schema_rowid;
+        let row = [
+            Value::Text("trigger".to_owned()),
+            Value::Text(def.name.clone()),
+            Value::Text(def.table.clone()),
+            Value::Integer(0),
+            Value::Text(def.raw_sql.clone()),
+        ];
+        tx.insert_table_row(PageId::new(SQLITE_SCHEMA_ROOT_PAGE)?, schema_rowid, &row)?;
+        tx.mark_schema_modified();
+        self.next_schema_rowid = schema_rowid.checked_add(1).ok_or_else(|| {
+            SchemaError::InvalidCatalogRow("sqlite_schema rowid overflow".to_owned())
+        })?;
+        self.triggers.push(TriggerSchema { def });
+        self.version = self.version.wrapping_add(1);
+        Ok(())
+    }
+
+    /// Drops a named trigger from `sqlite_schema` and removes it from the in-memory catalog.
+    ///
+    /// # Errors
+    /// Returns [`SchemaError`] if `name` is missing (without `IF EXISTS`) or writing fails.
+    pub fn drop_trigger<S: LockableStore + WritablePageStore, J: JournalStore>(
+        &mut self,
+        tx: &mut WriteTransaction<'_, S, J>,
+        name: &str,
+        if_exists: bool,
+    ) -> Result<(), SchemaError> {
+        let Some(pos) = self
+            .triggers
+            .iter()
+            .position(|t| t.def.name.eq_ignore_ascii_case(name))
+        else {
+            if if_exists {
+                return Ok(());
+            }
+            return Err(SchemaError::InvalidTableDefinition(format!(
+                "no such trigger: {name}"
+            )));
+        };
+
+        let trigger_name = self.triggers[pos].def.name.clone();
+        let schema_root = PageId::new(SQLITE_SCHEMA_ROOT_PAGE)?;
+        let schema_cells = tx.read_table(schema_root)?;
+        let mut ops = Vec::new();
+        for cell in &schema_cells {
+            if cell.values.len() < 5 {
+                continue;
+            }
+            let Some(Value::Text(obj_type)) = cell.values.first() else {
+                continue;
+            };
+            let Some(Value::Text(obj_name)) = cell.values.get(1) else {
+                continue;
+            };
+            if obj_type.eq_ignore_ascii_case("trigger")
+                && obj_name.eq_ignore_ascii_case(&trigger_name)
+            {
+                ops.push(BtreeMutation::TableDelete {
+                    root_page: schema_root,
+                    rowid: cell.rowid,
+                });
+            }
+        }
+        tx.execute_mutations(&ops)?;
+        tx.mark_schema_modified();
+        self.triggers.remove(pos);
+        self.version = self.version.wrapping_add(1);
+        Ok(())
+    }
+
     fn resolve_analyze_targets(
         &self,
         target: Option<&str>,
@@ -1864,4 +2054,83 @@ fn rename_autoindex_name(current_name: &str, old_table: &str, new_table: &str) -
     } else {
         current_name.to_owned()
     }
+}
+
+fn rewrite_rename_table_in_trigger_sql(sql: &str, old_table: &str, new_table: &str) -> String {
+    // Replace the table identifier immediately following the top-level `ON` keyword in
+    // `CREATE TRIGGER ... ON <old_table> ...`.
+    let bytes = sql.as_bytes();
+    let mut i = 0;
+    let mut in_single = false;
+    let mut in_double = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if b == b'"' {
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\'' {
+            in_single = true;
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_double = true;
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            if sql[start..i].eq_ignore_ascii_case("on") {
+                let mut j = i;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                let quote = if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'`') {
+                    Some(bytes[j])
+                } else {
+                    None
+                };
+                let name_start = if quote.is_some() { j + 1 } else { j };
+                let mut k = name_start;
+                if let Some(q) = quote {
+                    while k < bytes.len() && bytes[k] != q {
+                        k += 1;
+                    }
+                } else {
+                    while k < bytes.len() && (bytes[k].is_ascii_alphanumeric() || bytes[k] == b'_')
+                    {
+                        k += 1;
+                    }
+                }
+                if sql[name_start..k].eq_ignore_ascii_case(old_table) {
+                    let mut out = String::with_capacity(sql.len() + new_table.len());
+                    out.push_str(&sql[..name_start]);
+                    out.push_str(new_table);
+                    out.push_str(&sql[k..]);
+                    return out;
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    sql.to_owned()
 }
