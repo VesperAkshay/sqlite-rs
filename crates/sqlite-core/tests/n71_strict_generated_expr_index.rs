@@ -105,6 +105,9 @@ fn strict_tables_semantics_and_interop() {
     let check_sql = "SELECT id, typeof(i), i, typeof(r), r, typeof(t), t, typeof(b), typeof(a), a FROM s ORDER BY id";
 
     let mut db = Database::create(&rs_path, PageSize::new(4096).unwrap()).unwrap();
+    // Initialize a clean `auto_vacuum = NONE` Format 3 DB before invoking the SQLite CLI
+    // (macOS system `sqlite3` may default new files to `auto_vacuum`, adding a ptrmap page).
+    drop(Database::create(&c_path, PageSize::new(4096).unwrap()).unwrap());
     db.execute(setup).unwrap();
     run_sqlite3(&c_path, setup).unwrap();
 
@@ -220,6 +223,9 @@ fn generated_columns_format3_interop_and_pragmas() {
     ];
 
     let mut db = Database::create(&rs_path, PageSize::new(4096).unwrap()).unwrap();
+    // Initialize a clean `auto_vacuum = NONE` Format 3 DB before invoking the SQLite CLI
+    // (macOS system `sqlite3` may default new files to `auto_vacuum`, adding a ptrmap page).
+    drop(Database::create(&c_path, PageSize::new(4096).unwrap()).unwrap());
     db.execute(setup).unwrap();
     run_sqlite3(&c_path, setup).unwrap();
 
@@ -316,6 +322,9 @@ fn expression_indexes_dml_planner_and_wal_interop() {
         CREATE INDEX idx_sum_active ON users(a + b) WHERE active = 1;
     ";
     let mut db = Database::create(&rs_path, PageSize::new(4096).unwrap()).unwrap();
+    // Initialize a clean `auto_vacuum = NONE` Format 3 DB before invoking the SQLite CLI
+    // (macOS system `sqlite3` may default new files to `auto_vacuum`, adding a ptrmap page).
+    drop(Database::create(&c_path, PageSize::new(4096).unwrap()).unwrap());
     db.execute(setup).unwrap();
     run_sqlite3(&c_path, setup).unwrap();
 
