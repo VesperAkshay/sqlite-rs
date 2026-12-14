@@ -651,6 +651,57 @@ fn apply_simple_dot_command<T: CommandTarget, W: Write>(
     Ok(StepFlow::Continue)
 }
 
+fn is_create_trigger_header(words: &[&[u8]; 3], count: usize) -> bool {
+    (count == 2
+        && words[0].eq_ignore_ascii_case(b"CREATE")
+        && words[1].eq_ignore_ascii_case(b"TRIGGER"))
+        || (count == 3
+            && words[0].eq_ignore_ascii_case(b"CREATE")
+            && (words[1].eq_ignore_ascii_case(b"TEMP")
+                || words[1].eq_ignore_ascii_case(b"TEMPORARY"))
+            && words[2].eq_ignore_ascii_case(b"TRIGGER"))
+}
+
+#[derive(Default)]
+struct TriggerBodyTracker<'a> {
+    is_create_trigger: bool,
+    in_body: bool,
+    case_depth: usize,
+    header_words: [&'a [u8]; 3],
+    header_word_count: usize,
+}
+
+impl<'a> TriggerBodyTracker<'a> {
+    fn observe_word(&mut self, word: &'a [u8]) {
+        if self.header_word_count < self.header_words.len() {
+            self.header_words[self.header_word_count] = word;
+            self.header_word_count += 1;
+            if is_create_trigger_header(&self.header_words, self.header_word_count) {
+                self.is_create_trigger = true;
+            }
+        }
+        if !self.is_create_trigger {
+            return;
+        }
+        if !self.in_body && word.eq_ignore_ascii_case(b"BEGIN") {
+            self.in_body = true;
+            self.case_depth = 0;
+        } else if self.in_body && word.eq_ignore_ascii_case(b"CASE") {
+            self.case_depth += 1;
+        } else if self.in_body && word.eq_ignore_ascii_case(b"END") {
+            if self.case_depth > 0 {
+                self.case_depth -= 1;
+            } else {
+                self.in_body = false;
+            }
+        }
+    }
+
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
 /// Extracts complete `;`-terminated SQL statements from `buf`, leaving any trailing partial
 /// statement in `buf`.
 #[must_use]
@@ -663,6 +714,7 @@ pub fn drain_complete_statements(buf: &mut String) -> Vec<String> {
     let mut in_double = false;
     let mut in_line_comment = false;
     let mut in_block_comment = false;
+    let mut trigger = TriggerBodyTracker::default();
 
     while i < bytes.len() {
         let b = bytes[i];
@@ -721,12 +773,20 @@ pub fn drain_complete_statements(buf: &mut String) -> Vec<String> {
         } else if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
             in_block_comment = true;
             i += 2;
-        } else if b == b';' {
+        } else if b.is_ascii_alphabetic() || b == b'_' {
+            let word_start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            trigger.observe_word(&bytes[word_start..i]);
+        } else if b == b';' && !trigger.in_body {
             let chunk = buf[stmt_start..=i].trim();
             if !chunk.is_empty() && chunk != ";" {
                 statements.push(chunk.to_owned());
             }
             stmt_start = i + 1;
+            trigger.reset();
             i += 1;
         } else {
             i += 1;

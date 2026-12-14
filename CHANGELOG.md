@@ -2,6 +2,28 @@
 
 All notable changes to `sqlite-rs` are documented in this file.
 
+## [0.7.0] - 2026-12-14
+
+### Added
+- **Analytical SQL, `UPDATE ... FROM`, `FILTER`, & `NULLS` Ordering (`N7.0`):**
+  - Added `ORDER BY ... NULLS FIRST | NULLS LAST` with contextual parsing and index-order alignment guards so index scans are skipped when requested null ordering conflicts with the index direction.
+  - Added aggregate `FILTER (WHERE <expr>)` across `COUNT`, `SUM`, `TOTAL`, `AVG`, `MIN`, `MAX`, and `GROUP_CONCAT`, including `GROUP BY`, `HAVING`, `DISTINCT`, nested-aggregate rejection, and covering-index column tracking.
+  - Added `UPDATE ... FROM` with joins, target aliases, self-joins, CTEs, views, `OR IGNORE`/`OR REPLACE`, `FOREIGN KEY` actions, partial indexes, and `RETURNING` (Halloween-safe materialization, deterministic at-most-once target row updates).
+  - Added full SQL Window Functions (`OVER (...)`, named `WINDOW` clauses with chaining, `ROWS` / `RANGE` / `GROUPS` frames, all 4 `EXCLUDE` modes, `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `NTILE`, `PERCENT_RANK`, `CUME_DIST`, `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, `NTH_VALUE`, and aggregate window functions with `FILTER`), tracked against `OpenOptions::max_operator_memory`.
+- **`STRICT` Tables, `GENERATED` Columns & Expression Indexes (`N7.1`):**
+  - Added `CREATE TABLE ... STRICT` enforcing SQLite's 6 strict types (`INT`, `INTEGER`, `REAL`, `TEXT`, `BLOB`, `ANY`), `ConstraintKind::Datatype` (not suppressed by `OR IGNORE`/`OR REPLACE`, matching SQLite `3.54.1`), and `ALTER TABLE ADD COLUMN` validation.
+  - Added `GENERATED ALWAYS AS (<expr>) [VIRTUAL | STORED]` (and shorthand `AS (...)`), DAG topological evaluation, Format 3 on-disk omission of `VIRTUAL` columns (`PRAGMA table_info` + new `PRAGMA table_xinfo`), and bidirectional `sqlite3` interop.
+  - Added expression indexes (`CREATE [UNIQUE] INDEX ... ON t(<expr>) [WHERE ...]`), `PRAGMA index_info`/`index_xinfo` (`cid = -2`), structural planner matching for `WHERE` and `ORDER BY`, and `VACUUM`/`REINDEX`/`PRAGMA integrity_check` maintenance.
+- **Triggers (`N7.2`):**
+  - Added `CREATE TRIGGER` / `DROP TRIGGER` (`BEFORE`/`AFTER`, `INSERT`, `DELETE`, `UPDATE [OF ...]`, `WHEN`, `OLD.*`/`NEW.*` including `rowid` and generated columns, LIFO firing order), `RAISE(IGNORE | ABORT | FAIL | ROLLBACK, ...)`, and `PRAGMA recursive_triggers` (default `OFF`, recursion depth guard `64`).
+  - Persisted triggers in Format 3 `sqlite_schema` with `DROP TABLE` auto-drop, `VACUUM` preservation, `ALTER TABLE RENAME` rewriting, `changes()`/`last_insert_rowid()` isolation, and `sqlite-cli` `.schema` output.
+
+### Fixed
+- **`sqlite-cli` Polish & Validation Hardening (`N7.3`):**
+  - Fixed standalone `SAVEPOINT` REPL/piped handling, added views to `.tables`/`.schema`, and displayed partial-index `WHERE` predicates in `.indexes`.
+  - Fixed `INTEGER PRIMARY KEY AUTOINCREMENT` orphan `sqlite_autoindex_*`, Format 3 multi-way B-tree leaf splits (`split_leaf_multiway`) for large overflow-head cells, `ROLLBACK TO SAVEPOINT` `catalog_generation` ABA prepared-statement invalidation, `VIRTUAL` generated column materialization in `UPSERT DO UPDATE`/`OR REPLACE` and `LIMIT` fast paths, `ALTER TABLE RENAME COLUMN` across generated columns/expression indexes/triggers, window `ORDER BY` ordinals, and lazy trigger column validation matching SQLite `3.54.1`.
+  - Passed `120,000`-step dual-mode differential campaign (`12/12` runs, `480/480` seeds, `0` failures vs. SQLite `3.54.1`), `3,204` CLI `--fault-sweep --fault-sweep-io` boundary cases (`external_sqlite = true`), `sim_ci` (`16/16`), `fault_exhaustive` (`6/6`, `live_unusable = 0`), and archived [`benchmarks/baseline-v0.7.0.md`](benchmarks/baseline-v0.7.0.md).
+
 ## [0.6.0] - 2026-12-12
 
 ### Added
