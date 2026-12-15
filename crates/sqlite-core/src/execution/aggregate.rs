@@ -758,6 +758,12 @@ fn collect_non_agg_cols(
             }
             Ok(())
         }
+        Expr::RowValue(items) => {
+            for item in items {
+                collect_non_agg_cols(item, row_columns, aliases, needed)?;
+            }
+            Ok(())
+        }
     }
 }
 

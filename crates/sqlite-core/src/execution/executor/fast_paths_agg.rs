@@ -180,6 +180,12 @@ pub(super) fn collect_cols_with_aliases(
             }
             Ok(())
         }
+        Expr::RowValue(items) => {
+            for item in items {
+                collect_cols_with_aliases(item, row_columns, aliases, needed)?;
+            }
+            Ok(())
+        }
     }
 }
 

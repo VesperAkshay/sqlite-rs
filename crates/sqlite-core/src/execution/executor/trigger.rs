@@ -462,6 +462,13 @@ fn substitute_expr(
             negated: *negated,
         }),
         Expr::Window(_) => Ok(expr.clone()),
+        Expr::RowValue(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(substitute_expr(item, table, old_row, new_row)?);
+            }
+            Ok(Expr::RowValue(out))
+        }
     }
 }
 

@@ -1,10 +1,13 @@
 //! SQL query execution, expression evaluation, and table-scan runtime.
 
 pub mod aggregate;
+pub(crate) mod datetime;
 pub mod executor;
 pub mod expression;
 pub mod pragma;
 pub mod prepared;
+pub(crate) mod row_value;
+pub(crate) mod scalars;
 pub mod scan;
 mod stream;
 pub mod vacuum;

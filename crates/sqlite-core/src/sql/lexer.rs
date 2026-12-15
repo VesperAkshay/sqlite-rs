@@ -45,6 +45,12 @@ pub enum Keyword {
     Constraint,
     /// `CREATE`
     Create,
+    /// `CURRENT_DATE`
+    CurrentDate,
+    /// `CURRENT_TIME`
+    CurrentTime,
+    /// `CURRENT_TIMESTAMP`
+    CurrentTimestamp,
     /// `DEFAULT`
     Default,
     /// `DEFERRABLE`
@@ -292,6 +298,8 @@ pub enum TokenKind {
     Star,
     /// `/`
     Slash,
+    /// `||`
+    Concat,
 }
 
 /// A lexical token with its byte span in the source SQL string.
@@ -413,6 +421,7 @@ fn scan_punctuation(bytes: &[u8], pos: usize) -> Option<(TokenKind, usize)> {
         },
         b'>' if bytes.get(pos + 1) == Some(&b'=') => return Some((TokenKind::Gte, pos + 2)),
         b'>' => TokenKind::Gt,
+        b'|' if bytes.get(pos + 1) == Some(&b'|') => return Some((TokenKind::Concat, pos + 2)),
         _ => return None,
     };
     Some((single, pos + 1))
@@ -514,6 +523,20 @@ fn scan_number(input: &str, start: usize) -> Result<(TokenKind, usize), SqlError
         }
     }
 
+    if matches!(bytes.get(pos), Some(b'e' | b'E')) {
+        let mut exp_pos = pos + 1;
+        if matches!(bytes.get(exp_pos), Some(b'+' | b'-')) {
+            exp_pos += 1;
+        }
+        if bytes.get(exp_pos).is_some_and(u8::is_ascii_digit) {
+            is_real = true;
+            pos = exp_pos;
+            while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+                pos += 1;
+            }
+        }
+    }
+
     let slice = &input[start..pos];
     if is_real {
         let val = slice
@@ -595,6 +618,9 @@ fn keyword_from_str(word: &str) -> Option<Keyword> {
         "COMMIT" => Some(Keyword::Commit),
         "CONSTRAINT" => Some(Keyword::Constraint),
         "CREATE" => Some(Keyword::Create),
+        "CURRENT_DATE" => Some(Keyword::CurrentDate),
+        "CURRENT_TIME" => Some(Keyword::CurrentTime),
+        "CURRENT_TIMESTAMP" => Some(Keyword::CurrentTimestamp),
         "DEFAULT" => Some(Keyword::Default),
         "DEFERRABLE" => Some(Keyword::Deferrable),
         "DEFERRED" => Some(Keyword::Deferred),

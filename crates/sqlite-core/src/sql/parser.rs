@@ -1958,7 +1958,7 @@ impl Parser<'_> {
     }
 
     fn parse_multiplicative(&mut self) -> Result<Expr, SqlError> {
-        let mut expr = self.parse_unary()?;
+        let mut expr = self.parse_concat()?;
         loop {
             let op = match self.peek().map(|t| &t.kind) {
                 Some(TokenKind::Star) => BinaryOp::Mul,
@@ -1966,10 +1966,23 @@ impl Parser<'_> {
                 _ => break,
             };
             self.advance();
-            let right = self.parse_unary()?;
+            let right = self.parse_concat()?;
             expr = Expr::Binary {
                 left: Box::new(expr),
                 op,
+                right: Box::new(right),
+            };
+        }
+        Ok(expr)
+    }
+
+    fn parse_concat(&mut self) -> Result<Expr, SqlError> {
+        let mut expr = self.parse_unary()?;
+        while self.consume_kind(&TokenKind::Concat) {
+            let right = self.parse_unary()?;
+            expr = Expr::Binary {
+                left: Box::new(expr),
+                op: BinaryOp::Concat,
                 right: Box::new(right),
             };
         }
@@ -2003,6 +2016,27 @@ impl Parser<'_> {
             Some(TokenKind::Keyword(Keyword::Null)) => Ok(Expr::Literal(Literal::Null)),
             Some(TokenKind::Keyword(Keyword::True)) => Ok(Expr::Literal(Literal::Integer(1))),
             Some(TokenKind::Keyword(Keyword::False)) => Ok(Expr::Literal(Literal::Integer(0))),
+            Some(TokenKind::Keyword(Keyword::CurrentDate)) => Ok(Expr::Function {
+                name: "CURRENT_DATE".to_owned(),
+                args: Vec::new(),
+                wildcard: false,
+                distinct: false,
+                filter: None,
+            }),
+            Some(TokenKind::Keyword(Keyword::CurrentTime)) => Ok(Expr::Function {
+                name: "CURRENT_TIME".to_owned(),
+                args: Vec::new(),
+                wildcard: false,
+                distinct: false,
+                filter: None,
+            }),
+            Some(TokenKind::Keyword(Keyword::CurrentTimestamp)) => Ok(Expr::Function {
+                name: "CURRENT_TIMESTAMP".to_owned(),
+                args: Vec::new(),
+                wildcard: false,
+                distinct: false,
+                filter: None,
+            }),
             Some(TokenKind::Integer(n)) => Ok(Expr::Literal(Literal::Integer(n))),
             Some(TokenKind::Real(f)) => Ok(Expr::Literal(Literal::Real(f))),
             Some(TokenKind::String(s)) => Ok(Expr::Literal(Literal::Text(s))),
@@ -2067,9 +2101,21 @@ impl Parser<'_> {
                     self.expect_kind(&TokenKind::RParen)?;
                     Ok(Expr::ScalarSubquery(Box::new(query)))
                 } else {
-                    let inner = self.parse_expr()?;
-                    self.expect_kind(&TokenKind::RParen)?;
-                    Ok(inner)
+                    let first = self.parse_expr()?;
+                    if self.consume_kind(&TokenKind::Comma) {
+                        let mut items = vec![first];
+                        loop {
+                            items.push(self.parse_expr()?);
+                            if !self.consume_kind(&TokenKind::Comma) {
+                                break;
+                            }
+                        }
+                        self.expect_kind(&TokenKind::RParen)?;
+                        Ok(Expr::RowValue(items))
+                    } else {
+                        self.expect_kind(&TokenKind::RParen)?;
+                        Ok(first)
+                    }
                 }
             }
             _ => Err(SqlError::new(offset, "expected expression")),

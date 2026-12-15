@@ -882,6 +882,8 @@ pub enum Expr {
     },
     /// Scalar subquery `(<subquery>)`
     ScalarSubquery(Box<QueryExpr>),
+    /// Row-value constructor `(<e1>, <e2>, ...)` (2+ elements).
+    RowValue(Vec<Expr>),
     /// `CASE [operand] WHEN <cond> THEN <result> ... [ELSE <default>] END`
     Case {
         /// Optional simple-CASE operand (`None` for searched `CASE`).
@@ -972,6 +974,8 @@ pub enum BinaryOp {
     Mul,
     /// `/`
     Div,
+    /// `||` (string concatenation)
+    Concat,
 }
 
 /// Visits `expr` and its child `Expr` nodes in pre-order.
@@ -1087,6 +1091,12 @@ where
             try_visit_expr(pattern, visitor)?;
             if let Some(esc) = escape {
                 try_visit_expr(esc, visitor)?;
+            }
+            Ok(())
+        }
+        Expr::RowValue(items) => {
+            for item in items {
+                try_visit_expr(item, visitor)?;
             }
             Ok(())
         }

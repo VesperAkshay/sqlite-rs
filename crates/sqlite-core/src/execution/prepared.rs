@@ -899,6 +899,7 @@ fn expr_contains_param(expr: &crate::sql::Expr) -> bool {
                 || expr_contains_param(pattern)
                 || escape.as_deref().is_some_and(expr_contains_param)
         }
+        crate::sql::Expr::RowValue(items) => items.iter().any(expr_contains_param),
     }
 }
 

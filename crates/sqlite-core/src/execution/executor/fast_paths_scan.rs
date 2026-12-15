@@ -998,6 +998,7 @@ pub(super) fn expr_has_column_ref(expr: &Expr) -> bool {
                 || expr_has_column_ref(pattern)
                 || escape.as_deref().is_some_and(expr_has_column_ref)
         }
+        Expr::RowValue(items) => items.iter().any(expr_has_column_ref),
     }
 }
 

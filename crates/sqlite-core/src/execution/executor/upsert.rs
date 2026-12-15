@@ -510,5 +510,11 @@ pub(super) fn qualify_unqualified_columns(expr: &Expr, target_qual: &str) -> Exp
             negated: *negated,
             is_glob: *is_glob,
         },
+        Expr::RowValue(items) => Expr::RowValue(
+            items
+                .iter()
+                .map(|e| qualify_unqualified_columns(e, target_qual))
+                .collect(),
+        ),
     }
 }

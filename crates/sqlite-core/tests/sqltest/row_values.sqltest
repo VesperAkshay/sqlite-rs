@@ -1,0 +1,237 @@
+# Row-value comparisons, three-valued NULL logic, BETWEEN, IN, and subqueries.
+# All expected outputs verified against SQLite 3.37.2.
+
+setup row_values_data {
+    CREATE TABLE items (
+        id INTEGER PRIMARY KEY,
+        grp INTEGER,
+        seq INTEGER,
+        tag TEXT
+    );
+    INSERT INTO items (id, grp, seq, tag) VALUES
+        (1, 1, 10, 'a'),
+        (2, 1, 20, 'a'),
+        (3, 1, 20, 'b'),
+        (4, 1, 20, 'c'),
+        (5, 2, 10, 'a'),
+        (6, 2, 10, 'b'),
+        (7, 2, NULL, 'a'),
+        (8, NULL, 10, 'a'),
+        (9, 3, 5, NULL);
+
+    CREATE TABLE pairs (
+        x INTEGER,
+        y INTEGER
+    );
+    INSERT INTO pairs (x, y) VALUES
+        (1, 10),
+        (1, 20),
+        (2, NULL),
+        (3, 5);
+
+    CREATE TABLE pairs_nonnull (
+        x INTEGER,
+        y INTEGER
+    );
+    INSERT INTO pairs_nonnull (x, y) VALUES
+        (1, 10),
+        (1, 20);
+
+    CREATE TABLE empty_pairs (
+        x INTEGER,
+        y INTEGER
+    );
+}
+
+# --- Keyset pagination (2-tuple and 3-tuple) ---
+
+test keyset_2tuple_gt {
+    SELECT id, grp, seq FROM items WHERE (grp, seq) > (1, 20) ORDER BY grp, seq, id;
+} expect {
+7|2|NULL
+5|2|10
+6|2|10
+9|3|5
+}
+
+test keyset_2tuple_gte {
+    SELECT id, grp, seq FROM items WHERE (grp, seq) >= (1, 20) ORDER BY grp, seq, id;
+} expect {
+2|1|20
+3|1|20
+4|1|20
+7|2|NULL
+5|2|10
+6|2|10
+9|3|5
+}
+
+test keyset_3tuple_gt {
+    SELECT id, grp, seq, tag FROM items WHERE (grp, seq, tag) > (1, 20, 'b') ORDER BY grp, seq, tag, id;
+} expect {
+4|1|20|c
+7|2|NULL|a
+5|2|10|a
+6|2|10|b
+9|3|5|NULL
+}
+
+test keyset_3tuple_le {
+    SELECT id, grp, seq, tag FROM items WHERE (grp, seq, tag) <= (2, 10, 'a') ORDER BY grp, seq, tag, id;
+} expect {
+1|1|10|a
+2|1|20|a
+3|1|20|b
+4|1|20|c
+5|2|10|a
+}
+
+# --- Mixed NULLs across all comparison operators ---
+
+test cmp_mixed_null_lt {
+    SELECT (1, NULL) < (2, 0), (1, NULL) < (1, 0), (1, NULL, 3) < (1, 2, 4);
+} expect {
+1|NULL|NULL
+}
+
+test cmp_mixed_null_lte {
+    SELECT (1, NULL) <= (2, 0), (1, NULL) <= (1, 0), (1, NULL, 3) <= (1, 2, 4);
+} expect {
+1|NULL|NULL
+}
+
+test cmp_mixed_null_gt {
+    SELECT (1, NULL) > (0, 0), (1, NULL) > (1, 0), (1, NULL, 3) > (1, 2, 4);
+} expect {
+1|NULL|NULL
+}
+
+test cmp_mixed_null_gte {
+    SELECT (1, NULL) >= (0, 0), (1, NULL) >= (1, 0), (1, NULL, 3) >= (1, 2, 4);
+} expect {
+1|NULL|NULL
+}
+
+test cmp_mixed_null_eq {
+    SELECT (1, NULL) = (2, 0), (1, NULL) = (1, 0), (1, NULL) = (1, NULL), (1, NULL, 3) = (1, 2, 4), (NULL, 1) = (NULL, 2);
+} expect {
+0|NULL|NULL|0|0
+}
+
+test cmp_mixed_null_neq {
+    SELECT (1, NULL) != (2, 0), (1, NULL) != (1, 0), (1, NULL) != (1, NULL), (1, NULL, 3) <> (1, 2, 4), (NULL, 1) != (NULL, 2);
+} expect {
+1|NULL|NULL|1|1
+}
+
+# --- IS and IS NOT ---
+
+test cmp_is_is_not {
+    SELECT (1, NULL) IS (1, NULL), (1, NULL) IS (1, 0), (NULL, 1) IS (NULL, 2), (1, NULL) IS NOT (1, 0), (1, NULL) IS NOT (1, NULL);
+} expect {
+1|0|0|1|0
+}
+
+# --- Type ordering and numeric cross-type equality ---
+
+test cmp_type_ordering {
+    SELECT (1, 2.0) = (1, 2), (1, 2) < (1, '2'), (1, 'z') < (1, X'00');
+} expect {
+1|1|1
+}
+
+# --- BETWEEN and NOT BETWEEN ---
+
+test between_basic_and_nulls {
+    SELECT (1, 20) BETWEEN (1, 10) AND (2, 10), (1, NULL) BETWEEN (0, 0) AND (2, 0), (1, NULL) BETWEEN (1, 0) AND (2, 0), (1, NULL) BETWEEN (0, 0) AND (1, 0), (1, NULL) BETWEEN (2, 0) AND (0, 0);
+} expect {
+1|1|NULL|NULL|0
+}
+
+test not_between_basic_and_nulls {
+    SELECT (1, 20) NOT BETWEEN (1, 10) AND (2, 10), (1, NULL) NOT BETWEEN (0, 0) AND (2, 0), (1, NULL) NOT BETWEEN (1, 0) AND (2, 0), (1, NULL) NOT BETWEEN (2, 0) AND (0, 0);
+} expect {
+0|0|NULL|1
+}
+
+# --- IN and NOT IN with literal tuple lists ---
+
+test in_literal_tuples {
+    SELECT (1, 2) IN ((1, 2), (3, 4)), (1, 5) IN ((1, 2), (3, 4)), (1, NULL) IN ((1, 2), (3, 4)), (1, NULL) IN ((2, 2)), (1, 2) IN ((1, NULL), (1, 2)), (1, 2) IN ((1, NULL), (2, 3));
+} expect {
+1|0|NULL|0|1|NULL
+}
+
+test not_in_literal_tuples {
+    SELECT (1, 2) NOT IN ((1, 2), (3, 4)), (1, 5) NOT IN ((1, 2), (3, 4)), (1, NULL) NOT IN ((1, 2), (3, 4)), (1, NULL) NOT IN ((2, 2)), (1, 2) NOT IN ((1, NULL), (1, 2)), (1, 2) NOT IN ((1, NULL), (2, 3));
+} expect {
+0|1|NULL|1|0|NULL
+}
+
+# --- IN and NOT IN with multi-column subqueries ---
+
+test in_subquery {
+    SELECT id FROM items WHERE (grp, seq) IN (SELECT x, y FROM pairs) ORDER BY id;
+} expect {
+1
+2
+3
+4
+9
+}
+
+test not_in_subquery_with_null_rhs {
+    SELECT id FROM items WHERE (grp, seq) NOT IN (SELECT x, y FROM pairs) ORDER BY id;
+} expect {
+}
+
+test not_in_subquery_nonnull_rhs {
+    SELECT id FROM items WHERE (grp, seq) NOT IN (SELECT x, y FROM pairs_nonnull) ORDER BY id;
+} expect {
+5
+6
+7
+9
+}
+
+test in_empty_subquery {
+    SELECT (1, NULL) IN (SELECT x, y FROM empty_pairs), (1, NULL) NOT IN (SELECT x, y FROM empty_pairs);
+} expect {
+0|1
+}
+
+# --- Scalar row-value subqueries ---
+
+test scalar_subquery_match {
+    SELECT (1, 20) = (SELECT x, y FROM pairs WHERE x = 1 AND y = 20 LIMIT 1), (1, 10) = (SELECT x, y FROM pairs WHERE x = 1 AND y = 20 LIMIT 1);
+} expect {
+1|0
+}
+
+test scalar_subquery_empty_is_null {
+    SELECT (1, 20) = (SELECT x, y FROM empty_pairs LIMIT 1), (1, 20) != (SELECT x, y FROM empty_pairs LIMIT 1), (1, 20) < (SELECT x, y FROM empty_pairs LIMIT 1), (1, 20) IS (SELECT x, y FROM empty_pairs LIMIT 1);
+} expect {
+NULL|NULL|NULL|0
+}
+
+# --- Error cases: raw row value & arity mismatches ---
+
+test err_raw_row_value_select {
+    SELECT (1, 2);
+} expect error
+
+test err_eq_arity_mismatch {
+    SELECT (1, 2) = (1, 2, 3);
+} expect error
+
+test err_lt_arity_mismatch {
+    SELECT (1, 2) < (1, 2, 3);
+} expect error
+
+test err_between_arity_mismatch {
+    SELECT (1, 2) BETWEEN (1, 2) AND (1, 2, 3);
+} expect error
+
+test err_in_subquery_arity_mismatch {
+    SELECT (1, 2) IN (SELECT 1, 2, 3);
+} expect error

@@ -2453,6 +2453,12 @@ fn ensure_no_column_refs(expr: &Expr) -> Result<(), PlanError> {
             }
             Ok(())
         }
+        Expr::RowValue(items) => {
+            for item in items {
+                ensure_no_column_refs(item)?;
+            }
+            Ok(())
+        }
     }
 }
 
@@ -2573,7 +2579,105 @@ fn validate_select_expr_with_windows(
                 sq_ctx,
             )
         }
-        Expr::Binary { left, right, .. } => {
+        Expr::Binary { left, op, right } => {
+            let is_row_cmp = matches!(
+                op,
+                BinaryOp::Eq
+                    | BinaryOp::Neq
+                    | BinaryOp::Lt
+                    | BinaryOp::Lte
+                    | BinaryOp::Gt
+                    | BinaryOp::Gte
+                    | BinaryOp::Is
+                    | BinaryOp::IsNot
+            );
+            if is_row_cmp
+                && (matches!(left.as_ref(), Expr::RowValue(_))
+                    || matches!(right.as_ref(), Expr::RowValue(_)))
+            {
+                let mut left_len = None;
+                match left.as_ref() {
+                    Expr::RowValue(items) => {
+                        left_len = Some(items.len());
+                        for item in items {
+                            validate_select_expr_with_windows(
+                                item,
+                                columns,
+                                projection_aliases,
+                                allow_aggregates,
+                                aggregates,
+                                windows.as_deref_mut(),
+                                sq_ctx.as_deref_mut(),
+                            )?;
+                        }
+                    }
+                    Expr::ScalarSubquery(query) => {
+                        let Some(ctx) = sq_ctx.as_deref_mut() else {
+                            return Err(PlanError::InvalidConstraint(
+                                "subqueries are not allowed in CHECK constraints".to_owned(),
+                            ));
+                        };
+                        plan_expression_subquery(query, columns, false, ctx)?;
+                    }
+                    _ => {
+                        left_len = Some(1);
+                        validate_select_expr_with_windows(
+                            left,
+                            columns,
+                            projection_aliases,
+                            allow_aggregates,
+                            aggregates,
+                            windows.as_deref_mut(),
+                            sq_ctx.as_deref_mut(),
+                        )?;
+                    }
+                }
+                let mut right_len = None;
+                match right.as_ref() {
+                    Expr::RowValue(items) => {
+                        right_len = Some(items.len());
+                        for item in items {
+                            validate_select_expr_with_windows(
+                                item,
+                                columns,
+                                projection_aliases,
+                                allow_aggregates,
+                                aggregates,
+                                windows.as_deref_mut(),
+                                sq_ctx.as_deref_mut(),
+                            )?;
+                        }
+                    }
+                    Expr::ScalarSubquery(query) => {
+                        let Some(ctx) = sq_ctx else {
+                            return Err(PlanError::InvalidConstraint(
+                                "subqueries are not allowed in CHECK constraints".to_owned(),
+                            ));
+                        };
+                        plan_expression_subquery(query, columns, false, ctx)?;
+                    }
+                    _ => {
+                        right_len = Some(1);
+                        validate_select_expr_with_windows(
+                            right,
+                            columns,
+                            projection_aliases,
+                            allow_aggregates,
+                            aggregates,
+                            windows,
+                            sq_ctx,
+                        )?;
+                    }
+                }
+                if let (Some(l), Some(r)) = (left_len, right_len)
+                    && l != r
+                {
+                    return Err(PlanError::InvalidQuery(format!(
+                        "row value misused: left has {l} columns, right has {r}"
+                    )));
+                }
+                return Ok(());
+            }
             validate_select_expr_with_windows(
                 left,
                 columns,
@@ -2596,6 +2700,57 @@ fn validate_select_expr_with_windows(
         Expr::Between {
             expr, low, high, ..
         } => {
+            if matches!(expr.as_ref(), Expr::RowValue(_))
+                || matches!(low.as_ref(), Expr::RowValue(_))
+                || matches!(high.as_ref(), Expr::RowValue(_))
+            {
+                let mut widths = Vec::with_capacity(3);
+                for operand in [expr.as_ref(), low.as_ref(), high.as_ref()] {
+                    match operand {
+                        Expr::RowValue(items) => {
+                            widths.push(items.len());
+                            for item in items {
+                                validate_select_expr_with_windows(
+                                    item,
+                                    columns,
+                                    projection_aliases,
+                                    allow_aggregates,
+                                    aggregates,
+                                    windows.as_deref_mut(),
+                                    sq_ctx.as_deref_mut(),
+                                )?;
+                            }
+                        }
+                        Expr::ScalarSubquery(query) => {
+                            let Some(ctx) = sq_ctx.as_deref_mut() else {
+                                return Err(PlanError::InvalidConstraint(
+                                    "subqueries are not allowed in CHECK constraints".to_owned(),
+                                ));
+                            };
+                            plan_expression_subquery(query, columns, false, ctx)?;
+                        }
+                        other => {
+                            widths.push(1);
+                            validate_select_expr_with_windows(
+                                other,
+                                columns,
+                                projection_aliases,
+                                allow_aggregates,
+                                aggregates,
+                                windows.as_deref_mut(),
+                                sq_ctx.as_deref_mut(),
+                            )?;
+                        }
+                    }
+                }
+                if widths.windows(2).any(|w| w[0] != w[1]) {
+                    return Err(PlanError::InvalidQuery(
+                        "row value misused: BETWEEN operands must have the same number of columns"
+                            .to_owned(),
+                    ));
+                }
+                return Ok(());
+            }
             validate_select_expr_with_windows(
                 expr,
                 columns,
@@ -2625,6 +2780,57 @@ fn validate_select_expr_with_windows(
             )
         }
         Expr::InList { expr, list, .. } => {
+            if let Expr::RowValue(lhs_items) = expr.as_ref() {
+                let lhs_len = lhs_items.len();
+                for item in lhs_items {
+                    validate_select_expr_with_windows(
+                        item,
+                        columns,
+                        projection_aliases,
+                        allow_aggregates,
+                        aggregates,
+                        windows.as_deref_mut(),
+                        sq_ctx.as_deref_mut(),
+                    )?;
+                }
+                for item in list {
+                    match item {
+                        Expr::RowValue(rhs_items) => {
+                            if rhs_items.len() != lhs_len {
+                                return Err(PlanError::InvalidQuery(format!(
+                                    "sub-select returns {} columns - expected {lhs_len}",
+                                    rhs_items.len()
+                                )));
+                            }
+                            for r in rhs_items {
+                                validate_select_expr_with_windows(
+                                    r,
+                                    columns,
+                                    projection_aliases,
+                                    allow_aggregates,
+                                    aggregates,
+                                    windows.as_deref_mut(),
+                                    sq_ctx.as_deref_mut(),
+                                )?;
+                            }
+                        }
+                        Expr::ScalarSubquery(query) => {
+                            let Some(ctx) = sq_ctx.as_deref_mut() else {
+                                return Err(PlanError::InvalidConstraint(
+                                    "subqueries are not allowed in CHECK constraints".to_owned(),
+                                ));
+                            };
+                            plan_expression_subquery(query, columns, false, ctx)?;
+                        }
+                        _ => {
+                            return Err(PlanError::InvalidQuery(format!(
+                                "sub-select returns 1 columns - expected {lhs_len}"
+                            )));
+                        }
+                    }
+                }
+                return Ok(());
+            }
             validate_select_expr_with_windows(
                 expr,
                 columns,
@@ -2648,21 +2854,36 @@ fn validate_select_expr_with_windows(
             Ok(())
         }
         Expr::InSubquery { expr, query, .. } => {
-            validate_select_expr_with_windows(
-                expr,
-                columns,
-                projection_aliases,
-                allow_aggregates,
-                aggregates,
-                windows,
-                sq_ctx.as_deref_mut(),
-            )?;
+            let is_row = matches!(expr.as_ref(), Expr::RowValue(_));
+            if let Expr::RowValue(lhs_items) = expr.as_ref() {
+                for item in lhs_items {
+                    validate_select_expr_with_windows(
+                        item,
+                        columns,
+                        projection_aliases,
+                        allow_aggregates,
+                        aggregates,
+                        windows.as_deref_mut(),
+                        sq_ctx.as_deref_mut(),
+                    )?;
+                }
+            } else {
+                validate_select_expr_with_windows(
+                    expr,
+                    columns,
+                    projection_aliases,
+                    allow_aggregates,
+                    aggregates,
+                    windows,
+                    sq_ctx.as_deref_mut(),
+                )?;
+            }
             let Some(ctx) = sq_ctx else {
                 return Err(PlanError::InvalidConstraint(
                     "subqueries are not allowed in CHECK constraints".to_owned(),
                 ));
             };
-            plan_expression_subquery(query, columns, true, ctx)
+            plan_expression_subquery(query, columns, !is_row, ctx)
         }
         Expr::Exists { query, .. } => {
             let Some(ctx) = sq_ctx else {
@@ -2766,6 +2987,7 @@ fn validate_select_expr_with_windows(
             }
             Ok(())
         }
+        Expr::RowValue(_) => Err(PlanError::InvalidQuery("row value misused".to_owned())),
     }
 }
 
@@ -3366,15 +3588,22 @@ fn validate_scalar_function_signature(
         });
     }
 
-    let valid_arity = match upper {
-        "COALESCE" | "PRINTF" => arg_count > 0,
-        "IFNULL" | "NULLIF" | "INSTR" => arg_count == 2,
-        "IIF" | "REPLACE" => arg_count == 3,
-        "ABS" | "TYPEOF" | "LENGTH" | "LOWER" | "UPPER" | "HEX" | "ZEROBLOB" => arg_count == 1,
-        "ROUND" | "TRIM" | "LTRIM" | "RTRIM" => (1..=2).contains(&arg_count),
-        "SUBSTR" | "SUBSTRING" => (2..=3).contains(&arg_count),
-        "CHANGES" | "LAST_INSERT_ROWID" => arg_count == 0,
-        _ => return Err(PlanError::UnsupportedFunction(name.to_owned())),
+    let valid_arity = if let Some((min, max)) =
+        crate::execution::datetime::datetime_function_arity(upper)
+            .or_else(|| crate::execution::scalars::extra_scalar_arity(upper))
+    {
+        arg_count >= min && max.is_none_or(|m| arg_count <= m)
+    } else {
+        match upper {
+            "COALESCE" => arg_count > 0,
+            "IFNULL" | "NULLIF" | "INSTR" => arg_count == 2,
+            "REPLACE" => arg_count == 3,
+            "ABS" | "TYPEOF" | "LENGTH" | "LOWER" | "UPPER" | "ZEROBLOB" => arg_count == 1,
+            "ROUND" | "TRIM" | "LTRIM" | "RTRIM" => (1..=2).contains(&arg_count),
+            "SUBSTR" | "SUBSTRING" => (2..=3).contains(&arg_count),
+            "CHANGES" | "LAST_INSERT_ROWID" => arg_count == 0,
+            _ => return Err(PlanError::UnsupportedFunction(name.to_owned())),
+        }
     };
     if !valid_arity {
         return Err(PlanError::InvalidFunctionArgs {
@@ -3818,6 +4047,7 @@ fn infer_projection_name(expr: &Expr) -> String {
         | Expr::InSubquery { .. }
         | Expr::Exists { .. }
         | Expr::ScalarSubquery(_)
+        | Expr::RowValue(_)
         | Expr::Raise(_) => "expr".to_owned(),
     }
 }

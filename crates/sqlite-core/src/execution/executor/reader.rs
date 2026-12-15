@@ -606,4 +606,21 @@ impl<R: QueryReader> SubqueryDriver for ExecutorSubqueryContext<'_, R> {
             .collect();
         Ok((vals, Some(aff), coll))
     }
+
+    fn eval_row_scalar(
+        &mut self,
+        query: &QueryExpr,
+        outer: &[OuterFrame<'_>],
+    ) -> Result<Option<Vec<Value>>, EngineError> {
+        self.eval_subquery_first_row(query, outer)
+    }
+
+    fn eval_in_row_subquery(
+        &mut self,
+        query: &QueryExpr,
+        outer: &[OuterFrame<'_>],
+    ) -> Result<(usize, Vec<Vec<Value>>), EngineError> {
+        let res = self.eval_subquery_result(query, outer)?;
+        Ok((res.columns.len(), res.rows))
+    }
 }

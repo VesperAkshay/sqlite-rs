@@ -229,6 +229,16 @@ pub(crate) trait SubqueryDriver {
         query: &crate::sql::QueryExpr,
         outer: &[OuterFrame<'_>],
     ) -> Result<(Vec<Value>, Option<Affinity>, Collation), EngineError>;
+    fn eval_row_scalar(
+        &mut self,
+        query: &crate::sql::QueryExpr,
+        outer: &[OuterFrame<'_>],
+    ) -> Result<Option<Vec<Value>>, EngineError>;
+    fn eval_in_row_subquery(
+        &mut self,
+        query: &crate::sql::QueryExpr,
+        outer: &[OuterFrame<'_>],
+    ) -> Result<(usize, Vec<Vec<Value>>), EngineError>;
 }
 
 /// Active subquery driver and enclosing outer row frames.
@@ -464,6 +474,12 @@ pub(crate) fn collect_expr_required_cols(
             }
             Ok(())
         }
+        Expr::RowValue(items) => {
+            for item in items {
+                collect_expr_required_cols(item, columns, needed)?;
+            }
+            Ok(())
+        }
     }
 }
 
@@ -637,6 +653,7 @@ fn eval_expr_in_scope<'a, R: BorrowedRowAccess<'a>>(
             params,
             sq,
         ),
+        Expr::RowValue(_) => Err(EngineError::Execution("row value misused".to_owned())),
     }
 }
 
@@ -815,6 +832,70 @@ fn negate_value_ref(val: ValueRef<'_>) -> EvalVal<'static> {
 }
 
 #[allow(clippy::too_many_arguments)]
+enum RowOperand {
+    Values(Vec<Value>),
+    EmptySubquery,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_row_operand<'a, R: BorrowedRowAccess<'a>>(
+    expr: &'a Expr,
+    columns: ColumnScope<'_>,
+    row: &R,
+    aliases: &[(&str, &'a Value)],
+    aggregates: &[AggregateBinding<'a>],
+    params: &'a [Value],
+    mut sq: Option<SubqueryEnv<'_, '_>>,
+) -> Result<RowOperand, EngineError> {
+    match expr {
+        Expr::RowValue(items) => {
+            let mut vals = Vec::with_capacity(items.len());
+            for item in items {
+                vals.push(
+                    eval_expr_in_scope(
+                        item,
+                        columns,
+                        row,
+                        aliases,
+                        aggregates,
+                        params,
+                        sq.as_mut().map(SubqueryEnv::reborrow),
+                    )?
+                    .into_owned(),
+                );
+            }
+            Ok(RowOperand::Values(vals))
+        }
+        Expr::ScalarSubquery(query) => {
+            let Some(env) = sq else {
+                return Err(EngineError::Execution(
+                    "subquery evaluation context is unavailable".to_owned(),
+                ));
+            };
+            let local_row = materialize_local_outer_row(columns, row)?;
+            let mut frames: Vec<OuterFrame<'_>> = env.outer.to_vec();
+            if let ColumnScope::Bound(cols) = columns
+                && !cols.is_empty()
+            {
+                frames.push(OuterFrame {
+                    columns: cols,
+                    row: &local_row,
+                });
+            }
+            match env.driver.eval_row_scalar(query, &frames)? {
+                Some(vals) => Ok(RowOperand::Values(vals)),
+                None => Ok(RowOperand::EmptySubquery),
+            }
+        }
+        other => {
+            let v = eval_expr_in_scope(other, columns, row, aliases, aggregates, params, sq)?
+                .into_owned();
+            Ok(RowOperand::Values(vec![v]))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn eval_binary<'a, R: BorrowedRowAccess<'a>>(
     left: &'a Expr,
     op: BinaryOp,
@@ -833,6 +914,46 @@ fn eval_binary<'a, R: BorrowedRowAccess<'a>>(
         return eval_or(left, right, columns, row, aliases, aggregates, params, sq);
     }
 
+    let is_cmp_op = matches!(
+        op,
+        BinaryOp::Eq
+            | BinaryOp::Neq
+            | BinaryOp::Lt
+            | BinaryOp::Lte
+            | BinaryOp::Gt
+            | BinaryOp::Gte
+            | BinaryOp::Is
+            | BinaryOp::IsNot
+    );
+    if is_cmp_op && (matches!(left, Expr::RowValue(_)) || matches!(right, Expr::RowValue(_))) {
+        let lhs_vals = eval_row_operand(
+            left,
+            columns,
+            row,
+            aliases,
+            aggregates,
+            params,
+            sq.as_mut().map(SubqueryEnv::reborrow),
+        )?;
+        let rhs_vals = eval_row_operand(right, columns, row, aliases, aggregates, params, sq)?;
+        let (lhs_vals, rhs_vals) = match (lhs_vals, rhs_vals) {
+            (RowOperand::Values(l), RowOperand::Values(r)) => (l, r),
+            (RowOperand::Values(l), RowOperand::EmptySubquery) => {
+                let len = l.len();
+                (l, vec![Value::Null; len])
+            }
+            (RowOperand::EmptySubquery, RowOperand::Values(r)) => {
+                let len = r.len();
+                (vec![Value::Null; len], r)
+            }
+            (RowOperand::EmptySubquery, RowOperand::EmptySubquery) => {
+                return Ok(EvalVal::Borrowed(ValueRef::Null));
+            }
+        };
+        let res = crate::execution::row_value::compare_row_values(op, &lhs_vals, &rhs_vals)?;
+        return Ok(EvalVal::Owned(res));
+    }
+
     let lhs = eval_expr_in_scope(
         left,
         columns,
@@ -844,17 +965,12 @@ fn eval_binary<'a, R: BorrowedRowAccess<'a>>(
     )?;
     let rhs = eval_expr_in_scope(right, columns, row, aliases, aggregates, params, sq)?;
 
-    if matches!(
-        op,
-        BinaryOp::Eq
-            | BinaryOp::Neq
-            | BinaryOp::Lt
-            | BinaryOp::Lte
-            | BinaryOp::Gt
-            | BinaryOp::Gte
-            | BinaryOp::Is
-            | BinaryOp::IsNot
-    ) {
+    if op == BinaryOp::Concat {
+        let res = crate::execution::scalars::eval_concat(&lhs.into_owned(), &rhs.into_owned());
+        return Ok(EvalVal::Owned(res));
+    }
+
+    if is_cmp_op {
         let aff_l = expr_affinity(left, columns);
         let aff_r = expr_affinity(right, columns);
         let collation = binary_compare_collation(left, right, columns)?;
@@ -911,6 +1027,48 @@ fn eval_between<'a, R: BorrowedRowAccess<'a>>(
     params: &'a [Value],
     mut sq: Option<SubqueryEnv<'_, '_>>,
 ) -> Result<EvalVal<'a>, EngineError> {
+    if matches!(subject, Expr::RowValue(_))
+        || matches!(low, Expr::RowValue(_))
+        || matches!(high, Expr::RowValue(_))
+    {
+        let sub_op = eval_row_operand(
+            subject,
+            columns,
+            row,
+            aliases,
+            aggregates,
+            params,
+            sq.as_mut().map(SubqueryEnv::reborrow),
+        )?;
+        let low_op = eval_row_operand(
+            low,
+            columns,
+            row,
+            aliases,
+            aggregates,
+            params,
+            sq.as_mut().map(SubqueryEnv::reborrow),
+        )?;
+        let high_op = eval_row_operand(high, columns, row, aliases, aggregates, params, sq)?;
+        let width = match (&sub_op, &low_op, &high_op) {
+            (RowOperand::Values(v), _, _)
+            | (_, RowOperand::Values(v), _)
+            | (_, _, RowOperand::Values(v)) => v.len(),
+            _ => 1,
+        };
+        let to_vec = |o: RowOperand| match o {
+            RowOperand::Values(v) => v,
+            RowOperand::EmptySubquery => vec![Value::Null; width],
+        };
+        let res = crate::execution::row_value::eval_row_value_between(
+            &to_vec(sub_op),
+            &to_vec(low_op),
+            &to_vec(high_op),
+            negated,
+        )?;
+        return Ok(EvalVal::Owned(res));
+    }
+
     let val = eval_expr_in_scope(
         subject,
         columns,
@@ -975,6 +1133,42 @@ fn eval_in_list<'a, R: BorrowedRowAccess<'a>>(
     params: &'a [Value],
     mut sq: Option<SubqueryEnv<'_, '_>>,
 ) -> Result<EvalVal<'a>, EngineError> {
+    if let Expr::RowValue(lhs_exprs) = subject {
+        let mut lhs_vals = Vec::with_capacity(lhs_exprs.len());
+        for e in lhs_exprs {
+            lhs_vals.push(
+                eval_expr_in_scope(
+                    e,
+                    columns,
+                    row,
+                    aliases,
+                    aggregates,
+                    params,
+                    sq.as_mut().map(SubqueryEnv::reborrow),
+                )?
+                .into_owned(),
+            );
+        }
+        let width = lhs_vals.len();
+        let mut rhs_rows = Vec::with_capacity(list.len());
+        for item_expr in list {
+            match eval_row_operand(
+                item_expr,
+                columns,
+                row,
+                aliases,
+                aggregates,
+                params,
+                sq.as_mut().map(SubqueryEnv::reborrow),
+            )? {
+                RowOperand::Values(v) => rhs_rows.push(v),
+                RowOperand::EmptySubquery => rhs_rows.push(vec![Value::Null; width]),
+            }
+        }
+        let res = crate::execution::row_value::eval_row_value_in(&lhs_vals, &rhs_rows, negated)?;
+        return Ok(EvalVal::Owned(res));
+    }
+
     let sub_val = eval_expr_in_scope(
         subject,
         columns,
@@ -1039,6 +1233,48 @@ fn eval_in_subquery<'a, R: BorrowedRowAccess<'a>>(
     params: &'a [Value],
     mut sq: Option<SubqueryEnv<'_, '_>>,
 ) -> Result<EvalVal<'a>, EngineError> {
+    if let Expr::RowValue(lhs_exprs) = subject {
+        let mut lhs_vals = Vec::with_capacity(lhs_exprs.len());
+        for e in lhs_exprs {
+            lhs_vals.push(
+                eval_expr_in_scope(
+                    e,
+                    columns,
+                    row,
+                    aliases,
+                    aggregates,
+                    params,
+                    sq.as_mut().map(SubqueryEnv::reborrow),
+                )?
+                .into_owned(),
+            );
+        }
+        let Some(env) = sq else {
+            return Err(EngineError::Execution(
+                "subquery evaluation context is unavailable".to_owned(),
+            ));
+        };
+        let local_row = materialize_local_outer_row(columns, row)?;
+        let mut frames: Vec<OuterFrame<'_>> = env.outer.to_vec();
+        if let ColumnScope::Bound(cols) = columns
+            && !cols.is_empty()
+        {
+            frames.push(OuterFrame {
+                columns: cols,
+                row: &local_row,
+            });
+        }
+        let (col_count, rhs_rows) = env.driver.eval_in_row_subquery(query, &frames)?;
+        if col_count != lhs_vals.len() {
+            return Err(EngineError::Execution(format!(
+                "sub-select returns {col_count} columns - expected {}",
+                lhs_vals.len()
+            )));
+        }
+        let res = crate::execution::row_value::eval_row_value_in(&lhs_vals, &rhs_rows, negated)?;
+        return Ok(EvalVal::Owned(res));
+    }
+
     let sub_val = eval_expr_in_scope(
         subject,
         columns,
@@ -2356,6 +2592,79 @@ fn eval_scalar_function<'a, R: BorrowedRowAccess<'a>>(
     mut sq: Option<SubqueryEnv<'_, '_>>,
 ) -> Result<EvalVal<'a>, EngineError> {
     let upper = name.to_ascii_uppercase();
+    if crate::execution::datetime::is_datetime_function(&upper) {
+        let mut eval_args = Vec::with_capacity(args.len());
+        for arg in args {
+            eval_args.push(
+                eval_expr_in_scope(
+                    arg,
+                    columns,
+                    row,
+                    aliases,
+                    aggregates,
+                    params,
+                    sq.as_mut().map(SubqueryEnv::reborrow),
+                )?
+                .into_owned(),
+            );
+        }
+        return Ok(EvalVal::Owned(
+            crate::execution::datetime::eval_datetime_function(&upper, &eval_args)?,
+        ));
+    }
+    if crate::execution::scalars::is_extra_scalar_function(&upper) {
+        // Handle short-circuiting IIF specially when 3 args? No, evaluate eagerly only for non-IIF,
+        // or evaluate IIF branches lazily here so RAISE()/subqueries/div-by-zero aren't hit unnecessarily.
+        if upper == "IIF" {
+            let mut idx = 0;
+            while idx + 1 < args.len() {
+                let cond = eval_expr_in_scope(
+                    &args[idx],
+                    columns,
+                    row,
+                    aliases,
+                    aggregates,
+                    params,
+                    sq.as_mut().map(SubqueryEnv::reborrow),
+                )?;
+                if is_truthy_ref(cond.as_ref()) {
+                    return eval_expr_in_scope(
+                        &args[idx + 1],
+                        columns,
+                        row,
+                        aliases,
+                        aggregates,
+                        params,
+                        sq,
+                    );
+                }
+                idx += 2;
+            }
+            return if idx < args.len() {
+                eval_expr_in_scope(&args[idx], columns, row, aliases, aggregates, params, sq)
+            } else {
+                Ok(EvalVal::Borrowed(ValueRef::Null))
+            };
+        }
+        let mut eval_args = Vec::with_capacity(args.len());
+        for arg in args {
+            eval_args.push(
+                eval_expr_in_scope(
+                    arg,
+                    columns,
+                    row,
+                    aliases,
+                    aggregates,
+                    params,
+                    sq.as_mut().map(SubqueryEnv::reborrow),
+                )?
+                .into_owned(),
+            );
+        }
+        return Ok(EvalVal::Owned(
+            crate::execution::scalars::eval_extra_scalar_function(&upper, &eval_args)?,
+        ));
+    }
     match upper.as_str() {
         "COALESCE" | "IFNULL" => {
             for arg in args {
