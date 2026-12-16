@@ -504,19 +504,21 @@ fn try_best_index_join(
                 continue;
             }
         }
-        if let Some(cand) = try_secondary_index_join(
-            left,
-            right,
-            index,
-            right_cols,
-            &combined_cols,
-            join_type,
-            on_conjuncts,
-            right_pushed_where,
-            select,
-            external_exprs,
-            stats,
-        ) && best.as_ref().is_none_or(|(_, c)| cand.est_cost < *c)
+        if !right.schema.without_rowid
+            && let Some(cand) = try_secondary_index_join(
+                left,
+                right,
+                index,
+                right_cols,
+                &combined_cols,
+                join_type,
+                on_conjuncts,
+                right_pushed_where,
+                select,
+                external_exprs,
+                stats,
+            )
+            && best.as_ref().is_none_or(|(_, c)| cand.est_cost < *c)
         {
             let cost = cand.est_cost;
             best = Some((cand, cost));

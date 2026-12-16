@@ -5,6 +5,7 @@ mod cursor;
 mod index_mutate;
 mod mutate;
 mod page;
+pub mod ptrmap;
 mod write_cursor;
 
 use crate::RecordError;
@@ -32,6 +33,11 @@ pub use mutate::{
     plan_table_delete, plan_table_insert, plan_table_update,
 };
 pub use page::{BtreePage, BtreePageType, BtreePageView, decode_btree_page};
+pub use ptrmap::{
+    AutoVacuumMode, PtrMapEntry, PtrMapType, is_ptrmap_page, ptrmap_entry_offset, ptrmap_get,
+    ptrmap_page_for, ptrmap_put, ptrmap_sync_page_children, ptrmap_usable_entries, relocate_page,
+    run_auto_vacuum_pass, run_incremental_vacuum_step, verify_ptrmap_integrity,
+};
 pub use write_cursor::{CursorWriteStats, IndexWriteCursor, TableWriteCursor};
 
 /// Errors returned while decoding a B-tree page, cell, or tree structure.

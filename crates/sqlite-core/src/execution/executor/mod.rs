@@ -44,7 +44,6 @@ use crate::execution::prepared::{
 use crate::execution::scan::{
     materialize_row, materialize_row_owned, populate_generated_columns, strip_virtual_columns,
 };
-use crate::execution::vacuum::build_vacuum_shadow_pages;
 use crate::execution::{
     ConstraintKind, EngineError, ExecutionResult, ExecutionStats, QueryResult, stream,
 };

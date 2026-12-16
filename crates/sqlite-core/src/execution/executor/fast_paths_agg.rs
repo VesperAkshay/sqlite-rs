@@ -303,6 +303,7 @@ pub(super) fn eval_streaming_aggregate<R: QueryReader>(
     stats: &mut ExecutionStats,
 ) -> Result<QueryResult, EngineError> {
     if filter.is_none()
+        && !schema.without_rowid
         && group_by.is_empty()
         && having.is_none()
         && order_by.is_empty()
@@ -460,6 +461,7 @@ pub(super) fn eval_streaming_index_join_aggregate<R: QueryReader>(
     stats: &mut ExecutionStats,
 ) -> Result<QueryResult, EngineError> {
     if group_by.is_empty()
+        && !right_schema.without_rowid
         && having.is_none()
         && order_by.is_empty()
         && !aggregates.is_empty()

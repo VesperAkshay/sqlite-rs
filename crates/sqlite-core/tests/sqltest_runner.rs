@@ -293,49 +293,69 @@ fn run_sqlite_cli(cli: &Path, db_path: &Path, sql: &str) -> Result<Vec<String>, 
     use std::io::Write as _;
     use std::process::Stdio;
 
+    const BOUNDARY: &str = "__SQLTEST_STMT_BOUNDARY__";
+
     let batches = group_sql_batches(sql);
-    let mut last_output = String::new();
-    for stmt in batches {
-        let mut stmt_cmd = Command::new(cli);
-        stmt_cmd
-            .args([
-                "-batch",
-                "-noheader",
-                "-list",
-                "-separator",
-                "|",
-                "-nullvalue",
-                "NULL",
-            ])
-            .arg(db_path)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = stmt_cmd
-            .spawn()
-            .map_err(|e| format!("failed to spawn {}: {e}", cli.display()))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(b"PRAGMA legacy_alter_table = OFF;\n")
-                .and_then(|()| stdin.write_all(stmt.as_bytes()))
-                .and_then(|()| stdin.write_all(b"\n"))
-                .map_err(|e| format!("failed to write UTF-8 SQL to {}: {e}", cli.display()))?;
-        }
-        let output = child
-            .wait_with_output()
-            .map_err(|e| format!("failed to wait for {}: {e}", cli.display()))?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            return Err(if stderr.is_empty() {
-                format!("sqlite3 exited with status {}", output.status)
-            } else {
-                stderr
-            });
-        }
-        last_output = String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n");
+    if batches.is_empty() {
+        return Ok(Vec::new());
     }
 
-    Ok(split_output_lines(&last_output))
+    let mut script = String::from(".bail on\nPRAGMA legacy_alter_table = OFF;\n");
+    for (idx, stmt) in batches.iter().enumerate() {
+        if idx > 0 {
+            script.push_str(".print ");
+            script.push_str(BOUNDARY);
+            script.push('\n');
+        }
+        script.push_str(stmt);
+        script.push('\n');
+    }
+
+    let mut cmd = Command::new(cli);
+    cmd.args([
+        "-batch",
+        "-noheader",
+        "-list",
+        "-separator",
+        "|",
+        "-nullvalue",
+        "NULL",
+    ])
+    .arg(db_path)
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to spawn {}: {e}", cli.display()))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(script.as_bytes())
+            .map_err(|e| format!("failed to write UTF-8 SQL to {}: {e}", cli.display()))?;
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("failed to wait for {}: {e}", cli.display()))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            format!("sqlite3 exited with status {}", output.status)
+        } else {
+            stderr
+        });
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n");
+    let last_output = if batches.len() > 1 {
+        let marker = format!("{BOUNDARY}\n");
+        stdout
+            .rsplit_once(&marker)
+            .map_or(stdout.as_str(), |(_, tail)| tail)
+    } else {
+        stdout.as_str()
+    };
+
+    Ok(split_output_lines(last_output))
 }
 
 const PYTHON_ORACLE_SCRIPT: &str = r#"

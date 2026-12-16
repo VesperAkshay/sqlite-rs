@@ -438,6 +438,28 @@ impl<R: QueryReader> RowStream<R> for TableScanStream<'_> {
         }
 
         let schema = self.schema.as_ref();
+        if let Some(layout) = schema.without_rowid_layout() {
+            let specs = layout.index_specs();
+            let entries = ctx.reader.seek_index_range_with_metrics(
+                super::executor::IndexSeekRequest {
+                    root_page: schema.root_page,
+                    specs: &specs,
+                    eq_prefix: &[],
+                    range_lower: None,
+                    range_upper: None,
+                    reverse: false,
+                },
+                ctx.stats,
+            )?;
+            self.exhausted = true;
+            for entry in entries {
+                self.buf
+                    .push_back(crate::schema::without_rowid::decode_without_rowid_record(
+                        schema, &entry,
+                    )?);
+            }
+            return Ok(self.buf.pop_front());
+        }
         let batch_cap = self.batch_cap;
         let mut last_rowid: Option<i64> = None;
         let mut stopped_early = false;

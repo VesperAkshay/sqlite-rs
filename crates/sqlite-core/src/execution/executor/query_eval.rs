@@ -263,6 +263,30 @@ pub(super) fn eval_row_stream<R: QueryReader>(
     match op {
         PhysicalOperator::ConstantRow => Ok(vec![Vec::new()]),
         PhysicalOperator::TableScan { schema } => {
+            if let Some(layout) = schema.without_rowid_layout() {
+                let specs = layout.index_specs();
+                let entries = reader.seek_index_range_with_metrics(
+                    IndexSeekRequest {
+                        root_page: schema.root_page,
+                        specs: &specs,
+                        eq_prefix: &[],
+                        range_lower: None,
+                        range_upper: None,
+                        reverse: false,
+                    },
+                    stats,
+                )?;
+                stats.rows_materialized = stats
+                    .rows_materialized
+                    .saturating_add(u64::try_from(entries.len()).unwrap_or(u64::MAX));
+                let mut rows = Vec::with_capacity(entries.len());
+                for entry in entries {
+                    rows.push(crate::schema::without_rowid::decode_without_rowid_record(
+                        schema, &entry,
+                    )?);
+                }
+                return Ok(rows);
+            }
             let cells = reader.read_table_with_metrics(schema.root_page, stats)?;
             stats.rows_materialized = stats
                 .rows_materialized
@@ -735,8 +759,50 @@ pub(in crate::execution) fn materialize_index_entry<R: QueryReader>(
             && let Some(Value::Integer(rowid)) = entry.last()
         {
             row[alias_idx] = Value::Integer(*rowid);
+        } else if schema.without_rowid {
+            let plain_cols: Vec<Option<usize>> =
+                index.columns.iter().map(|c| c.column_index).collect();
+            let suffix = crate::schema::without_rowid::without_rowid_secondary_index_suffix(
+                schema,
+                &plain_cols,
+            );
+            let base = index.columns.len();
+            for (offset, col_idx) in suffix.into_iter().enumerate() {
+                if let Some(val) = entry.get(base + offset) {
+                    row[col_idx] = val.clone();
+                }
+            }
         }
         Ok(Some(row))
+    } else if schema.without_rowid {
+        let Some(layout) = schema.without_rowid_layout() else {
+            return Err(EngineError::Execution(format!(
+                "missing WITHOUT ROWID layout for '{}'",
+                schema.name
+            )));
+        };
+        let pk = crate::schema::without_rowid::extract_pk_from_secondary_index_entry(
+            schema, index, entry,
+        )?;
+        let specs = layout.index_specs();
+        let mut matched = reader.seek_index_range_with_metrics(
+            IndexSeekRequest {
+                root_page: schema.root_page,
+                specs: &specs,
+                eq_prefix: &pk,
+                range_lower: None,
+                range_upper: None,
+                reverse: false,
+            },
+            stats,
+        )?;
+        if let Some(row_entry) = matched.pop() {
+            Ok(Some(
+                crate::schema::without_rowid::decode_without_rowid_record(schema, &row_entry)?,
+            ))
+        } else {
+            Ok(None)
+        }
     } else if let Some(Value::Integer(rowid)) = entry.last() {
         Ok(reader
             .lookup_table_row_with_metrics(schema.root_page, *rowid, stats)?

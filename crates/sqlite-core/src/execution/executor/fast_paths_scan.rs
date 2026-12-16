@@ -45,11 +45,13 @@ pub(super) fn unwrap_table_scan_with_filter(
     op: &PhysicalOperator,
 ) -> Option<(&TableSchema, Option<&Expr>)> {
     match op {
-        PhysicalOperator::TableScan { schema } => Some((schema, None)),
+        PhysicalOperator::TableScan { schema } if !schema.without_rowid => Some((schema, None)),
         PhysicalOperator::Filter {
             input, predicate, ..
         } => match input.as_ref() {
-            PhysicalOperator::TableScan { schema } => Some((schema, Some(predicate))),
+            PhysicalOperator::TableScan { schema } if !schema.without_rowid => {
+                Some((schema, Some(predicate)))
+            }
             _ => None,
         },
         _ => None,
@@ -497,7 +499,7 @@ pub(super) fn unwrap_index_scan_with_filter(
             in_list,
             reverse,
             covering,
-        } => Some((
+        } if !schema.without_rowid => Some((
             IndexScanPlanRef {
                 schema,
                 index,
@@ -522,7 +524,7 @@ pub(super) fn unwrap_index_scan_with_filter(
                 in_list,
                 reverse,
                 covering,
-            } => Some((
+            } if !schema.without_rowid => Some((
                 IndexScanPlanRef {
                     schema,
                     index,

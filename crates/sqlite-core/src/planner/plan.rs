@@ -30,6 +30,8 @@ pub enum LogicalPlan {
         constraints: Vec<TableConstraint>,
         /// Whether `STRICT` table mode is enabled.
         strict: bool,
+        /// Whether `WITHOUT ROWID` clustered primary-key mode is enabled.
+        without_rowid: bool,
         /// Original `CREATE TABLE` SQL text.
         raw_sql: String,
     },
@@ -651,6 +653,7 @@ impl PlanBuilder {
                 columns,
                 constraints,
                 strict,
+                without_rowid,
                 raw_sql,
             } => {
                 validate_create_table_checks(&name, &columns, &constraints)?;
@@ -659,6 +662,7 @@ impl PlanBuilder {
                     columns,
                     constraints,
                     strict,
+                    without_rowid,
                     raw_sql,
                 })
             }
@@ -1751,6 +1755,8 @@ fn synthesized_table_schema(name: &str, columns: Vec<ColumnSchema>) -> TableSche
         checks: Vec::new(),
         foreign_keys: Vec::new(),
         strict: false,
+        without_rowid: false,
+        without_rowid_layout: None,
         gen_eval_order: Vec::new(),
         raw_sql: String::new(),
     }
@@ -2301,6 +2307,8 @@ fn sqlite_schema_virtual_table() -> TableSchema {
         checks: Vec::new(),
         foreign_keys: Vec::new(),
         strict: false,
+        without_rowid: false,
+        without_rowid_layout: None,
         gen_eval_order: Vec::new(),
         raw_sql: "CREATE TABLE sqlite_schema(type text,name text,tbl_name text,rootpage integer,sql text)"
             .to_owned(),
@@ -3781,6 +3789,20 @@ fn resolve_upsert_clause(
                     .is_none_or(|c| c == target.schema.columns[resolved_cols[0].0].collation)
             {
                 Some(UpsertConflictTarget::RowidAlias)
+            } else if let Some(layout) = target.schema.without_rowid_layout()
+                && layout.pk_col_indices.len() == resolved_cols.len()
+                && layout
+                    .pk_col_indices
+                    .iter()
+                    .zip(layout.pk_collations.iter())
+                    .all(|(&pk_col, &pk_coll)| {
+                        resolved_cols.iter().any(|(col_idx, explicit_coll)| {
+                            *col_idx == pk_col && explicit_coll.is_none_or(|c| c == pk_coll)
+                        })
+                    })
+                && t.where_clause.is_none()
+            {
+                Some(UpsertConflictTarget::RowidAlias)
             } else if let Some((idx_pos, _)) = target.indexes.iter().enumerate().find(|(_, idx)| {
                 idx.schema.unique
                     && idx.schema.columns.len() == resolved_cols.len()
@@ -4075,6 +4097,7 @@ mod tests {
                 columns,
                 constraints,
                 strict,
+                without_rowid: _,
                 raw_sql,
             } = crate::sql::parse_statement(
                 "CREATE TABLE Items (id INTEGER PRIMARY KEY, code TEXT NOT NULL);",

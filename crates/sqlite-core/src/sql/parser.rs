@@ -662,14 +662,29 @@ impl Parser<'_> {
 
         self.expect_kind(&TokenKind::RParen)?;
         let mut strict = false;
+        let mut without_rowid = false;
         loop {
             if self.consume_ident_eq("STRICT") {
+                if strict {
+                    return Err(self.error_here("duplicate STRICT table option"));
+                }
                 strict = true;
+            } else if self.consume_ident_eq("WITHOUT") {
+                if !self.consume_ident_eq("ROWID") {
+                    return Err(self.error_here("expected ROWID after WITHOUT"));
+                }
+                if without_rowid {
+                    return Err(self.error_here("duplicate WITHOUT ROWID table option"));
+                }
+                without_rowid = true;
             } else {
                 break;
             }
             if !self.consume_kind(&TokenKind::Comma) {
                 break;
+            }
+            if !self.peek_ident_eq("STRICT") && !self.peek_ident_eq("WITHOUT") {
+                return Err(self.error_here("expected table option after ','"));
             }
         }
         let end_byte = self
@@ -684,6 +699,7 @@ impl Parser<'_> {
             columns,
             constraints,
             strict,
+            without_rowid,
             raw_sql,
         })
     }

@@ -4,6 +4,7 @@ pub mod catalog;
 pub(crate) mod drop_column;
 pub mod stats;
 pub mod table;
+pub(crate) mod without_rowid;
 
 use std::fmt;
 

@@ -393,6 +393,8 @@ impl DatabaseFile {
                 page_count: 0,
                 write_version: 1,
                 read_version: 1,
+                largest_root_btree_page: 0,
+                incremental_vacuum: 0,
             };
             self.usable_size = page_size.as_usize();
             self.page_size = page_size;
@@ -431,6 +433,8 @@ impl DatabaseFile {
                 page_count: 0,
                 write_version: 1,
                 read_version: 1,
+                largest_root_btree_page: 0,
+                incremental_vacuum: 0,
             };
             let lock_file = file.try_clone()?;
             return Ok(Self {
@@ -1100,6 +1104,8 @@ impl MemoryPageStore {
                     page_count: 0,
                     write_version: 1,
                     read_version: 1,
+                    largest_root_btree_page: 0,
+                    incremental_vacuum: 0,
                 },
                 page_size,
                 usable_size: page_size.as_usize(),

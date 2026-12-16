@@ -743,6 +743,51 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> WriteTransaction<'_,
         self.manager.pager.clear_savepoint_undo();
     }
 
+    /// Configures `auto_vacuum` header fields (`[52..56]` and `[64..68]`) on Page 1.
+    ///
+    /// # Errors
+    /// Returns [`TransactionError`] on pager or storage failure.
+    pub fn configure_auto_vacuum_header(
+        &mut self,
+        mode: sqlite_types::AutoVacuumMode,
+    ) -> Result<(), TransactionError> {
+        self.prepare_btree_mutation()?;
+        let page_size = self.manager.pager.page_size().as_usize();
+        if self.initial_db_pages >= 1 {
+            self.snapshot_pre_image(PageId::new(1).map_err(PagerError::from)?, page_size)?;
+        }
+        self.manager.pager.configure_auto_vacuum_header(mode)?;
+        self.maybe_spill_dirty_pages()?;
+        Ok(())
+    }
+
+    /// Runs `auto_vacuum` compaction steps (`None` = full, `Some(n)` = up to `n` steps).
+    ///
+    /// # Errors
+    /// Returns [`TransactionError`] on pager, freelist, or pointer-map failure.
+    pub fn run_auto_vacuum_steps(
+        &mut self,
+        max_steps: Option<u32>,
+    ) -> Result<u32, TransactionError> {
+        let initial_db_pages = self.initial_db_pages;
+        let is_wal_mode = self.is_wal_mode;
+        let journaled_pages = &self.journaled_pages;
+        let pre_images = &mut self.pre_images;
+        let moved =
+            self.manager
+                .pager
+                .run_auto_vacuum_steps_with_preimages(max_steps, |pid, orig| {
+                    if !is_wal_mode
+                        && pid.get() <= initial_db_pages
+                        && !journaled_pages.contains(&pid)
+                    {
+                        pre_images.entry(pid).or_insert_with(|| orig.to_vec());
+                    }
+                })?;
+        self.maybe_spill_dirty_pages()?;
+        Ok(moved)
+    }
+
     fn update_max_rowids_after_mutations(&mut self, ops: &[BtreeMutation]) {
         for op in ops {
             match op {

@@ -45,6 +45,23 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> WriteTransaction<'_,
             return Ok(TransactionState::Committed);
         }
 
+        if self.manager.pager.auto_vacuum_mode() == sqlite_types::AutoVacuumMode::Full {
+            let initial_db_pages = self.initial_db_pages;
+            let is_wal_mode = self.is_wal_mode;
+            let journaled_pages = &self.journaled_pages;
+            let pre_images = &mut self.pre_images;
+            self.manager
+                .pager
+                .run_auto_vacuum_steps_with_preimages(None, |pid, orig| {
+                    if !is_wal_mode
+                        && pid.get() <= initial_db_pages
+                        && !journaled_pages.contains(&pid)
+                    {
+                        pre_images.entry(pid).or_insert_with(|| orig.to_vec());
+                    }
+                })?;
+        }
+
         if self.is_wal_mode {
             #[cfg(feature = "write-profile")]
             let commit_t0 = Instant::now();

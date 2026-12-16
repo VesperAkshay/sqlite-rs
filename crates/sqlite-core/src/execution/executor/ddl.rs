@@ -1,9 +1,9 @@
 use super::{
     BtreeMutation, Database, EngineError, ExecutionResult, ExecutionStats, JournalStore,
     LockableStore, PhysicalPlan, QueryResult, SchemaState, Value, WritablePageStore,
-    WriteTransaction, build_vacuum_shadow_pages, check_constraint_passes, eval_expr_with_params,
-    execute_delete, execute_insert_with_ops, execute_update, execute_write_pragma,
-    explain_physical_plan, materialize_row, run_query_with_metrics, with_session_counters,
+    WriteTransaction, check_constraint_passes, eval_expr_with_params, execute_delete,
+    execute_insert_with_ops, execute_update, execute_write_pragma, explain_physical_plan,
+    materialize_row, run_query_with_metrics, with_session_counters,
 };
 
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
@@ -23,14 +23,16 @@ pub(super) fn execute_in_tx_ref<S: LockableStore + WritablePageStore, J: Journal
             columns,
             constraints,
             strict,
+            without_rowid,
             raw_sql,
         } => {
-            schema.catalog.create_table(
+            schema.catalog.create_table_with_options(
                 tx,
                 name.clone(),
                 columns.clone(),
                 constraints.clone(),
                 *strict,
+                *without_rowid,
                 raw_sql.clone(),
             )?;
             schema.bump_generation();
@@ -247,12 +249,25 @@ pub(super) fn execute_in_tx_ref<S: LockableStore + WritablePageStore, J: Journal
                     let mut cols = tbl.columns.clone();
                     cols.push(new_col.clone());
                     let rowid_alias_idx = tbl.rowid_alias_index();
-                    let cells = tx.read_table(tbl.root_page)?;
-                    for cell in &cells {
-                        let mut row_vals = materialize_row(tbl, cell);
-                        if let Some(alias_idx) = rowid_alias_idx {
-                            row_vals[alias_idx] = Value::Integer(cell.rowid);
+                    let mut rows_to_check: Vec<Vec<Value>> = Vec::new();
+                    if tbl.without_rowid {
+                        for entry in tx.read_index(tbl.root_page)? {
+                            rows_to_check.push(
+                                crate::schema::without_rowid::decode_without_rowid_record(
+                                    tbl, &entry,
+                                )?,
+                            );
                         }
+                    } else {
+                        for cell in &tx.read_table(tbl.root_page)? {
+                            let mut row_vals = materialize_row(tbl, cell);
+                            if let Some(alias_idx) = rowid_alias_idx {
+                                row_vals[alias_idx] = Value::Integer(cell.rowid);
+                            }
+                            rows_to_check.push(row_vals);
+                        }
+                    }
+                    for mut row_vals in rows_to_check {
                         row_vals.push(new_col.default_value.clone());
                         for check_expr in &column.checks {
                             let val =
@@ -301,12 +316,20 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
             return Err(EngineError::Execution(format!("unknown database {name}")));
         }
 
+        let pending_mode = self.pending_auto_vacuum;
         let schema = &mut self.schema;
         let result = self.tx_manager.run_vacuum(|pager, validation_cookie| {
             schema.loaded_schema_cookie = None;
             schema.refresh_from_pager(pager, validation_cookie)?;
-            build_vacuum_shadow_pages(pager, &schema.catalog)
+            crate::execution::vacuum::build_vacuum_shadow_pages_with_mode(
+                pager,
+                &schema.catalog,
+                pending_mode,
+            )
         });
+        if result.is_ok() {
+            self.pending_auto_vacuum = None;
+        }
         match result {
             Ok(()) => {
                 self.schema.reload(&mut self.tx_manager)?;

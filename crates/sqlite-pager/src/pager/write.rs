@@ -221,13 +221,14 @@ impl<S: WritablePageStore> Pager<S> {
             page_one,
             guard.base_gen(),
         );
-        let (first_trunk, total_free) = if let Ok(p1) =
+        let (first_trunk, total_free, largest_root_btree_page) = if let Ok(p1) =
             guard.batch_frame_slice(page_one, p1_clean_key)
-            && p1.len() >= 40
+            && p1.len() >= 56
         {
             (
                 u32::from_be_bytes([p1[32], p1[33], p1[34], p1[35]]),
                 u32::from_be_bytes([p1[36], p1[37], p1[38], p1[39]]),
+                u32::from_be_bytes([p1[52], p1[53], p1[54], p1[55]]),
             )
         } else {
             let mut p1 = guard.alloc_buffer(page_len);
@@ -237,17 +238,18 @@ impl<S: WritablePageStore> Pager<S> {
                 p1_clean_key,
                 &mut p1,
             );
-            let pair = if res.is_ok() && p1.len() >= 40 {
+            let triple = if res.is_ok() && p1.len() >= 56 {
                 (
                     u32::from_be_bytes([p1[32], p1[33], p1[34], p1[35]]),
                     u32::from_be_bytes([p1[36], p1[37], p1[38], p1[39]]),
+                    u32::from_be_bytes([p1[52], p1[53], p1[54], p1[55]]),
                 )
             } else {
-                (0, 0)
+                (0, 0, 0)
             };
             guard.recycle_buffer(p1);
             res?;
-            pair
+            triple
         };
 
         let mut batch_undo_ops = std::mem::take(&mut self.batch_undo_ops);
@@ -279,6 +281,8 @@ impl<S: WritablePageStore> Pager<S> {
             allocated: Vec::new(),
             freed: Vec::new(),
             reused_freelist: false,
+            auto_vacuum_enabled: largest_root_btree_page > 0,
+            modified_pages: Vec::new(),
             scratch: batch_scratch,
             rightmost_hints,
             on_first_dirty: &mut on_first_dirty,
@@ -414,6 +418,39 @@ impl<S: WritablePageStore> Pager<S> {
                         return Err(deferred);
                     }
                     return Err(PagerError::Btree(err));
+                }
+            }
+
+            if ws.auto_vacuum_enabled {
+                let touched = std::mem::take(&mut ws.modified_pages);
+                for pgno in touched {
+                    if sqlite_types::is_ptrmap_page(pgno, usable_size) {
+                        continue;
+                    }
+                    let is_btree = {
+                        let page = ws.current_page(pgno).map_err(PagerError::Btree)?;
+                        let hdr_off = if pgno == 1 { 100 } else { 0 };
+                        page.get(hdr_off)
+                            .is_some_and(|b| matches!(b, 0x02 | 0x05 | 0x0a | 0x0d))
+                    };
+                    if is_btree {
+                        sqlite_types::ptrmap_sync_page_children(&mut ws, pgno)
+                            .map_err(PagerError::Btree)?;
+                    }
+                }
+                let freed_copy = ws.freed.clone();
+                for freed_pg in freed_copy {
+                    if freed_pg >= 3 && !sqlite_types::is_ptrmap_page(freed_pg, usable_size) {
+                        sqlite_types::ptrmap_put(
+                            &mut ws,
+                            freed_pg,
+                            sqlite_types::PtrMapEntry {
+                                kind: sqlite_types::PtrMapType::FreePage,
+                                parent: 0,
+                            },
+                        )
+                        .map_err(PagerError::Btree)?;
+                    }
                 }
             }
 
@@ -681,16 +718,48 @@ impl<S: WritablePageStore> Pager<S> {
             )));
         }
 
+        let largest_root = u32::from_be_bytes([p1_buf[52], p1_buf[53], p1_buf[54], p1_buf[55]]);
+        let auto_vacuum_enabled = largest_root > 0;
         let (new_id, mut dirty_batch, new_count) = if total_free > 0 {
             let (id, batch) = self.pop_freelist_page_batch(&mut p1_buf, old_count, leaf)?;
             (id, batch, old_count)
         } else {
-            let grown = old_count
+            let mut grown = old_count
                 .checked_add(1)
                 .ok_or(PagerError::InvalidPageId(u32::MAX))?;
+            let mut batch = Vec::with_capacity(2);
+            if auto_vacuum_enabled && sqlite_types::is_ptrmap_page(grown, usable) {
+                let ptrmap_id = PageId::new(grown)?;
+                batch.push((ptrmap_id, vec![0_u8; page_len]));
+                grown = grown
+                    .checked_add(1)
+                    .ok_or(PagerError::InvalidPageId(u32::MAX))?;
+            }
             let id = PageId::new(grown)?;
-            (id, vec![(id, leaf)], grown)
+            batch.push((id, leaf));
+            (id, batch, grown)
         };
+        if auto_vacuum_enabled {
+            let new_largest = largest_root.max(new_id.get());
+            p1_buf[52..56].copy_from_slice(&new_largest.to_be_bytes());
+            if new_id.get() >= 3 && !sqlite_types::is_ptrmap_page(new_id.get(), usable) {
+                let ptrmap_pg = sqlite_types::ptrmap_page_for(new_id.get(), usable);
+                if let Some(offset) = sqlite_types::ptrmap_entry_offset(new_id.get(), usable) {
+                    if let Some((_, pm_buf)) =
+                        dirty_batch.iter_mut().find(|(id, _)| id.get() == ptrmap_pg)
+                    {
+                        pm_buf[offset] = sqlite_types::PtrMapType::RootPage as u8;
+                        pm_buf[offset + 1..offset + 5].copy_from_slice(&0_u32.to_be_bytes());
+                    } else {
+                        let pm_id = PageId::new(ptrmap_pg)?;
+                        let mut ptrmap_buf = self.acquire(pm_id)?.as_slice().to_vec();
+                        ptrmap_buf[offset] = sqlite_types::PtrMapType::RootPage as u8;
+                        ptrmap_buf[offset + 1..offset + 5].copy_from_slice(&0_u32.to_be_bytes());
+                        dirty_batch.push((pm_id, ptrmap_buf));
+                    }
+                }
+            }
+        }
         patch_header_bytes(&mut p1_buf, new_count, bump_change_counter, false);
         dirty_batch.insert(0, (p1, p1_buf));
 
@@ -802,5 +871,193 @@ impl<S: WritablePageStore> Pager<S> {
         drop(guard);
         self.push_captured_preimages_to_active_undo(pre_images, max_undo_bytes);
         Ok(())
+    }
+
+    /// Sets Page 1's `largest_root_btree_page` (`[52..56]`) and `incremental_vacuum` (`[64..68]`)
+    /// header fields, allocating Page 2 as the initial pointer-map page when enabling auto-vacuum
+    /// on an empty database (`page_count <= 1`).
+    ///
+    /// # Errors
+    /// Returns [`PagerError`] if page reads/allocations fail.
+    pub fn configure_auto_vacuum_header(
+        &mut self,
+        mode: sqlite_types::AutoVacuumMode,
+    ) -> Result<(), PagerError> {
+        let p1 = PageId::new(1).map_err(PagerError::Storage)?;
+        let page_len = self.store.page_size().as_usize();
+        let old_count = self.page_count();
+        let mut p1_buf = if old_count == 0 {
+            let mut buf = vec![0_u8; page_len];
+            sqlite_storage::init_empty_database_page_one(&mut buf, self.store.page_size());
+            buf
+        } else {
+            self.acquire(p1)?.as_slice().to_vec()
+        };
+        let (largest_root, incr_val, mut new_count) = match mode {
+            sqlite_types::AutoVacuumMode::None => (0_u32, 0_u32, old_count.max(1)),
+            sqlite_types::AutoVacuumMode::Full => (1_u32, 0_u32, old_count.max(2)),
+            sqlite_types::AutoVacuumMode::Incremental => (1_u32, 1_u32, old_count.max(2)),
+        };
+        let existing_largest = u32::from_be_bytes([p1_buf[52], p1_buf[53], p1_buf[54], p1_buf[55]]);
+        let effective_largest = if largest_root == 0 {
+            0
+        } else {
+            existing_largest.max(largest_root)
+        };
+        if old_count > 1 && existing_largest > 0 {
+            new_count = old_count;
+        }
+        p1_buf[52..56].copy_from_slice(&effective_largest.to_be_bytes());
+        p1_buf[64..68].copy_from_slice(&incr_val.to_be_bytes());
+        patch_header_bytes(&mut p1_buf, new_count, !self.change_counter_updated, false);
+        let mut batch = vec![(p1, p1_buf)];
+        if new_count >= 2 && old_count < 2 {
+            let p2 = PageId::new(2).map_err(PagerError::Storage)?;
+            batch.push((p2, vec![0_u8; page_len]));
+        }
+        let pre_images = self.capture_preimages_for_active_undo(&batch, old_count)?;
+        let mut guard = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.apply_dirty_batch(batch, new_count)?;
+        let max_undo_bytes = guard.max_dirty_pages().saturating_mul(page_len);
+        drop(guard);
+        self.push_captured_preimages_to_active_undo(pre_images, max_undo_bytes);
+        self.change_counter_updated = true;
+        Ok(())
+    }
+
+    /// Runs `auto_vacuum` compaction (`None` = full pass, `Some(n)` = up to `n` incremental steps).
+    ///
+    /// # Errors
+    /// Returns [`PagerError`] on freelist/pointer-map corruption or I/O failure.
+    pub fn run_auto_vacuum_steps(&mut self, max_steps: Option<u32>) -> Result<u32, PagerError> {
+        self.run_auto_vacuum_steps_with_preimages(max_steps, |_, _| {})
+    }
+
+    /// Runs `auto_vacuum` compaction while notifying `on_first_dirty` for any clean page dirtied
+    /// during relocation.
+    ///
+    /// # Errors
+    /// Returns [`PagerError`] on freelist/pointer-map corruption or I/O failure.
+    pub fn run_auto_vacuum_steps_with_preimages<F>(
+        &mut self,
+        max_steps: Option<u32>,
+        mut on_first_dirty: F,
+    ) -> Result<u32, PagerError>
+    where
+        F: FnMut(PageId, &[u8]),
+    {
+        let old_count = self.page_count();
+        if old_count <= 2 {
+            return Ok(0);
+        }
+        let page_len = self.store.page_size().as_usize();
+        let usable_size = self.store.usable_size();
+        let p1_id = PageId::new(1)?;
+        let (first_trunk, total_free, largest_root) = {
+            let p1 = self.acquire(p1_id)?;
+            let bytes = p1.as_slice();
+            if bytes.len() < 56 {
+                return Ok(0);
+            }
+            (
+                u32::from_be_bytes([bytes[32], bytes[33], bytes[34], bytes[35]]),
+                u32::from_be_bytes([bytes[36], bytes[37], bytes[38], bytes[39]]),
+                u32::from_be_bytes([bytes[52], bytes[53], bytes[54], bytes[55]]),
+            )
+        };
+        if largest_root == 0 || total_free == 0 {
+            return Ok(0);
+        }
+        let mut guard = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut ws = PagerBatchWorkspace {
+            store: &mut self.store,
+            wal_overlay: self.wal_overlay.as_ref(),
+            spilled_wal_frames: &self.spilled_wal_frames,
+            cache: &mut guard,
+            page_len,
+            usable_size,
+            next_free: old_count + 1,
+            first_trunk,
+            total_free,
+            undo: Vec::new(),
+            undo_ranges: Vec::new(),
+            undo_arena: Vec::new(),
+            allocated: Vec::new(),
+            freed: Vec::new(),
+            reused_freelist: false,
+            auto_vacuum_enabled: true,
+            modified_pages: Vec::new(),
+            scratch: Vec::new(),
+            rightmost_hints: Vec::new(),
+            on_first_dirty: &mut on_first_dirty,
+            deferred_error: None,
+        };
+        let mut db_size = old_count;
+        let moved = match max_steps {
+            None => sqlite_types::run_auto_vacuum_pass(&mut ws, &mut db_size, largest_root)
+                .map_err(PagerError::Btree)?,
+            Some(limit) => {
+                let mut count = 0_u32;
+                let max_iters = if limit == 0 { u32::MAX } else { limit };
+                while count < max_iters
+                    && sqlite_types::run_incremental_vacuum_step(
+                        &mut ws,
+                        &mut db_size,
+                        largest_root,
+                    )
+                    .map_err(PagerError::Btree)?
+                {
+                    count += 1;
+                }
+                count
+            }
+        };
+        if db_size < old_count {
+            let mut p1_buf = ws.take_page_buf(1).map_err(PagerError::Btree)?;
+            patch_header_bytes(&mut p1_buf, db_size, !self.change_counter_updated, false);
+            ws.put_modified(1, p1_buf);
+            ws.cache.set_logical_page_count(db_size);
+            ws.cache.discard_dirty_above(db_size);
+        }
+        drop(guard);
+        if db_size < old_count {
+            self.spilled_wal_frames.retain(|id, _| id.get() <= db_size);
+        }
+        self.change_counter_updated = true;
+        Ok(moved)
+    }
+}
+
+impl<S: super::PageStore> Pager<S> {
+    /// Returns the active [`sqlite_types::AutoVacuumMode`] decoded from Page 1 (or `None` if empty).
+    pub fn auto_vacuum_mode(&self) -> sqlite_types::AutoVacuumMode {
+        if self.page_count() == 0 {
+            return sqlite_types::AutoVacuumMode::None;
+        }
+        let Ok(p1_id) = PageId::new(1) else {
+            return sqlite_types::AutoVacuumMode::None;
+        };
+        let Ok(p1) = self.acquire(p1_id) else {
+            return sqlite_types::AutoVacuumMode::None;
+        };
+        let bytes = p1.as_slice();
+        if bytes.len() < 68 {
+            return sqlite_types::AutoVacuumMode::None;
+        }
+        let largest_root = u32::from_be_bytes([bytes[52], bytes[53], bytes[54], bytes[55]]);
+        let incr = u32::from_be_bytes([bytes[64], bytes[65], bytes[66], bytes[67]]);
+        if largest_root == 0 {
+            sqlite_types::AutoVacuumMode::None
+        } else if incr != 0 {
+            sqlite_types::AutoVacuumMode::Incremental
+        } else {
+            sqlite_types::AutoVacuumMode::Full
+        }
     }
 }

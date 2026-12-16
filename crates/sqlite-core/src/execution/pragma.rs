@@ -130,11 +130,42 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> PragmaStoreReader
 
 #[must_use]
 pub(crate) fn is_mutating_pragma(name: &str, arg: Option<&PragmaArg>) -> bool {
+    if name.eq_ignore_ascii_case("incremental_vacuum") {
+        return true;
+    }
     arg.is_some()
         && (name.eq_ignore_ascii_case("user_version")
             || name.eq_ignore_ascii_case("application_id")
             || name.eq_ignore_ascii_case("journal_mode")
-            || name.eq_ignore_ascii_case("synchronous"))
+            || name.eq_ignore_ascii_case("synchronous")
+            || name.eq_ignore_ascii_case("auto_vacuum"))
+}
+
+/// Parses `PRAGMA auto_vacuum = NONE | FULL | INCREMENTAL | 0 | 1 | 2`.
+pub(crate) fn parse_auto_vacuum_arg(
+    arg: &PragmaArg,
+) -> Result<sqlite_types::AutoVacuumMode, EngineError> {
+    match arg {
+        PragmaArg::Integer(0) => Ok(sqlite_types::AutoVacuumMode::None),
+        PragmaArg::Integer(1) => Ok(sqlite_types::AutoVacuumMode::Full),
+        PragmaArg::Integer(2) => Ok(sqlite_types::AutoVacuumMode::Incremental),
+        PragmaArg::Ident(s) | PragmaArg::String(s) => {
+            if s.eq_ignore_ascii_case("NONE") || s == "0" {
+                Ok(sqlite_types::AutoVacuumMode::None)
+            } else if s.eq_ignore_ascii_case("FULL") || s == "1" {
+                Ok(sqlite_types::AutoVacuumMode::Full)
+            } else if s.eq_ignore_ascii_case("INCREMENTAL") || s == "2" {
+                Ok(sqlite_types::AutoVacuumMode::Incremental)
+            } else {
+                Err(EngineError::Execution(format!(
+                    "invalid auto_vacuum mode '{s}'"
+                )))
+            }
+        }
+        PragmaArg::Integer(_) => Err(EngineError::Execution(
+            "invalid auto_vacuum mode".to_owned(),
+        )),
+    }
 }
 
 pub(crate) fn execute_read_pragma<R: PragmaStoreReader>(
@@ -152,6 +183,27 @@ pub(crate) fn execute_read_pragma<R: PragmaStoreReader>(
         "page_size" => read_page_size_pragma(reader, arg),
         "page_count" => read_page_count_pragma(reader, arg),
         "freelist_count" => read_freelist_count_pragma(reader, arg),
+        "auto_vacuum" => {
+            expect_no_arg("auto_vacuum", arg)?;
+            if reader.page_count() == 0 {
+                return Ok(single_cell_query("auto_vacuum", Value::Integer(0)));
+            }
+            let page1 = reader.read_page_one_bytes()?;
+            let mode = if page1.len() >= 68 {
+                let largest = u32::from_be_bytes([page1[52], page1[53], page1[54], page1[55]]);
+                let incr = u32::from_be_bytes([page1[64], page1[65], page1[66], page1[67]]);
+                if largest == 0 {
+                    0
+                } else if incr != 0 {
+                    2
+                } else {
+                    1
+                }
+            } else {
+                0
+            };
+            Ok(single_cell_query("auto_vacuum", Value::Integer(mode)))
+        }
         "schema_version" => read_schema_version_pragma(reader, arg),
         "user_version" => read_i32_header_pragma(reader, "user_version", 60, arg),
         "application_id" => read_i32_header_pragma(reader, "application_id", 68, arg),
@@ -775,9 +827,27 @@ fn handle_index_list_pragma<R: PragmaStoreReader>(
         seq += 1;
     }
 
+    if table.without_rowid {
+        let existing_autos = rows
+            .iter()
+            .filter(|r| {
+                matches!(r.get(1), Some(Value::Text(n)) if n.to_ascii_lowercase().starts_with("sqlite_autoindex_"))
+            })
+            .count();
+        let pk_name = format!("sqlite_autoindex_{}_{}", table.name, existing_autos + 1);
+        rows.push(vec![
+            Value::Integer(seq),
+            Value::Text(pk_name),
+            Value::Integer(1),
+            Value::Text("pk".to_owned()),
+            Value::Integer(0),
+        ]);
+    }
+
     Ok(ExecutionResult::Query(QueryResult { columns, rows }))
 }
 
+#[allow(clippy::too_many_lines)]
 fn handle_index_info_pragma<R: PragmaStoreReader>(
     reader: &R,
     catalog: &Catalog,
@@ -837,14 +907,55 @@ fn handle_index_info_pragma<R: PragmaStoreReader>(
             })
             .collect();
         if xinfo {
-            rows.push(vec![
-                Value::Integer(i64::try_from(index.columns.len()).unwrap_or(i64::MAX)),
-                Value::Integer(-1),
-                Value::Null,
-                Value::Integer(0),
-                Value::Text("BINARY".to_owned()),
-                Value::Integer(0),
-            ]);
+            if let Some(table) = catalog.get_table(&index.table_name)
+                && let Some(layout) = table.without_rowid_layout()
+            {
+                let plain_cols: Vec<Option<usize>> =
+                    index.columns.iter().map(|c| c.column_index).collect();
+                let suffix = crate::schema::without_rowid::without_rowid_secondary_index_suffix(
+                    table,
+                    &plain_cols,
+                );
+                let base_seq = index.columns.len();
+                for (offset, pk_col_idx) in suffix.into_iter().enumerate() {
+                    let pos_in_pk = layout
+                        .pk_col_indices
+                        .iter()
+                        .position(|&c| c == pk_col_idx)
+                        .unwrap_or(0);
+                    let desc = i64::from(u8::from(
+                        layout.pk_sort_orders.get(pos_in_pk).copied()
+                            == Some(crate::sql::SortDirection::Desc),
+                    ));
+                    let coll_name = match layout
+                        .pk_collations
+                        .get(pos_in_pk)
+                        .copied()
+                        .unwrap_or(sqlite_types::Collation::Binary)
+                    {
+                        sqlite_types::Collation::Binary => "BINARY",
+                        sqlite_types::Collation::NoCase => "NOCASE",
+                        sqlite_types::Collation::Rtrim => "RTRIM",
+                    };
+                    rows.push(vec![
+                        Value::Integer(i64::try_from(base_seq + offset).unwrap_or(i64::MAX)),
+                        Value::Integer(i64::try_from(pk_col_idx).unwrap_or(i64::MAX)),
+                        Value::Text(table.columns[pk_col_idx].name.clone()),
+                        Value::Integer(desc),
+                        Value::Text(coll_name.to_owned()),
+                        Value::Integer(0),
+                    ]);
+                }
+            } else {
+                rows.push(vec![
+                    Value::Integer(i64::try_from(index.columns.len()).unwrap_or(i64::MAX)),
+                    Value::Integer(-1),
+                    Value::Null,
+                    Value::Integer(0),
+                    Value::Text("BINARY".to_owned()),
+                    Value::Integer(0),
+                ]);
+            }
         }
         return Ok(ExecutionResult::Query(QueryResult { columns, rows }));
     }
@@ -988,7 +1099,19 @@ fn run_integrity_check<R: PragmaStoreReader>(
         if ctx.is_full() {
             break;
         }
-        verify_table_btree(reader, table.root_page.get(), None, None, &mut ctx)?;
+        if let Some(layout) = table.without_rowid_layout() {
+            let specs = layout.index_specs();
+            verify_index_btree(
+                reader,
+                table.root_page.get(),
+                Some(&specs),
+                None,
+                None,
+                &mut ctx,
+            )?;
+        } else {
+            verify_table_btree(reader, table.root_page.get(), None, None, &mut ctx)?;
+        }
     }
 
     let schema_indexes = read_schema_index_rows(reader)?;
@@ -1005,6 +1128,17 @@ fn run_integrity_check<R: PragmaStoreReader>(
             None,
             &mut ctx,
         )?;
+    }
+
+    let page1 = reader.read_page_one_bytes()?;
+    let auto_vacuum_enabled =
+        page1.len() >= 56 && u32::from_be_bytes([page1[52], page1[53], page1[54], page1[55]]) > 0;
+    if auto_vacuum_enabled {
+        for pgno in 2..=page_count {
+            if sqlite_types::is_ptrmap_page(pgno, usable_size) {
+                ctx.mark_page(pgno, "ptrmap");
+            }
+        }
     }
 
     for pgno in 1..=page_count {
@@ -1624,6 +1758,72 @@ fn verify_index_table_consistency<R: PragmaStoreReader>(
     for table in catalog.tables() {
         let indexes = catalog.indexes_for_table(&table.name);
         if indexes.is_empty() {
+            continue;
+        }
+        if table.without_rowid {
+            let raw_entries = match scan_index_entries_via_reader(reader, table.root_page) {
+                Ok(entries) => entries,
+                Err(err) => {
+                    ctx.push_error(format!(
+                        "Cannot scan table '{}' for index cross-check: {err}",
+                        table.name
+                    ));
+                    continue;
+                }
+            };
+            let mut decoded_rows = Vec::with_capacity(raw_entries.len());
+            for raw in raw_entries {
+                match crate::schema::without_rowid::decode_without_rowid_record(table, &raw) {
+                    Ok(row) => decoded_rows.push(row),
+                    Err(err) => {
+                        ctx.push_error(format!(
+                            "Cannot decode WITHOUT ROWID row in '{}': {err}",
+                            table.name
+                        ));
+                    }
+                }
+            }
+            for index in indexes {
+                if ctx.is_full() {
+                    break;
+                }
+                let entries = match scan_index_entries_via_reader(reader, index.root_page) {
+                    Ok(e) => e,
+                    Err(err) => {
+                        ctx.push_error(format!(
+                            "Cannot scan index '{}' on table '{}' for cross-check: {err}",
+                            index.name, table.name
+                        ));
+                        continue;
+                    }
+                };
+                let expected_count = if let Some(ref pred) = index.where_clause {
+                    decoded_rows
+                        .iter()
+                        .filter(|row| {
+                            crate::execution::expression::eval_expr_with_params(
+                                pred,
+                                &table.columns,
+                                row,
+                                &[],
+                                &[],
+                            )
+                            .is_ok_and(|v| crate::execution::expression::is_truthy(&v))
+                        })
+                        .count()
+                } else {
+                    decoded_rows.len()
+                };
+                if entries.len() != expected_count {
+                    ctx.push_error(format!(
+                        "Index '{}' has {} entries, table '{}' has {} expected rows",
+                        index.name,
+                        entries.len(),
+                        table.name,
+                        expected_count
+                    ));
+                }
+            }
             continue;
         }
         let table_cells = match scan_table_cells_via_reader(reader, table.root_page) {

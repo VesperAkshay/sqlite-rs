@@ -212,6 +212,8 @@ fn failed_storage_read_does_not_corrupt_cache_or_stats() {
             page_count: 2,
             write_version: 1,
             read_version: 1,
+            largest_root_btree_page: 0,
+            incremental_vacuum: 0,
         },
         page_size: PageSize::new(512).unwrap(),
     };

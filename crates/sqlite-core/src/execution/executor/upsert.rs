@@ -38,28 +38,47 @@ pub(super) fn execute_upsert_rows<S: LockableStore + WritablePageStore, J: Journ
         };
 
         for mut coerced in rows {
-            let highest_existing = tx.max_table_rowid(schema.root_page)?;
-            let mut next_auto_rowid = highest_existing.unwrap_or(0).checked_add(1);
-            if next_auto_rowid.is_none() && fallback_rng_state == 0 {
-                fallback_rng_state = tx.next_fallback_rowid_seed(schema.root_page);
-            }
-            let explicit_rowid_conflict =
-                target.rowid_alias_idx.and_then(|idx| match &coerced[idx] {
-                    Value::Integer(rid) => Some(*rid),
-                    _ => None,
-                });
-
-            let (rowid, _) = resolve_insert_rowid(
-                schema,
-                target.rowid_alias_idx,
-                &mut coerced,
-                &mut next_auto_rowid,
-                &mut fallback_rng_state,
-                |candidate| Ok(tx.lookup_table_row(schema.root_page, candidate)?.is_some()),
-            )?;
+            let (rowid, existing_wr_row, explicit_rowid_conflict) =
+                if let Some(layout) = schema.without_rowid_layout() {
+                    let pk: Vec<Value> = layout
+                        .pk_col_indices
+                        .iter()
+                        .map(|&idx| coerced.get(idx).cloned().unwrap_or(Value::Null))
+                        .collect();
+                    let found = if pk.iter().any(|v| matches!(v, Value::Null)) {
+                        None
+                    } else {
+                        let specs = layout.index_specs();
+                        tx.seek_index_range(schema.root_page, &specs, &pk, None, None, false)?
+                            .pop()
+                    };
+                    (0_i64, found, None)
+                } else {
+                    let highest_existing = tx.max_table_rowid(schema.root_page)?;
+                    let mut next_auto_rowid = highest_existing.unwrap_or(0).checked_add(1);
+                    if next_auto_rowid.is_none() && fallback_rng_state == 0 {
+                        fallback_rng_state = tx.next_fallback_rowid_seed(schema.root_page);
+                    }
+                    let explicit_rowid_conflict =
+                        target.rowid_alias_idx.and_then(|idx| match &coerced[idx] {
+                            Value::Integer(rid) => Some(*rid),
+                            _ => None,
+                        });
+                    let (rowid, _) = resolve_insert_rowid(
+                        schema,
+                        target.rowid_alias_idx,
+                        &mut coerced,
+                        &mut next_auto_rowid,
+                        &mut fallback_rng_state,
+                        |candidate| Ok(tx.lookup_table_row(schema.root_page, candidate)?.is_some()),
+                    )?;
+                    (rowid, None, explicit_rowid_conflict)
+                };
 
             let mut conflicts: Vec<(UpsertConflictTarget, i64)> = Vec::new();
-            if let Some(explicit_rid) = explicit_rowid_conflict
+            if schema.without_rowid && existing_wr_row.is_some() {
+                conflicts.push((UpsertConflictTarget::RowidAlias, 0));
+            } else if let Some(explicit_rid) = explicit_rowid_conflict
                 && tx
                     .lookup_table_row(schema.root_page, explicit_rid)?
                     .is_some()
@@ -167,15 +186,23 @@ pub(super) fn execute_upsert_rows<S: LockableStore + WritablePageStore, J: Journ
                         assignments,
                         where_clause,
                     } => {
-                        let existing_cell = tx
-                            .lookup_table_row(schema.root_page, existing_rid)?
-                            .ok_or_else(|| {
-                                EngineError::Execution(format!(
-                                    "conflicting row {existing_rid} disappeared"
-                                ))
+                        let existing_row: Vec<Value> = if schema.without_rowid {
+                            let raw = existing_wr_row.as_ref().ok_or_else(|| {
+                                EngineError::Execution(
+                                    "conflicting WITHOUT ROWID row disappeared".to_owned(),
+                                )
                             })?;
-                        let existing_row: Vec<Value> =
-                            super::materialize_row_owned(schema, existing_cell);
+                            crate::schema::without_rowid::decode_without_rowid_record(schema, raw)?
+                        } else {
+                            let existing_cell = tx
+                                .lookup_table_row(schema.root_page, existing_rid)?
+                                .ok_or_else(|| {
+                                    EngineError::Execution(format!(
+                                        "conflicting row {existing_rid} disappeared"
+                                    ))
+                                })?;
+                            super::materialize_row_owned(schema, existing_cell)
+                        };
                         if let Some(alias_idx) = target.rowid_alias_idx
                             && alias_idx < coerced.len()
                         {
@@ -235,7 +262,8 @@ pub(super) fn execute_upsert_rows<S: LockableStore + WritablePageStore, J: Journ
                         } else {
                             existing_rid
                         };
-                        if new_rowid != existing_rid
+                        if !schema.without_rowid
+                            && new_rowid != existing_rid
                             && tx.lookup_table_row(schema.root_page, new_rowid)?.is_some()
                         {
                             return Err(EngineError::Constraint {

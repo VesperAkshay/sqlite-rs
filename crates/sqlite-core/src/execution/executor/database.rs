@@ -22,6 +22,7 @@ pub struct Database<S: LockableStore, J> {
     pub(super) temp_store: crate::execution::TempStore,
     pub(super) max_temp_spill_bytes: Option<usize>,
     pub(super) temp_dir: Option<std::path::PathBuf>,
+    pub(super) pending_auto_vacuum: Option<sqlite_types::AutoVacuumMode>,
 }
 
 impl Database<DatabaseFile, FileJournalStore> {
@@ -306,6 +307,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
             temp_store: crate::execution::TempStore::Default,
             max_temp_spill_bytes: None,
             temp_dir: None,
+            pending_auto_vacuum: None,
         })
     }
 

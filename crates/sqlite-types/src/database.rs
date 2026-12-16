@@ -94,6 +94,12 @@ pub struct DatabaseHeader {
 
     /// File format read version (`header[19]`: `1` = rollback journal, `2` = WAL).
     pub read_version: u8,
+
+    /// Largest root B-tree page number (`header[52..56]`: `0` = `auto_vacuum` disabled).
+    pub largest_root_btree_page: u32,
+
+    /// Incremental vacuum flag (`header[64..68]`: `0` = `FULL`, non-zero = `INCREMENTAL`).
+    pub incremental_vacuum: u32,
 }
 
 impl DatabaseHeader {
@@ -107,6 +113,18 @@ impl DatabaseHeader {
     #[must_use]
     pub const fn forces_read_only(&self) -> bool {
         self.write_version > 2
+    }
+
+    /// Returns the decoded [`crate::AutoVacuumMode`] from header offsets 52 and 64.
+    #[must_use]
+    pub const fn auto_vacuum_mode(&self) -> crate::AutoVacuumMode {
+        if self.largest_root_btree_page == 0 {
+            crate::AutoVacuumMode::None
+        } else if self.incremental_vacuum != 0 {
+            crate::AutoVacuumMode::Incremental
+        } else {
+            crate::AutoVacuumMode::Full
+        }
     }
 }
 
@@ -185,11 +203,18 @@ pub fn decode_database_header(database: &[u8]) -> Result<DatabaseHeader, Databas
         u32::try_from(physical_pages).map_err(|_| DatabaseError::InvalidFileSize)?
     };
 
+    let largest_root_btree_page =
+        u32::from_be_bytes([database[52], database[53], database[54], database[55]]);
+    let incremental_vacuum =
+        u32::from_be_bytes([database[64], database[65], database[66], database[67]]);
+
     Ok(DatabaseHeader {
         page_size,
         page_count,
         write_version,
         read_version,
+        largest_root_btree_page,
+        incremental_vacuum,
     })
 }
 
@@ -271,12 +296,27 @@ pub fn decode_database_header_with_file_len(
         .filter(|&usable| usable >= 480)
         .ok_or(DatabaseError::InvalidPageSize(page_size))?;
 
+    let largest_root_btree_page = u32::from_be_bytes([
+        header_bytes[52],
+        header_bytes[53],
+        header_bytes[54],
+        header_bytes[55],
+    ]);
+    let incremental_vacuum = u32::from_be_bytes([
+        header_bytes[64],
+        header_bytes[65],
+        header_bytes[66],
+        header_bytes[67],
+    ]);
+
     Ok((
         DatabaseHeader {
             page_size,
             page_count,
             write_version,
             read_version,
+            largest_root_btree_page,
+            incremental_vacuum,
         },
         usable_size,
     ))

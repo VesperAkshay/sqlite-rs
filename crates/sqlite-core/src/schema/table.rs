@@ -432,6 +432,10 @@ pub struct TableSchema {
     pub foreign_keys: Vec<ForeignKeySchema>,
     /// Whether `STRICT` table mode is enabled.
     pub strict: bool,
+    /// Whether `WITHOUT ROWID` clustered primary-key mode is enabled.
+    pub without_rowid: bool,
+    /// Precomputed `WITHOUT ROWID` physical layout (present iff `without_rowid == true`).
+    pub(crate) without_rowid_layout: Option<crate::schema::without_rowid::WithoutRowidLayout>,
     /// Topologically sorted indices of generated columns (`VIRTUAL` and `STORED`).
     pub gen_eval_order: Vec<usize>,
     /// Original `CREATE TABLE` SQL stored in `sqlite_schema.sql`.
@@ -573,13 +577,37 @@ impl TableSchema {
     /// # Errors
     /// Returns [`SchemaError::InvalidTableDefinition`] when the table has no columns,
     /// duplicate column names, or multiple `PRIMARY KEY` columns.
-    #[allow(clippy::too_many_lines)]
     pub fn from_create_table(
         root_page: PageId,
         name: String,
         columns: Vec<ColumnDef>,
         constraints: Vec<TableConstraint>,
         strict: bool,
+        raw_sql: String,
+    ) -> Result<Self, SchemaError> {
+        Self::from_create_table_with_options(
+            root_page,
+            name,
+            columns,
+            constraints,
+            strict,
+            false,
+            raw_sql,
+        )
+    }
+
+    /// Validates and builds a [`TableSchema`] with explicit `strict` and `without_rowid` options.
+    ///
+    /// # Errors
+    /// Returns [`SchemaError::InvalidTableDefinition`] when the table definition is invalid.
+    #[allow(clippy::too_many_lines)]
+    pub fn from_create_table_with_options(
+        root_page: PageId,
+        name: String,
+        columns: Vec<ColumnDef>,
+        constraints: Vec<TableConstraint>,
+        strict: bool,
+        without_rowid: bool,
         raw_sql: String,
     ) -> Result<Self, SchemaError> {
         if columns.is_empty() {
@@ -680,9 +708,9 @@ impl TableSchema {
             )));
         }
 
-        // Composite PRIMARY KEY (a, b) is NOT a rowid alias in SQLite.
+        // Composite PRIMARY KEY (a, b) and WITHOUT ROWID tables have no rowid alias.
         let total_pk_cols = resolved.iter().filter(|c| c.pk_ordinal > 0).count();
-        if total_pk_cols > 1 {
+        if total_pk_cols > 1 || without_rowid {
             for col in &mut resolved {
                 col.is_rowid_alias = false;
             }
@@ -690,16 +718,35 @@ impl TableSchema {
 
         let gen_eval_order = compute_generated_eval_order(&resolved)?;
 
-        Ok(Self {
+        let mut schema = Self {
             name,
             root_page,
             columns: resolved,
             checks,
             foreign_keys,
             strict,
+            without_rowid,
+            without_rowid_layout: None,
             gen_eval_order,
             raw_sql,
-        })
+        };
+        if without_rowid {
+            let layout =
+                crate::schema::without_rowid::WithoutRowidLayout::from_table_schema(&schema)?;
+            for &pk_idx in &layout.pk_col_indices {
+                schema.columns[pk_idx].not_null = true;
+            }
+            schema.without_rowid_layout = Some(layout);
+        }
+        Ok(schema)
+    }
+
+    /// Returns the precomputed [`WithoutRowidLayout`] if this is a `WITHOUT ROWID` table.
+    #[must_use]
+    pub(crate) fn without_rowid_layout(
+        &self,
+    ) -> Option<&crate::schema::without_rowid::WithoutRowidLayout> {
+        self.without_rowid_layout.as_ref()
     }
 
     /// Parses a `CREATE TABLE` SQL statement into a [`TableSchema`] bound to `root_page`.
@@ -713,8 +760,17 @@ impl TableSchema {
                 columns,
                 constraints,
                 strict,
+                without_rowid,
                 raw_sql,
-            } => Self::from_create_table(root_page, name, columns, constraints, strict, raw_sql),
+            } => Self::from_create_table_with_options(
+                root_page,
+                name,
+                columns,
+                constraints,
+                strict,
+                without_rowid,
+                raw_sql,
+            ),
             _ => Err(SchemaError::InvalidCatalogRow(format!(
                 "expected CREATE TABLE SQL in sqlite_schema, found: {sql}"
             ))),
@@ -745,7 +801,7 @@ impl TableSchema {
                 continue;
             };
             let col = &self.columns[col_idx];
-            if def.primary_key && !col.is_rowid_alias {
+            if !self.without_rowid && def.primary_key && !col.is_rowid_alias {
                 push_unique_autoindex(
                     &mut defs,
                     vec![IndexColumnSchema {
@@ -776,10 +832,11 @@ impl TableSchema {
                 TableConstraint::PrimaryKey {
                     columns: pk_cols, ..
                 } => {
-                    if pk_cols.len() == 1
-                        && self
-                            .column_index(&pk_cols[0].column)
-                            .is_some_and(|idx| self.columns[idx].is_rowid_alias)
+                    if self.without_rowid
+                        || (pk_cols.len() == 1
+                            && self
+                                .column_index(&pk_cols[0].column)
+                                .is_some_and(|idx| self.columns[idx].is_rowid_alias))
                     {
                         continue;
                     }
@@ -921,9 +978,10 @@ pub(crate) fn validate_partial_index_where(
                     "no such column: {q}.{name}"
                 )));
             }
-            let is_rowid = name.eq_ignore_ascii_case("rowid")
-                || name.eq_ignore_ascii_case("_rowid_")
-                || name.eq_ignore_ascii_case("oid");
+            let is_rowid = !table.without_rowid
+                && (name.eq_ignore_ascii_case("rowid")
+                    || name.eq_ignore_ascii_case("_rowid_")
+                    || name.eq_ignore_ascii_case("oid"));
             if table.column_index(name).is_none() && !is_rowid {
                 return Err(SchemaError::InvalidIndexDefinition(format!(
                     "no such column: {name}"

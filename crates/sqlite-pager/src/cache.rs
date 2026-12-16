@@ -284,6 +284,20 @@ impl PageCache {
         self.logical_page_count = count;
     }
 
+    pub(crate) fn discard_dirty_above(&mut self, max_page: u32) {
+        let doomed: Vec<PageId> = self
+            .dirty
+            .keys()
+            .copied()
+            .filter(|id| id.get() > max_page)
+            .collect();
+        for id in doomed {
+            if let Some(frame) = self.dirty.remove(&id) {
+                self.recycle_arc(frame.data);
+            }
+        }
+    }
+
     pub(crate) const fn base_gen(&self) -> u64 {
         self.base_gen
     }

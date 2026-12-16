@@ -29,9 +29,18 @@ struct AutoIndexSchemaRow {
 /// `sqlite_stat1`, and returns the compacted pages ready for journaled copy-back.
 ///
 /// Returns `Ok(None)` when the target database is uninitialized (0 pages).
+#[allow(dead_code)]
 pub(crate) fn build_vacuum_shadow_pages<S: PageStore>(
     pager: &Pager<S>,
     target_catalog: &Catalog,
+) -> Result<Option<Vec<Vec<u8>>>, EngineError> {
+    build_vacuum_shadow_pages_with_mode(pager, target_catalog, None)
+}
+
+pub(crate) fn build_vacuum_shadow_pages_with_mode<S: PageStore>(
+    pager: &Pager<S>,
+    target_catalog: &Catalog,
+    target_mode: Option<sqlite_types::AutoVacuumMode>,
 ) -> Result<Option<Vec<Vec<u8>>>, EngineError> {
     let old_page_count = pager.page_count();
     if old_page_count == 0 {
@@ -47,6 +56,8 @@ pub(crate) fn build_vacuum_shadow_pages<S: PageStore>(
         ));
     }
 
+    let effective_mode = target_mode.unwrap_or_else(|| pager.auto_vacuum_mode());
+
     let page_size = pager.page_size();
     let shadow_store = MemoryPageStore::new_empty(page_size)?;
     let shadow_journal = MemoryJournalStore::new();
@@ -56,6 +67,9 @@ pub(crate) fn build_vacuum_shadow_pages<S: PageStore>(
     let source_autoindexes = collect_source_autoindexes(pager)?;
     {
         let mut tx = shadow_tx.begin()?;
+        if effective_mode != sqlite_types::AutoVacuumMode::None {
+            tx.configure_auto_vacuum_header(effective_mode)?;
+        }
         rebuild_tables_and_rows(pager, target_catalog, &mut tx, &mut shadow_catalog)?;
         rebuild_autoindexes(
             pager,
@@ -120,14 +134,25 @@ fn patch_compacted_page_one_header(shadow_hdr: &mut [u8], target_hdr: &[u8], new
     let next_change = old_change.wrapping_add(1);
     let next_schema_cookie = old_schema_cookie.wrapping_add(1);
 
-    // Preserve `[16..24]` format/page-size/reserve bytes and `[44..92]` DB metadata
-    // (`schema_format`, `default_cache_size`, `text_encoding`, `user_version`, `application_id`),
-    // then clear auto-vacuum fields `[52..56)` and `[64..68)` because the compacted shadow DB
-    // contains no pointer-map pages.
+    // Preserve `[16..24]` format/page-size/reserve bytes and `[44..92]` DB metadata,
+    // while keeping `[52..56)` (`largest_root_btree_page`) and `[64..68)` (`incremental_vacuum`)
+    // from `shadow_hdr` so VACUUM mode transitions persist cleanly.
+    let shadow_largest = [
+        shadow_hdr[52],
+        shadow_hdr[53],
+        shadow_hdr[54],
+        shadow_hdr[55],
+    ];
+    let shadow_incr = [
+        shadow_hdr[64],
+        shadow_hdr[65],
+        shadow_hdr[66],
+        shadow_hdr[67],
+    ];
     shadow_hdr[16..24].copy_from_slice(&target_hdr[16..24]);
     shadow_hdr[44..92].copy_from_slice(&target_hdr[44..92]);
-    shadow_hdr[52..56].copy_from_slice(&0_u32.to_be_bytes());
-    shadow_hdr[64..68].copy_from_slice(&0_u32.to_be_bytes());
+    shadow_hdr[52..56].copy_from_slice(&shadow_largest);
+    shadow_hdr[64..68].copy_from_slice(&shadow_incr);
 
     shadow_hdr[24..28].copy_from_slice(&next_change.to_be_bytes());
     shadow_hdr[28..32].copy_from_slice(&new_page_count.to_be_bytes());
@@ -188,6 +213,7 @@ fn rebuild_tables_and_rows<S: PageStore>(
             columns,
             constraints,
             strict,
+            without_rowid,
             raw_sql,
         } = parse_statement(&table.raw_sql)?
         else {
@@ -197,9 +223,36 @@ fn rebuild_tables_and_rows<S: PageStore>(
             )));
         };
 
-        let created_root = shadow_catalog
-            .create_table_for_vacuum(tx, name, columns, constraints, strict, raw_sql)?
-            .root_page;
+        let created_table = shadow_catalog.create_table_for_vacuum(
+            tx,
+            name,
+            columns,
+            constraints,
+            strict,
+            without_rowid,
+            raw_sql,
+        )?;
+        let created_root = created_table.root_page;
+
+        if let Some(layout) = created_table.without_rowid_layout() {
+            let entries = src_pager
+                .read_index(table.root_page)
+                .map_err(crate::transaction::TransactionError::from)?;
+            if !entries.is_empty() {
+                let specs = layout.index_specs();
+                let mut ops = Vec::with_capacity(entries.len());
+                for entry in entries {
+                    ops.push(BtreeMutation::IndexInsert {
+                        root_page: created_root,
+                        specs: specs.clone(),
+                        unique: true,
+                        entry,
+                    });
+                }
+                tx.execute_mutations(&ops)?;
+            }
+            continue;
+        }
 
         let raw_cells = src_pager
             .read_table(table.root_page)
@@ -295,8 +348,21 @@ fn rebuild_autoindexes<S: PageStore>(
             EngineError::Execution(format!("failed to scan auto-index '{}': {err}", auto.name))
         })?;
 
+        let expected_width = if table.without_rowid {
+            let plain_cols: Vec<Option<usize>> = cols.iter().map(|c| c.column_index).collect();
+            specs.len()
+                + crate::schema::without_rowid::without_rowid_secondary_index_suffix(
+                    table,
+                    &plain_cols,
+                )
+                .len()
+        } else {
+            specs.len() + 1
+        };
         for entry in &entries {
-            if entry.len() != specs.len() + 1 || !matches!(entry.last(), Some(Value::Integer(_))) {
+            if entry.len() != expected_width
+                || (!table.without_rowid && !matches!(entry.last(), Some(Value::Integer(_))))
+            {
                 return Err(EngineError::Execution(format!(
                     "auto-index '{}' entry width does not match derived key specification",
                     auto.name

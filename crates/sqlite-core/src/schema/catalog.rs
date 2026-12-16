@@ -308,14 +308,42 @@ impl Catalog {
         strict: bool,
         raw_sql: String,
     ) -> Result<&TableSchema, SchemaError> {
+        self.create_table_with_options(tx, name, columns, constraints, strict, false, raw_sql)
+    }
+
+    /// Creates a new table with explicit `strict` and `without_rowid` options.
+    ///
+    /// # Errors
+    /// Returns [`SchemaError`] if the table name is reserved, already exists, or definition is invalid.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_table_with_options<S: LockableStore + WritablePageStore, J: JournalStore>(
+        &mut self,
+        tx: &mut WriteTransaction<'_, S, J>,
+        name: String,
+        columns: Vec<ColumnDef>,
+        constraints: Vec<TableConstraint>,
+        strict: bool,
+        without_rowid: bool,
+        raw_sql: String,
+    ) -> Result<&TableSchema, SchemaError> {
         if name.to_ascii_lowercase().starts_with("sqlite_") {
             return Err(SchemaError::ReservedTableName(name));
         }
-        self.create_table_inner(tx, name, columns, constraints, strict, raw_sql, true)
+        self.create_table_inner(
+            tx,
+            name,
+            columns,
+            constraints,
+            strict,
+            without_rowid,
+            raw_sql,
+            true,
+        )
     }
 
     /// Creates a table inside a shadow `VACUUM` rebuild database, preserving `sqlite_*`
     /// system tables (like `sqlite_stat1`) and SQLite constraint-backed `UNIQUE` columns.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn create_table_for_vacuum<S: LockableStore + WritablePageStore, J: JournalStore>(
         &mut self,
         tx: &mut WriteTransaction<'_, S, J>,
@@ -323,9 +351,19 @@ impl Catalog {
         columns: Vec<ColumnDef>,
         constraints: Vec<TableConstraint>,
         strict: bool,
+        without_rowid: bool,
         raw_sql: String,
     ) -> Result<&TableSchema, SchemaError> {
-        self.create_table_inner(tx, name, columns, constraints, strict, raw_sql, false)
+        self.create_table_inner(
+            tx,
+            name,
+            columns,
+            constraints,
+            strict,
+            without_rowid,
+            raw_sql,
+            false,
+        )
     }
 
     /// Reconstructs an existing `sql IS NULL` constraint auto-index into a shadow `VACUUM`
@@ -380,6 +418,7 @@ impl Catalog {
         columns: Vec<ColumnDef>,
         constraints: Vec<TableConstraint>,
         strict: bool,
+        without_rowid: bool,
         raw_sql: String,
         materialize_autoindexes: bool,
     ) -> Result<&TableSchema, SchemaError> {
@@ -393,9 +432,20 @@ impl Catalog {
             return Err(SchemaError::IndexAlreadyExists(name));
         }
 
-        let root_page = tx.allocate_table_leaf_page()?;
-        let schema =
-            TableSchema::from_create_table(root_page, name, columns, constraints, strict, raw_sql)?;
+        let root_page = if without_rowid {
+            tx.allocate_index_leaf_page()?
+        } else {
+            tx.allocate_table_leaf_page()?
+        };
+        let schema = TableSchema::from_create_table_with_options(
+            root_page,
+            name,
+            columns,
+            constraints,
+            strict,
+            without_rowid,
+            raw_sql,
+        )?;
 
         let mut rowid = self.next_schema_rowid;
         let schema_row = [
@@ -492,11 +542,21 @@ impl Catalog {
             raw_sql,
         )?;
         let specs = preview_schema.specs();
-        let existing_rows = tx.read_table(table.root_page)?;
-        let mut entries = Vec::with_capacity(existing_rows.len());
+        let plain_cols: Vec<Option<usize>> = preview_schema
+            .columns
+            .iter()
+            .map(|c| c.column_index)
+            .collect();
+        let wr_suffix = if table.without_rowid {
+            crate::schema::without_rowid::without_rowid_secondary_index_suffix(&table, &plain_cols)
+        } else {
+            Vec::new()
+        };
 
-        for cell in existing_rows {
-            let full_row = crate::execution::scan::materialize_row(&table, &cell);
+        let mut entries = Vec::new();
+        let build_entry_for_row = |full_row: Vec<Value>,
+                                   rowid_opt: Option<i64>|
+         -> Result<Option<Vec<Value>>, SchemaError> {
             if let Some(ref pred) = preview_schema.where_clause {
                 let val = crate::execution::expression::eval_expr_with_params(
                     pred,
@@ -507,10 +567,17 @@ impl Catalog {
                 )
                 .map_err(|e| SchemaError::InvalidIndexDefinition(e.to_string()))?;
                 if !crate::execution::expression::is_truthy(&val) {
-                    continue;
+                    return Ok(None);
                 }
             }
-            let mut entry = Vec::with_capacity(preview_schema.columns.len() + 1);
+            let mut entry = Vec::with_capacity(
+                preview_schema.columns.len()
+                    + if table.without_rowid {
+                        wr_suffix.len()
+                    } else {
+                        1
+                    },
+            );
             for col_schema in &preview_schema.columns {
                 if let Some(col_idx) = col_schema.column_index {
                     entry.push(full_row.get(col_idx).cloned().unwrap_or(Value::Null));
@@ -528,8 +595,36 @@ impl Catalog {
                     entry.push(Value::Null);
                 }
             }
-            entry.push(Value::Integer(cell.rowid));
-            entries.push(entry);
+            if table.without_rowid {
+                for &pk_col in &wr_suffix {
+                    entry.push(full_row.get(pk_col).cloned().unwrap_or(Value::Null));
+                }
+            } else if let Some(rowid) = rowid_opt {
+                entry.push(Value::Integer(rowid));
+            }
+            Ok(Some(entry))
+        };
+
+        if table.without_rowid {
+            let raw_entries = tx.read_index(table.root_page)?;
+            entries.reserve(raw_entries.len());
+            for raw_entry in raw_entries {
+                let full_row =
+                    crate::schema::without_rowid::decode_without_rowid_record(&table, &raw_entry)
+                        .map_err(|e| SchemaError::InvalidIndexDefinition(e.to_string()))?;
+                if let Some(entry) = build_entry_for_row(full_row, None)? {
+                    entries.push(entry);
+                }
+            }
+        } else {
+            let existing_rows = tx.read_table(table.root_page)?;
+            entries.reserve(existing_rows.len());
+            for cell in existing_rows {
+                let full_row = crate::execution::scan::materialize_row(&table, &cell);
+                if let Some(entry) = build_entry_for_row(full_row, Some(cell.rowid))? {
+                    entries.push(entry);
+                }
+            }
         }
 
         if unique {
@@ -762,6 +857,7 @@ impl Catalog {
             columns,
             constraints,
             strict,
+            without_rowid: _,
             raw_sql,
         } = parse_statement(SQLITE_STAT1_SQL)?
         else {
@@ -769,8 +865,16 @@ impl Catalog {
                 "invalid internal sqlite_stat1 DDL".to_owned(),
             ));
         };
-        let created =
-            self.create_table_inner(tx, name, columns, constraints, strict, raw_sql, false)?;
+        let created = self.create_table_inner(
+            tx,
+            name,
+            columns,
+            constraints,
+            strict,
+            false,
+            raw_sql,
+            false,
+        )?;
         Ok(created.root_page)
     }
 
@@ -1804,7 +1908,31 @@ impl Catalog {
             }
         }
 
-        if let Some(phys_idx) = plan.physical_record_index {
+        if let Some(layout) = table.without_rowid_layout() {
+            if let Some(col_idx) = table.column_index(column_name)
+                && let Some(slot) = layout.table_to_record_slot[col_idx]
+            {
+                let specs = layout.index_specs();
+                let raw_entries = tx.read_index(table.root_page)?;
+                for raw_entry in raw_entries {
+                    if slot < raw_entry.len() {
+                        let mut updated = raw_entry.clone();
+                        updated.remove(slot);
+                        ops.push(BtreeMutation::IndexDelete {
+                            root_page: table.root_page,
+                            specs: specs.clone(),
+                            entry: raw_entry,
+                        });
+                        ops.push(BtreeMutation::IndexInsert {
+                            root_page: table.root_page,
+                            specs: specs.clone(),
+                            unique: true,
+                            entry: updated,
+                        });
+                    }
+                }
+            }
+        } else if let Some(phys_idx) = plan.physical_record_index {
             let cells = tx.read_table(table.root_page)?;
             for cell in cells {
                 let mut values = cell.values;

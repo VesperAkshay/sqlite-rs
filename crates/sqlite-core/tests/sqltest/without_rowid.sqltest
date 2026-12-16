@@ -1,0 +1,424 @@
+# WITHOUT ROWID tables (Milestone N8.3)
+
+setup wr_base {
+    CREATE TABLE wr_text (
+        k TEXT PRIMARY KEY,
+        v INT
+    ) WITHOUT ROWID;
+    INSERT INTO wr_text VALUES ('banana', 2), ('apple', 1), ('cherry', 3);
+
+    CREATE TABLE wr_int (
+        id INTEGER PRIMARY KEY,
+        label TEXT
+    ) WITHOUT ROWID;
+    INSERT INTO wr_int VALUES (10, 'ten'), (5, 'five'), (20, 'twenty');
+
+    CREATE TABLE wr_blob (
+        b BLOB PRIMARY KEY,
+        tag TEXT
+    ) WITHOUT ROWID;
+    INSERT INTO wr_blob VALUES (X'02FF', 'b'), (X'0100', 'a'), (X'03', 'c');
+
+    CREATE TABLE wr_comp (
+        a INT,
+        b INT,
+        c TEXT COLLATE NOCASE,
+        val TEXT,
+        PRIMARY KEY (a, b DESC, c)
+    ) WITHOUT ROWID;
+    INSERT INTO wr_comp VALUES
+        (1, 10, 'Alpha', 'r1'),
+        (1, 10, 'beta', 'r2'),
+        (1, 20, 'Gamma', 'r3'),
+        (2, 5, 'delta', 'r4');
+}
+
+test pk-single-text-int-blob-ordering {
+    SELECT k, v FROM wr_text ORDER BY k;
+} expect {
+    apple|1
+    banana|2
+    cherry|3
+}
+
+test pk-single-int-ordering {
+    SELECT id, label FROM wr_int ORDER BY id;
+} expect {
+    5|five
+    10|ten
+    20|twenty
+}
+
+test pk-single-blob-ordering {
+    SELECT hex(b), tag FROM wr_blob ORDER BY b;
+} expect {
+    0100|a
+    02FF|b
+    03|c
+}
+
+test pk-composite-desc-collate-nocase-order {
+    SELECT a, b, c, val FROM wr_comp ORDER BY a, b DESC, c;
+} expect {
+    1|20|Gamma|r3
+    1|10|Alpha|r1
+    1|10|beta|r2
+    2|5|delta|r4
+}
+
+test pk-composite-nocase-uniqueness-error {
+    INSERT INTO wr_comp VALUES (1, 10, 'ALPHA', 'dup');
+} expect error
+
+test strict-without-rowid-both-orders {
+    CREATE TABLE wr_strict_1 (
+        k TEXT PRIMARY KEY,
+        n INT
+    ) STRICT, WITHOUT ROWID;
+    CREATE TABLE wr_strict_2 (
+        k TEXT PRIMARY KEY,
+        n INT
+    ) WITHOUT ROWID, STRICT;
+    INSERT INTO wr_strict_1 VALUES ('a', 10);
+    INSERT INTO wr_strict_2 VALUES ('b', 20);
+    SELECT k, n FROM wr_strict_1 UNION ALL SELECT k, n FROM wr_strict_2 ORDER BY k;
+} expect {
+    a|10
+    b|20
+}
+
+test strict-without-rowid-type-error {
+    INSERT INTO wr_strict_1 VALUES ('bad', 'not_an_int');
+} expect error
+
+test pk-implicit-not-null-single-error {
+    INSERT INTO wr_text VALUES (NULL, 99);
+} expect error
+
+test pk-implicit-not-null-composite-error {
+    INSERT INTO wr_comp VALUES (1, NULL, 'x', 'bad');
+} expect error
+
+test reject-rowid-alias-on-without-rowid {
+    SELECT rowid FROM wr_text;
+} expect error
+
+test reject-underscore-rowid-alias-on-without-rowid {
+    SELECT _rowid_ FROM wr_int;
+} expect error
+
+test reject-oid-alias-on-without-rowid {
+    SELECT oid FROM wr_int;
+} expect error
+
+test allow-explicit-user-column-named-rowid {
+    CREATE TABLE wr_user_rowid (
+        k TEXT PRIMARY KEY,
+        rowid INT
+    ) WITHOUT ROWID;
+    INSERT INTO wr_user_rowid VALUES ('x', 42), ('y', 99);
+    SELECT k, rowid FROM wr_user_rowid ORDER BY k;
+} expect {
+    x|42
+    y|99
+}
+
+test reject-explicit-user-rowid-oid-alias {
+    SELECT oid FROM wr_user_rowid;
+} expect error
+
+test reject-missing-pk-without-rowid {
+    CREATE TABLE wr_no_pk (a INT, b TEXT) WITHOUT ROWID;
+} expect error
+
+test reject-autoincrement-without-rowid {
+    CREATE TABLE wr_autoinc (id INTEGER PRIMARY KEY AUTOINCREMENT, x TEXT) WITHOUT ROWID;
+} expect error
+
+test secondary-indexes-plain-unique-partial-expr-overlap {
+    CREATE TABLE wr_idx (
+        k1 INT,
+        k2 TEXT,
+        grp INT,
+        email TEXT,
+        active INT,
+        score INT,
+        PRIMARY KEY (k1, k2)
+    ) WITHOUT ROWID;
+    CREATE INDEX idx_wr_grp ON wr_idx (grp, k1);
+    CREATE UNIQUE INDEX idx_wr_email ON wr_idx (email);
+    CREATE INDEX idx_wr_active ON wr_idx (score) WHERE active = 1;
+    CREATE INDEX idx_wr_lower_k2 ON wr_idx (lower(k2));
+
+    INSERT INTO wr_idx VALUES
+        (1, 'Alpha', 10, 'a@example.com', 1, 50),
+        (1, 'Beta',  20, 'b@example.com', 0, 90),
+        (2, 'Gamma', 10, 'c@example.com', 1, 80),
+        (2, 'Delta', 30, 'd@example.com', 1, 70);
+
+    SELECT k1, k2, score
+    FROM wr_idx
+    WHERE active = 1 AND score >= 60
+    ORDER BY score DESC;
+} expect {
+    2|Gamma|80
+    2|Delta|70
+}
+
+test secondary-index-expression-and-prefix-pk-scan {
+    SELECT k1, k2 FROM wr_idx WHERE lower(k2) = 'beta';
+} expect {
+    1|Beta
+}
+
+test secondary-index-prefix-and-range-pk-scan {
+    SELECT k1, k2, grp FROM wr_idx WHERE k1 = 1 ORDER BY k2 DESC;
+} expect {
+    1|Beta|20
+    1|Alpha|10
+}
+
+test secondary-index-unique-violation-error {
+    INSERT INTO wr_idx VALUES (3, 'Dup', 10, 'a@example.com', 1, 10);
+} expect error
+
+test dml-insert-or-ignore-and-or-replace {
+    CREATE TABLE wr_dml (
+        k1 INT,
+        k2 TEXT,
+        v INT,
+        tag TEXT UNIQUE,
+        PRIMARY KEY (k1, k2)
+    ) WITHOUT ROWID;
+    INSERT INTO wr_dml VALUES (1, 'a', 10, 't1'), (1, 'b', 20, 't2');
+    INSERT OR IGNORE INTO wr_dml VALUES (1, 'a', 999, 't_new');
+    INSERT OR REPLACE INTO wr_dml VALUES (1, 'b', 200, 't2_new');
+    SELECT k1, k2, v, tag FROM wr_dml ORDER BY k1, k2;
+} expect {
+    1|a|10|t1
+    1|b|200|t2_new
+}
+
+test dml-upsert-do-update-and-do-nothing {
+    INSERT INTO wr_dml VALUES (1, 'a', 5, 't_up')
+        ON CONFLICT (k1, k2) DO UPDATE SET v = wr_dml.v + excluded.v;
+    INSERT INTO wr_dml VALUES (1, 'b', 999, 't_skip')
+        ON CONFLICT (k1, k2) DO NOTHING;
+    INSERT INTO wr_dml VALUES (2, 'c', 30, 't3')
+        ON CONFLICT (k1, k2) DO UPDATE SET v = excluded.v;
+    SELECT k1, k2, v, tag FROM wr_dml ORDER BY k1, k2;
+} expect {
+    1|a|15|t1
+    1|b|200|t2_new
+    2|c|30|t3
+}
+
+test dml-update-pk-and-secondary-index-consistency {
+    UPDATE wr_dml SET k2 = 'aa', v = 115 WHERE k1 = 1 AND k2 = 'a';
+    SELECT k1, k2, v, tag FROM wr_dml WHERE tag = 't1';
+} expect {
+    1|aa|115|t1
+}
+
+test dml-update-from {
+    CREATE TABLE wr_patch (k1 INT, k2 TEXT, delta INT);
+    INSERT INTO wr_patch VALUES (1, 'aa', 5), (2, 'c', 12);
+    UPDATE wr_dml AS d
+    SET v = d.v + p.delta
+    FROM wr_patch AS p
+    WHERE d.k1 = p.k1 AND d.k2 = p.k2;
+    SELECT k1, k2, v FROM wr_dml ORDER BY k1, k2;
+} expect {
+    1|aa|120
+    1|b|200
+    2|c|42
+}
+
+test dml-delete-and-returning {
+    INSERT INTO wr_dml VALUES (3, 'z', 77, 'tz') RETURNING k1, k2, v;
+} expect {
+    3|z|77
+}
+
+test dml-update-delete-returning {
+    UPDATE wr_dml SET v = v + 1 WHERE k1 = 3 RETURNING k1, k2, v;
+} expect {
+    3|z|78
+}
+
+test dml-delete-returning {
+    DELETE FROM wr_dml WHERE k1 = 3 RETURNING k1, k2, tag;
+} expect {
+    3|z|tz
+}
+
+test last-insert-rowid-unchanged-for-without-rowid {
+    CREATE TABLE rowid_anchor (id INTEGER PRIMARY KEY, x TEXT);
+    INSERT INTO rowid_anchor VALUES (777, 'anchor');
+    INSERT INTO wr_int VALUES (999, 'nine-nine-nine');
+    SELECT last_insert_rowid();
+} expect {
+    777
+}
+
+test foreign-key-without-rowid-parent-and-child {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE wr_fk_parent (
+        pid TEXT PRIMARY KEY,
+        pname TEXT
+    ) WITHOUT ROWID;
+    CREATE TABLE wr_fk_child (
+        cid INT,
+        pid TEXT,
+        note TEXT,
+        PRIMARY KEY (cid, pid),
+        FOREIGN KEY (pid) REFERENCES wr_fk_parent(pid)
+            ON DELETE CASCADE
+            ON UPDATE CASCADE
+    ) WITHOUT ROWID;
+    INSERT INTO wr_fk_parent VALUES ('p1', 'Parent 1'), ('p2', 'Parent 2');
+    INSERT INTO wr_fk_child VALUES (1, 'p1', 'c1'), (2, 'p1', 'c2'), (3, 'p2', 'c3');
+    UPDATE wr_fk_parent SET pid = 'p1_new' WHERE pid = 'p1';
+    DELETE FROM wr_fk_parent WHERE pid = 'p2';
+    SELECT cid, pid, note FROM wr_fk_child ORDER BY cid;
+} expect {
+    1|p1_new|c1
+    2|p1_new|c2
+}
+
+test foreign-key-without-rowid-violation-error {
+    PRAGMA foreign_keys = ON;
+    INSERT INTO wr_fk_child VALUES (99, 'missing_parent', 'fail');
+} expect error
+
+test triggers-before-and-after-without-rowid {
+    CREATE TABLE wr_trig_tbl (
+        k TEXT PRIMARY KEY,
+        v INT
+    ) WITHOUT ROWID;
+    CREATE TABLE wr_trig_log (
+        seq INTEGER PRIMARY KEY,
+        ev TEXT
+    );
+    CREATE TRIGGER tr_wr_bi BEFORE INSERT ON wr_trig_tbl BEGIN
+        INSERT INTO wr_trig_log(ev) VALUES ('BI:' || NEW.k || ':' || NEW.v);
+    END;
+    CREATE TRIGGER tr_wr_ai AFTER INSERT ON wr_trig_tbl BEGIN
+        INSERT INTO wr_trig_log(ev) VALUES ('AI:' || NEW.k || ':' || NEW.v);
+    END;
+    CREATE TRIGGER tr_wr_bu BEFORE UPDATE ON wr_trig_tbl BEGIN
+        INSERT INTO wr_trig_log(ev) VALUES ('BU:' || OLD.k || ':' || OLD.v || '->' || NEW.v);
+    END;
+    CREATE TRIGGER tr_wr_ad AFTER DELETE ON wr_trig_tbl BEGIN
+        INSERT INTO wr_trig_log(ev) VALUES ('AD:' || OLD.k || ':' || OLD.v);
+    END;
+    INSERT INTO wr_trig_tbl VALUES ('k1', 10);
+    UPDATE wr_trig_tbl SET v = 25 WHERE k = 'k1';
+    DELETE FROM wr_trig_tbl WHERE k = 'k1';
+    SELECT ev FROM wr_trig_log ORDER BY seq;
+} expect {
+    BI:k1:10
+    AI:k1:10
+    BU:k1:10->25
+    AD:k1:25
+}
+
+test generated-columns-virtual-and-stored-without-rowid {
+    CREATE TABLE wr_gen (
+        k TEXT PRIMARY KEY,
+        a INT,
+        b INT,
+        v_sum INT GENERATED ALWAYS AS (a + b) VIRTUAL,
+        s_prod INT GENERATED ALWAYS AS (a * b) STORED
+    ) WITHOUT ROWID;
+    INSERT INTO wr_gen (k, a, b) VALUES ('x', 3, 4), ('y', 5, 6);
+    UPDATE wr_gen SET a = 10 WHERE k = 'x';
+    SELECT k, a, b, v_sum, s_prod FROM wr_gen ORDER BY k;
+} expect {
+    x|10|4|14|40
+    y|5|6|11|30
+}
+
+test alter-table-add-rename-drop-column-without-rowid {
+    CREATE TABLE wr_alter (
+        k INT PRIMARY KEY,
+        old_name TEXT,
+        drop_me INT
+    ) WITHOUT ROWID;
+    INSERT INTO wr_alter VALUES (1, 'one', 100), (2, 'two', 200);
+    ALTER TABLE wr_alter ADD COLUMN extra INT DEFAULT 7;
+    ALTER TABLE wr_alter RENAME COLUMN old_name TO new_name;
+    ALTER TABLE wr_alter DROP COLUMN drop_me;
+    SELECT k, new_name, extra FROM wr_alter ORDER BY k;
+} expect {
+    1|one|7
+    2|two|7
+}
+
+test vacuum-and-reindex-without-rowid {
+    VACUUM;
+    SELECT k1, k2, score FROM wr_idx WHERE lower(k2) = 'gamma';
+} expect {
+    2|Gamma|80
+}
+
+test savepoint-rollback-to-without-rowid {
+    BEGIN;
+    INSERT INTO wr_text VALUES ('temp_outer', 100);
+    SAVEPOINT sp1;
+    INSERT INTO wr_text VALUES ('temp_inner', 200);
+    DELETE FROM wr_text WHERE k = 'apple';
+    ROLLBACK TO sp1;
+    RELEASE sp1;
+    COMMIT;
+    SELECT k, v FROM wr_text ORDER BY k;
+} expect {
+    apple|1
+    banana|2
+    cherry|3
+    temp_outer|100
+}
+
+test pragma-table-info-without-rowid {
+    PRAGMA table_info('wr_comp');
+} expect {
+    0|a|INT|1|NULL|1
+    1|b|INT|1|NULL|2
+    2|c|TEXT|1|NULL|3
+    3|val|TEXT|0|NULL|0
+}
+
+test pragma-table-xinfo-without-rowid {
+    PRAGMA table_xinfo('wr_gen');
+} expect {
+    0|k|TEXT|1|NULL|1|0
+    1|a|INT|0|NULL|0|0
+    2|b|INT|0|NULL|0|0
+    3|v_sum|INT|0|NULL|0|2
+    4|s_prod|INT|0|NULL|0|3
+}
+
+test pragma-index-list-without-rowid {
+    PRAGMA index_list('wr_idx');
+} expect {
+    0|idx_wr_lower_k2|0|c|0
+    1|idx_wr_active|0|c|1
+    2|idx_wr_email|1|c|0
+    3|idx_wr_grp|0|c|0
+    4|sqlite_autoindex_wr_idx_1|1|pk|0
+}
+
+test pragma-index-info-without-rowid {
+    PRAGMA index_info('idx_wr_grp');
+} expect {
+    0|2|grp
+    1|0|k1
+}
+
+test pragma-index-xinfo-without-rowid {
+    PRAGMA index_xinfo('idx_wr_grp');
+} expect {
+    0|2|grp|0|BINARY|1
+    1|0|k1|0|BINARY|1
+    2|1|k2|0|BINARY|0
+}

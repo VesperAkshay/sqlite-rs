@@ -13,6 +13,8 @@ pub enum Statement {
         constraints: Vec<TableConstraint>,
         /// Whether `STRICT` table mode is enabled.
         strict: bool,
+        /// Whether `WITHOUT ROWID` clustered primary-key mode is enabled.
+        without_rowid: bool,
         /// Original `CREATE TABLE` DDL snippet stored in `sqlite_schema.sql`.
         raw_sql: String,
     },

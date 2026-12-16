@@ -435,6 +435,67 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
                     ref schema,
                     ref name,
                     ref arg,
+                } if name.eq_ignore_ascii_case("auto_vacuum") => {
+                    crate::execution::pragma::validate_pragma_schema(schema.as_deref())?;
+                    if let Some(arg) = arg {
+                        let mode = crate::execution::pragma::parse_auto_vacuum_arg(arg)?;
+                        self.pending_auto_vacuum = Some(mode);
+                        let current_mode = self.tx_manager.pager().auto_vacuum_mode();
+                        let is_empty_db = self.tx_manager.pager().page_count() <= 1
+                            && self.schema.catalog.tables().is_empty();
+                        let can_toggle_incr = current_mode != sqlite_types::AutoVacuumMode::None
+                            && mode != sqlite_types::AutoVacuumMode::None;
+                        if is_empty_db || can_toggle_incr {
+                            let mut tx = self.tx_manager.begin()?;
+                            tx.configure_auto_vacuum_header(mode)?;
+                            tx.commit()?;
+                            self.pending_auto_vacuum = None;
+                        }
+                        results.push(ExecutionResult::Ok);
+                    } else {
+                        let mode = self
+                            .pending_auto_vacuum
+                            .unwrap_or_else(|| self.tx_manager.pager().auto_vacuum_mode());
+                        results.push(ExecutionResult::Query(QueryResult {
+                            columns: vec!["auto_vacuum".to_owned()],
+                            rows: vec![vec![super::Value::Integer(i64::from(mode.as_u8()))]],
+                        }));
+                    }
+                }
+                Statement::Pragma {
+                    ref schema,
+                    ref name,
+                    ref arg,
+                } if name.eq_ignore_ascii_case("incremental_vacuum") => {
+                    crate::execution::pragma::validate_pragma_schema(schema.as_deref())?;
+                    let max_steps = match arg {
+                        None => 0_u32,
+                        Some(crate::sql::PragmaArg::Integer(n)) => {
+                            if *n <= 0 {
+                                0_u32
+                            } else {
+                                u32::try_from(*n).unwrap_or(u32::MAX)
+                            }
+                        }
+                        Some(_) => {
+                            return Err(EngineError::Execution(
+                                "incremental_vacuum argument must be an integer".to_owned(),
+                            ));
+                        }
+                    };
+                    if self.tx_manager.pager().auto_vacuum_mode()
+                        == sqlite_types::AutoVacuumMode::Incremental
+                    {
+                        let mut tx = self.tx_manager.begin()?;
+                        let _ = tx.run_auto_vacuum_steps(Some(max_steps))?;
+                        tx.commit()?;
+                    }
+                    results.push(ExecutionResult::Ok);
+                }
+                Statement::Pragma {
+                    ref schema,
+                    ref name,
+                    ref arg,
                 } if name.eq_ignore_ascii_case("max_operator_memory") => {
                     crate::execution::pragma::validate_pragma_schema(schema.as_deref())?;
                     if let Some(arg) = arg {

@@ -176,6 +176,7 @@ impl<S: WritablePageStore> Pager<S> {
             self.store
                 .truncate_pages(logical_count, p1_cached_refresh.as_deref())?;
         }
+        dirty.retain(|(id, _)| id.get() <= logical_count);
 
         #[cfg(feature = "write-profile")]
         let db_write_t0 = std::time::Instant::now();

@@ -153,6 +153,7 @@ fn coerce_select_row(
     Ok(coerced)
 }
 
+#[allow(clippy::too_many_lines)]
 fn execute_insert_select_streaming<S: LockableStore + WritablePageStore, J: JournalStore>(
     tx: &mut WriteTransaction<'_, S, J>,
     target: &ResolvedInsertTarget,
@@ -163,10 +164,14 @@ fn execute_insert_select_streaming<S: LockableStore + WritablePageStore, J: Jour
     tx.begin_statement_undo()?;
     let res = (|| -> Result<(usize, Option<i64>), EngineError> {
         ops.clear();
-        let highest_existing = tx.max_table_rowid(target.schema.root_page)?;
+        let highest_existing = if target.schema.without_rowid {
+            None
+        } else {
+            tx.max_table_rowid(target.schema.root_page)?
+        };
         let mut next_auto_rowid = highest_existing.unwrap_or(0).checked_add(1);
         let mut batch_rowids = HashSet::new();
-        let mut fallback_rng_state = if next_auto_rowid.is_none() {
+        let mut fallback_rng_state = if !target.schema.without_rowid && next_auto_rowid.is_none() {
             tx.next_fallback_rowid_seed(target.schema.root_page)
         } else {
             0
@@ -189,42 +194,47 @@ fn execute_insert_select_streaming<S: LockableStore + WritablePageStore, J: Jour
             let mut stream = super::super::stream::build_row_stream(sel_op, &mut ctx, &[], 64)?;
             while let Some(src_row) = stream.next_row(&mut ctx)? {
                 let mut coerced = coerce_select_row(target, src_row)?;
-                let (rowid, checked_non_duplicate) = resolve_insert_rowid(
-                    &target.schema,
-                    target.rowid_alias_idx,
-                    &mut coerced,
-                    &mut next_auto_rowid,
-                    &mut fallback_rng_state,
-                    |candidate| {
-                        if batch_rowids.contains(&candidate) {
-                            return Ok(true);
-                        }
-                        Ok(reader_ref
-                            .lookup_table_row(target.schema.root_page, candidate)?
-                            .is_some())
-                    },
-                )?;
-                if !batch_rowids.insert(rowid) {
-                    return Err(EngineError::Constraint {
-                        kind: super::ConstraintKind::PrimaryKey,
-                        message: format!(
-                            "UNIQUE constraint failed: duplicate primary key rowid {rowid}"
-                        ),
-                    });
-                }
-                if !checked_non_duplicate
-                    && highest_existing.is_some_and(|m| rowid <= m)
-                    && reader_ref
-                        .lookup_table_row(target.schema.root_page, rowid)?
-                        .is_some()
-                {
-                    return Err(EngineError::Constraint {
-                        kind: super::ConstraintKind::PrimaryKey,
-                        message: format!(
-                            "UNIQUE constraint failed: duplicate primary key rowid {rowid}"
-                        ),
-                    });
-                }
+                let rowid = if target.schema.without_rowid {
+                    0
+                } else {
+                    let (rowid, checked_non_duplicate) = resolve_insert_rowid(
+                        &target.schema,
+                        target.rowid_alias_idx,
+                        &mut coerced,
+                        &mut next_auto_rowid,
+                        &mut fallback_rng_state,
+                        |candidate| {
+                            if batch_rowids.contains(&candidate) {
+                                return Ok(true);
+                            }
+                            Ok(reader_ref
+                                .lookup_table_row(target.schema.root_page, candidate)?
+                                .is_some())
+                        },
+                    )?;
+                    if !batch_rowids.insert(rowid) {
+                        return Err(EngineError::Constraint {
+                            kind: super::ConstraintKind::PrimaryKey,
+                            message: format!(
+                                "UNIQUE constraint failed: duplicate primary key rowid {rowid}"
+                            ),
+                        });
+                    }
+                    if !checked_non_duplicate
+                        && highest_existing.is_some_and(|m| rowid <= m)
+                        && reader_ref
+                            .lookup_table_row(target.schema.root_page, rowid)?
+                            .is_some()
+                    {
+                        return Err(EngineError::Constraint {
+                            kind: super::ConstraintKind::PrimaryKey,
+                            message: format!(
+                                "UNIQUE constraint failed: duplicate primary key rowid {rowid}"
+                            ),
+                        });
+                    }
+                    rowid
+                };
 
                 finalize_and_validate_insert_row(
                     &target.schema,
@@ -232,7 +242,9 @@ fn execute_insert_select_streaming<S: LockableStore + WritablePageStore, J: Jour
                     rowid,
                     &mut coerced,
                 )?;
-                last_inserted_rowid = Some(rowid);
+                if !target.schema.without_rowid {
+                    last_inserted_rowid = Some(rowid);
+                }
                 row_count += 1;
                 push_insert_row_ops(target, rowid, coerced, ops)?;
             }
@@ -353,7 +365,28 @@ pub(super) fn eval_returning_row(
     Ok(out)
 }
 
-#[allow(clippy::too_many_arguments)]
+fn without_rowid_row_exists<S: LockableStore + WritablePageStore, J: JournalStore>(
+    tx: &WriteTransaction<'_, S, J>,
+    schema: &TableSchema,
+    row: &[Value],
+) -> Result<Option<Vec<Value>>, EngineError> {
+    let Some(layout) = schema.without_rowid_layout() else {
+        return Ok(None);
+    };
+    let pk: Vec<Value> = layout
+        .pk_col_indices
+        .iter()
+        .map(|&idx| row.get(idx).cloned().unwrap_or(Value::Null))
+        .collect();
+    if pk.iter().any(|v| matches!(v, Value::Null)) {
+        return Ok(None);
+    }
+    let specs = layout.index_specs();
+    let mut matched = tx.seek_index_range(schema.root_page, &specs, &pk, None, None, false)?;
+    Ok(matched.pop())
+}
+
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn push_replace_conflict_deletes<S: LockableStore + WritablePageStore, J: JournalStore>(
     tx: &WriteTransaction<'_, S, J>,
     schema: &TableSchema,
@@ -365,6 +398,66 @@ fn push_replace_conflict_deletes<S: LockableStore + WritablePageStore, J: Journa
     skip_rowid: Option<i64>,
     ops: &mut Vec<BtreeMutation>,
 ) -> Result<Vec<(i64, Vec<Value>)>, EngineError> {
+    if let Some(layout) = schema.without_rowid_layout() {
+        let mut conflict_entries: Vec<Vec<Value>> = Vec::new();
+        let mut deleted_rows: Vec<(i64, Vec<Value>)> = Vec::new();
+        if let Some(existing_entry) = without_rowid_row_exists(tx, schema, row)? {
+            conflict_entries.push(existing_entry);
+        }
+        for (idx_i, index) in indexes.iter().enumerate() {
+            if !index.unique {
+                continue;
+            }
+            let entry = build_index_entry_for_row(index, schema, row, None, 0)?;
+            let key_prefix = &entry[..index.columns.len()];
+            if key_prefix.iter().any(|v| matches!(v, Value::Null)) {
+                continue;
+            }
+            let matched = tx.seek_index_range(
+                index.root_page,
+                &specs_by_index[idx_i],
+                key_prefix,
+                None,
+                None,
+                false,
+            )?;
+            for idx_entry in matched {
+                let pk = crate::schema::without_rowid::extract_pk_from_secondary_index_entry(
+                    schema, index, &idx_entry,
+                )?;
+                let specs = layout.index_specs();
+                for row_entry in
+                    tx.seek_index_range(schema.root_page, &specs, &pk, None, None, false)?
+                {
+                    if !conflict_entries.contains(&row_entry) {
+                        conflict_entries.push(row_entry);
+                    }
+                }
+            }
+        }
+        let wr_specs = layout.index_specs();
+        for raw_entry in conflict_entries {
+            let full_existing =
+                crate::schema::without_rowid::decode_without_rowid_record(schema, &raw_entry)?;
+            ops.push(BtreeMutation::IndexDelete {
+                root_page: schema.root_page,
+                specs: wr_specs.clone(),
+                entry: raw_entry,
+            });
+            for (idx_i, index) in indexes.iter().enumerate() {
+                if !row_matches_partial_index(index, schema, None, 0, &full_existing)? {
+                    continue;
+                }
+                ops.push(BtreeMutation::IndexDelete {
+                    root_page: index.root_page,
+                    specs: specs_by_index[idx_i].clone(),
+                    entry: build_index_entry_for_row(index, schema, &full_existing, None, 0)?,
+                });
+            }
+            deleted_rows.push((0_i64, full_existing));
+        }
+        return Ok(deleted_rows);
+    }
     let mut conflict_rids: Vec<i64> = Vec::new();
     let mut deleted_rows: Vec<(i64, Vec<Value>)> = Vec::new();
     if skip_rowid != Some(candidate_rowid)
@@ -568,10 +661,15 @@ fn execute_insert_rows_with_policy<S: LockableStore + WritablePageStore, J: Jour
     {
         ops.clear();
         let row_count = rows.len();
-        let highest_existing = tx.max_table_rowid(schema.root_page)?;
+        let highest_existing = if schema.without_rowid {
+            None
+        } else {
+            tx.max_table_rowid(schema.root_page)?
+        };
         let mut next_auto_rowid = highest_existing.unwrap_or(0).checked_add(1);
-        let mut batch_rowids = (row_count > 1).then(|| HashSet::with_capacity(row_count));
-        let mut fallback_rng_state = if next_auto_rowid.is_none() {
+        let mut batch_rowids =
+            (!schema.without_rowid && row_count > 1).then(|| HashSet::with_capacity(row_count));
+        let mut fallback_rng_state = if !schema.without_rowid && next_auto_rowid.is_none() {
             tx.next_fallback_rowid_seed(schema.root_page)
         } else {
             0
@@ -580,49 +678,55 @@ fn execute_insert_rows_with_policy<S: LockableStore + WritablePageStore, J: Jour
         let mut ret_rows = (!plan.returning.is_empty()).then(|| Vec::with_capacity(row_count));
         let check_fk = foreign_keys_enabled && !schema.foreign_keys.is_empty();
         let mut fk_rows = check_fk.then(|| Vec::with_capacity(row_count));
-        let use_per_row_abort = row_count > 1 && !target.indexes.is_empty();
+        let use_per_row_abort =
+            !schema.without_rowid && row_count > 1 && !target.indexes.is_empty();
         let mut row_op_ranges = use_per_row_abort.then(|| Vec::with_capacity(row_count));
         for mut coerced in rows {
-            if next_auto_rowid.is_none() && fallback_rng_state == 0 {
-                fallback_rng_state = tx.next_fallback_rowid_seed(schema.root_page);
-            }
-            let (rowid, checked_non_duplicate) = resolve_insert_rowid(
-                schema,
-                target.rowid_alias_idx,
-                &mut coerced,
-                &mut next_auto_rowid,
-                &mut fallback_rng_state,
-                |candidate| {
-                    if batch_rowids
-                        .as_ref()
-                        .is_some_and(|seen| seen.contains(&candidate))
-                    {
-                        return Ok(true);
-                    }
-                    Ok(tx.lookup_table_row(schema.root_page, candidate)?.is_some())
-                },
-            )?;
-            if let Some(ref mut seen) = batch_rowids
-                && !seen.insert(rowid)
-            {
-                return Err(EngineError::Constraint {
-                    kind: super::ConstraintKind::PrimaryKey,
-                    message: format!(
-                        "UNIQUE constraint failed: duplicate primary key rowid {rowid}"
-                    ),
-                });
-            }
-            if !checked_non_duplicate
-                && highest_existing.is_some_and(|m| rowid <= m)
-                && tx.lookup_table_row(schema.root_page, rowid)?.is_some()
-            {
-                return Err(EngineError::Constraint {
-                    kind: super::ConstraintKind::PrimaryKey,
-                    message: format!(
-                        "UNIQUE constraint failed: duplicate primary key rowid {rowid}"
-                    ),
-                });
-            }
+            let rowid = if schema.without_rowid {
+                0
+            } else {
+                if next_auto_rowid.is_none() && fallback_rng_state == 0 {
+                    fallback_rng_state = tx.next_fallback_rowid_seed(schema.root_page);
+                }
+                let (rowid, checked_non_duplicate) = resolve_insert_rowid(
+                    schema,
+                    target.rowid_alias_idx,
+                    &mut coerced,
+                    &mut next_auto_rowid,
+                    &mut fallback_rng_state,
+                    |candidate| {
+                        if batch_rowids
+                            .as_ref()
+                            .is_some_and(|seen| seen.contains(&candidate))
+                        {
+                            return Ok(true);
+                        }
+                        Ok(tx.lookup_table_row(schema.root_page, candidate)?.is_some())
+                    },
+                )?;
+                if let Some(ref mut seen) = batch_rowids
+                    && !seen.insert(rowid)
+                {
+                    return Err(EngineError::Constraint {
+                        kind: super::ConstraintKind::PrimaryKey,
+                        message: format!(
+                            "UNIQUE constraint failed: duplicate primary key rowid {rowid}"
+                        ),
+                    });
+                }
+                if !checked_non_duplicate
+                    && highest_existing.is_some_and(|m| rowid <= m)
+                    && tx.lookup_table_row(schema.root_page, rowid)?.is_some()
+                {
+                    return Err(EngineError::Constraint {
+                        kind: super::ConstraintKind::PrimaryKey,
+                        message: format!(
+                            "UNIQUE constraint failed: duplicate primary key rowid {rowid}"
+                        ),
+                    });
+                }
+                rowid
+            };
             finalize_and_validate_insert_row(schema, target.rowid_alias_idx, rowid, &mut coerced)?;
             if let Some(ref mut rr) = ret_rows {
                 rr.push(eval_returning_row(
@@ -637,7 +741,9 @@ fn execute_insert_rows_with_policy<S: LockableStore + WritablePageStore, J: Jour
             if let Some(ref mut fk_list) = fk_rows {
                 fk_list.push((rowid, coerced.clone()));
             }
-            last_inserted_rowid = Some(rowid);
+            if !schema.without_rowid {
+                last_inserted_rowid = Some(rowid);
+            }
             let op_start = ops.len();
             push_insert_row_ops(target, rowid, coerced, ops)?;
             if let Some(ref mut ranges) = row_op_ranges {
@@ -724,43 +830,53 @@ fn execute_insert_rows_with_policy<S: LockableStore + WritablePageStore, J: Jour
             if plan.conflict_action == ConflictAction::Replace {
                 substitute_not_null_defaults(schema, target.rowid_alias_idx, &mut coerced);
             }
-            let highest_existing = tx.max_table_rowid(schema.root_page)?;
-            let mut next_auto_rowid = highest_existing.unwrap_or(0).checked_add(1);
-            if next_auto_rowid.is_none() && fallback_rng_state == 0 {
-                fallback_rng_state = tx.next_fallback_rowid_seed(schema.root_page);
-            }
-            let (rowid, _) = match resolve_insert_rowid(
-                schema,
-                target.rowid_alias_idx,
-                &mut coerced,
-                &mut next_auto_rowid,
-                &mut fallback_rng_state,
-                |candidate| Ok(tx.lookup_table_row(schema.root_page, candidate)?.is_some()),
-            ) {
-                Ok(pair) => pair,
-                Err(err)
-                    if plan.conflict_action == ConflictAction::Ignore
-                        && is_ignorable_constraint_err(&err) =>
+            let rowid = if schema.without_rowid {
+                if plan.conflict_action == ConflictAction::Ignore
+                    && without_rowid_row_exists(tx, schema, &coerced)?.is_some()
                 {
                     continue;
                 }
-                Err(err) => return Err(err),
-            };
-
-            if plan.conflict_action != ConflictAction::Replace
-                && highest_existing.is_some_and(|m| rowid <= m)
-                && tx.lookup_table_row(schema.root_page, rowid)?.is_some()
-            {
-                if plan.conflict_action == ConflictAction::Ignore {
-                    continue;
+                0
+            } else {
+                let highest_existing = tx.max_table_rowid(schema.root_page)?;
+                let mut next_auto_rowid = highest_existing.unwrap_or(0).checked_add(1);
+                if next_auto_rowid.is_none() && fallback_rng_state == 0 {
+                    fallback_rng_state = tx.next_fallback_rowid_seed(schema.root_page);
                 }
-                return Err(EngineError::Constraint {
-                    kind: super::ConstraintKind::PrimaryKey,
-                    message: format!(
-                        "UNIQUE constraint failed: duplicate primary key rowid {rowid}"
-                    ),
-                });
-            }
+                let (rowid, _) = match resolve_insert_rowid(
+                    schema,
+                    target.rowid_alias_idx,
+                    &mut coerced,
+                    &mut next_auto_rowid,
+                    &mut fallback_rng_state,
+                    |candidate| Ok(tx.lookup_table_row(schema.root_page, candidate)?.is_some()),
+                ) {
+                    Ok(pair) => pair,
+                    Err(err)
+                        if plan.conflict_action == ConflictAction::Ignore
+                            && is_ignorable_constraint_err(&err) =>
+                    {
+                        continue;
+                    }
+                    Err(err) => return Err(err),
+                };
+
+                if plan.conflict_action != ConflictAction::Replace
+                    && highest_existing.is_some_and(|m| rowid <= m)
+                    && tx.lookup_table_row(schema.root_page, rowid)?.is_some()
+                {
+                    if plan.conflict_action == ConflictAction::Ignore {
+                        continue;
+                    }
+                    return Err(EngineError::Constraint {
+                        kind: super::ConstraintKind::PrimaryKey,
+                        message: format!(
+                            "UNIQUE constraint failed: duplicate primary key rowid {rowid}"
+                        ),
+                    });
+                }
+                rowid
+            };
 
             if let Err(err) = finalize_and_validate_insert_row(
                 schema,
@@ -974,64 +1090,80 @@ where
         ops.reserve(needed_ops - ops.capacity());
     }
 
-    let highest_existing = tx.max_table_rowid(target.schema.root_page)?;
+    let highest_existing = if target.schema.without_rowid {
+        None
+    } else {
+        tx.max_table_rowid(target.schema.root_page)?
+    };
     let mut next_auto_rowid = highest_existing.unwrap_or(0).checked_add(1);
-    let mut batch_rowids = if row_count > 1 {
+    let mut batch_rowids = if !target.schema.without_rowid && row_count > 1 {
         Some(HashSet::with_capacity(row_count))
     } else {
         None
     };
-    let mut fallback_rng_state = if next_auto_rowid.is_none() {
+    let mut fallback_rng_state = if !target.schema.without_rowid && next_auto_rowid.is_none() {
         tx.next_fallback_rowid_seed(target.schema.root_page)
     } else {
         0
     };
     let mut last_inserted_rowid = None;
-    let use_per_row_abort = last_rowid_out.is_some() && row_count > 1 && !target.indexes.is_empty();
+    let use_per_row_abort = !target.schema.without_rowid
+        && last_rowid_out.is_some()
+        && row_count > 1
+        && !target.indexes.is_empty();
     let mut row_op_ranges = use_per_row_abort.then(|| Vec::with_capacity(row_count));
 
     for row_idx in 0..row_count {
         let mut coerced = eval_row(row_idx)?;
-        if next_auto_rowid.is_none() && fallback_rng_state == 0 {
-            fallback_rng_state = tx.next_fallback_rowid_seed(target.schema.root_page);
-        }
-        let (rowid, checked_non_duplicate) = resolve_insert_rowid(
-            &target.schema,
-            target.rowid_alias_idx,
-            &mut coerced,
-            &mut next_auto_rowid,
-            &mut fallback_rng_state,
-            |candidate| {
-                if batch_rowids
-                    .as_ref()
-                    .is_some_and(|seen| seen.contains(&candidate))
-                {
-                    return Ok(true);
-                }
-                Ok(tx
-                    .lookup_table_row(target.schema.root_page, candidate)?
-                    .is_some())
-            },
-        )?;
-        if let Some(ref mut seen) = batch_rowids
-            && !seen.insert(rowid)
-        {
-            return Err(EngineError::Constraint {
-                kind: super::ConstraintKind::PrimaryKey,
-                message: format!("UNIQUE constraint failed: duplicate primary key rowid {rowid}"),
-            });
-        }
-        if !checked_non_duplicate
-            && highest_existing.is_some_and(|m| rowid <= m)
-            && tx
-                .lookup_table_row(target.schema.root_page, rowid)?
-                .is_some()
-        {
-            return Err(EngineError::Constraint {
-                kind: super::ConstraintKind::PrimaryKey,
-                message: format!("UNIQUE constraint failed: duplicate primary key rowid {rowid}"),
-            });
-        }
+        let rowid = if target.schema.without_rowid {
+            0
+        } else {
+            if next_auto_rowid.is_none() && fallback_rng_state == 0 {
+                fallback_rng_state = tx.next_fallback_rowid_seed(target.schema.root_page);
+            }
+            let (rowid, checked_non_duplicate) = resolve_insert_rowid(
+                &target.schema,
+                target.rowid_alias_idx,
+                &mut coerced,
+                &mut next_auto_rowid,
+                &mut fallback_rng_state,
+                |candidate| {
+                    if batch_rowids
+                        .as_ref()
+                        .is_some_and(|seen| seen.contains(&candidate))
+                    {
+                        return Ok(true);
+                    }
+                    Ok(tx
+                        .lookup_table_row(target.schema.root_page, candidate)?
+                        .is_some())
+                },
+            )?;
+            if let Some(ref mut seen) = batch_rowids
+                && !seen.insert(rowid)
+            {
+                return Err(EngineError::Constraint {
+                    kind: super::ConstraintKind::PrimaryKey,
+                    message: format!(
+                        "UNIQUE constraint failed: duplicate primary key rowid {rowid}"
+                    ),
+                });
+            }
+            if !checked_non_duplicate
+                && highest_existing.is_some_and(|m| rowid <= m)
+                && tx
+                    .lookup_table_row(target.schema.root_page, rowid)?
+                    .is_some()
+            {
+                return Err(EngineError::Constraint {
+                    kind: super::ConstraintKind::PrimaryKey,
+                    message: format!(
+                        "UNIQUE constraint failed: duplicate primary key rowid {rowid}"
+                    ),
+                });
+            }
+            rowid
+        };
 
         finalize_and_validate_insert_row(
             &target.schema,
@@ -1039,10 +1171,12 @@ where
             rowid,
             &mut coerced,
         )?;
-        if let Some(ref mut out) = last_rowid_out {
-            **out = Some(rowid);
+        if !target.schema.without_rowid {
+            if let Some(ref mut out) = last_rowid_out {
+                **out = Some(rowid);
+            }
+            last_inserted_rowid = Some(rowid);
         }
-        last_inserted_rowid = Some(rowid);
         let op_start = ops.len();
         push_insert_row_ops(target, rowid, coerced, ops)?;
         if let Some(ref mut ranges) = row_op_ranges {
@@ -1152,6 +1286,28 @@ pub(super) fn push_insert_row_ops(
     coerced: Vec<Value>,
     ops: &mut Vec<BtreeMutation>,
 ) -> Result<(), EngineError> {
+    if let Some(layout) = target.schema.without_rowid_layout() {
+        let wr_entry =
+            crate::schema::without_rowid::encode_without_rowid_record(&target.schema, &coerced)?;
+        ops.push(BtreeMutation::IndexInsert {
+            root_page: target.schema.root_page,
+            specs: layout.index_specs(),
+            unique: true,
+            entry: wr_entry,
+        });
+        for index in &target.indexes {
+            if !row_matches_partial_index(&index.schema, &target.schema, None, 0, &coerced)? {
+                continue;
+            }
+            ops.push(BtreeMutation::IndexInsert {
+                root_page: index.schema.root_page,
+                specs: index.specs.clone(),
+                unique: index.schema.unique,
+                entry: build_index_entry_for_row(&index.schema, &target.schema, &coerced, None, 0)?,
+            });
+        }
+        return Ok(());
+    }
     if target.indexes.is_empty() {
         let table_values = if target.schema.has_virtual_columns() {
             strip_virtual_columns(&target.schema, &coerced)
@@ -1245,7 +1401,16 @@ pub(super) fn build_index_entry_for_row(
             entry.push(Value::Null);
         }
     }
-    entry.push(Value::Integer(rowid));
+    if schema.without_rowid {
+        let plain_cols: Vec<Option<usize>> = index.columns.iter().map(|c| c.column_index).collect();
+        let suffix =
+            crate::schema::without_rowid::without_rowid_secondary_index_suffix(schema, &plain_cols);
+        for pk_col in suffix {
+            entry.push(table_values.get(pk_col).cloned().unwrap_or(Value::Null));
+        }
+    } else {
+        entry.push(Value::Integer(rowid));
+    }
     Ok(entry)
 }
 
@@ -1555,7 +1720,11 @@ pub(super) fn execute_update<S: LockableStore + WritablePageStore, J: JournalSto
         for (old_rowid, old_row, combined_row) in target_rows {
             // In OR REPLACE / OR IGNORE / OR FAIL, verify the target row still exists (may have been
             // deleted by an earlier OR REPLACE iteration).
-            if tx
+            if plan.schema.without_rowid {
+                if without_rowid_row_exists(tx, &plan.schema, &old_row)?.is_none() {
+                    continue;
+                }
+            } else if tx
                 .lookup_table_row(plan.schema.root_page, old_rowid)?
                 .is_none()
             {
@@ -1698,7 +1867,8 @@ pub(super) fn execute_update<S: LockableStore + WritablePageStore, J: JournalSto
                 new_full_row[alias_idx] = Value::Integer(new_rowid);
             }
 
-            if plan.conflict_action != ConflictAction::Replace
+            if !plan.schema.without_rowid
+                && plan.conflict_action != ConflictAction::Replace
                 && new_rowid != old_rowid
                 && tx
                     .lookup_table_row(plan.schema.root_page, new_rowid)?
@@ -1917,8 +2087,14 @@ pub(super) fn build_update_ops(
                 item.new_rowid,
                 &item.new_full_row,
             )?;
-            let keys_unchanged = !index_touched[idx_i]
+            let pk_unchanged = plan.schema.without_rowid_layout().is_none_or(|layout| {
+                layout.pk_col_indices.iter().all(|&pk| {
+                    values_structurally_equal(&item.old_full_row[pk], &item.new_full_row[pk])
+                })
+            });
+            let keys_unchanged = (!index_touched[idx_i] && pk_unchanged)
                 || (item.old_rowid == item.new_rowid
+                    && pk_unchanged
                     && index.columns.iter().all(|ic| {
                         ic.column_index.is_some_and(|idx| {
                             values_structurally_equal(
@@ -1969,28 +2145,53 @@ pub(super) fn build_update_ops(
         }
     }
 
-    for item in staged {
-        if item.old_rowid != item.new_rowid {
-            ops.push(BtreeMutation::TableDelete {
+    if let Some(layout) = plan.schema.without_rowid_layout() {
+        let wr_specs = layout.index_specs();
+        for item in staged {
+            ops.push(BtreeMutation::IndexDelete {
                 root_page: plan.schema.root_page,
-                rowid: item.old_rowid,
+                specs: wr_specs.clone(),
+                entry: crate::schema::without_rowid::encode_without_rowid_record(
+                    &plan.schema,
+                    &item.old_full_row,
+                )?,
             });
         }
-    }
-    for item in staged {
-        if item.old_rowid == item.new_rowid {
-            ops.push(BtreeMutation::TableUpdate {
+        for item in staged {
+            ops.push(BtreeMutation::IndexInsert {
                 root_page: plan.schema.root_page,
-                old_rowid: item.old_rowid,
-                new_rowid: item.new_rowid,
-                values: item.table_values.clone(),
+                specs: wr_specs.clone(),
+                unique: true,
+                entry: crate::schema::without_rowid::encode_without_rowid_record(
+                    &plan.schema,
+                    &item.new_full_row,
+                )?,
             });
-        } else {
-            ops.push(BtreeMutation::TableInsert {
-                root_page: plan.schema.root_page,
-                rowid: item.new_rowid,
-                values: item.table_values.clone(),
-            });
+        }
+    } else {
+        for item in staged {
+            if item.old_rowid != item.new_rowid {
+                ops.push(BtreeMutation::TableDelete {
+                    root_page: plan.schema.root_page,
+                    rowid: item.old_rowid,
+                });
+            }
+        }
+        for item in staged {
+            if item.old_rowid == item.new_rowid {
+                ops.push(BtreeMutation::TableUpdate {
+                    root_page: plan.schema.root_page,
+                    old_rowid: item.old_rowid,
+                    new_rowid: item.new_rowid,
+                    values: item.table_values.clone(),
+                });
+            } else {
+                ops.push(BtreeMutation::TableInsert {
+                    root_page: plan.schema.root_page,
+                    rowid: item.new_rowid,
+                    values: item.table_values.clone(),
+                });
+            }
         }
     }
 
@@ -2083,7 +2284,11 @@ pub(super) fn execute_delete<S: LockableStore + WritablePageStore, J: JournalSto
             let mut deferred_fk = Vec::new();
             let mut visited_deletes = HashSet::new();
             for (rowid, row) in target_rows {
-                if tx.lookup_table_row(plan.schema.root_page, rowid)?.is_none() {
+                if plan.schema.without_rowid {
+                    if without_rowid_row_exists(tx, &plan.schema, &row)?.is_none() {
+                        continue;
+                    }
+                } else if tx.lookup_table_row(plan.schema.root_page, rowid)?.is_none() {
                     continue;
                 }
                 let outcome = super::trigger::fire_triggers(
@@ -2099,7 +2304,11 @@ pub(super) fn execute_delete<S: LockableStore + WritablePageStore, J: JournalSto
                 if outcome == super::trigger::TriggerOutcome::IgnoreRow {
                     continue;
                 }
-                if tx.lookup_table_row(plan.schema.root_page, rowid)?.is_none() {
+                if plan.schema.without_rowid {
+                    if without_rowid_row_exists(tx, &plan.schema, &row)?.is_none() {
+                        continue;
+                    }
+                } else if tx.lookup_table_row(plan.schema.root_page, rowid)?.is_none() {
                     continue;
                 }
                 let ret_row = if plan.returning.is_empty() {
@@ -2115,10 +2324,21 @@ pub(super) fn execute_delete<S: LockableStore + WritablePageStore, J: JournalSto
                     )?)
                 };
                 let mut row_ops = Vec::with_capacity(1 + plan.indexes.len());
-                row_ops.push(BtreeMutation::TableDelete {
-                    root_page: plan.schema.root_page,
-                    rowid,
-                });
+                if let Some(layout) = plan.schema.without_rowid_layout() {
+                    row_ops.push(BtreeMutation::IndexDelete {
+                        root_page: plan.schema.root_page,
+                        specs: layout.index_specs(),
+                        entry: crate::schema::without_rowid::encode_without_rowid_record(
+                            &plan.schema,
+                            &row,
+                        )?,
+                    });
+                } else {
+                    row_ops.push(BtreeMutation::TableDelete {
+                        root_page: plan.schema.root_page,
+                        rowid,
+                    });
+                }
                 for (idx_i, index) in plan.indexes.iter().enumerate() {
                     if !row_matches_partial_index(
                         index,
@@ -2207,10 +2427,21 @@ pub(super) fn execute_delete<S: LockableStore + WritablePageStore, J: JournalSto
                 params,
             )?);
         }
-        ops.push(BtreeMutation::TableDelete {
-            root_page: plan.schema.root_page,
-            rowid,
-        });
+        if let Some(layout) = plan.schema.without_rowid_layout() {
+            ops.push(BtreeMutation::IndexDelete {
+                root_page: plan.schema.root_page,
+                specs: layout.index_specs(),
+                entry: crate::schema::without_rowid::encode_without_rowid_record(
+                    &plan.schema,
+                    &row,
+                )?,
+            });
+        } else {
+            ops.push(BtreeMutation::TableDelete {
+                root_page: plan.schema.root_page,
+                rowid,
+            });
+        }
         for (idx_i, index) in plan.indexes.iter().enumerate() {
             if !row_matches_partial_index(index, &plan.schema, rowid_alias_idx, rowid, &row)? {
                 continue;
@@ -2553,16 +2784,31 @@ pub(super) fn collect_dml_index_seek_rows<S: LockableStore + WritablePageStore, 
     )?;
     let mut rows = Vec::with_capacity(entries.len());
     for entry in entries {
-        let Some(&Value::Integer(rowid)) = entry.last() else {
-            return Err(EngineError::Execution(format!(
-                "corrupt index entry in '{}': missing trailing integer rowid",
-                index.name
-            )));
+        let (rowid, row) = if let Some(layout) = schema.without_rowid_layout() {
+            let pk = crate::schema::without_rowid::extract_pk_from_secondary_index_entry(
+                schema, index, &entry,
+            )?;
+            let specs = layout.index_specs();
+            let mut matched =
+                tx.seek_index_range(schema.root_page, &specs, &pk, None, None, false)?;
+            let Some(row_entry) = matched.pop() else {
+                continue;
+            };
+            let row =
+                crate::schema::without_rowid::decode_without_rowid_record(schema, &row_entry)?;
+            (0_i64, row)
+        } else {
+            let Some(&Value::Integer(rowid)) = entry.last() else {
+                return Err(EngineError::Execution(format!(
+                    "corrupt index entry in '{}': missing trailing integer rowid",
+                    index.name
+                )));
+            };
+            let Some(cell) = tx.lookup_table_row(schema.root_page, rowid)? else {
+                continue;
+            };
+            (rowid, materialize_row_owned(schema, cell))
         };
-        let Some(cell) = tx.lookup_table_row(schema.root_page, rowid)? else {
-            continue;
-        };
-        let row = materialize_row_owned(schema, cell);
         if let Some(pred) = filter {
             let cond = eval_expr_with_params(pred, &schema.columns, &row, &[], params)?;
             if !is_truthy(&cond) {
@@ -2582,6 +2828,20 @@ pub(super) fn collect_dml_range_rows<S: LockableStore + WritablePageStore, J: Jo
     upper_inclusive: Option<i64>,
     params: &[Value],
 ) -> Result<Vec<(i64, Vec<Value>)>, EngineError> {
+    if schema.without_rowid {
+        let mut rows = Vec::new();
+        for entry in tx.read_index(schema.root_page)? {
+            let row = crate::schema::without_rowid::decode_without_rowid_record(schema, &entry)?;
+            if let Some(pred) = filter {
+                let cond = eval_expr_with_params(pred, &schema.columns, &row, &[], params)?;
+                if !is_truthy(&cond) {
+                    continue;
+                }
+            }
+            rows.push((0_i64, row));
+        }
+        return Ok(rows);
+    }
     let mut rows = Vec::new();
     let rowid_alias = schema.rowid_alias_index();
     let row_columns = BoundColumn::from_table(&schema.name, schema);

@@ -139,6 +139,8 @@ pub enum PhysicalPlan {
         constraints: Vec<TableConstraint>,
         /// Whether `STRICT` table mode is enabled.
         strict: bool,
+        /// Whether `WITHOUT ROWID` clustered primary-key mode is enabled.
+        without_rowid: bool,
         /// Original `CREATE TABLE` DDL string.
         raw_sql: String,
     },
@@ -528,12 +530,14 @@ impl PhysicalPlanner {
                 columns,
                 constraints,
                 strict,
+                without_rowid,
                 raw_sql,
             } => PhysicalPlan::CreateTable {
                 name,
                 columns,
                 constraints,
                 strict,
+                without_rowid,
                 raw_sql,
             },
             LogicalPlan::CreateIndex {

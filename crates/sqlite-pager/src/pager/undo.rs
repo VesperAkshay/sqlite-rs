@@ -329,6 +329,8 @@ pub(super) struct PagerBatchWorkspace<'a, S: WritablePageStore> {
     pub(super) allocated: Vec<PageId>,
     pub(super) freed: Vec<u32>,
     pub(super) reused_freelist: bool,
+    pub(super) auto_vacuum_enabled: bool,
+    pub(super) modified_pages: Vec<u32>,
     pub(super) scratch: Vec<u8>,
     pub(super) rightmost_hints: Vec<(u32, RightmostLeafHint)>,
     pub(super) on_first_dirty: &'a mut dyn FnMut(PageId, &[u8]),
@@ -502,6 +504,9 @@ impl<S: WritablePageStore> BtreeWorkspace for PagerBatchWorkspace<'_, S> {
 
     fn put_modified(&mut self, page_num: u32, buf: Vec<u8>) {
         if let Ok(page_id) = PageId::new(page_num) {
+            if self.auto_vacuum_enabled && !self.modified_pages.contains(&page_num) {
+                self.modified_pages.push(page_num);
+            }
             self.cache.put_dirty_frame_vec(page_id, buf);
         }
     }
@@ -573,6 +578,9 @@ impl<S: WritablePageStore> BtreeWorkspace for PagerBatchWorkspace<'_, S> {
                 } else if !was_dirty {
                     self.cache.discard_promoted_dirty_in_batch(page_id);
                 }
+                if self.auto_vacuum_enabled && !self.modified_pages.contains(&page_num) {
+                    self.modified_pages.push(page_num);
+                }
                 Ok(true)
             }
             Ok(false) => {
@@ -607,6 +615,7 @@ impl<S: WritablePageStore> BtreeWorkspace for PagerBatchWorkspace<'_, S> {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn allocate_blank(&mut self) -> Result<u32, BtreeError> {
         let logical_count = self.next_free - 1;
         let max_leaves_valid =
@@ -673,6 +682,31 @@ impl<S: WritablePageStore> BtreeWorkspace for PagerBatchWorkspace<'_, S> {
             self.total_free = total_free - 1;
             self.reused_freelist = true;
             return Ok(first_trunk);
+        }
+
+        if self.auto_vacuum_enabled
+            && sqlite_types::is_ptrmap_page(self.next_free, self.usable_size)
+        {
+            let ptrmap_pg = self.next_free;
+            let Ok(ptrmap_id) = PageId::new(ptrmap_pg) else {
+                return Err(BtreeError::InvalidPageReference(ptrmap_pg));
+            };
+            let Some(after_ptrmap) = ptrmap_pg.checked_add(1) else {
+                return Err(BtreeError::InvalidPageReference(u32::MAX));
+            };
+            if let Err(err) = self.cache.ensure_evictable_capacity() {
+                return Err(map_ws_err(&mut self.deferred_error, ptrmap_pg, err));
+            }
+            let mut ptrmap_buf = self.cache.alloc_buffer(self.page_len);
+            ptrmap_buf.fill(0);
+            if let Err(err) = self
+                .cache
+                .insert_allocated_dirty_frame(ptrmap_id, ptrmap_buf)
+            {
+                return Err(map_ws_err(&mut self.deferred_error, ptrmap_pg, err));
+            }
+            self.next_free = after_ptrmap;
+            self.allocated.push(ptrmap_id);
         }
 
         let page_num = self.next_free;

@@ -125,6 +125,27 @@ fn extract_key(schema: &TableSchema, rowid: i64, row: &[Value], indices: &[usize
         .collect()
 }
 
+fn read_fk_table_rows<S: LockableStore + WritablePageStore, J: JournalStore>(
+    tx: &WriteTransaction<'_, S, J>,
+    table: &TableSchema,
+) -> Result<Vec<(i64, Vec<Value>)>, EngineError> {
+    if table.without_rowid {
+        let entries = tx.read_index(table.root_page)?;
+        let mut out = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let row = crate::schema::without_rowid::decode_without_rowid_record(table, &entry)?;
+            out.push((0_i64, row));
+        }
+        Ok(out)
+    } else {
+        Ok(tx
+            .read_table(table.root_page)?
+            .into_iter()
+            .map(|c| (c.rowid, c.values))
+            .collect())
+    }
+}
+
 fn parent_has_key<S: LockableStore + WritablePageStore, J: JournalStore>(
     tx: &WriteTransaction<'_, S, J>,
     resolved: &ResolvedParentKey<'_>,
@@ -163,14 +184,24 @@ fn parent_has_key<S: LockableStore + WritablePageStore, J: JournalStore>(
         return Ok(!hits.is_empty());
     }
 
-    let cells = tx.read_table(resolved.parent.root_page)?;
-    Ok(cells.iter().any(|cell| {
-        let p_key = extract_key(
-            resolved.parent,
-            cell.rowid,
-            &cell.values,
-            &resolved.parent_indices,
-        );
+    if let Some(layout) = resolved.parent.without_rowid_layout()
+        && resolved.parent_indices == layout.pk_col_indices
+    {
+        let specs = layout.index_specs();
+        let hits = tx.seek_index_range(
+            resolved.parent.root_page,
+            &specs,
+            &coerced,
+            None,
+            None,
+            false,
+        )?;
+        return Ok(!hits.is_empty());
+    }
+
+    let rows = read_fk_table_rows(tx, resolved.parent)?;
+    Ok(rows.iter().any(|(rowid, values)| {
+        let p_key = extract_key(resolved.parent, *rowid, values, &resolved.parent_indices);
         compare_index_keys(&coerced, &p_key, &resolved.specs) == Ordering::Equal
     }))
 }
@@ -291,15 +322,11 @@ pub(super) fn enforce_drop_table_fk<S: LockableStore + WritablePageStore, J: Jou
     if !has_child_fk {
         return Ok(0);
     }
-    let parent_cells = tx.read_table(parent.root_page)?;
-    if parent_cells.is_empty() {
+    let deleted_rows = read_fk_table_rows(tx, parent)?;
+    if deleted_rows.is_empty() {
         return Ok(0);
     }
-    let deleted_count = parent_cells.len();
-    let deleted_rows: Vec<(i64, Vec<Value>)> = parent_cells
-        .into_iter()
-        .map(|c| (c.rowid, c.values))
-        .collect();
+    let deleted_count = deleted_rows.len();
     let mut deferred = Vec::new();
     let mut visited_deletes = HashSet::new();
     tx.begin_statement_undo()?;
@@ -410,18 +437,37 @@ pub(super) fn enforce_parent_deletes<S: LockableStore + WritablePageStore, J: Jo
                         let mut ops = Vec::new();
                         let mut cascaded_rows = Vec::new();
                         for (c_rowid, c_row) in matching_children {
-                            if !visited_deletes.insert((child.root_page.get(), c_rowid)) {
+                            if !child.without_rowid
+                                && !visited_deletes.insert((child.root_page.get(), c_rowid))
+                            {
                                 continue;
                             }
-                            ops.push(BtreeMutation::TableDelete {
-                                root_page: child.root_page,
-                                rowid: c_rowid,
-                            });
+                            if let Some(layout) = child.without_rowid_layout() {
+                                ops.push(BtreeMutation::IndexDelete {
+                                    root_page: child.root_page,
+                                    specs: layout.index_specs(),
+                                    entry:
+                                        crate::schema::without_rowid::encode_without_rowid_record(
+                                            child, &c_row,
+                                        )?,
+                                });
+                            } else {
+                                ops.push(BtreeMutation::TableDelete {
+                                    root_page: child.root_page,
+                                    rowid: c_rowid,
+                                });
+                            }
                             for (idx_i, idx) in child_indexes.iter().enumerate() {
                                 ops.push(BtreeMutation::IndexDelete {
                                     root_page: idx.root_page,
                                     specs: specs_by_index[idx_i].clone(),
-                                    entry: idx.build_entry(&c_row, c_rowid),
+                                    entry: super::build_index_entry_for_row(
+                                        idx,
+                                        child,
+                                        &c_row,
+                                        child.rowid_alias_index(),
+                                        c_rowid,
+                                    )?,
                                 });
                             }
                             cascaded_rows.push((c_rowid, c_row));
@@ -586,18 +632,18 @@ pub(super) fn verify_deferred_parent_checks<
         let Some(child) = catalog.get_table(&check.child_table) else {
             continue;
         };
-        let parent_cells = tx.read_table(parent.root_page)?;
-        let parent_still_has = parent_cells.iter().any(|cell| {
-            let p_key = extract_key(parent, cell.rowid, &cell.values, &check.parent_indices);
+        let parent_rows = read_fk_table_rows(tx, parent)?;
+        let parent_still_has = parent_rows.iter().any(|(rowid, values)| {
+            let p_key = extract_key(parent, *rowid, values, &check.parent_indices);
             compare_index_keys(&check.old_parent_key, &p_key, &check.specs) == Ordering::Equal
         });
         if parent_still_has {
             continue;
         }
 
-        let child_cells = tx.read_table(child.root_page)?;
-        let orphan_exists = child_cells.iter().any(|cell| {
-            let c_key = extract_key(child, cell.rowid, &cell.values, &check.child_indices);
+        let child_rows = read_fk_table_rows(tx, child)?;
+        let orphan_exists = child_rows.iter().any(|(rowid, values)| {
+            let c_key = extract_key(child, *rowid, values, &check.child_indices);
             if c_key.iter().any(|v| matches!(v, Value::Null)) {
                 return false;
             }
@@ -622,10 +668,10 @@ fn find_matching_child_rows<S: LockableStore + WritablePageStore, J: JournalStor
     resolved: &ResolvedParentKey<'_>,
     parent_key: &[Value],
 ) -> Result<Vec<(i64, Vec<Value>)>, EngineError> {
-    let cells = tx.read_table(child.root_page)?;
+    let rows = read_fk_table_rows(tx, child)?;
     let mut matches = Vec::new();
-    for cell in cells {
-        let c_key = extract_key(child, cell.rowid, &cell.values, child_indices);
+    for (rowid, mut full_row) in rows {
+        let c_key = extract_key(child, rowid, &full_row, child_indices);
         if c_key.iter().any(|v| matches!(v, Value::Null)) {
             continue;
         }
@@ -635,12 +681,11 @@ fn find_matching_child_rows<S: LockableStore + WritablePageStore, J: JournalStor
             .map(|(v, &p_idx)| resolved.parent.columns[p_idx].apply_affinity(v.clone()))
             .collect();
         if compare_index_keys(&coerced, parent_key, &resolved.specs) == Ordering::Equal {
-            let mut full_row = cell.values;
             while full_row.len() < child.columns.len() {
                 let idx = full_row.len();
                 full_row.push(child.columns[idx].default_value.clone());
             }
-            matches.push((cell.rowid, full_row));
+            matches.push((rowid, full_row));
         }
     }
     Ok(matches)
@@ -692,7 +737,7 @@ fn apply_child_fk_column_updates_with_visited<
     let mut updated_rows = Vec::new();
 
     for (old_rowid, old_row) in matching_children {
-        if !visited_updates.insert((child.root_page.get(), *old_rowid)) {
+        if !child.without_rowid && !visited_updates.insert((child.root_page.get(), *old_rowid)) {
             continue;
         }
         let mut new_row = old_row.clone();
@@ -713,7 +758,10 @@ fn apply_child_fk_column_updates_with_visited<
         validate_not_null(child, rowid_alias_idx, &new_row)?;
         validate_check_constraints(child, rowid_alias_idx, new_rowid, &new_row)?;
 
-        if new_rowid != *old_rowid && tx.lookup_table_row(child.root_page, new_rowid)?.is_some() {
+        if !child.without_rowid
+            && new_rowid != *old_rowid
+            && tx.lookup_table_row(child.root_page, new_rowid)?.is_some()
+        {
             return Err(EngineError::Constraint {
                 kind: ConstraintKind::PrimaryKey,
                 message: format!(
@@ -743,7 +791,20 @@ fn apply_child_fk_column_updates_with_visited<
                 )?,
             });
         }
-        if new_rowid == *old_rowid {
+        if let Some(layout) = child.without_rowid_layout() {
+            let wr_specs = layout.index_specs();
+            ops.push(BtreeMutation::IndexDelete {
+                root_page: child.root_page,
+                specs: wr_specs.clone(),
+                entry: crate::schema::without_rowid::encode_without_rowid_record(child, old_row)?,
+            });
+            ops.push(BtreeMutation::IndexInsert {
+                root_page: child.root_page,
+                specs: wr_specs,
+                unique: true,
+                entry: crate::schema::without_rowid::encode_without_rowid_record(child, &new_row)?,
+            });
+        } else if new_rowid == *old_rowid {
             ops.push(BtreeMutation::TableUpdate {
                 root_page: child.root_page,
                 old_rowid: *old_rowid,
