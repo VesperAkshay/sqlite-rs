@@ -1,0 +1,283 @@
+# ALTER TABLE ... DROP [COLUMN] (Milestone N8.0-B)
+
+setup base {
+    CREATE TABLE items (a INT, b TEXT, c REAL, d BLOB);
+    INSERT INTO items VALUES (1, 'alpha', 1.5, X'0102');
+    INSERT INTO items VALUES (2, NULL, 2.5, NULL);
+    INSERT INTO items VALUES (3, 'gamma', NULL, X'AABBCC');
+}
+
+setup ipk_tbl {
+    CREATE TABLE ipk (id INTEGER PRIMARY KEY, x INT, y TEXT, z BLOB);
+    INSERT INTO ipk VALUES (10, 100, 'ten', X'0A0B');
+    INSERT INTO ipk VALUES (20, NULL, 'twenty', X'FF');
+}
+
+setup strict_tbl {
+    CREATE TABLE st (id INTEGER PRIMARY KEY, a INT, b TEXT, c REAL) STRICT;
+    INSERT INTO st VALUES (1, 42, 'hello', 3.5);
+    INSERT INTO st VALUES (2, 7, 'world', 0.25);
+}
+
+setup gen_tbl {
+    CREATE TABLE gt (
+        id INTEGER PRIMARY KEY,
+        a INT,
+        b INT,
+        v INT GENERATED ALWAYS AS (a * 2) VIRTUAL,
+        s INT GENERATED ALWAYS AS (b * 3) STORED,
+        tail TEXT
+    );
+    INSERT INTO gt (id, a, b, tail) VALUES (1, 5, 10, 'one');
+    INSERT INTO gt (id, a, b, tail) VALUES (2, 7, 20, 'two');
+}
+
+setup reject_tbl {
+    CREATE TABLE parent (
+        id INTEGER PRIMARY KEY,
+        code TEXT UNIQUE,
+        ref_col INT
+    );
+    CREATE TABLE child (
+        id INTEGER PRIMARY KEY,
+        pcode TEXT,
+        pref INT,
+        FOREIGN KEY (pcode) REFERENCES parent(code),
+        FOREIGN KEY (pref) REFERENCES parent(ref_col)
+    );
+    CREATE TABLE constrained (
+        k1 INT,
+        k2 INT,
+        u INT UNIQUE,
+        u2 INT,
+        idx_c INT,
+        expr_c TEXT,
+        part_c INT,
+        chk_c INT,
+        dep_base INT,
+        dep_gen INT GENERATED ALWAYS AS (dep_base + 1) VIRTUAL,
+        view_c INT,
+        trig_upd INT,
+        trig_when INT,
+        trig_body INT,
+        ok_c INT,
+        PRIMARY KEY (k1, k2),
+        UNIQUE (u2),
+        CHECK (chk_c >= 0)
+    );
+    CREATE INDEX idx_c_i ON constrained (idx_c);
+    CREATE INDEX idx_expr_i ON constrained (lower(expr_c));
+    CREATE INDEX idx_part_i ON constrained (ok_c) WHERE part_c > 0;
+    CREATE VIEW v_dep AS SELECT k1, view_c FROM constrained;
+    CREATE TABLE audit_log (val INT);
+    CREATE TRIGGER tr_upd AFTER UPDATE OF trig_upd ON constrained BEGIN
+        INSERT INTO audit_log VALUES (1);
+    END;
+    CREATE TRIGGER tr_when AFTER INSERT ON constrained WHEN NEW.trig_when > 0 BEGIN
+        INSERT INTO audit_log VALUES (2);
+    END;
+    CREATE TRIGGER tr_body AFTER DELETE ON constrained BEGIN
+        INSERT INTO audit_log VALUES (OLD.trig_body);
+    END;
+    CREATE TABLE single_col (only_one INT);
+    CREATE TABLE gen_only_if_dropped (a INT, g INT GENERATED ALWAYS AS (1 + 1) VIRTUAL);
+}
+
+test drop-first-column {
+    CREATE TABLE items_first (a INT, b TEXT, c REAL, d BLOB);
+    INSERT INTO items_first VALUES (1, 'alpha', 1.5, X'0102');
+    INSERT INTO items_first VALUES (2, NULL, 2.5, NULL);
+    INSERT INTO items_first VALUES (3, 'gamma', NULL, X'AABBCC');
+    ALTER TABLE items_first DROP COLUMN a;
+    SELECT b, c, hex(d) FROM items_first ORDER BY c;
+} expect {
+    gamma|NULL|AABBCC
+    alpha|1.5|0102
+    NULL|2.5|
+}
+
+test drop-middle-column {
+    CREATE TABLE items_mid (a INT, b TEXT, c REAL, d BLOB);
+    INSERT INTO items_mid VALUES (1, 'alpha', 1.5, X'0102');
+    INSERT INTO items_mid VALUES (2, NULL, 2.5, NULL);
+    INSERT INTO items_mid VALUES (3, 'gamma', NULL, X'AABBCC');
+    ALTER TABLE items_mid DROP b;
+    SELECT a, c, hex(d) FROM items_mid ORDER BY a;
+} expect {
+    1|1.5|0102
+    2|2.5|
+    3|NULL|AABBCC
+}
+
+test drop-last-column {
+    CREATE TABLE items_last (a INT, b TEXT, c REAL, d BLOB);
+    INSERT INTO items_last VALUES (1, 'alpha', 1.5, X'0102');
+    INSERT INTO items_last VALUES (2, NULL, 2.5, NULL);
+    INSERT INTO items_last VALUES (3, 'gamma', NULL, X'AABBCC');
+    ALTER TABLE items_last DROP COLUMN d;
+    SELECT a, b, c FROM items_last ORDER BY a;
+} expect {
+    1|alpha|1.5
+    2|NULL|2.5
+    3|gamma|NULL
+}
+
+test drop-columns-with-integer-primary-key {
+    ALTER TABLE ipk DROP COLUMN x;
+    SELECT id, y, hex(z) FROM ipk ORDER BY id;
+} expect {
+    10|ten|0A0B
+    20|twenty|FF
+}
+
+test drop-column-strict-table {
+    ALTER TABLE st DROP COLUMN b;
+    SELECT id, a, c FROM st ORDER BY id;
+} expect {
+    1|42|3.5
+    2|7|0.25
+}
+
+test drop-virtual-generated-column {
+    CREATE TABLE gt_virt (
+        id INTEGER PRIMARY KEY,
+        a INT,
+        b INT,
+        v INT GENERATED ALWAYS AS (a * 2) VIRTUAL,
+        s INT GENERATED ALWAYS AS (b * 3) STORED,
+        tail TEXT
+    );
+    INSERT INTO gt_virt (id, a, b, tail) VALUES (1, 5, 10, 'one');
+    INSERT INTO gt_virt (id, a, b, tail) VALUES (2, 7, 20, 'two');
+    ALTER TABLE gt_virt DROP COLUMN v;
+    SELECT id, a, b, s, tail FROM gt_virt ORDER BY id;
+} expect {
+    1|5|10|30|one
+    2|7|20|60|two
+}
+
+test drop-stored-generated-column {
+    ALTER TABLE gt DROP COLUMN s;
+    SELECT id, a, b, v, tail FROM gt ORDER BY id;
+} expect {
+    1|5|10|10|one
+    2|7|20|14|two
+}
+
+test drop-column-then-dml-and-vacuum {
+    CREATE TABLE items_dml (a INT, b TEXT, c REAL, d BLOB);
+    INSERT INTO items_dml VALUES (1, 'alpha', 1.5, X'0102');
+    INSERT INTO items_dml VALUES (2, NULL, 2.5, NULL);
+    INSERT INTO items_dml VALUES (3, 'gamma', NULL, X'AABBCC');
+    ALTER TABLE items_dml DROP COLUMN b;
+    INSERT INTO items_dml VALUES (4, 4.5, X'DEAD');
+    UPDATE items_dml SET c = 9.5 WHERE a = 1;
+    DELETE FROM items_dml WHERE a = 2;
+    VACUUM;
+    SELECT a, c, hex(d) FROM items_dml ORDER BY a;
+} expect {
+    1|9.5|0102
+    3|NULL|AABBCC
+    4|4.5|DEAD
+}
+
+test drop-column-savepoint-rollback {
+    BEGIN;
+    SAVEPOINT sp1;
+    ALTER TABLE items DROP COLUMN b;
+    ROLLBACK TO sp1;
+    RELEASE sp1;
+    COMMIT;
+    SELECT a, b, c, hex(d) FROM items ORDER BY a;
+} expect {
+    1|alpha|1.5|0102
+    2|NULL|2.5|
+    3|gamma|NULL|AABBCC
+}
+
+test drop-column-with-own-column-check {
+    CREATE TABLE own_chk (a INT, b INT CHECK (b > 0), c INT);
+    INSERT INTO own_chk VALUES (1, 5, 10);
+    ALTER TABLE own_chk DROP COLUMN b;
+    SELECT a, c FROM own_chk;
+} expect {
+    1|10
+}
+
+test reject-nonexistent-column {
+    ALTER TABLE single_col DROP COLUMN does_not_exist;
+} expect error
+
+test reject-last-remaining-column {
+    ALTER TABLE single_col DROP COLUMN only_one;
+} expect error
+
+test reject-only-generated-columns-remaining {
+    ALTER TABLE gen_only_if_dropped DROP COLUMN a;
+} expect error
+
+test reject-primary-key-column {
+    ALTER TABLE parent DROP COLUMN id;
+} expect error
+
+test reject-composite-primary-key-column {
+    ALTER TABLE constrained DROP COLUMN k1;
+} expect error
+
+test reject-unique-column {
+    ALTER TABLE constrained DROP COLUMN u;
+} expect error
+
+test reject-table-level-unique-column {
+    ALTER TABLE constrained DROP COLUMN u2;
+} expect error
+
+test reject-indexed-column {
+    ALTER TABLE constrained DROP COLUMN idx_c;
+} expect error
+
+test reject-expression-index-column {
+    ALTER TABLE constrained DROP COLUMN expr_c;
+} expect error
+
+test reject-partial-index-where-column {
+    ALTER TABLE constrained DROP COLUMN part_c;
+} expect error
+
+test reject-check-constraint-column {
+    ALTER TABLE constrained DROP COLUMN chk_c;
+} expect error
+
+test reject-dependent-generated-column {
+    ALTER TABLE constrained DROP COLUMN dep_base;
+} expect error
+
+test reject-fk-child-column {
+    ALTER TABLE child DROP COLUMN pcode;
+} expect error
+
+test allow-fk-unindexed-parent-column {
+    ALTER TABLE parent DROP COLUMN ref_col;
+    SELECT count(*) FROM parent;
+} expect {
+    0
+}
+
+test reject-view-referenced-column {
+    ALTER TABLE constrained DROP COLUMN view_c;
+} expect error
+
+test allow-trigger-update-of-column {
+    ALTER TABLE constrained DROP COLUMN trig_upd;
+    SELECT count(*) FROM constrained;
+} expect {
+    0
+}
+
+test reject-trigger-when-column {
+    ALTER TABLE constrained DROP COLUMN trig_when;
+} expect error
+
+test reject-trigger-body-column {
+    ALTER TABLE constrained DROP COLUMN trig_body;
+} expect error

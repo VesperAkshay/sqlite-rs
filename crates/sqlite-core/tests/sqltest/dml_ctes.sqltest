@@ -1,0 +1,292 @@
+# WITH and WITH RECURSIVE CTEs on INSERT, REPLACE, UPSERT, and DELETE statements.
+# Standard .sqltest format (4-space indented expect blocks).
+
+setup dml_cte_schema {
+    CREATE TABLE nums (
+        id INTEGER PRIMARY KEY,
+        val INTEGER NOT NULL,
+        label TEXT
+    );
+
+    CREATE TABLE tree (
+        id INTEGER PRIMARY KEY,
+        parent_id INTEGER,
+        name TEXT NOT NULL
+    );
+    INSERT INTO tree (id, parent_id, name) VALUES
+        (1, NULL, 'root'),
+        (2, 1, 'left'),
+        (3, 1, 'right'),
+        (4, 2, 'left-a'),
+        (5, 2, 'left-b'),
+        (6, 4, 'left-a-1'),
+        (7, 3, 'right-a');
+
+    CREATE TABLE kv (
+        k TEXT PRIMARY KEY,
+        v INTEGER NOT NULL
+    );
+    INSERT INTO kv (k, v) VALUES
+        ('a', 1),
+        ('b', 2);
+
+    CREATE TABLE src_a (
+        id INTEGER PRIMARY KEY,
+        score INTEGER NOT NULL
+    );
+    INSERT INTO src_a (id, score) VALUES
+        (1, 10),
+        (2, 20),
+        (3, 30);
+
+    CREATE TABLE src_b (
+        id INTEGER PRIMARY KEY,
+        tag TEXT NOT NULL
+    );
+    INSERT INTO src_b (id, tag) VALUES
+        (1, 'alpha'),
+        (2, 'beta'),
+        (3, 'gamma');
+
+    CREATE TABLE log_tbl (
+        id INTEGER PRIMARY KEY,
+        msg TEXT NOT NULL
+    );
+}
+
+test with_insert_select_non_recursive {
+    DELETE FROM nums;
+    WITH seed(id, val, label) AS (
+        SELECT 1, 100, 'one'
+        UNION ALL
+        SELECT 2, 200, 'two'
+    )
+    INSERT INTO nums (id, val, label)
+    SELECT id, val, label FROM seed;
+    SELECT id, val, label FROM nums ORDER BY id;
+} expect {
+    1|100|one
+    2|200|two
+}
+
+test with_recursive_insert_bulk_sequence {
+    DELETE FROM nums;
+    WITH RECURSIVE seq(n) AS (
+        SELECT 1
+        UNION ALL
+        SELECT n + 1 FROM seq WHERE n < 10
+    )
+    INSERT INTO nums (id, val, label)
+    SELECT n, n * n, 'sq' FROM seq;
+    SELECT count(*), sum(val) FROM nums;
+} expect {
+    10|385
+}
+
+test with_insert_multi_cte_join {
+    DELETE FROM nums;
+    WITH
+        a(id, s) AS (SELECT id, score FROM src_a),
+        b(id, t) AS (SELECT id, tag FROM src_b),
+        joined(id, s, t) AS (
+            SELECT a.id, a.s, b.t
+            FROM a
+            INNER JOIN b ON a.id = b.id
+            WHERE a.s >= 20
+        )
+    INSERT INTO nums (id, val, label)
+    SELECT id, s, t FROM joined;
+    SELECT id, val, label FROM nums ORDER BY id;
+} expect {
+    2|20|beta
+    3|30|gamma
+}
+
+test with_replace_into_select {
+    DELETE FROM kv;
+    INSERT INTO kv (k, v) VALUES ('a', 1), ('b', 2);
+    WITH updates(k, v) AS (
+        SELECT 'b', 20
+        UNION ALL
+        SELECT 'c', 30
+    )
+    REPLACE INTO kv (k, v)
+    SELECT k, v FROM updates;
+    SELECT k, v FROM kv ORDER BY k;
+} expect {
+    a|1
+    b|20
+    c|30
+}
+
+test with_insert_values_scalar_subquery {
+    DELETE FROM nums;
+    WITH calc(x) AS (
+        SELECT 42
+    ),
+    doubled(y) AS (
+        SELECT x * 2 FROM calc
+    )
+    INSERT INTO nums (id, val, label)
+    VALUES (
+        (SELECT x FROM calc),
+        (SELECT y FROM doubled),
+        'from-cte'
+    );
+    SELECT id, val, label FROM nums;
+} expect {
+    42|84|from-cte
+}
+
+test with_insert_upsert_returning {
+    DELETE FROM kv;
+    INSERT INTO kv (k, v) VALUES ('a', 1), ('b', 2);
+    WITH incoming(k, v) AS (
+        SELECT 'a', 10
+        UNION ALL
+        SELECT 'b', 1
+        UNION ALL
+        SELECT 'c', 30
+    )
+    INSERT INTO kv (k, v)
+    SELECT k, v FROM incoming WHERE true
+    ON CONFLICT (k) DO UPDATE SET v = kv.v + excluded.v
+    WHERE excluded.v >= 5
+    RETURNING k, v;
+} expect {
+    a|11
+    c|30
+}
+
+test with_delete_in_subquery {
+    DELETE FROM nums;
+    INSERT INTO nums (id, val, label) VALUES
+        (1, 10, 'keep'),
+        (2, 20, 'drop'),
+        (3, 30, 'keep'),
+        (4, 40, 'drop');
+    WITH doomed(id) AS (
+        SELECT 2
+        UNION ALL
+        SELECT 4
+    )
+    DELETE FROM nums
+    WHERE id IN (SELECT id FROM doomed);
+    SELECT id, val, label FROM nums ORDER BY id;
+} expect {
+    1|10|keep
+    3|30|keep
+}
+
+test with_delete_exists_subquery {
+    DELETE FROM nums;
+    INSERT INTO nums (id, val, label) VALUES
+        (1, 10, 'a'),
+        (2, 20, 'b'),
+        (3, 30, 'c');
+    WITH match_ids(id) AS (
+        SELECT id FROM src_a WHERE score = 20
+    )
+    DELETE FROM nums
+    WHERE EXISTS (SELECT 1 FROM match_ids WHERE match_ids.id = nums.id);
+    SELECT id, val, label FROM nums ORDER BY id;
+} expect {
+    1|10|a
+    3|30|c
+}
+
+test with_delete_scalar_subquery {
+    DELETE FROM nums;
+    INSERT INTO nums (id, val, label) VALUES
+        (1, 10, 'low'),
+        (2, 20, 'mid'),
+        (3, 30, 'high');
+    WITH threshold(v) AS (
+        SELECT 20
+    )
+    DELETE FROM nums
+    WHERE val >= (SELECT v FROM threshold);
+    SELECT id, val, label FROM nums ORDER BY id;
+} expect {
+    1|10|low
+}
+
+test with_recursive_delete_cascade_returning {
+    DELETE FROM tree;
+    INSERT INTO tree (id, parent_id, name) VALUES
+        (1, NULL, 'root'),
+        (2, 1, 'left'),
+        (3, 1, 'right'),
+        (4, 2, 'left-a'),
+        (5, 2, 'left-b'),
+        (6, 4, 'left-a-1'),
+        (7, 3, 'right-a');
+    WITH RECURSIVE subtree(id) AS (
+        SELECT 2
+        UNION ALL
+        SELECT t.id FROM tree t INNER JOIN subtree s ON t.parent_id = s.id
+    )
+    DELETE FROM tree
+    WHERE id IN (SELECT id FROM subtree)
+    RETURNING id, name;
+} expect {
+    2|left
+    4|left-a
+    5|left-b
+    6|left-a-1
+}
+
+test with_materialized_and_not_materialized_hints {
+    DELETE FROM nums;
+    WITH
+        base AS MATERIALIZED (SELECT id, score FROM src_a WHERE score >= 20),
+        scaled AS NOT MATERIALIZED (SELECT id, score * 10 AS val FROM base)
+    INSERT INTO nums (id, val, label)
+    SELECT id, val, 'hinted' FROM scaled;
+    SELECT id, val, label FROM nums ORDER BY id;
+} expect {
+    2|200|hinted
+    3|300|hinted
+}
+
+test with_dml_savepoint_rollback {
+    DELETE FROM log_tbl;
+    INSERT INTO log_tbl (id, msg) VALUES (1, 'initial');
+    BEGIN;
+    SAVEPOINT sp1;
+    WITH extra(id, msg) AS (
+        SELECT 2, 'temp-a'
+        UNION ALL
+        SELECT 3, 'temp-b'
+    )
+    INSERT INTO log_tbl (id, msg)
+    SELECT id, msg FROM extra;
+    ROLLBACK TO SAVEPOINT sp1;
+    RELEASE SAVEPOINT sp1;
+    COMMIT;
+    SELECT id, msg FROM log_tbl ORDER BY id;
+} expect {
+    1|initial
+}
+
+test with_insert_duplicate_cte_name_error {
+    WITH c(x) AS (SELECT 1), C(x) AS (SELECT 2)
+    INSERT INTO nums (id, val, label)
+    SELECT x, x, 'dup' FROM c;
+} expect error
+
+test with_delete_duplicate_cte_name_error {
+    WITH d(id) AS (SELECT 1), d(id) AS (SELECT 2)
+    DELETE FROM nums WHERE id IN (SELECT id FROM d);
+} expect error
+
+test with_insert_non_recursive_self_ref_error {
+    WITH c(x) AS (SELECT x FROM c)
+    INSERT INTO nums (id, val, label)
+    SELECT x, x, 'bad' FROM c;
+} expect error
+
+test with_delete_non_recursive_self_ref_error {
+    WITH c(id) AS (SELECT id FROM c)
+    DELETE FROM nums WHERE id IN (SELECT id FROM c);
+} expect error

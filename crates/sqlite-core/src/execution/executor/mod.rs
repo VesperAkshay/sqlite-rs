@@ -74,6 +74,7 @@ mod rows;
 mod session;
 mod trigger;
 mod upsert;
+pub(crate) mod view_trigger;
 
 pub(crate) use trigger::{
     in_trigger_body as trigger_in_body, record_raise as trigger_record_raise,

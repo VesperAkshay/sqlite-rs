@@ -94,7 +94,7 @@ pub(crate) fn record_raise(action: &RaiseAction) -> EngineError {
     EngineError::Execution(msg)
 }
 
-fn take_pending_raise() -> Option<RaiseAction> {
+pub(super) fn take_pending_raise() -> Option<RaiseAction> {
     PENDING_RAISE.with(|slot| slot.borrow_mut().take())
 }
 
@@ -170,6 +170,149 @@ pub(super) fn fire_triggers<S: LockableStore + WritablePageStore, J: JournalStor
 
         for body_stmt in &tr.def.body {
             let substituted = substitute_stmt(body_stmt, table, old_row, new_row)?;
+            let logical = PlanBuilder::build(substituted, catalog)?;
+            let physical = PhysicalPlanner::plan_with_stats(logical, &DatabaseStats::default());
+            let mut body_ops: Vec<BtreeMutation> = Vec::new();
+            let exec_res =
+                exec_trigger_body_plan(tx, catalog, foreign_keys_enabled, &physical, &mut body_ops);
+            if let Err(err) = exec_res {
+                match take_pending_raise() {
+                    Some(RaiseAction::Ignore) => return Ok(TriggerOutcome::IgnoreRow),
+                    Some(RaiseAction::Rollback(msg)) => {
+                        PENDING_RAISE.with(|slot| {
+                            *slot.borrow_mut() = Some(RaiseAction::Rollback(msg.clone()));
+                        });
+                        return Err(EngineError::Execution(msg));
+                    }
+                    Some(RaiseAction::Abort(msg)) => return Err(EngineError::Execution(msg)),
+                    Some(RaiseAction::Fail(msg)) => {
+                        PENDING_RAISE.with(|slot| {
+                            *slot.borrow_mut() = Some(RaiseAction::Fail(msg.clone()));
+                        });
+                        return Err(EngineError::Execution(msg));
+                    }
+                    None => return Err(err),
+                }
+            }
+        }
+    }
+
+    Ok(TriggerOutcome::Continue)
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub(super) fn fire_instead_of_triggers<S: LockableStore + WritablePageStore, J: JournalStore>(
+    tx: &mut WriteTransaction<'_, S, J>,
+    catalog: &Catalog,
+    foreign_keys_enabled: bool,
+    view_name: &str,
+    view_cols: &[String],
+    event: &TriggerEvent,
+    updated_cols: Option<&[String]>,
+    old_row: Option<&[Value]>,
+    new_row: Option<&[Value]>,
+) -> Result<TriggerOutcome, EngineError> {
+    let matches = super::view_trigger::select_instead_of_triggers(
+        catalog.triggers(),
+        view_name,
+        event,
+        updated_cols,
+    );
+    if matches.is_empty() {
+        return Ok(TriggerOutcome::Continue);
+    }
+
+    let depth = ACTIVE_TRIGGERS.with(|s| s.borrow().len());
+    if depth >= MAX_TRIGGER_DEPTH {
+        return Err(EngineError::Execution(
+            "too many levels of trigger recursion".to_owned(),
+        ));
+    }
+
+    // Build a synthetic TableSchema matching view column names so `substitute_stmt`
+    // and `WHEN` evaluation reuse the exact table trigger machinery.
+    let synthetic = TableSchema {
+        name: view_name.to_owned(),
+        root_page: sqlite_storage::PageId::new(1).expect("page 1 is valid"),
+        columns: view_cols
+            .iter()
+            .map(|col_name| crate::schema::ColumnSchema {
+                name: col_name.clone(),
+                data_type: String::new(),
+                affinity: sqlite_types::Affinity::Blob,
+                primary_key: false,
+                pk_ordinal: 0,
+                not_null: false,
+                unique: false,
+                default_value: Value::Null,
+                default_sql: None,
+                collation: sqlite_types::Collation::Binary,
+                is_rowid_alias: false,
+                generated: None,
+            })
+            .collect(),
+        checks: Vec::new(),
+        foreign_keys: Vec::new(),
+        strict: false,
+        gen_eval_order: Vec::new(),
+        raw_sql: String::new(),
+    };
+
+    for tr in matches {
+        let lower_name = tr.def.name.to_ascii_lowercase();
+        let in_stack = ACTIVE_TRIGGERS.with(|s| s.borrow().iter().any(|n| n == &lower_name));
+        if in_stack {
+            continue;
+        }
+        if let Some(when_expr) = &tr.def.when {
+            let substituted_when = substitute_expr(
+                when_expr,
+                &synthetic,
+                old_row.map(|r| (0_i64, r)),
+                new_row.map(|r| (0_i64, r)),
+            )?;
+            TRIGGER_EVAL_ALLOWED.with(|c| c.set(c.get() + 1));
+            let eval_res = {
+                let _guard = RaiseAllowedGuard;
+                eval_expr_with_params(&substituted_when, &[], &[], &[], &[])
+            };
+            let val = match eval_res {
+                Ok(v) => v,
+                Err(err) => match take_pending_raise() {
+                    Some(RaiseAction::Ignore) => continue,
+                    Some(RaiseAction::Rollback(msg)) => {
+                        PENDING_RAISE.with(|slot| {
+                            *slot.borrow_mut() = Some(RaiseAction::Rollback(msg.clone()));
+                        });
+                        return Err(EngineError::Execution(msg));
+                    }
+                    Some(RaiseAction::Abort(msg)) => return Err(EngineError::Execution(msg)),
+                    Some(RaiseAction::Fail(msg)) => {
+                        PENDING_RAISE.with(|slot| {
+                            *slot.borrow_mut() = Some(RaiseAction::Fail(msg.clone()));
+                        });
+                        return Err(EngineError::Execution(msg));
+                    }
+                    None => return Err(err),
+                },
+            };
+            if !is_truthy(&val) {
+                continue;
+            }
+        }
+
+        ACTIVE_TRIGGERS.with(|s| s.borrow_mut().push(lower_name));
+        let _active_guard = ActiveTriggerGuard;
+        TRIGGER_EVAL_ALLOWED.with(|c| c.set(c.get() + 1));
+        let _raise_guard = RaiseAllowedGuard;
+
+        for body_stmt in &tr.def.body {
+            let substituted = substitute_stmt(
+                body_stmt,
+                &synthetic,
+                old_row.map(|r| (0_i64, r)),
+                new_row.map(|r| (0_i64, r)),
+            )?;
             let logical = PlanBuilder::build(substituted, catalog)?;
             let physical = PhysicalPlanner::plan_with_stats(logical, &DatabaseStats::default());
             let mut body_ops: Vec<BtreeMutation> = Vec::new();
@@ -572,6 +715,7 @@ fn substitute_stmt(
 ) -> Result<Statement, EngineError> {
     match stmt {
         Statement::Insert {
+            with,
             conflict_action,
             table: tgt,
             alias,
@@ -596,6 +740,7 @@ fn substitute_stmt(
                 InsertSource::DefaultValues => InsertSource::DefaultValues,
             };
             Ok(Statement::Insert {
+                with: with.clone(),
                 conflict_action: *conflict_action,
                 table: tgt.clone(),
                 alias: alias.clone(),
@@ -642,10 +787,12 @@ fn substitute_stmt(
                 .collect::<Result<Vec<_>, _>>()?,
         }),
         Statement::Delete {
+            with,
             table: tgt,
             filter,
             returning,
         } => Ok(Statement::Delete {
+            with: with.clone(),
             table: tgt.clone(),
             filter: filter
                 .as_ref()

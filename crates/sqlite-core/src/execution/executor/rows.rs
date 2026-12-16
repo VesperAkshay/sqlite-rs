@@ -700,6 +700,7 @@ pub(super) fn ensure_compiled_parts<'a>(
         let plan_started = std::time::Instant::now();
         let physical = if let (
             Statement::Insert {
+                with: None,
                 conflict_action: ConflictAction::Abort,
                 table,
                 alias: None,

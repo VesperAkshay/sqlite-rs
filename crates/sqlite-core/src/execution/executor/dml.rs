@@ -1,12 +1,13 @@
 use super::{
-    Affinity, BoundColumn, BtreeMutation, Catalog, Cell, Collation, ConflictAction, DeletePlan,
-    DmlAccessPlan, EngineError, ExecutionStats, ExecutorSubqueryContext, Expr, HashSet,
+    Affinity, BoundColumn, BtreeMutation, Catalog, Cell, Collation, ConflictAction, DatabaseStats,
+    DeletePlan, DmlAccessPlan, EngineError, ExecutionStats, ExecutorSubqueryContext, Expr, HashSet,
     IndexColumnSpec, IndexRangeBound, IndexSchema, InsertPlanCache, JournalStore, LazyTableRow,
     LockableStore, PagerStreamError, PhysicalInsertPlan, PhysicalInsertSource, PhysicalOperator,
-    ProjectedColumn, QueryResult, RangeBoundExpr, RecordScratch, ResolvedInsertTarget, ScanControl,
-    SchemaError, TableLeafCell, TableSchema, UpdatePlan, Value, WritablePageStore,
-    WriteTransaction, apply_value_affinity, check_constraint_passes, collect_expr_required_cols,
-    decode_record, eval_bound_expr_ref, eval_bound_expr_with_params, eval_expr_with_params,
+    PhysicalPlanner, PhysicalSubquery, ProjectedColumn, QueryResult, RangeBoundExpr, RecordScratch,
+    ResolvedInsertTarget, ScanControl, SchemaError, SubqueryEnv, TableLeafCell, TableSchema,
+    UpdatePlan, Value, WritablePageStore, WriteTransaction, apply_value_affinity,
+    check_constraint_passes, collect_expr_required_cols, decode_record, eval_bound_expr_ref,
+    eval_bound_expr_with_params, eval_bound_expr_with_sq, eval_expr_with_params,
     execute_upsert_rows, is_truthy, is_truthy_ref, materialize_row_owned, max_record_cols_needed,
     populate_generated_columns, run_query_with_metrics, strip_virtual_columns,
     validate_insert_values,
@@ -1357,8 +1358,36 @@ pub(super) fn execute_update<S: LockableStore + WritablePageStore, J: JournalSto
             let eval_row = combined_row.as_deref().unwrap_or(&old_row);
             let mut updated = old_row.clone();
             for (col_idx, expr) in &plan.assignments {
-                let raw =
-                    eval_bound_expr_with_params(expr, &eval_columns, eval_row, &[], &[], params)?;
+                let raw = if plan.subqueries.is_empty() {
+                    eval_bound_expr_with_params(expr, &eval_columns, eval_row, &[], &[], params)?
+                } else {
+                    let phys_sqs = PhysicalPlanner::compile_subqueries(
+                        plan.subqueries.clone(),
+                        &DatabaseStats::default(),
+                    );
+                    let mut sq_stats = ExecutionStats::default();
+                    let mut tx_ref: &WriteTransaction<'_, S, J> = tx;
+                    let mut sq_ctx = super::reader::ExecutorSubqueryContext {
+                        reader: &mut tx_ref,
+                        params,
+                        stats: &mut sq_stats,
+                        cache: vec![None; phys_sqs.len()],
+                        subqueries: phys_sqs,
+                        ctes: Vec::new(),
+                    };
+                    eval_bound_expr_with_sq(
+                        expr,
+                        &eval_columns,
+                        eval_row,
+                        &[],
+                        &[],
+                        params,
+                        Some(SubqueryEnv {
+                            driver: &mut sq_ctx,
+                            outer: &[],
+                        }),
+                    )?
+                };
                 updated[*col_idx] = coerce_column_value(&plan.schema, *col_idx, raw)?;
             }
 
@@ -1536,8 +1565,36 @@ pub(super) fn execute_update<S: LockableStore + WritablePageStore, J: JournalSto
             let mut updated = old_row.clone();
             let mut strict_err: Option<EngineError> = None;
             for (col_idx, expr) in &plan.assignments {
-                let raw =
-                    eval_bound_expr_with_params(expr, &eval_columns, eval_row, &[], &[], params)?;
+                let raw = if plan.subqueries.is_empty() {
+                    eval_bound_expr_with_params(expr, &eval_columns, eval_row, &[], &[], params)?
+                } else {
+                    let phys_sqs = PhysicalPlanner::compile_subqueries(
+                        plan.subqueries.clone(),
+                        &DatabaseStats::default(),
+                    );
+                    let mut sq_stats = ExecutionStats::default();
+                    let mut tx_ref: &WriteTransaction<'_, S, J> = tx;
+                    let mut sq_ctx = super::reader::ExecutorSubqueryContext {
+                        reader: &mut tx_ref,
+                        params,
+                        stats: &mut sq_stats,
+                        cache: vec![None; phys_sqs.len()],
+                        subqueries: phys_sqs,
+                        ctes: Vec::new(),
+                    };
+                    eval_bound_expr_with_sq(
+                        expr,
+                        &eval_columns,
+                        eval_row,
+                        &[],
+                        &[],
+                        params,
+                        Some(SubqueryEnv {
+                            driver: &mut sq_ctx,
+                            outer: &[],
+                        }),
+                    )?
+                };
                 match coerce_column_value(&plan.schema, *col_idx, raw) {
                     Ok(v) => updated[*col_idx] = v,
                     Err(err) => {
@@ -1974,8 +2031,45 @@ pub(super) fn execute_delete<S: LockableStore + WritablePageStore, J: JournalSto
     if foreign_keys_enabled {
         super::fk::validate_child_fk_parents(catalog, &plan.schema)?;
     }
-    let target_rows =
-        collect_dml_target_rows(tx, &plan.schema, plan.filter.as_ref(), access, params)?;
+    let target_rows = if !plan.subqueries.is_empty()
+        && let Some(pred) = plan.filter.as_ref()
+    {
+        let bound_cols = BoundColumn::from_table(&plan.schema.name, &plan.schema);
+        let phys_sqs: Vec<PhysicalSubquery> =
+            PhysicalPlanner::compile_subqueries(plan.subqueries.clone(), &DatabaseStats::default());
+        let all_rows = collect_dml_target_rows(tx, &plan.schema, None, access, params)?;
+        let mut stats = ExecutionStats::default();
+        let mut tx_ref: &WriteTransaction<'_, S, J> = tx;
+        let mut sq_ctx = super::reader::ExecutorSubqueryContext {
+            reader: &mut tx_ref,
+            params,
+            stats: &mut stats,
+            cache: vec![None; phys_sqs.len()],
+            subqueries: phys_sqs,
+            ctes: Vec::new(),
+        };
+        let mut matched = Vec::new();
+        for (rowid, row) in all_rows {
+            let cond = eval_bound_expr_with_sq(
+                pred,
+                &bound_cols,
+                &row,
+                &[],
+                &[],
+                params,
+                Some(SubqueryEnv {
+                    driver: &mut sq_ctx,
+                    outer: &[],
+                }),
+            )?;
+            if is_truthy(&cond) {
+                matched.push((rowid, row));
+            }
+        }
+        matched
+    } else {
+        collect_dml_target_rows(tx, &plan.schema, plan.filter.as_ref(), access, params)?
+    };
     let has_triggers = catalog.has_triggers_on_table(&plan.schema.name);
     let rowid_alias_idx = plan.schema.rowid_alias_index();
     let specs_by_index: Vec<Vec<IndexColumnSpec>> =

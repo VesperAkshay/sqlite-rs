@@ -213,9 +213,9 @@ fn run_sqlite_cli(cli: &Path, db_path: &Path, sql: &str) -> Result<Vec<String>, 
     use std::io::Write as _;
     use std::process::Stdio;
 
-    let statements = split_sql_statements(sql);
+    let batches = group_sql_batches(sql);
     let mut last_output = String::new();
-    for stmt in statements {
+    for stmt in batches {
         let mut stmt_cmd = Command::new(cli);
         stmt_cmd
             .args([
@@ -506,14 +506,59 @@ fn format_rows(rows: &[Vec<Value>]) -> Vec<String> {
         .collect()
 }
 
+fn group_sql_batches(sql: &str) -> Vec<String> {
+    let statements = split_sql_statements(sql);
+    let mut batches = Vec::new();
+    let mut i = 0;
+    while i < statements.len() {
+        let first_word = statements[i]
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .trim_end_matches(';');
+        if first_word.eq_ignore_ascii_case("BEGIN") || first_word.eq_ignore_ascii_case("SAVEPOINT")
+        {
+            let mut batch = vec![statements[i].clone()];
+            i += 1;
+            while i < statements.len() {
+                let w = statements[i]
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .trim_end_matches(';');
+                batch.push(statements[i].clone());
+                i += 1;
+                let is_rollback_tx = w.eq_ignore_ascii_case("ROLLBACK")
+                    && !batch
+                        .last()
+                        .is_some_and(|s| s.to_ascii_uppercase().contains(" TO "));
+                let closes_savepoint = first_word.eq_ignore_ascii_case("SAVEPOINT")
+                    && w.eq_ignore_ascii_case("RELEASE");
+                if w.eq_ignore_ascii_case("COMMIT")
+                    || w.eq_ignore_ascii_case("END")
+                    || is_rollback_tx
+                    || closes_savepoint
+                {
+                    break;
+                }
+            }
+            batches.push(batch.join("\n"));
+        } else {
+            batches.push(statements[i].clone());
+            i += 1;
+        }
+    }
+    batches
+}
+
 fn execute_on_sqlite_rs(
     db: &mut Database<sqlite_core::DatabaseFile, sqlite_core::FileJournalStore>,
     sql: &str,
 ) -> Result<Vec<String>, String> {
-    let statements = split_sql_statements(sql);
+    let batches = group_sql_batches(sql);
     let mut last_rows = Vec::new();
-    for stmt in statements {
-        let results = db.execute(&stmt).map_err(|e| e.to_string())?;
+    for exec_sql in batches {
+        let results = db.execute(&exec_sql).map_err(|e| e.to_string())?;
         if let Some(last) = results.last() {
             last_rows = match last {
                 ExecutionResult::Query(q) => format_rows(&q.rows),
@@ -1109,6 +1154,19 @@ fn run_sqltest_file(
                     None => true,
                 };
                 if !rust_errored || !oracle_errored {
+                    if rust_errored && oracle.is_pre_346() {
+                        let oracle_note = match &oracle_res {
+                            Some(Ok(rows)) => format!("OK ({} rows)", rows.len()),
+                            Some(Err(e)) => format!("ERROR: {e}"),
+                            None => String::new(),
+                        };
+                        eprintln!(
+                            "[sqltest_runner] oracle-version-skip {file}::{name} ({mode:?}): sqlite-rs errored as expected, legacy oracle returned `{oracle_note}`",
+                            file = file.display(),
+                            name = case.name,
+                        );
+                        continue;
+                    }
                     let rust_str = match &rust_res {
                         Ok(rows) => format!("OK ({} rows): {}", rows.len(), rows.join("\n")),
                         Err(e) => format!("ERROR: {e}"),

@@ -721,11 +721,15 @@ fn statement_contains_parameter(stmt: &Statement) -> bool {
         | Statement::Vacuum { .. } => false,
         Statement::ExplainQueryPlan(inner) => statement_contains_parameter(inner),
         Statement::Insert {
+            with,
             source,
             on_conflict,
             returning,
             ..
         } => {
+            let with_has = with
+                .as_ref()
+                .is_some_and(|w| w.ctes.iter().any(|c| query_contains_param(&c.query)));
             let src_has = match source {
                 crate::sql::InsertSource::Values(values) => {
                     values.iter().any(|row| row.iter().any(expr_contains_param))
@@ -737,7 +741,8 @@ fn statement_contains_parameter(stmt: &Statement) -> bool {
                 crate::sql::SelectItem::Expr { expr, .. } => expr_contains_param(expr),
                 crate::sql::SelectItem::Wildcard { .. } => false,
             });
-            src_has
+            with_has
+                || src_has
                 || ret_has
                 || on_conflict.iter().any(|c| {
                     let target_has = c
@@ -782,9 +787,14 @@ fn statement_contains_parameter(stmt: &Statement) -> bool {
                 })
         }
         Statement::Delete {
-            filter, returning, ..
+            with,
+            filter,
+            returning,
+            ..
         } => {
-            filter.as_ref().is_some_and(expr_contains_param)
+            with.as_ref()
+                .is_some_and(|w| w.ctes.iter().any(|c| query_contains_param(&c.query)))
+                || filter.as_ref().is_some_and(expr_contains_param)
                 || returning.iter().any(|item| match item {
                     crate::sql::SelectItem::Expr { expr, .. } => expr_contains_param(expr),
                     crate::sql::SelectItem::Wildcard { .. } => false,

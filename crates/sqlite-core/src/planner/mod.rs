@@ -1,6 +1,7 @@
 //! Logical and physical query planning from SQL AST nodes against the schema catalog.
 
 pub mod cost;
+pub(crate) mod dml_cte;
 mod join;
 pub mod physical;
 pub mod plan;

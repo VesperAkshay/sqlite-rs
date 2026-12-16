@@ -1215,6 +1215,7 @@ impl Catalog {
                 column,
                 raw_col_def,
             } => self.alter_add_column(tx, tbl_pos, column, &raw_col_def),
+            AlterTableAction::DropColumn { name } => self.alter_drop_column(tx, tbl_pos, &name),
         }
     }
 
@@ -1769,6 +1770,65 @@ impl Catalog {
         Ok(())
     }
 
+    fn alter_drop_column<S: LockableStore + WritablePageStore, J: JournalStore>(
+        &mut self,
+        tx: &mut WriteTransaction<'_, S, J>,
+        tbl_pos: usize,
+        column_name: &str,
+    ) -> Result<(), SchemaError> {
+        let table = self.tables[tbl_pos].clone();
+        let plan = crate::schema::drop_column::plan_drop_column(self, &table, column_name)?;
+        let schema_root = PageId::new(SQLITE_SCHEMA_ROOT_PAGE)?;
+        let schema_cells = tx.read_table(schema_root)?;
+        let mut ops = Vec::new();
+        for cell in &schema_cells {
+            if cell.values.len() < 5 {
+                continue;
+            }
+            let Some(Value::Text(obj_type)) = cell.values.first() else {
+                continue;
+            };
+            let Some(Value::Text(obj_name)) = cell.values.get(1) else {
+                continue;
+            };
+            if obj_type.eq_ignore_ascii_case("table") && obj_name.eq_ignore_ascii_case(&table.name)
+            {
+                let mut updated = cell.values.clone();
+                updated[4] = Value::Text(plan.rewritten_sql.clone());
+                ops.push(BtreeMutation::TableUpdate {
+                    root_page: schema_root,
+                    old_rowid: cell.rowid,
+                    new_rowid: cell.rowid,
+                    values: updated,
+                });
+            }
+        }
+
+        if let Some(phys_idx) = plan.physical_record_index {
+            let cells = tx.read_table(table.root_page)?;
+            for cell in cells {
+                let mut values = cell.values;
+                if phys_idx < values.len() {
+                    values.remove(phys_idx);
+                    ops.push(BtreeMutation::TableUpdate {
+                        root_page: table.root_page,
+                        old_rowid: cell.rowid,
+                        new_rowid: cell.rowid,
+                        values,
+                    });
+                }
+            }
+        }
+
+        tx.execute_mutations(&ops)?;
+        tx.mark_schema_modified();
+
+        let updated_table = TableSchema::from_sql(table.root_page, &plan.rewritten_sql)?;
+        self.tables[tbl_pos] = updated_table;
+        self.version = self.version.wrapping_add(1);
+        Ok(())
+    }
+
     /// Registers a `CREATE VIEW` in `sqlite_schema` (`rootpage = 0`) and updates the catalog.
     ///
     /// # Errors
@@ -1867,11 +1927,21 @@ impl Catalog {
                     root_page: schema_root,
                     rowid: cell.rowid,
                 });
+            } else if obj_type.eq_ignore_ascii_case("trigger")
+                && let Some(Value::Text(tbl_name)) = cell.values.get(2)
+                && tbl_name.eq_ignore_ascii_case(&view_name)
+            {
+                ops.push(BtreeMutation::TableDelete {
+                    root_page: schema_root,
+                    rowid: cell.rowid,
+                });
             }
         }
         tx.execute_mutations(&ops)?;
         tx.mark_schema_modified();
         self.views.remove(pos);
+        self.triggers
+            .retain(|t| !t.def.table.eq_ignore_ascii_case(&view_name));
         self.version = self.version.wrapping_add(1);
         Ok(())
     }
@@ -1936,17 +2006,32 @@ impl Catalog {
                 def.name
             )));
         }
-        let Some(table) = self.get_table(&def.table).cloned() else {
-            if self.get_view(&def.table).is_some() {
-                return Err(SchemaError::InvalidTableDefinition(format!(
-                    "cannot create trigger on view: {}",
-                    def.table
-                )));
-            }
-            return Err(SchemaError::TableNotFound(def.table));
+        let target_table = self.get_table(&def.table).cloned();
+        let target_view = if target_table.is_none() {
+            self.get_view(&def.table).cloned()
+        } else {
+            None
         };
-        validate_trigger_def(&def, &table)?;
-        def.table.clone_from(&table.name);
+        if target_table.is_none() && target_view.is_none() {
+            return Err(SchemaError::TableNotFound(def.table));
+        }
+        let target_is_view = target_view.is_some();
+        crate::execution::executor::view_trigger::validate_trigger_target(
+            &def.table,
+            def.timing,
+            target_is_view,
+        )
+        .map_err(|e| SchemaError::InvalidTableDefinition(e.to_string()))?;
+        if def.timing != crate::sql::TriggerTiming::InsteadOf {
+            crate::execution::executor::view_trigger::validate_trigger_event_refs(&def)
+                .map_err(|e| SchemaError::InvalidTableDefinition(e.to_string()))?;
+        }
+        if let Some(table) = &target_table {
+            validate_trigger_def(&def, table)?;
+            def.table.clone_from(&table.name);
+        } else if let Some(view) = &target_view {
+            def.table.clone_from(&view.name);
+        }
 
         let schema_rowid = self.next_schema_rowid;
         let row = [

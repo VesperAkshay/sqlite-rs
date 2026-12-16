@@ -81,8 +81,10 @@ pub enum Statement {
         /// Specific schema alteration.
         action: AlterTableAction,
     },
-    /// `INSERT [OR <action>] INTO <table> [AS <alias>] [(columns...)] VALUES ... | SELECT ... | DEFAULT VALUES [ON CONFLICT ...] [RETURNING ...]`
+    /// `[WITH ...] INSERT [OR <action>] INTO <table> [AS <alias>] [(columns...)] VALUES ... | SELECT ... | DEFAULT VALUES [ON CONFLICT ...] [RETURNING ...]`
     Insert {
+        /// Optional `WITH` CTE clause.
+        with: Option<WithClause>,
         /// Conflict resolution policy (`ABORT` by default).
         conflict_action: ConflictAction,
         /// Target table name.
@@ -119,8 +121,10 @@ pub enum Statement {
         /// Optional `RETURNING` projection list.
         returning: Vec<SelectItem>,
     },
-    /// `DELETE FROM <table> [WHERE <expr>] [RETURNING ...]`
+    /// `[WITH ...] DELETE FROM <table> [WHERE <expr>] [RETURNING ...]`
     Delete {
+        /// Optional `WITH` CTE clause.
+        with: Option<WithClause>,
         /// Target table name.
         table: String,
         /// Optional `WHERE` predicate.
@@ -205,6 +209,8 @@ pub enum TriggerTiming {
     Before,
     /// Fires after the triggering DML row mutation (`AFTER`).
     After,
+    /// Replaces DML on a view (`INSTEAD OF`).
+    InsteadOf,
 }
 
 /// Trigger DML event (`INSERT`, `DELETE`, or `UPDATE [OF <cols>]`).
@@ -277,6 +283,11 @@ pub enum AlterTableAction {
         column: ColumnDef,
         /// Original SQL fragment for the added column definition.
         raw_col_def: String,
+    },
+    /// `DROP [COLUMN] <column_name>`
+    DropColumn {
+        /// Column name to drop.
+        name: String,
     },
 }
 

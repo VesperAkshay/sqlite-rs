@@ -286,6 +286,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> DeferredSession<'_, 
                 ));
             }
             if let Statement::Insert {
+                with: None,
                 conflict_action: ConflictAction::Abort,
                 table,
                 alias: None,
@@ -837,6 +838,7 @@ impl<'db, S: LockableStore + WritablePageStore, J: JournalStore> TransactionSess
         let mut results = Vec::with_capacity(statements.len());
         for stmt in statements {
             if let Statement::Insert {
+                with: None,
                 conflict_action: ConflictAction::Abort,
                 table,
                 alias: None,

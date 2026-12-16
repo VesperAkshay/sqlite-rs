@@ -728,6 +728,7 @@ impl PlanBuilder {
             }
             Statement::Vacuum { schema } => Ok(LogicalPlan::Vacuum { schema }),
             Statement::Insert {
+                with: _,
                 conflict_action,
                 table,
                 alias,
@@ -770,6 +771,7 @@ impl PlanBuilder {
             )
             .map(LogicalPlan::Update),
             Statement::Delete {
+                with: _,
                 table,
                 filter,
                 returning,

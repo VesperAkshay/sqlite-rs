@@ -242,8 +242,10 @@ impl Parser<'_> {
                 self.parse_insert(Some(with), Some(ConflictAction::Replace))
             } else if self.consume_keyword(Keyword::Update) {
                 self.parse_update(Some(with))
+            } else if self.consume_keyword(Keyword::Delete) {
+                self.parse_delete(Some(with))
             } else {
-                Err(self.error_here("expected SELECT, INSERT, or UPDATE after WITH clause"))
+                Err(self.error_here("expected SELECT, INSERT, UPDATE, or DELETE after WITH clause"))
             }
         } else if self.consume_keyword(Keyword::Insert) {
             self.parse_insert(None, None)
@@ -252,7 +254,7 @@ impl Parser<'_> {
         } else if self.consume_keyword(Keyword::Update) {
             self.parse_update(None)
         } else if self.consume_keyword(Keyword::Delete) {
-            self.parse_delete()
+            self.parse_delete(None)
         } else if self.consume_keyword(Keyword::Select) {
             Ok(Statement::Select(Box::new(self.parse_query_expr(None)?)))
         } else if self.consume_keyword(Keyword::Begin) {
@@ -344,7 +346,8 @@ impl Parser<'_> {
         } else if self.consume_ident_eq("AFTER") {
             TriggerTiming::After
         } else if self.consume_ident_eq("INSTEAD") {
-            return Err(self.error_here("INSTEAD OF triggers are not supported"));
+            self.expect_ident_eq("OF")?;
+            TriggerTiming::InsteadOf
         } else {
             TriggerTiming::Before
         };
@@ -483,7 +486,16 @@ impl Parser<'_> {
             });
         }
 
-        Err(self.error_here("expected RENAME or ADD after ALTER TABLE"))
+        if self.consume_keyword(Keyword::Drop) {
+            let _ = self.consume_keyword(Keyword::Column);
+            let name = self.expect_identifier()?;
+            return Ok(Statement::AlterTable {
+                table,
+                action: AlterTableAction::DropColumn { name },
+            });
+        }
+
+        Err(self.error_here("expected RENAME, ADD, or DROP after ALTER TABLE"))
     }
 
     fn parse_create_index(
@@ -1208,10 +1220,7 @@ impl Parser<'_> {
             None
         };
 
-        let source = if self.consume_keyword(Keyword::Values) {
-            if with.is_some() {
-                return Err(self.error_here("WITH clause is only supported on INSERT ... SELECT"));
-            }
+        let (source, insert_with) = if self.consume_keyword(Keyword::Values) {
             let mut values = Vec::new();
             loop {
                 self.expect_kind(&TokenKind::LParen)?;
@@ -1229,15 +1238,15 @@ impl Parser<'_> {
                     break;
                 }
             }
-            InsertSource::Values(values)
+            (InsertSource::Values(values), with)
         } else if self.consume_keyword(Keyword::Select) {
-            InsertSource::Select(Box::new(self.parse_query_expr(with)?))
+            (
+                InsertSource::Select(Box::new(self.parse_query_expr(with)?)),
+                None,
+            )
         } else if self.consume_keyword(Keyword::Default) {
-            if with.is_some() {
-                return Err(self.error_here("WITH clause is only supported on INSERT ... SELECT"));
-            }
             self.expect_keyword(Keyword::Values)?;
-            InsertSource::DefaultValues
+            (InsertSource::DefaultValues, with)
         } else {
             return Err(self.error_here("expected VALUES, SELECT, or DEFAULT VALUES in INSERT"));
         };
@@ -1316,6 +1325,7 @@ impl Parser<'_> {
         let returning = self.parse_optional_returning()?;
 
         Ok(Statement::Insert {
+            with: insert_with,
             conflict_action,
             table,
             alias,
@@ -1762,7 +1772,7 @@ impl Parser<'_> {
         })
     }
 
-    fn parse_delete(&mut self) -> Result<Statement, SqlError> {
+    fn parse_delete(&mut self, with: Option<WithClause>) -> Result<Statement, SqlError> {
         self.expect_keyword(Keyword::From)?;
         let table = self.expect_identifier()?;
         let filter = if self.consume_keyword(Keyword::Where) {
@@ -1772,6 +1782,7 @@ impl Parser<'_> {
         };
         let returning = self.parse_optional_returning()?;
         Ok(Statement::Delete {
+            with,
             table,
             filter,
             returning,

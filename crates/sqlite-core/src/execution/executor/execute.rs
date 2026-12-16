@@ -1,16 +1,17 @@
 use super::{
     ActiveDeferredTx, ActiveSavepoint, ConflictAction, Database, EngineError, ExecutionResult,
-    ExecutionStats, InsertPlanCache, InsertSource, JournalStore, LockableStore, PhysicalPlan,
-    PhysicalPlanner, PlanBuilder, PreparedStatement, QueryResult, Statement, TxControlOp,
-    WritablePageStore, busy_timeout_query_result, ensure_compiled_parts, execute_in_deferred_tx,
-    execute_in_tx_ref, execute_read_pragma, explain_physical_plan, is_mutating_pragma,
-    journal_mode_query_result, parse_busy_timeout_arg, parse_journal_mode_name, parse_statements,
-    parse_synchronous_mode_arg, parse_wal_autocheckpoint_arg, parse_wal_checkpoint_mode_arg,
-    push_savepoint_on_tx, release_savepoint_on_tx, rollback_to_savepoint_on_tx,
-    run_query_with_metrics, try_execute_cached_insert, upgrade_deferred_to_write,
-    validate_pragma_schema, wal_autocheckpoint_query_result, wal_checkpoint_query_result,
-    with_session_counters,
+    ExecutionStats, Expr, InsertPlanCache, InsertSource, JoinType, JournalStore, Literal,
+    LockableStore, PhysicalPlan, PhysicalPlanner, PlanBuilder, PreparedStatement, QueryExpr,
+    QueryResult, SchemaState, Statement, TxControlOp, WritablePageStore, WriteTransaction,
+    busy_timeout_query_result, ensure_compiled_parts, execute_in_deferred_tx, execute_in_tx_ref,
+    execute_read_pragma, explain_physical_plan, is_mutating_pragma, journal_mode_query_result,
+    parse_busy_timeout_arg, parse_journal_mode_name, parse_statements, parse_synchronous_mode_arg,
+    parse_wal_autocheckpoint_arg, parse_wal_checkpoint_mode_arg, push_savepoint_on_tx,
+    release_savepoint_on_tx, rollback_to_savepoint_on_tx, run_query_with_metrics,
+    try_execute_cached_insert, upgrade_deferred_to_write, validate_pragma_schema,
+    wal_autocheckpoint_query_result, wal_checkpoint_query_result, with_session_counters,
 };
+use sqlite_types::Value;
 
 fn is_or_fail_constraint_err(plan: &PhysicalPlan, err: &EngineError) -> bool {
     let is_or_fail = matches!(
@@ -586,6 +587,17 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
             let mut commit_on_fail_err = false;
             let init_res: Result<ExecutionResult, EngineError> = (|| {
                 self.schema.refresh_in_tx(&tx)?;
+                let stmt = rewrite_dml_with_ctes(stmt)?;
+                let stmt = eval_insert_values_subqueries(&mut tx, &self.schema, stmt)?;
+                if let Some(view_res) = try_execute_view_dml_on_tx(
+                    &mut tx,
+                    &self.schema,
+                    self.foreign_keys_enabled,
+                    &stmt,
+                    &mut counters,
+                ) {
+                    return view_res;
+                }
                 #[cfg(feature = "write-profile")]
                 let plan_started = std::time::Instant::now();
                 let plan = PhysicalPlanner::plan_with_stats(
@@ -691,6 +703,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
 
             for inner_stmt in iter {
                 if let Statement::Insert {
+                    with: None,
                     conflict_action: ConflictAction::Abort,
                     table,
                     alias: None,
@@ -734,6 +747,32 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
                             if let Some(rid) = last_rowid_out {
                                 counters.0 = rid;
                             }
+                            end = BlockEnd::Failed(err);
+                            break;
+                        }
+                    }
+                }
+
+                let inner_stmt = match rewrite_dml_with_ctes(inner_stmt) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        end = BlockEnd::Failed(err);
+                        break;
+                    }
+                };
+                if let Some(view_res) = try_execute_view_dml(
+                    &mut active,
+                    &mut self.schema,
+                    self.foreign_keys_enabled,
+                    &inner_stmt,
+                    &mut counters,
+                ) {
+                    match view_res {
+                        Ok(res) => {
+                            results.push(res);
+                            continue;
+                        }
+                        Err(err) => {
                             end = BlockEnd::Failed(err);
                             break;
                         }
@@ -890,4 +929,661 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
             }
         }
     }
+}
+
+pub(super) fn rewrite_dml_with_ctes(stmt: Statement) -> Result<Statement, EngineError> {
+    use crate::planner::dml_cte::validate_dml_with_clause;
+    match stmt {
+        Statement::Insert {
+            with: Some(w),
+            conflict_action,
+            table,
+            alias,
+            columns,
+            mut source,
+            mut on_conflict,
+            returning,
+        } => {
+            validate_dml_with_clause(&w)?;
+            match &mut source {
+                InsertSource::Values(rows) => {
+                    for row in rows {
+                        for expr in row {
+                            attach_with_to_expr(expr, &w);
+                        }
+                    }
+                }
+                InsertSource::Select(query) => {
+                    attach_with_to_query(query, &w);
+                }
+                InsertSource::DefaultValues => {}
+            }
+            for clause in &mut on_conflict {
+                if let crate::sql::UpsertAction::DoUpdate {
+                    assignments,
+                    where_clause,
+                } = &mut clause.action
+                {
+                    for (_, expr) in assignments {
+                        attach_with_to_expr(expr, &w);
+                    }
+                    if let Some(expr) = where_clause {
+                        attach_with_to_expr(expr, &w);
+                    }
+                }
+            }
+            Ok(Statement::Insert {
+                with: None,
+                conflict_action,
+                table,
+                alias,
+                columns,
+                source,
+                on_conflict,
+                returning,
+            })
+        }
+        Statement::Delete {
+            with: Some(w),
+            table,
+            mut filter,
+            returning,
+        } => {
+            validate_dml_with_clause(&w)?;
+            if let Some(ref mut expr) = filter {
+                attach_with_to_expr(expr, &w);
+            }
+            Ok(Statement::Delete {
+                with: None,
+                table,
+                filter,
+                returning,
+            })
+        }
+        other => Ok(other),
+    }
+}
+
+fn attach_with_to_query(query: &mut QueryExpr, outer_with: &crate::sql::WithClause) {
+    match &mut query.with {
+        None => query.with = Some(outer_with.clone()),
+        Some(existing) => {
+            let mut merged = Vec::with_capacity(outer_with.ctes.len() + existing.ctes.len());
+            for cte in &outer_with.ctes {
+                if !existing
+                    .ctes
+                    .iter()
+                    .any(|e| e.name.eq_ignore_ascii_case(&cte.name))
+                {
+                    merged.push(cte.clone());
+                }
+            }
+            merged.append(&mut existing.ctes);
+            existing.ctes = merged;
+            existing.recursive |= outer_with.recursive;
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn attach_with_to_expr(expr: &mut Expr, outer_with: &crate::sql::WithClause) {
+    match expr {
+        Expr::ScalarSubquery(query)
+        | Expr::Exists { query, .. }
+        | Expr::InSubquery { query, .. } => {
+            attach_with_to_query(query, outer_with);
+            if let Expr::InSubquery { expr: inner, .. } = expr {
+                attach_with_to_expr(inner, outer_with);
+            }
+        }
+        Expr::Literal(_) | Expr::Parameter { .. } | Expr::Column { .. } | Expr::Raise(_) => {}
+        Expr::Function { args, filter, .. } => {
+            for arg in args {
+                attach_with_to_expr(arg, outer_with);
+            }
+            if let Some(f) = filter {
+                attach_with_to_expr(f, outer_with);
+            }
+        }
+        Expr::Window(call) => {
+            for arg in &mut call.args {
+                attach_with_to_expr(arg, outer_with);
+            }
+            if let Some(f) = &mut call.filter {
+                attach_with_to_expr(f, outer_with);
+            }
+        }
+        Expr::Unary { expr: inner, .. }
+        | Expr::Collate { expr: inner, .. }
+        | Expr::Cast { expr: inner, .. } => attach_with_to_expr(inner, outer_with),
+        Expr::Binary { left, right, .. } => {
+            attach_with_to_expr(left, outer_with);
+            attach_with_to_expr(right, outer_with);
+        }
+        Expr::Between {
+            expr: inner,
+            low,
+            high,
+            ..
+        } => {
+            attach_with_to_expr(inner, outer_with);
+            attach_with_to_expr(low, outer_with);
+            attach_with_to_expr(high, outer_with);
+        }
+        Expr::InList {
+            expr: inner, list, ..
+        } => {
+            attach_with_to_expr(inner, outer_with);
+            for item in list {
+                attach_with_to_expr(item, outer_with);
+            }
+        }
+        Expr::Case {
+            operand,
+            when_clauses,
+            else_clause,
+        } => {
+            if let Some(op) = operand {
+                attach_with_to_expr(op, outer_with);
+            }
+            for (w, t) in when_clauses {
+                attach_with_to_expr(w, outer_with);
+                attach_with_to_expr(t, outer_with);
+            }
+            if let Some(el) = else_clause {
+                attach_with_to_expr(el, outer_with);
+            }
+        }
+        Expr::Like {
+            expr: inner,
+            pattern,
+            escape,
+            ..
+        } => {
+            attach_with_to_expr(inner, outer_with);
+            attach_with_to_expr(pattern, outer_with);
+            if let Some(esc) = escape {
+                attach_with_to_expr(esc, outer_with);
+            }
+        }
+        Expr::RowValue(items) => {
+            for item in items {
+                attach_with_to_expr(item, outer_with);
+            }
+        }
+    }
+}
+
+fn eval_insert_values_subqueries<S: LockableStore + WritablePageStore, J: JournalStore>(
+    tx: &mut WriteTransaction<'_, S, J>,
+    schema: &SchemaState,
+    stmt: Statement,
+) -> Result<Statement, EngineError> {
+    let Statement::Insert {
+        with,
+        conflict_action,
+        table,
+        alias,
+        columns,
+        source: InsertSource::Values(mut rows),
+        on_conflict,
+        returning,
+    } = stmt
+    else {
+        return Ok(stmt);
+    };
+    let has_sq = rows.iter().any(|row| {
+        row.iter().any(|e| {
+            let mut found = false;
+            crate::sql::visit_expr(e, &mut |node| {
+                if matches!(
+                    node,
+                    Expr::ScalarSubquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. }
+                ) {
+                    found = true;
+                }
+            });
+            found
+        })
+    });
+    if !has_sq {
+        return Ok(Statement::Insert {
+            with,
+            conflict_action,
+            table,
+            alias,
+            columns,
+            source: InsertSource::Values(rows),
+            on_conflict,
+            returning,
+        });
+    }
+    for row in &mut rows {
+        for expr in row.iter_mut() {
+            let q = QueryExpr {
+                with: None,
+                body: crate::sql::QueryBody::Select(Box::new(crate::sql::SelectStatement {
+                    distinct: false,
+                    columns: vec![crate::sql::SelectItem::Expr {
+                        expr: expr.clone(),
+                        alias: None,
+                    }],
+                    from: None,
+                    joins: Vec::new(),
+                    filter: None,
+                    group_by: Vec::new(),
+                    having: None,
+                    windows: Vec::new(),
+                    order_by: Vec::new(),
+                    limit: None,
+                    offset: None,
+                })),
+                order_by: Vec::new(),
+                limit: None,
+                offset: None,
+            };
+            let qr = eval_view_select(tx, schema, q)?;
+            let val = qr
+                .rows
+                .into_iter()
+                .next()
+                .and_then(|mut r| r.drain(..).next())
+                .unwrap_or(Value::Null);
+            *expr = Expr::Literal(match val {
+                Value::Null => Literal::Null,
+                Value::Integer(i) => Literal::Integer(i),
+                Value::Real(r) => Literal::Real(r),
+                Value::Text(s) => Literal::Text(s),
+                Value::Blob(b) => Literal::Blob(b),
+            });
+        }
+    }
+    Ok(Statement::Insert {
+        with,
+        conflict_action,
+        table,
+        alias,
+        columns,
+        source: InsertSource::Values(rows),
+        on_conflict,
+        returning,
+    })
+}
+
+fn eval_view_select<S: LockableStore + WritablePageStore, J: JournalStore>(
+    tx: &mut WriteTransaction<'_, S, J>,
+    schema: &SchemaState,
+    query: QueryExpr,
+) -> Result<QueryResult, EngineError> {
+    let logical = PlanBuilder::build(Statement::Select(Box::new(query)), &schema.catalog)?;
+    let physical = PhysicalPlanner::plan_with_stats(logical, &schema.stats);
+    let PhysicalPlan::Query(op) = physical else {
+        return Err(EngineError::Execution(
+            "expected query plan when evaluating view".to_owned(),
+        ));
+    };
+    let mut stats = ExecutionStats::default();
+    let mut tx_ref: &WriteTransaction<'_, S, J> = tx;
+    super::query::eval_physical_query(&op, &mut tx_ref, &[], &mut stats)
+}
+
+#[allow(clippy::too_many_lines)]
+fn try_execute_view_dml<S: LockableStore + WritablePageStore, J: JournalStore>(
+    active: &mut Option<ActiveDeferredTx<'_, S, J>>,
+    schema: &mut SchemaState,
+    foreign_keys_enabled: bool,
+    stmt: &Statement,
+    counters: &mut (i64, usize),
+) -> Option<Result<ExecutionResult, EngineError>> {
+    use crate::execution::executor::view_trigger::{
+        cannot_modify_view_error, select_instead_of_triggers,
+    };
+    use crate::sql::TriggerEvent;
+
+    let (table_name, event, updated_cols) = match stmt {
+        Statement::Insert { table, .. } => (table.as_str(), TriggerEvent::Insert, None),
+        Statement::Delete { table, .. } => (table.as_str(), TriggerEvent::Delete, None),
+        Statement::Update {
+            table, assignments, ..
+        } => {
+            let cols: Vec<String> = assignments.iter().map(|(c, _)| c.clone()).collect();
+            (
+                table.as_str(),
+                TriggerEvent::Update {
+                    columns: Vec::new(),
+                },
+                Some(cols),
+            )
+        }
+        _ => return None,
+    };
+    if schema.catalog.get_table(table_name).is_some() {
+        return None;
+    }
+    let view = schema.catalog.get_view(table_name)?.clone();
+    let matching = select_instead_of_triggers(
+        schema.catalog.triggers(),
+        &view.name,
+        &event,
+        updated_cols.as_deref(),
+    );
+    if matching.is_empty() {
+        return Some(Err(cannot_modify_view_error(&view.name)));
+    }
+    let tx = match upgrade_deferred_to_write(active, schema) {
+        Ok(t) => t,
+        Err(e) => return Some(Err(e)),
+    };
+    try_execute_view_dml_on_tx(tx, schema, foreign_keys_enabled, stmt, counters)
+}
+
+#[allow(clippy::too_many_lines)]
+fn try_execute_view_dml_on_tx<S: LockableStore + WritablePageStore, J: JournalStore>(
+    tx: &mut WriteTransaction<'_, S, J>,
+    schema: &SchemaState,
+    foreign_keys_enabled: bool,
+    stmt: &Statement,
+    counters: &mut (i64, usize),
+) -> Option<Result<ExecutionResult, EngineError>> {
+    use crate::execution::executor::view_trigger::{
+        build_view_insert_new_row, build_view_update_new_row, cannot_modify_view_error,
+        select_instead_of_triggers,
+    };
+    use crate::sql::{SelectItem, SelectStatement, TableRef, TriggerEvent};
+
+    let (table_name, event, updated_cols) = match stmt {
+        Statement::Insert { table, .. } => (table.as_str(), TriggerEvent::Insert, None),
+        Statement::Delete { table, .. } => (table.as_str(), TriggerEvent::Delete, None),
+        Statement::Update {
+            table, assignments, ..
+        } => {
+            let cols: Vec<String> = assignments.iter().map(|(c, _)| c.clone()).collect();
+            (
+                table.as_str(),
+                TriggerEvent::Update {
+                    columns: Vec::new(),
+                },
+                Some(cols),
+            )
+        }
+        _ => return None,
+    };
+    if schema.catalog.get_table(table_name).is_some() {
+        return None;
+    }
+    let view = schema.catalog.get_view(table_name)?.clone();
+    let matching = select_instead_of_triggers(
+        schema.catalog.triggers(),
+        &view.name,
+        &event,
+        updated_cols.as_deref(),
+    );
+    if matching.is_empty() {
+        return Some(Err(cannot_modify_view_error(&view.name)));
+    }
+
+    let res = (|| -> Result<ExecutionResult, EngineError> {
+        // Probe view output column names using `SELECT * FROM <view> LIMIT 0`.
+        let probe_query = QueryExpr {
+            with: None,
+            body: crate::sql::QueryBody::Select(Box::new(SelectStatement {
+                distinct: false,
+                columns: vec![SelectItem::Wildcard { table: None }],
+                from: Some(TableRef::Table {
+                    name: view.name.clone(),
+                    alias: None,
+                }),
+                joins: Vec::new(),
+                filter: None,
+                group_by: Vec::new(),
+                having: None,
+                windows: Vec::new(),
+                order_by: Vec::new(),
+                limit: Some(Expr::Literal(Literal::Integer(0))),
+                offset: None,
+            })),
+            order_by: Vec::new(),
+            limit: None,
+            offset: None,
+        };
+        let view_cols = eval_view_select(tx, schema, probe_query)?.columns;
+
+        let mut affected = 0_usize;
+        tx.begin_statement_undo()?;
+        let body_res = (|| -> Result<(), EngineError> {
+            match stmt {
+                Statement::Insert {
+                    columns, source, ..
+                } => {
+                    let new_rows: Vec<Vec<Value>> = match source {
+                        InsertSource::Values(rows) => {
+                            let mut out = Vec::with_capacity(rows.len());
+                            for exprs in rows {
+                                let mut vals = Vec::with_capacity(exprs.len());
+                                for expr in exprs {
+                                    let q = QueryExpr {
+                                        with: None,
+                                        body: crate::sql::QueryBody::Select(Box::new(
+                                            SelectStatement {
+                                                distinct: false,
+                                                columns: vec![SelectItem::Expr {
+                                                    expr: expr.clone(),
+                                                    alias: None,
+                                                }],
+                                                from: None,
+                                                joins: Vec::new(),
+                                                filter: None,
+                                                group_by: Vec::new(),
+                                                having: None,
+                                                windows: Vec::new(),
+                                                order_by: Vec::new(),
+                                                limit: None,
+                                                offset: None,
+                                            },
+                                        )),
+                                        order_by: Vec::new(),
+                                        limit: None,
+                                        offset: None,
+                                    };
+                                    let qr = eval_view_select(tx, schema, q)?;
+                                    let v = qr
+                                        .rows
+                                        .into_iter()
+                                        .next()
+                                        .and_then(|mut r| r.drain(..).next())
+                                        .unwrap_or(Value::Null);
+                                    vals.push(v);
+                                }
+                                out.push(build_view_insert_new_row(
+                                    &view_cols,
+                                    columns.as_deref(),
+                                    &vals,
+                                )?);
+                            }
+                            out
+                        }
+                        InsertSource::Select(query) => {
+                            let qr = eval_view_select(tx, schema, (**query).clone())?;
+                            let mut out = Vec::with_capacity(qr.rows.len());
+                            for row in qr.rows {
+                                out.push(build_view_insert_new_row(
+                                    &view_cols,
+                                    columns.as_deref(),
+                                    &row,
+                                )?);
+                            }
+                            out
+                        }
+                        InsertSource::DefaultValues => {
+                            vec![vec![Value::Null; view_cols.len()]]
+                        }
+                    };
+                    for new_row in new_rows {
+                        let outcome = super::trigger::fire_instead_of_triggers(
+                            tx,
+                            &schema.catalog,
+                            foreign_keys_enabled,
+                            &view.name,
+                            &view_cols,
+                            &TriggerEvent::Insert,
+                            None,
+                            None,
+                            Some(&new_row),
+                        )?;
+                        if outcome != super::trigger::TriggerOutcome::IgnoreRow {
+                            affected += 1;
+                        }
+                    }
+                }
+                Statement::Delete { filter, .. } => {
+                    let q = QueryExpr {
+                        with: None,
+                        body: crate::sql::QueryBody::Select(Box::new(SelectStatement {
+                            distinct: false,
+                            columns: vec![SelectItem::Wildcard { table: None }],
+                            from: Some(TableRef::Table {
+                                name: view.name.clone(),
+                                alias: None,
+                            }),
+                            joins: Vec::new(),
+                            filter: filter.clone(),
+                            group_by: Vec::new(),
+                            having: None,
+                            windows: Vec::new(),
+                            order_by: Vec::new(),
+                            limit: None,
+                            offset: None,
+                        })),
+                        order_by: Vec::new(),
+                        limit: None,
+                        offset: None,
+                    };
+                    let old_rows = eval_view_select(tx, schema, q)?.rows;
+                    for old_row in old_rows {
+                        let outcome = super::trigger::fire_instead_of_triggers(
+                            tx,
+                            &schema.catalog,
+                            foreign_keys_enabled,
+                            &view.name,
+                            &view_cols,
+                            &TriggerEvent::Delete,
+                            None,
+                            Some(&old_row),
+                            None,
+                        )?;
+                        if outcome != super::trigger::TriggerOutcome::IgnoreRow {
+                            affected += 1;
+                        }
+                    }
+                }
+                Statement::Update {
+                    with,
+                    alias,
+                    assignments,
+                    from,
+                    joins,
+                    filter,
+                    ..
+                } => {
+                    let target_qual = alias.as_deref().unwrap_or(&view.name);
+                    let mut proj_cols: Vec<SelectItem> = view_cols
+                        .iter()
+                        .map(|c| SelectItem::Expr {
+                            expr: Expr::Column {
+                                table: Some(target_qual.to_owned()),
+                                name: c.clone(),
+                            },
+                            alias: None,
+                        })
+                        .collect();
+                    for (_, expr) in assignments {
+                        proj_cols.push(SelectItem::Expr {
+                            expr: expr.clone(),
+                            alias: None,
+                        });
+                    }
+                    let mut all_joins = joins.clone();
+                    if let Some(from_ref) = from.clone() {
+                        let mut j = vec![crate::sql::ast::JoinClause {
+                            join_type: JoinType::Inner,
+                            table: from_ref,
+                            on: None,
+                        }];
+                        j.append(&mut all_joins);
+                        all_joins = j;
+                    }
+                    let q = QueryExpr {
+                        with: with.clone(),
+                        body: crate::sql::QueryBody::Select(Box::new(SelectStatement {
+                            distinct: false,
+                            columns: proj_cols,
+                            from: Some(TableRef::Table {
+                                name: view.name.clone(),
+                                alias: alias.clone(),
+                            }),
+                            joins: all_joins,
+                            filter: filter.clone(),
+                            group_by: Vec::new(),
+                            having: None,
+                            windows: Vec::new(),
+                            order_by: Vec::new(),
+                            limit: None,
+                            offset: None,
+                        })),
+                        order_by: Vec::new(),
+                        limit: None,
+                        offset: None,
+                    };
+                    let matched = eval_view_select(tx, schema, q)?.rows;
+                    let col_count = view_cols.len();
+                    for mut combined in matched {
+                        let assigned_vals = combined.split_off(col_count);
+                        let pairs: Vec<(String, Value)> = assignments
+                            .iter()
+                            .zip(assigned_vals)
+                            .map(|((name, _), val)| (name.clone(), val))
+                            .collect();
+                        let new_row = build_view_update_new_row(&combined, &view_cols, &pairs);
+                        let outcome = super::trigger::fire_instead_of_triggers(
+                            tx,
+                            &schema.catalog,
+                            foreign_keys_enabled,
+                            &view.name,
+                            &view_cols,
+                            &TriggerEvent::Update {
+                                columns: Vec::new(),
+                            },
+                            updated_cols.as_deref(),
+                            Some(&combined),
+                            Some(&new_row),
+                        )?;
+                        if outcome != super::trigger::TriggerOutcome::IgnoreRow {
+                            affected += 1;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        })();
+
+        match body_res {
+            Ok(()) => {
+                tx.commit_statement_undo();
+                counters.1 = affected;
+                Ok(ExecutionResult::RowsAffected(affected))
+            }
+            Err(err) => {
+                if let Some(crate::sql::RaiseAction::Fail(_)) = super::trigger::take_pending_raise()
+                {
+                    tx.commit_statement_undo();
+                } else {
+                    tx.rollback_statement_undo();
+                }
+                Err(err)
+            }
+        }
+    })();
+
+    Some(res)
 }

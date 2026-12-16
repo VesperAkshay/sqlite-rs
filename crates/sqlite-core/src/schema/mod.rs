@@ -1,6 +1,7 @@
 //! Schema catalog and table metadata backed by `sqlite_schema`.
 
 pub mod catalog;
+pub(crate) mod drop_column;
 pub mod stats;
 pub mod table;
 

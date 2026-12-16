@@ -1,0 +1,380 @@
+# INSTEAD OF triggers on views (single-table, join views, WHEN, LIFO, RAISE,
+# SAVEPOINT, DROP VIEW cascade, VACUUM persistence, CTE DML, and error parity).
+# Written for SQLite 3.54.1 semantics.
+
+setup instead_of_base {
+    CREATE TABLE users (
+        id INTEGER PRIMARY KEY,
+        name TEXT NOT NULL,
+        dept_id INTEGER
+    );
+    CREATE TABLE depts (
+        id INTEGER PRIMARY KEY,
+        title TEXT NOT NULL
+    );
+    CREATE TABLE audit (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        msg TEXT NOT NULL
+    );
+
+    INSERT INTO depts (id, title) VALUES (1, 'eng'), (2, 'ops');
+    INSERT INTO users (id, name, dept_id) VALUES (1, 'alice', 1), (2, 'bob', 2);
+
+    CREATE VIEW v_users AS SELECT id, name, dept_id FROM users;
+    CREATE VIEW v_readonly AS SELECT id, name FROM users;
+    CREATE VIEW v_roster AS
+        SELECT u.id AS user_id, u.name AS user_name, d.title AS dept_title
+        FROM users u
+        JOIN depts d ON u.dept_id = d.id;
+}
+
+# --- Single-table view: INSTEAD OF INSERT, UPDATE, UPDATE OF, DELETE ---
+
+test single_view_insert_update_delete {
+    CREATE TRIGGER tr_v_users_ins INSTEAD OF INSERT ON v_users
+    BEGIN
+        INSERT INTO users (id, name, dept_id) VALUES (NEW.id, NEW.name, NEW.dept_id);
+        INSERT INTO audit (msg) VALUES ('ins:' || NEW.name);
+    END;
+
+    CREATE TRIGGER tr_v_users_upd_name INSTEAD OF UPDATE OF name ON v_users
+    BEGIN
+        UPDATE users SET name = NEW.name WHERE id = OLD.id;
+        INSERT INTO audit (msg) VALUES ('upd_name:' || OLD.name || '->' || NEW.name);
+    END;
+
+    CREATE TRIGGER tr_v_users_upd_all INSTEAD OF UPDATE ON v_users
+    BEGIN
+        UPDATE users SET dept_id = NEW.dept_id WHERE id = OLD.id;
+        INSERT INTO audit (msg) VALUES ('upd_all:' || OLD.id);
+    END;
+
+    CREATE TRIGGER tr_v_users_del INSTEAD OF DELETE ON v_users
+    BEGIN
+        DELETE FROM users WHERE id = OLD.id;
+        INSERT INTO audit (msg) VALUES ('del:' || OLD.name);
+    END;
+
+    INSERT INTO v_users (id, name, dept_id) VALUES (3, 'carol', 1);
+    UPDATE v_users SET name = 'CAROL' WHERE id = 3;
+    UPDATE v_users SET dept_id = 2 WHERE id = 3;
+    DELETE FROM v_users WHERE id = 3;
+
+    SELECT msg FROM audit ORDER BY seq;
+} expect {
+    ins:carol
+    upd_all:3
+    upd_name:carol->CAROL
+    upd_all:3
+    del:CAROL
+}
+
+# --- Join view: INSTEAD OF INSERT / UPDATE / DELETE routing across tables ---
+
+test join_view_insert_update_delete {
+    CREATE TABLE j_people (id INTEGER PRIMARY KEY, name TEXT, team_id INTEGER);
+    CREATE TABLE j_teams (id INTEGER PRIMARY KEY, title TEXT);
+    INSERT INTO j_teams (id, title) VALUES (10, 'alpha'), (20, 'beta');
+    INSERT INTO j_people (id, name, team_id) VALUES (1, 'eve', 10);
+
+    CREATE VIEW v_join AS
+        SELECT p.id AS pid, p.name AS pname, t.title AS ttitle
+        FROM j_people p
+        JOIN j_teams t ON p.team_id = t.id;
+
+    CREATE TRIGGER tr_join_ins INSTEAD OF INSERT ON v_join
+    BEGIN
+        INSERT INTO j_teams (title)
+            SELECT NEW.ttitle WHERE NOT EXISTS (SELECT 1 FROM j_teams WHERE title = NEW.ttitle);
+        INSERT INTO j_people (id, name, team_id)
+            SELECT NEW.pid, NEW.pname, id FROM j_teams WHERE title = NEW.ttitle;
+    END;
+
+    CREATE TRIGGER tr_join_upd INSTEAD OF UPDATE OF ttitle ON v_join
+    BEGIN
+        UPDATE j_people SET team_id = (SELECT id FROM j_teams WHERE title = NEW.ttitle)
+            WHERE id = OLD.pid;
+    END;
+
+    CREATE TRIGGER tr_join_del INSTEAD OF DELETE ON v_join
+    BEGIN
+        DELETE FROM j_people WHERE id = OLD.pid;
+    END;
+
+    INSERT INTO v_join (pid, pname, ttitle) VALUES (2, 'frank', 'gamma');
+    UPDATE v_join SET ttitle = 'beta' WHERE pid = 1;
+    DELETE FROM v_join WHERE pid = 2;
+
+    SELECT pid, pname, ttitle FROM v_join ORDER BY pid;
+} expect {
+    1|eve|beta
+}
+
+# --- WHEN clause guard ---
+
+test when_clause_guard {
+    CREATE TABLE w_src (id INTEGER PRIMARY KEY, val INTEGER);
+    CREATE TABLE w_log (val INTEGER);
+    CREATE VIEW v_w AS SELECT id, val FROM w_src;
+
+    CREATE TRIGGER tr_w_ins INSTEAD OF INSERT ON v_w
+    WHEN NEW.val > 10
+    BEGIN
+        INSERT INTO w_log (val) VALUES (NEW.val);
+    END;
+
+    INSERT INTO v_w (id, val) VALUES (1, 5);
+    INSERT INTO v_w (id, val) VALUES (2, 15);
+    INSERT INTO v_w (id, val) VALUES (3, 10);
+    INSERT INTO v_w (id, val) VALUES (4, 25);
+
+    SELECT val FROM w_log ORDER BY val;
+} expect {
+    15
+    25
+}
+
+# --- LIFO firing order for multiple triggers on the same view ---
+
+test lifo_multiple_triggers {
+    CREATE TABLE lifo_base (id INTEGER PRIMARY KEY);
+    CREATE TABLE lifo_log (seq INTEGER PRIMARY KEY AUTOINCREMENT, tag TEXT);
+    CREATE VIEW v_lifo AS SELECT id FROM lifo_base;
+
+    CREATE TRIGGER tr_lifo_1 INSTEAD OF INSERT ON v_lifo
+    BEGIN
+        INSERT INTO lifo_log (tag) VALUES ('first_created');
+    END;
+
+    CREATE TRIGGER tr_lifo_2 INSTEAD OF INSERT ON v_lifo
+    BEGIN
+        INSERT INTO lifo_log (tag) VALUES ('second_created');
+    END;
+
+    CREATE TRIGGER tr_lifo_3 INSTEAD OF INSERT ON v_lifo
+    BEGIN
+        INSERT INTO lifo_log (tag) VALUES ('third_created');
+    END;
+
+    INSERT INTO v_lifo (id) VALUES (1);
+    SELECT tag FROM lifo_log ORDER BY seq;
+} expect {
+    third_created
+    second_created
+    first_created
+}
+
+# --- RAISE(IGNORE) ---
+
+test raise_ignore {
+    CREATE TABLE ri_base (id INTEGER PRIMARY KEY, x INTEGER);
+    CREATE VIEW v_ri AS SELECT id, x FROM ri_base;
+
+    CREATE TRIGGER tr_ri_ins INSTEAD OF INSERT ON v_ri
+    BEGIN
+        SELECT RAISE(IGNORE) WHERE NEW.x < 0;
+        INSERT INTO ri_base (id, x) VALUES (NEW.id, NEW.x);
+    END;
+
+    INSERT INTO v_ri (id, x) VALUES (1, 10);
+    INSERT INTO v_ri (id, x) VALUES (2, -5);
+    INSERT INTO v_ri (id, x) VALUES (3, 20);
+
+    SELECT id, x FROM ri_base ORDER BY id;
+} expect {
+    1|10
+    3|20
+}
+
+# --- RAISE(ABORT) ---
+
+test raise_abort {
+    CREATE TABLE ra_base (id INTEGER PRIMARY KEY, x INTEGER);
+    CREATE VIEW v_ra AS SELECT id, x FROM ra_base;
+
+    CREATE TRIGGER tr_ra_ins INSTEAD OF INSERT ON v_ra
+    BEGIN
+        SELECT RAISE(ABORT, 'negative not allowed') WHERE NEW.x < 0;
+        INSERT INTO ra_base (id, x) VALUES (NEW.id, NEW.x);
+    END;
+
+    INSERT INTO v_ra (id, x) VALUES (1, -1);
+} expect error
+
+# --- RAISE(FAIL) ---
+
+test raise_fail {
+    CREATE TABLE rf_base (id INTEGER PRIMARY KEY, x INTEGER);
+    CREATE VIEW v_rf AS SELECT id, x FROM rf_base;
+
+    CREATE TRIGGER tr_rf_ins INSTEAD OF INSERT ON v_rf
+    BEGIN
+        SELECT RAISE(FAIL, 'bad value') WHERE NEW.x < 0;
+        INSERT INTO rf_base (id, x) VALUES (NEW.id, NEW.x);
+    END;
+
+    INSERT INTO v_rf (id, x) VALUES (1, -1);
+} expect error
+
+# --- RAISE(ROLLBACK) ---
+
+test raise_rollback {
+    CREATE TABLE rr_base (id INTEGER PRIMARY KEY, x INTEGER);
+    CREATE VIEW v_rr AS SELECT id, x FROM rr_base;
+
+    CREATE TRIGGER tr_rr_ins INSTEAD OF INSERT ON v_rr
+    BEGIN
+        SELECT RAISE(ROLLBACK, 'rollback triggered') WHERE NEW.x < 0;
+        INSERT INTO rr_base (id, x) VALUES (NEW.id, NEW.x);
+    END;
+
+    INSERT INTO v_rr (id, x) VALUES (1, -1);
+} expect error
+
+# --- SAVEPOINT rollback ---
+
+test savepoint_rollback {
+    CREATE TABLE sp_base (id INTEGER PRIMARY KEY, name TEXT);
+    CREATE VIEW v_sp AS SELECT id, name FROM sp_base;
+
+    CREATE TRIGGER tr_sp_ins INSTEAD OF INSERT ON v_sp
+    BEGIN
+        INSERT INTO sp_base (id, name) VALUES (NEW.id, NEW.name);
+    END;
+
+    BEGIN;
+    INSERT INTO v_sp (id, name) VALUES (1, 'keep');
+    SAVEPOINT sp1;
+    INSERT INTO v_sp (id, name) VALUES (2, 'discard');
+    ROLLBACK TO sp1;
+    RELEASE sp1;
+    COMMIT;
+
+    SELECT id, name FROM sp_base ORDER BY id;
+} expect {
+    1|keep
+}
+
+# --- DROP VIEW auto-drops attached triggers ---
+
+test drop_view_drops_triggers {
+    CREATE TABLE dv_base (id INTEGER PRIMARY KEY);
+    CREATE VIEW v_dv AS SELECT id FROM dv_base;
+
+    CREATE TRIGGER tr_dv_ins INSTEAD OF INSERT ON v_dv
+    BEGIN
+        INSERT INTO dv_base (id) VALUES (NEW.id);
+    END;
+
+    DROP VIEW v_dv;
+
+    SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND name = 'tr_dv_ins';
+} expect {
+    0
+}
+
+# --- VACUUM persistence ---
+
+test vacuum_persistence {
+    CREATE TABLE vac_base (id INTEGER PRIMARY KEY, name TEXT);
+    CREATE VIEW v_vac AS SELECT id, name FROM vac_base;
+
+    CREATE TRIGGER tr_vac_ins INSTEAD OF INSERT ON v_vac
+    BEGIN
+        INSERT INTO vac_base (id, name) VALUES (NEW.id, NEW.name);
+    END;
+
+    INSERT INTO v_vac (id, name) VALUES (1, 'before_vac');
+    VACUUM;
+    INSERT INTO v_vac (id, name) VALUES (2, 'after_vac');
+
+    SELECT id, name FROM vac_base ORDER BY id;
+} expect {
+    1|before_vac
+    2|after_vac
+}
+
+# --- WITH CTE feeding INSERT INTO <view> and DELETE FROM <view> ---
+
+test cte_insert_and_delete_view {
+    CREATE TABLE cte_base (id INTEGER PRIMARY KEY, label TEXT);
+    CREATE VIEW v_cte AS SELECT id, label FROM cte_base;
+
+    CREATE TRIGGER tr_cte_ins INSTEAD OF INSERT ON v_cte
+    BEGIN
+        INSERT INTO cte_base (id, label) VALUES (NEW.id, NEW.label);
+    END;
+
+    CREATE TRIGGER tr_cte_del INSTEAD OF DELETE ON v_cte
+    BEGIN
+        DELETE FROM cte_base WHERE id = OLD.id;
+    END;
+
+    WITH seed(id, label) AS (
+        SELECT 1, 'one'
+        UNION ALL SELECT 2, 'two'
+        UNION ALL SELECT 3, 'three'
+    )
+    INSERT INTO v_cte (id, label) SELECT id, label FROM seed;
+
+    WITH doomed(id) AS (
+        SELECT 2
+    )
+    DELETE FROM v_cte WHERE id IN (SELECT id FROM doomed);
+
+    SELECT id, label FROM v_cte ORDER BY id;
+} expect {
+    1|one
+    3|three
+}
+
+# --- Error parity cases ---
+
+test err_insert_view_without_trigger {
+    INSERT INTO v_readonly (id, name) VALUES (99, 'nope');
+} expect error
+
+test err_update_view_without_trigger {
+    UPDATE v_readonly SET name = 'nope' WHERE id = 1;
+} expect error
+
+test err_delete_view_without_trigger {
+    DELETE FROM v_readonly WHERE id = 1;
+} expect error
+
+test err_before_trigger_on_view {
+    CREATE TRIGGER tr_bad_before BEFORE INSERT ON v_readonly
+    BEGIN
+        INSERT INTO audit (msg) VALUES ('bad');
+    END;
+} expect error
+
+test err_after_trigger_on_view {
+    CREATE TRIGGER tr_bad_after AFTER DELETE ON v_readonly
+    BEGIN
+        INSERT INTO audit (msg) VALUES ('bad');
+    END;
+} expect error
+
+test err_instead_of_on_base_table {
+    CREATE TRIGGER tr_bad_instead INSTEAD OF INSERT ON users
+    BEGIN
+        INSERT INTO audit (msg) VALUES ('bad');
+    END;
+} expect error
+
+test err_old_ref_in_instead_of_insert {
+    CREATE TRIGGER tr_bad_old INSTEAD OF INSERT ON v_readonly
+    BEGIN
+        INSERT INTO audit (msg) VALUES (OLD.name);
+    END;
+    INSERT INTO v_readonly (id, name) VALUES (1, 'x');
+} expect error
+
+test err_new_ref_in_instead_of_delete {
+    CREATE TRIGGER tr_bad_new INSTEAD OF DELETE ON v_readonly
+    BEGIN
+        INSERT INTO audit (msg) VALUES (NEW.name);
+    END;
+    DELETE FROM v_readonly;
+} expect error
