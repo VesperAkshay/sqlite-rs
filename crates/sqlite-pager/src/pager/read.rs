@@ -1,7 +1,8 @@
 use super::{
     Arc, CacheKey, CacheStats, CacheValidationOutcome, CacheValidationState, DatabaseHeader,
-    DatabaseVersionSnapshot, FrameSlot, Mutex, Page, PageCache, PageId, PageSize, PageStore, Pager,
-    PagerError, RwLock, WalIndex, WalOverlay, WalStore,
+    DatabaseVersionSnapshot, DirtyPageSpillStats, FrameSlot, HashMap, HashSet, Mutex, Page,
+    PageCache, PageId, PageSize, PageStore, Pager, PagerError, RwLock, WalIndex, WalOverlay,
+    WalStore,
 };
 
 impl<S: PageStore> Pager<S> {
@@ -12,7 +13,10 @@ impl<S: PageStore> Pager<S> {
     /// Returns [`PagerError::InvalidCacheCapacity`] if `capacity == 0`.
     pub fn open(store: S, capacity: usize) -> Result<Self, PagerError> {
         let initial_page_count = store.page_count();
-        let cache = PageCache::new(capacity, initial_page_count)?;
+        let mut cache = PageCache::new(capacity, initial_page_count)?;
+        if store.is_in_memory() {
+            cache.set_in_memory(true);
+        }
         Ok(Self {
             store,
             cache: Arc::new(Mutex::new(cache)),
@@ -27,19 +31,76 @@ impl<S: PageStore> Pager<S> {
             flush_run_buf: Vec::new(),
             wal_frame_buf: Vec::new(),
             rightmost_table_hints: Vec::new(),
+            table_write_cursors: Vec::new(),
+            index_write_cursors: Vec::new(),
             statement_undo: None,
             savepoint_stack: Vec::new(),
+            spill_stats: DirtyPageSpillStats::default(),
+            has_unsynced_delete_spill: false,
+            spilled_pages_ever: HashSet::new(),
+            spilled_wal_frames: HashMap::new(),
+            uncommitted_wal_header: None,
+            uncommitted_wal_start_frame: None,
+            uncommitted_wal_next_frame: None,
+            uncommitted_wal_cksum: None,
+            uncommitted_wal_pages: Vec::new(),
+            uncommitted_wal_wrote_header: false,
+            uncommitted_wal_need_reset_index: false,
         })
     }
 
     /// Configures the maximum number of dirty pages allowed in memory during a write transaction
-    /// (clamped to at least the clean cache `capacity`).
+    /// (clamped to at least the clean cache `capacity`). Ignored for `:memory:` stores.
     pub fn set_max_dirty_pages(&self, max_dirty_pages: usize) {
         let mut guard = self
             .cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.set_max_dirty_pages(max_dirty_pages);
+    }
+
+    /// Returns aggregated persistent B-tree write cursor statistics across active cursors.
+    #[must_use]
+    pub fn cursor_write_stats(&self) -> super::CursorWriteStats {
+        let mut total = super::CursorWriteStats::default();
+        for (_, c) in &self.table_write_cursors {
+            let s = c.stats();
+            total.cursor_hits = total.cursor_hits.saturating_add(s.cursor_hits);
+            total.cursor_misses = total.cursor_misses.saturating_add(s.cursor_misses);
+            total.rightmost_appends = total.rightmost_appends.saturating_add(s.rightmost_appends);
+        }
+        for (_, c) in &self.index_write_cursors {
+            let s = c.stats();
+            total.cursor_hits = total.cursor_hits.saturating_add(s.cursor_hits);
+            total.cursor_misses = total.cursor_misses.saturating_add(s.cursor_misses);
+            total.rightmost_appends = total.rightmost_appends.saturating_add(s.rightmost_appends);
+        }
+        total
+    }
+
+    /// Returns `true` when dirty pages plus `extra` would exceed the configured `max_dirty_pages`
+    /// threshold (always `false` for `:memory:` stores).
+    #[must_use]
+    pub fn needs_dirty_spill(&self, extra: usize) -> bool {
+        if self.store.is_in_memory() {
+            return false;
+        }
+        let guard = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.needs_dirty_spill(extra)
+    }
+
+    /// Returns cumulative dirty-page and subjournal spill telemetry counters.
+    #[must_use]
+    pub const fn spill_stats(&self) -> DirtyPageSpillStats {
+        self.spill_stats
+    }
+
+    /// Resets cumulative dirty-page and subjournal spill telemetry counters to zero.
+    pub fn reset_spill_stats(&mut self) {
+        self.spill_stats = DirtyPageSpillStats::default();
     }
 
     /// Configures or updates the active WAL snapshot overlay for reads and commits.
@@ -165,7 +226,12 @@ impl<S: PageStore> Pager<S> {
     }
 
     pub(super) fn resolve_clean_key(&self, page_id: PageId, base_gen: u64) -> CacheKey {
-        resolve_clean_key_with_overlay(self.wal_overlay.as_ref(), page_id, base_gen)
+        resolve_clean_key_with_overlay(
+            self.wal_overlay.as_ref(),
+            &self.spilled_wal_frames,
+            page_id,
+            base_gen,
+        )
     }
 
     pub(super) fn read_clean_source(
@@ -444,6 +510,12 @@ impl<S: PageStore> Pager<S> {
         guard.dirty_page_ids()
     }
 
+    /// Alias for [`Self::dirty_pages`] returning sorted dirty [`PageId`]s currently held in cache.
+    #[must_use]
+    pub fn dirty_page_ids(&self) -> Vec<PageId> {
+        self.dirty_pages()
+    }
+
     /// Returns a snapshot of cache hit/miss/eviction/dirty statistics.
     #[must_use]
     pub fn stats(&self) -> CacheStats {
@@ -457,16 +529,21 @@ impl<S: PageStore> Pager<S> {
 
 pub(super) fn resolve_clean_key_with_overlay(
     wal_overlay: Option<&WalOverlay>,
+    spilled_wal_frames: &HashMap<PageId, u32>,
     page_id: PageId,
     base_gen: u64,
 ) -> CacheKey {
     if let Some(wal) = wal_overlay {
-        let wal_frame = wal
-            .index
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .lookup_page(page_id, wal.read_mark)
-            .unwrap_or(0);
+        let wal_frame = spilled_wal_frames
+            .get(&page_id)
+            .copied()
+            .unwrap_or_else(|| {
+                wal.index
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .lookup_page(page_id, wal.read_mark)
+                    .unwrap_or(0)
+            });
         let generation = if wal_frame > 0 { wal.wal_gen } else { base_gen };
         CacheKey {
             page_id,

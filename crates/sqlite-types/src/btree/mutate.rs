@@ -24,7 +24,7 @@ pub struct BtreeWritePlan {
     pub freed_pages: Vec<u32>,
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub(super) struct PathEntry {
     pub(super) page_num: u32,
     pub(super) child_index: Option<usize>,
@@ -508,7 +508,7 @@ where
     Ok(staged.into_plan())
 }
 
-fn read_last_table_leaf_rowid(
+pub(super) fn read_last_table_leaf_rowid(
     page: &[u8],
     page_number: u32,
     usable_size: usize,
@@ -677,7 +677,7 @@ fn insert_in_staged(
     res
 }
 
-fn split_or_defrag_insert_table_leaf(
+pub(super) fn split_or_defrag_insert_table_leaf(
     staged: &mut dyn BtreeWorkspace,
     root_page: u32,
     leaf_page: u32,
@@ -821,7 +821,7 @@ fn balance_quick_table_leaf(
 
 /// Binary-searches a `LeafTable` page for `rowid`, returning `Ok(idx)` if found
 /// or `Err(insert_idx)` if absent.
-fn search_table_leaf_pos(
+pub(super) fn search_table_leaf_pos(
     page: &[u8],
     page_number: u32,
     usable_size: usize,
@@ -1210,7 +1210,7 @@ pub(super) fn apply_leaf_cell_delete_in_place(
     Ok(ok)
 }
 
-fn free_overflow_chain_from(
+pub(super) fn free_overflow_chain_from(
     staged: &mut dyn BtreeWorkspace,
     first_overflow: u32,
 ) -> Result<(), BtreeError> {
@@ -1360,7 +1360,7 @@ fn reclaim_free_span_in_page(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn try_replace_table_leaf_cell_in_place(
+pub(super) fn try_replace_table_leaf_cell_in_place(
     page: &mut [u8],
     leaf_page: u32,
     usable_size: usize,
@@ -1541,7 +1541,7 @@ fn replace_in_staged(
     write_or_split_leaf(staged, leaf_page, leaf_buf, cells, &mut path)
 }
 
-fn write_or_split_leaf(
+pub(super) fn write_or_split_leaf(
     staged: &mut dyn BtreeWorkspace,
     leaf_page: u32,
     mut leaf_buf: Vec<u8>,
@@ -1762,7 +1762,7 @@ fn delete_in_staged(
     collapse_empty_table_leaf(staged, leaf_page, usable_size, &mut path)
 }
 
-fn collapse_empty_table_leaf(
+pub(super) fn collapse_empty_table_leaf(
     staged: &mut dyn BtreeWorkspace,
     leaf_page: u32,
     usable_size: usize,
@@ -1864,7 +1864,7 @@ fn try_collapse_root(
     }
 }
 
-fn free_cell_overflow(
+pub(super) fn free_cell_overflow(
     staged: &mut dyn BtreeWorkspace,
     cell_bytes: &[u8],
 ) -> Result<(), BtreeError> {
@@ -1925,7 +1925,7 @@ pub(super) fn search_table_interior_child(
     }
 }
 
-fn descend_to_leaf(
+pub(super) fn descend_to_leaf(
     staged: &mut dyn BtreeWorkspace,
     root_page: u32,
     rowid: i64,
@@ -2060,7 +2060,7 @@ fn propagate_interior_splits(
     Ok(())
 }
 
-fn encode_leaf_cell_with_overflow_into(
+pub(super) fn encode_leaf_cell_with_overflow_into(
     staged: &mut dyn BtreeWorkspace,
     rowid: i64,
     values: &[Value],
@@ -2120,7 +2120,7 @@ pub(super) fn write_overflow_chain(
     Ok(overflow_ids[0])
 }
 
-fn extract_leaf_cells(
+pub(super) fn extract_leaf_cells(
     page: &[u8],
     page_number: u32,
     usable_size: usize,
@@ -2271,7 +2271,7 @@ pub(super) fn encode_content_start(offset: usize) -> Result<u16, BtreeError> {
     }
 }
 
-fn pack_table_leaf_page(
+pub(super) fn pack_table_leaf_page(
     page: &mut [u8],
     page_number: u32,
     usable_size: usize,

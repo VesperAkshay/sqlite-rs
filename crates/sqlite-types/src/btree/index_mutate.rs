@@ -21,20 +21,20 @@ use crate::{
 };
 
 #[derive(Clone, Copy)]
-enum IndexSearchKey<'a> {
+pub(super) enum IndexSearchKey<'a> {
     Values(&'a [Value]),
     ValueRefs(&'a [ValueRef<'a>]),
     EncodedRecord(&'a [u8]),
 }
 
-struct IndexProbeScratch {
+pub(super) struct IndexProbeScratch {
     key_rec: RecordScratch,
     cell_rec: RecordScratch,
     overflow_buf: Vec<u8>,
 }
 
 impl IndexProbeScratch {
-    const fn new() -> Self {
+    pub(super) const fn new() -> Self {
         Self {
             key_rec: RecordScratch::new(),
             cell_rec: RecordScratch::new(),
@@ -99,7 +99,7 @@ impl IndexSearchKey<'_> {
 }
 
 #[derive(Clone, Copy)]
-enum LeafSlot {
+pub(super) enum LeafSlot {
     Existing { start: u16, len: u16 },
     Inserted,
 }
@@ -485,7 +485,7 @@ fn assemble_overflow_tail(
     Ok(())
 }
 
-fn assemble_index_payload_bytes(
+pub(super) fn assemble_index_payload_bytes(
     staged: &mut dyn BtreeWorkspace,
     raw: &super::cell::RawIndexCell<'_>,
     full: &mut Vec<u8>,
@@ -624,7 +624,7 @@ fn binary_search_interior_index_page(
 /// Returns `Ok(Err(idx))` on an exact full-key + rowid match, `Ok(Ok(insert_idx))`
 /// on miss, or `Err(UniqueConstraintFailed)` if `unique` is set, no leading key column
 /// `0..specs.len()` is `NULL`, and an adjacent cell matches the leading key prefix.
-fn search_index_leaf(
+pub(super) fn search_index_leaf(
     staged: &mut dyn BtreeWorkspace,
     page_number: u32,
     specs: &[IndexColumnSpec],
@@ -686,7 +686,7 @@ fn search_index_leaf(
     Ok(Ok(low))
 }
 
-fn descend_index_to_leaf(
+pub(super) fn descend_index_to_leaf(
     staged: &mut dyn BtreeWorkspace,
     root_page: u32,
     specs: &[IndexColumnSpec],
@@ -786,7 +786,7 @@ fn descend_index_to_leaf(
     }
 }
 
-fn write_or_split_index_leaf_raw(
+pub(super) fn write_or_split_index_leaf_raw(
     staged: &mut dyn BtreeWorkspace,
     leaf_page: u32,
     mut leaf_buf: Vec<u8>,
@@ -1125,7 +1125,7 @@ fn delete_in_index_staged(
     }
 }
 
-fn delete_matched_leaf_index_cell(
+pub(super) fn delete_matched_leaf_index_cell(
     staged: &mut dyn BtreeWorkspace,
     root_page: u32,
     leaf_page: u32,
@@ -1644,7 +1644,7 @@ fn write_index_overflow_cell_tail(
     Ok(())
 }
 
-fn encode_index_cell_with_overflow_into(
+pub(super) fn encode_index_cell_with_overflow_into(
     staged: &mut dyn BtreeWorkspace,
     values: &[Value],
     cell: &mut Vec<u8>,
@@ -1723,7 +1723,7 @@ fn free_index_cell_overflow(
     Ok(())
 }
 
-fn collect_leaf_index_slots(
+pub(super) fn collect_leaf_index_slots(
     page: &[u8],
     page_number: u32,
     usable_size: usize,

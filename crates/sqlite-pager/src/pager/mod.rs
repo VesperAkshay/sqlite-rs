@@ -1,5 +1,6 @@
 //! Pager lifecycle, page acquisition/release, dirty tracking, and B-tree operations.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -9,14 +10,14 @@ use sqlite_journal::{
 };
 use sqlite_storage::{PageId, PageSize, PageStore, StorageError, WritablePageStore};
 use sqlite_types::{
-    BtreeError, BtreeScanMetrics, BtreeWorkspace, DatabaseHeader, IndexColumnSpec, IndexRangeBound,
-    LeafPatchRecorder, LeafPointerShift, NoopPatchRecorder, RightmostLeafHint, ScanControl,
-    StreamScanError, TableLeafCell, Value, apply_index_delete, apply_index_insert,
-    apply_table_delete, apply_table_insert, apply_table_update, collect_btree_pages,
-    count_table_btree_with_metrics, insert_table_leaf_cell, lookup_table_row_with_metrics,
-    max_table_rowid, scan_index_btree, scan_table_btree_with_metrics, seek_index_eq,
-    seek_index_range_with_metrics, visit_index_range_stream_resumable_with_metrics,
-    visit_table_btree_range_stream_dir, visit_table_btree_stream,
+    BtreeError, BtreeScanMetrics, BtreeWorkspace, CursorWriteStats, DatabaseHeader,
+    IndexColumnSpec, IndexRangeBound, IndexWriteCursor, LeafPatchRecorder, LeafPointerShift,
+    NoopPatchRecorder, RightmostLeafHint, ScanControl, StreamScanError, TableLeafCell,
+    TableWriteCursor, Value, collect_btree_pages, count_table_btree_with_metrics,
+    insert_table_leaf_cell, lookup_table_row_with_metrics, max_table_rowid, scan_index_btree,
+    scan_table_btree_with_metrics, seek_index_eq, seek_index_range_with_metrics,
+    visit_index_range_stream_resumable_with_metrics, visit_table_btree_range_stream_dir,
+    visit_table_btree_stream,
 };
 
 use crate::cache::{BatchUndoOp, CacheKey, FrameSlot, PageCache, UndoByteRange};
@@ -25,6 +26,7 @@ use crate::{CacheStats, Page, PageMut, PagerError};
 mod btree;
 mod flush;
 mod read;
+mod spill;
 #[cfg(test)]
 mod tests;
 mod types;
@@ -34,8 +36,8 @@ mod write;
 
 use read::{read_clean_source_with_overlay, resolve_clean_key_with_overlay};
 pub use types::{
-    BtreeMutation, CacheValidationOutcome, DatabaseVersionSnapshot, PagerStreamError,
-    WalCommitOutcome, WalSyncMode,
+    BtreeMutation, CacheValidationOutcome, DatabaseVersionSnapshot, DirtyPageSpillStats,
+    PagerStreamError, WalCommitOutcome, WalSyncMode,
 };
 use types::{CacheValidationState, StatementUndoLog, WalOverlay};
 use undo::{
@@ -47,6 +49,7 @@ pub(super) type DirtyPageBatch = Vec<(PageId, Vec<u8>)>;
 
 /// Bounded page cache and page manager over a [`PageStore`].
 #[derive(Debug)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct Pager<S> {
     pub(in crate::pager) store: S,
     pub(in crate::pager) cache: Arc<Mutex<PageCache>>,
@@ -61,6 +64,19 @@ pub struct Pager<S> {
     pub(in crate::pager) flush_run_buf: Vec<u8>,
     pub(in crate::pager) wal_frame_buf: Vec<u8>,
     pub(in crate::pager) rightmost_table_hints: Vec<(u32, RightmostLeafHint)>,
+    pub(in crate::pager) table_write_cursors: Vec<(u32, TableWriteCursor)>,
+    pub(in crate::pager) index_write_cursors: Vec<(u32, IndexWriteCursor)>,
     pub(in crate::pager) statement_undo: Option<types::StatementUndoLog>,
     pub(in crate::pager) savepoint_stack: Vec<types::StatementUndoLog>,
+    pub(in crate::pager) spill_stats: DirtyPageSpillStats,
+    pub(in crate::pager) has_unsynced_delete_spill: bool,
+    pub(in crate::pager) spilled_pages_ever: HashSet<PageId>,
+    pub(in crate::pager) spilled_wal_frames: HashMap<PageId, u32>,
+    pub(in crate::pager) uncommitted_wal_header: Option<WalHeader>,
+    pub(in crate::pager) uncommitted_wal_start_frame: Option<u32>,
+    pub(in crate::pager) uncommitted_wal_next_frame: Option<u32>,
+    pub(in crate::pager) uncommitted_wal_cksum: Option<WalChecksum>,
+    pub(in crate::pager) uncommitted_wal_pages: Vec<PageId>,
+    pub(in crate::pager) uncommitted_wal_wrote_header: bool,
+    pub(in crate::pager) uncommitted_wal_need_reset_index: bool,
 }

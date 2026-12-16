@@ -1593,3 +1593,317 @@ fn statement_undo_rejects_nesting_and_restores_hints_and_change_counter() {
     pager.begin_statement_undo().unwrap();
     pager.commit_statement_undo();
 }
+
+#[test]
+fn delete_mode_spill_keeps_page1_and_pinned_resident_and_commits_cleanly() {
+    let temp_path = std::env::temp_dir().join("sqlite_rs_n82_delete_spill_test.db");
+    let _ = std::fs::remove_file(&temp_path);
+
+    let page_size = PageSize::new(512).unwrap();
+    {
+        let mut p1 = vec![0_u8; 512];
+        sqlite_storage::init_empty_database_page_one(&mut p1, page_size);
+        let mut root_leaf = vec![0_u8; 512];
+        root_leaf[0] = 0x0D;
+        root_leaf[5..7].copy_from_slice(&512_u16.to_be_bytes());
+        p1[28..32].copy_from_slice(&2_u32.to_be_bytes());
+        let mut db_bytes = Vec::with_capacity(1024);
+        db_bytes.extend_from_slice(&p1);
+        db_bytes.extend_from_slice(&root_leaf);
+        std::fs::write(&temp_path, &db_bytes).unwrap();
+    }
+
+    let store = DatabaseFile::open_read_write(&temp_path).unwrap();
+    let mut pager = Pager::open(store, 4).unwrap();
+    pager.set_max_dirty_pages(4);
+    assert!(!pager.is_in_memory());
+    assert!(!pager.needs_dirty_spill(1));
+
+    // Allocate and dirty pages 3..=7, keeping Page 1 dirty and Page 3 pinned.
+    let p1 = PageId::new(1).unwrap();
+    pager.update_page_one_i32(60, 123).unwrap();
+    let mut allocated = Vec::new();
+    for i in 0..3 {
+        let pid = pager.allocate_table_leaf_page().unwrap();
+        let mut m = pager.acquire_mut(pid).unwrap();
+        m.as_mut_slice()[100] = u8::try_from(0x40 + i).unwrap();
+        pager.commit(m);
+        allocated.push(pid);
+    }
+    assert!(pager.needs_dirty_spill(1));
+
+    // Pin page 3 so it must stay resident during spill.
+    let pinned_p3 = pager.acquire(allocated[0]).unwrap();
+    let dirty_before = pager.dirty_page_ids();
+    let evicted = pager.spill_dirty_pages_delete(&dirty_before).unwrap();
+    // Page 1 and pinned page 3 stay resident; pages 4 and 5 are evicted.
+    assert_eq!(evicted, 2);
+    assert!(pager.dirty_page_ids().contains(&p1));
+    assert!(pager.dirty_page_ids().contains(&allocated[0]));
+    assert!(!pager.dirty_page_ids().contains(&allocated[1]));
+    assert_eq!(pager.spill_stats().dirty_pages_spilled, 2);
+    assert_eq!(pager.spill_stats().spill_batches, 1);
+    drop(pinned_p3);
+
+    // Allocate 2 more pages now that dirty slots were freed.
+    for i in 3..5 {
+        let pid = pager.allocate_table_leaf_page().unwrap();
+        let mut m = pager.acquire_mut(pid).unwrap();
+        m.as_mut_slice()[100] = u8::try_from(0x40 + i).unwrap();
+        pager.commit(m);
+        allocated.push(pid);
+    }
+    let dirty_before_2 = pager.dirty_page_ids();
+    let evicted_2 = pager.spill_dirty_pages_delete(&dirty_before_2).unwrap();
+    assert!(evicted_2 >= 2);
+
+    // Reads of evicted pages must return the spilled bytes from .db.
+    for (i, &pid) in allocated.iter().enumerate() {
+        let expected = u8::try_from(0x40 + i).unwrap();
+        assert_eq!(read_page_vec(&pager, pid)[100], expected);
+    }
+
+    pager.flush_for_commit(false).unwrap();
+    assert_eq!(pager.dirty_page_ids(), Vec::<PageId>::new());
+    pager.reset_spill_stats();
+    assert_eq!(pager.spill_stats().dirty_pages_spilled, 0);
+
+    drop(pager);
+    let _ = std::fs::remove_file(&temp_path);
+}
+
+#[test]
+fn in_memory_pager_grows_dirty_pages_dynamically_without_spill() {
+    let page_size = PageSize::new(512).unwrap();
+    let mut p1 = vec![0_u8; 512];
+    sqlite_storage::init_empty_database_page_one(&mut p1, page_size);
+    let store = MemoryPageStore::from_bytes(p1).unwrap();
+
+    let mut pager = Pager::open(store, 2).unwrap();
+    pager.set_max_dirty_pages(2);
+    assert!(pager.is_in_memory());
+    assert!(!pager.needs_dirty_spill(100));
+
+    // Allocate 10 pages far exceeding capacity=2 without NoEvictableFrame.
+    for _ in 0..10 {
+        let pid = pager.allocate_table_leaf_page().unwrap();
+        let mut m = pager.acquire_mut(pid).unwrap();
+        m.as_mut_slice()[200] = 0x77;
+        pager.commit(m);
+    }
+    assert!(pager.dirty_page_ids().len() >= 10);
+    assert_eq!(
+        pager
+            .spill_dirty_pages_delete(&pager.dirty_page_ids())
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn wal_mode_spill_isolates_readers_recovers_safely_and_commits_atomically() {
+    let temp_path = std::env::temp_dir().join("sqlite_rs_n82_wal_spill_test.db");
+    let _ = std::fs::remove_file(&temp_path);
+
+    let page_size = PageSize::new(512).unwrap();
+    {
+        let mut p1 = vec![0_u8; 512];
+        sqlite_storage::init_empty_database_page_one(&mut p1, page_size);
+        p1[18] = 2;
+        p1[19] = 2;
+        std::fs::write(&temp_path, &p1).unwrap();
+    }
+
+    let store = DatabaseFile::open_read_write(&temp_path).unwrap();
+    let mut pager = Pager::open(store, 4).unwrap();
+    pager.set_max_dirty_pages(4);
+
+    let wal_store: Box<dyn WalStore + Send> = Box::new(sqlite_journal::MemoryWalStore::new());
+    let wal_arc = Arc::new(Mutex::new(wal_store));
+    let idx_arc = Arc::new(RwLock::new(WalIndex::new(page_size)));
+    pager.set_wal_overlay(1, 0, Arc::clone(&idx_arc), Arc::clone(&wal_arc));
+
+    // Allocate and dirty pages 2..=6 in two waves, spilling as uncommitted WAL frames.
+    let mut allocated = Vec::new();
+    for i in 0..5 {
+        if pager.needs_dirty_spill(2) {
+            let mut ws = wal_arc.lock().unwrap();
+            let mut idx = idx_arc.write().unwrap();
+            pager
+                .spill_dirty_pages_wal(1, &mut **ws, &mut idx, None)
+                .unwrap();
+        }
+        let pid = pager.allocate_table_leaf_page().unwrap();
+        let mut m = pager.acquire_mut(pid).unwrap();
+        m.as_mut_slice()[150] = u8::try_from(0x80 + i).unwrap();
+        pager.commit(m);
+        allocated.push(pid);
+    }
+
+    let spilled = {
+        let mut ws = wal_arc.lock().unwrap();
+        let mut idx = idx_arc.write().unwrap();
+        pager
+            .spill_dirty_pages_wal(1, &mut **ws, &mut idx, None)
+            .unwrap()
+    };
+    assert!(spilled >= 1);
+    assert_eq!(pager.spill_stats().dirty_pages_spilled, 5);
+
+    // Concurrent reader still sees max_committed_frame == 0 (100% isolated).
+    assert_eq!(idx_arc.read().unwrap().max_committed_frame(), 0);
+    // WAL recovery on raw WAL bytes before commit discards uncommitted db_size==0 frames.
+    let pre_commit_rec = sqlite_journal::recover_wal(&**wal_arc.lock().unwrap(), Some(page_size))
+        .unwrap()
+        .index
+        .unwrap();
+    assert_eq!(pre_commit_rec.max_committed_frame(), 0);
+
+    // Writer itself can still read spilled uncommitted pages!
+    for (i, &pid) in allocated.iter().enumerate() {
+        let expected = u8::try_from(0x80 + i).unwrap();
+        assert_eq!(read_page_vec(&pager, pid)[150], expected);
+    }
+
+    // Mutate page 3 again and commit: both spilled frames and final frames commit atomically.
+    {
+        let mut m = pager.acquire_mut(allocated[1]).unwrap();
+        m.as_mut_slice()[151] = 0xEF;
+        pager.commit(m);
+    }
+    let outcome = {
+        let mut ws = wal_arc.lock().unwrap();
+        let mut idx = idx_arc.write().unwrap();
+        pager
+            .flush_wal_commit(1, WalSyncMode::Full, true, false, &mut **ws, &mut idx, None)
+            .unwrap()
+    };
+    assert!(outcome.wrote_header);
+    assert_eq!(outcome.start_frame, 1);
+    assert_eq!(outcome.committed_db_pages, 6);
+    assert_eq!(
+        idx_arc.read().unwrap().max_committed_frame(),
+        outcome.end_frame
+    );
+
+    // Recovery after commit sees all 6 pages and latest page 3 contents.
+    let post_commit_rec = sqlite_journal::recover_wal(&**wal_arc.lock().unwrap(), Some(page_size))
+        .unwrap()
+        .index
+        .unwrap();
+    assert_eq!(post_commit_rec.max_committed_frame(), outcome.end_frame);
+    let p3_frame = post_commit_rec
+        .lookup_page(allocated[1], post_commit_rec.max_committed_frame())
+        .unwrap();
+    let mut buf = vec![0_u8; 512];
+    wal_arc
+        .lock()
+        .unwrap()
+        .read_frame_payload_into(p3_frame, page_size, &mut buf)
+        .unwrap();
+    assert_eq!(buf[150], 0x81);
+    assert_eq!(buf[151], 0xEF);
+
+    // Advance reader snapshot to the committed transaction before starting the second transaction.
+    pager.set_wal_overlay(
+        1,
+        outcome.end_frame,
+        Arc::clone(&idx_arc),
+        Arc::clone(&wal_arc),
+    );
+
+    // Start a second transaction, spill, then discard_dirty_pages -> rollback cleans WAL state.
+    {
+        let mut m = pager.acquire_mut(allocated[0]).unwrap();
+        m.as_mut_slice()[150] = 0xFF;
+        pager.commit(m);
+    }
+    {
+        let mut ws = wal_arc.lock().unwrap();
+        let mut idx = idx_arc.write().unwrap();
+        pager
+            .spill_dirty_pages_wal(1, &mut **ws, &mut idx, None)
+            .unwrap();
+    }
+    pager.discard_dirty_pages();
+    pager.set_wal_overlay(
+        1,
+        outcome.end_frame,
+        Arc::clone(&idx_arc),
+        Arc::clone(&wal_arc),
+    );
+    assert_eq!(read_page_vec(&pager, allocated[0])[150], 0x80);
+
+    drop(pager);
+    let _ = std::fs::remove_file(&temp_path);
+}
+
+#[test]
+fn evicted_page_rollback_batch_and_subjournal_spill_restore_exact_bytes() {
+    let temp_path = std::env::temp_dir().join("sqlite_rs_n82_subjournal_test.db");
+    let _ = std::fs::remove_file(&temp_path);
+
+    let page_size = PageSize::new(512).unwrap();
+    {
+        let mut p1 = vec![0_u8; 512];
+        sqlite_storage::init_empty_database_page_one(&mut p1, page_size);
+        p1[28..32].copy_from_slice(&7_u32.to_be_bytes());
+        let mut db_bytes = Vec::with_capacity(7 * 512);
+        db_bytes.extend_from_slice(&p1);
+        for pg in 2..=7 {
+            let mut leaf = vec![0_u8; 512];
+            leaf[0] = 0x0D;
+            leaf[5..7].copy_from_slice(&512_u16.to_be_bytes());
+            leaf[100] = u8::try_from(pg).unwrap();
+            db_bytes.extend_from_slice(&leaf);
+        }
+        std::fs::write(&temp_path, &db_bytes).unwrap();
+    }
+
+    let store = DatabaseFile::open_read_write(&temp_path).unwrap();
+    let mut pager = Pager::open(store, 4).unwrap();
+    pager.set_max_dirty_pages(4); // 4 * 512 = 2048 byte subjournal threshold
+
+    let sp = pager.begin_savepoint_undo();
+    // Insert a large blob (400 bytes) into each leaf so it triggers a leaf split / FullPage
+    // undo (> 1024 bytes total), spilling FullPage undo records to disk subjournal!
+    let big_blob = Value::Blob(vec![0xAB; 400]);
+    for pg in 2..=7 {
+        let pid = PageId::new(pg).unwrap();
+        pager
+            .execute_mutations(&[
+                BtreeMutation::TableInsert {
+                    root_page: pid,
+                    rowid: 1,
+                    values: vec![big_blob.clone()],
+                },
+                BtreeMutation::TableInsert {
+                    root_page: pid,
+                    rowid: 2,
+                    values: vec![big_blob.clone()],
+                },
+            ])
+            .unwrap();
+        // Spill dirty pages mid-savepoint so pages are evicted from cache.dirty!
+        let dirty = pager.dirty_page_ids();
+        pager.spill_dirty_pages_delete(&dirty).unwrap();
+    }
+
+    assert!(pager.spill_stats().subjournal_pages_spilled > 0);
+    assert!(pager.spill_stats().dirty_pages_spilled > 0);
+
+    // Roll back to savepoint `sp` even though pages 2..=7 were evicted from cache.dirty!
+    pager.rollback_to_savepoint_undo(sp);
+    for pg in 2..=7 {
+        let pid = PageId::new(pg).unwrap();
+        let bytes = read_page_vec(&pager, pid);
+        assert_eq!(bytes[100], u8::try_from(pg).unwrap());
+        // Cell count (bytes 3..5) must be restored to 0!
+        assert_eq!(u16::from_be_bytes([bytes[3], bytes[4]]), 0);
+    }
+
+    pager.release_savepoint_undo(sp);
+    drop(pager);
+    let _ = std::fs::remove_file(&temp_path);
+}

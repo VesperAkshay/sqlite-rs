@@ -1,8 +1,9 @@
+use super::spill::maybe_spill_undo_log;
 use super::{
-    BatchUndoOp, BtreeError, BtreeWorkspace, CacheKey, LeafPatchRecorder, LeafPointerShift,
-    NoopPatchRecorder, PageCache, PageId, PageStore, Pager, PagerError, RightmostLeafHint,
-    StatementUndoLog, UndoByteRange, WalOverlay, WritablePageStore, collect_btree_pages,
-    read_clean_source_with_overlay, resolve_clean_key_with_overlay,
+    BatchUndoOp, BtreeError, BtreeWorkspace, CacheKey, HashMap, LeafPatchRecorder,
+    LeafPointerShift, NoopPatchRecorder, PageCache, PageId, PageStore, Pager, PagerError,
+    RightmostLeafHint, StatementUndoLog, UndoByteRange, WalOverlay, WritablePageStore,
+    collect_btree_pages, read_clean_source_with_overlay, resolve_clean_key_with_overlay,
 };
 
 impl<S: PageStore> Pager<S> {
@@ -30,6 +31,7 @@ impl<S: PageStore> Pager<S> {
             allocated: Vec::new(),
             initial_logical_count,
             initial_change_counter_updated: self.change_counter_updated,
+            subjournals: Vec::new(),
         });
         Ok(())
     }
@@ -42,6 +44,15 @@ impl<S: PageStore> Pager<S> {
         };
         if let Some(parent_sp) = self.savepoint_stack.last_mut() {
             merge_undo_log(parent_sp, &mut stmt_undo);
+            let page_len = self.store.page_size().as_usize();
+            let mut guard = self
+                .cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let max_undo_bytes = guard.max_dirty_pages().saturating_mul(page_len);
+            let sj_spilled = maybe_spill_undo_log(parent_sp, max_undo_bytes, &mut guard);
+            drop(guard);
+            self.spill_stats.subjournal_pages_spilled += sj_spilled;
             return;
         }
         let mut guard = self
@@ -55,6 +66,43 @@ impl<S: PageStore> Pager<S> {
         }
     }
 
+    fn reload_evicted_patch_targets(&self, ops: &[BatchUndoOp]) {
+        if self.spilled_pages_ever.is_empty() {
+            return;
+        }
+        let mut missing_pages = Vec::new();
+        {
+            let guard = self
+                .cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for op in ops {
+                if let BatchUndoOp::PatchRanges {
+                    page_id, was_dirty, ..
+                } = op
+                    && (*was_dirty || self.spilled_pages_ever.contains(page_id))
+                    && !guard.contains_dirty(*page_id)
+                    && !missing_pages.contains(page_id)
+                {
+                    missing_pages.push(*page_id);
+                }
+            }
+        }
+        for page_id in missing_pages {
+            if let Ok(page) = self.acquire(page_id) {
+                let bytes = page.as_slice().to_vec();
+                drop(page);
+                let mut guard = self
+                    .cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !guard.contains_dirty(page_id) {
+                    guard.insert_dirty_bytes_for_rollback(page_id, bytes);
+                }
+            }
+        }
+    }
+
     /// Rolls back all mutations accumulated since [`Self::begin_statement_undo`] in strict
     /// LIFO order, restoring the page cache to its exact pre-statement state.
     pub fn rollback_statement_undo(&mut self) {
@@ -63,6 +111,11 @@ impl<S: PageStore> Pager<S> {
         };
         self.change_counter_updated = stmt_undo.initial_change_counter_updated;
         self.rightmost_table_hints.clear();
+        self.table_write_cursors.clear();
+        self.index_write_cursors.clear();
+        self.reload_evicted_patch_targets(&stmt_undo.undo);
+        let spilled_pages = &self.spilled_pages_ever;
+        let subjournals = &mut stmt_undo.subjournals;
         let mut guard = self
             .cache
             .lock()
@@ -73,6 +126,12 @@ impl<S: PageStore> Pager<S> {
             &stmt_undo.arena,
             &stmt_undo.allocated,
             stmt_undo.initial_logical_count,
+            |pid| spilled_pages.contains(&pid),
+            |sj_idx, offset, dst| {
+                subjournals
+                    .get_mut(sj_idx)
+                    .is_some_and(|sj| sj.read_page(offset, dst))
+            },
         );
     }
 
@@ -94,6 +153,7 @@ impl<S: PageStore> Pager<S> {
             allocated: Vec::new(),
             initial_logical_count,
             initial_change_counter_updated: self.change_counter_updated,
+            subjournals: Vec::new(),
         });
         idx
     }
@@ -109,6 +169,15 @@ impl<S: PageStore> Pager<S> {
             for mut sp in tail {
                 merge_undo_log(parent, &mut sp);
             }
+            let page_len = self.store.page_size().as_usize();
+            let mut guard = self
+                .cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let max_undo_bytes = guard.max_dirty_pages().saturating_mul(page_len);
+            let sj_spilled = maybe_spill_undo_log(parent, max_undo_bytes, &mut guard);
+            drop(guard);
+            self.spill_stats.subjournal_pages_spilled += sj_spilled;
             return;
         }
         let mut guard = self
@@ -139,6 +208,11 @@ impl<S: PageStore> Pager<S> {
             let initial_cc = sp.initial_change_counter_updated;
             self.change_counter_updated = initial_cc;
             self.rightmost_table_hints.clear();
+            self.table_write_cursors.clear();
+            self.index_write_cursors.clear();
+            self.reload_evicted_patch_targets(&sp.undo);
+            let spilled_pages = &self.spilled_pages_ever;
+            let subjournals = &mut sp.subjournals;
             let mut guard = self
                 .cache
                 .lock()
@@ -149,6 +223,12 @@ impl<S: PageStore> Pager<S> {
                 &sp.arena,
                 &sp.allocated,
                 initial_logical_count,
+                |pid| spilled_pages.contains(&pid),
+                |sj_idx, offset, dst| {
+                    subjournals
+                        .get_mut(sj_idx)
+                        .is_some_and(|sj| sj.read_page(offset, dst))
+                },
             );
             drop(guard);
             if self.savepoint_stack.len() == index {
@@ -163,6 +243,7 @@ impl<S: PageStore> Pager<S> {
                 allocated: Vec::new(),
                 initial_logical_count,
                 initial_change_counter_updated,
+                subjournals: Vec::new(),
             });
         }
     }
@@ -179,20 +260,27 @@ impl<S: PageStore> Pager<S> {
 pub(super) fn merge_undo_log(dst: &mut StatementUndoLog, src: &mut StatementUndoLog) {
     let base_ranges = dst.ranges.len();
     let base_arena = dst.arena.len();
+    let base_subjournals = dst.subjournals.len();
     dst.arena.extend_from_slice(&src.arena);
+    dst.subjournals.append(&mut src.subjournals);
     for mut r in src.ranges.drain(..) {
         r.arena_start += base_arena;
         dst.ranges.push(r);
     }
     for mut op in src.undo.drain(..) {
-        if let BatchUndoOp::PatchRanges {
-            start_range_idx,
-            end_range_idx,
-            ..
-        } = &mut op
-        {
-            *start_range_idx += base_ranges;
-            *end_range_idx += base_ranges;
+        match &mut op {
+            BatchUndoOp::PatchRanges {
+                start_range_idx,
+                end_range_idx,
+                ..
+            } => {
+                *start_range_idx += base_ranges;
+                *end_range_idx += base_ranges;
+            }
+            BatchUndoOp::SpilledFullPage { subjournal_idx, .. } => {
+                *subjournal_idx += base_subjournals;
+            }
+            BatchUndoOp::FullPage { .. } => {}
         }
         dst.undo.push(op);
     }
@@ -228,6 +316,7 @@ pub(super) fn restore_pager_batch_scratch<S>(
 pub(super) struct PagerBatchWorkspace<'a, S: WritablePageStore> {
     pub(super) store: &'a mut S,
     pub(super) wal_overlay: Option<&'a WalOverlay>,
+    pub(super) spilled_wal_frames: &'a HashMap<PageId, u32>,
     pub(super) cache: &'a mut PageCache,
     pub(super) page_len: usize,
     pub(super) usable_size: usize,
@@ -298,7 +387,12 @@ impl LeafPatchRecorder for PagerPatchRecorder<'_> {
 
 impl<S: WritablePageStore> PagerBatchWorkspace<'_, S> {
     fn clean_key(&self, page_id: PageId) -> CacheKey {
-        resolve_clean_key_with_overlay(self.wal_overlay, page_id, self.cache.base_gen())
+        resolve_clean_key_with_overlay(
+            self.wal_overlay,
+            self.spilled_wal_frames,
+            page_id,
+            self.cache.base_gen(),
+        )
     }
 
     fn ensure_loaded(&mut self, page_num: u32) -> Result<PageId, PagerError> {
@@ -325,9 +419,14 @@ impl<S: WritablePageStore> PagerBatchWorkspace<'_, S> {
     }
 
     fn has_full_undo(&self, page_id: PageId) -> bool {
-        self.undo
-            .iter()
-            .any(|op| matches!(op, BatchUndoOp::FullPage { page_id: id, .. } if *id == page_id))
+        self.undo.iter().any(|op| {
+            matches!(
+                op,
+                BatchUndoOp::FullPage { page_id: id, .. }
+                    | BatchUndoOp::SpilledFullPage { page_id: id, .. }
+                    if *id == page_id
+            )
+        })
     }
 
     fn record_undo_if_needed(&mut self, page_id: PageId) -> Result<(), PagerError> {

@@ -19,6 +19,7 @@ pub struct WriteTransaction<'a, S: WritablePageStore + LockableStore, J: Journal
     pub(super) initial_db_pages: u32,
     pub(super) nonce: u32,
     pub(super) pre_images: BTreeMap<PageId, Vec<u8>>,
+    pub(super) journaled_pages: super::HashSet<PageId>,
     pub(super) max_rowids: Vec<(PageId, Option<i64>)>,
     pub(super) hot_journal_active: bool,
     pub(super) schema_modified: bool,
@@ -500,20 +501,185 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> WriteTransaction<'_,
     /// Returns [`TransactionError`] if the transaction is not active or any mutation in `ops` fails.
     pub fn execute_mutations(&mut self, ops: &[BtreeMutation]) -> Result<(), TransactionError> {
         self.prepare_btree_mutation()?;
+        if ops.len() > 16 {
+            for chunk in ops.chunks(16) {
+                if self.manager.pager.needs_dirty_spill(8) {
+                    self.maybe_spill_dirty_pages()?;
+                }
+                self.execute_mutation_chunk(chunk)?;
+            }
+            if self.manager.pager.needs_dirty_spill(0) {
+                self.maybe_spill_dirty_pages()?;
+            }
+            return Ok(());
+        }
+        if self.manager.pager.needs_dirty_spill(8) {
+            self.maybe_spill_dirty_pages()?;
+        }
+        self.execute_mutation_chunk(ops)?;
+        if self.manager.pager.needs_dirty_spill(0) {
+            self.maybe_spill_dirty_pages()?;
+        }
+        Ok(())
+    }
+
+    fn execute_mutation_chunk(&mut self, ops: &[BtreeMutation]) -> Result<(), TransactionError> {
         let is_wal = self.is_wal_mode;
         let initial_db_pages = self.initial_db_pages;
         let pre_images = &mut self.pre_images;
+        let journaled_pages = &self.journaled_pages;
         self.manager
             .pager
             .execute_mutations_with_preimages(ops, |page_id, orig_bytes| {
                 if !is_wal
                     && page_id.get() <= initial_db_pages
+                    && !journaled_pages.contains(&page_id)
                     && !pre_images.contains_key(&page_id)
                 {
                     pre_images.insert(page_id, orig_bytes.to_vec());
                 }
             })?;
         self.update_max_rowids_after_mutations(ops);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub(super) fn maybe_spill_dirty_pages(&mut self) -> Result<(), TransactionError> {
+        if self.manager.pager.is_in_memory() {
+            return Ok(());
+        }
+        if self.is_wal_mode {
+            let mut coord = self
+                .manager
+                .wal_coord
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let (prev_generation, need_wrap_frame_one, target_gen) = {
+                let idx_guard = coord
+                    .index
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mx = idx_guard.max_committed_frame();
+                let can_wrap =
+                    coord.active_readers.is_empty() && (mx == 0 || coord.n_backfill == mx);
+                let wrap = can_wrap && (coord.restart_pending || mx > 0);
+                let need_new_header = idx_guard.generation().is_none() || wrap;
+                let target_gen = if need_new_header {
+                    coord.generation_seq.wrapping_add(1).max(1)
+                } else {
+                    coord.generation_seq
+                };
+                (coord.last_generation, wrap, target_gen)
+            };
+            if need_wrap_frame_one {
+                coord
+                    .index
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clear();
+                coord.n_backfill = 0;
+                coord.restart_pending = false;
+                coord.last_observed_hdr = None;
+                coord.last_observed_len = 0;
+            }
+            let spilled = {
+                let mut wal_store = self
+                    .manager
+                    .wal
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut idx = coord
+                    .index
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                self.manager.pager.spill_dirty_pages_wal(
+                    target_gen,
+                    &mut **wal_store,
+                    &mut idx,
+                    prev_generation,
+                )?
+            };
+            self.manager.io_stats.db_pages_written += u64::try_from(spilled).unwrap_or(0);
+            return Ok(());
+        }
+
+        // DELETE mode: journal and sync all un-journaled pre-images BEFORE spilling to .db.
+        let dirty_ids = self.manager.pager.dirty_page_ids();
+        let candidates: Vec<PageId> = dirty_ids.into_iter().filter(|id| id.get() != 1).collect();
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        let evict_count = (candidates.len() / 2).max(1);
+        let evict_ids = &candidates[..evict_count];
+        let page_size_usize = self.manager.pager.page_size().as_usize();
+        let page_one = PageId::new(1).map_err(PagerError::from)?;
+        self.snapshot_pre_image(page_one, page_size_usize)?;
+        for &id in evict_ids {
+            if id.get() <= self.initial_db_pages {
+                self.snapshot_pre_image(id, page_size_usize)?;
+            }
+        }
+
+        let timeout = self.manager.busy_timeout;
+        let deadline = super::Instant::now() + timeout;
+        self.manager
+            .pager
+            .store_mut()
+            .acquire_lock_with_timeout(super::LockLevel::Pending, timeout)?;
+        self.manager.pager.store_mut().acquire_lock_with_timeout(
+            super::LockLevel::Exclusive,
+            deadline.saturating_duration_since(super::Instant::now()),
+        )?;
+
+        if !self.pre_images.is_empty() || !self.hot_journal_active {
+            let page_size = self.manager.pager.page_size().get();
+            if !self.hot_journal_active {
+                let initial_header = super::encode_journal_header(&super::JournalHeader {
+                    record_count: 0,
+                    nonce: self.nonce,
+                    initial_db_pages: self.initial_db_pages,
+                    sector_size: super::DEFAULT_SECTOR_SIZE,
+                    page_size,
+                })?;
+                self.manager.journal.create_with_header(&initial_header)?;
+                self.manager.io_stats.journal_writes += 1;
+                self.manager.io_stats.journal_bytes +=
+                    u64::try_from(initial_header.len()).unwrap_or(0);
+            }
+            if !self.pre_images.is_empty() {
+                let (appended_bytes, _) = self.manager.append_pre_images_chunked(
+                    self.pre_images
+                        .iter()
+                        .map(|(&page_id, orig_bytes)| (page_id, orig_bytes.as_slice())),
+                    self.nonce,
+                )?;
+                self.manager.io_stats.journal_bytes += appended_bytes;
+                for &pid in self.pre_images.keys() {
+                    self.journaled_pages.insert(pid);
+                }
+                self.pre_images.clear();
+            }
+            self.manager.journal.sync()?;
+            self.manager.io_stats.journal_syncs += 1;
+
+            let total_recs = u32::try_from(self.journaled_pages.len())
+                .map_err(|_| super::JournalError::InvalidHeader)?;
+            let final_header = super::encode_journal_header(&super::JournalHeader {
+                record_count: total_recs,
+                nonce: self.nonce,
+                initial_db_pages: self.initial_db_pages,
+                sector_size: super::DEFAULT_SECTOR_SIZE,
+                page_size,
+            })?;
+            self.manager.journal.write_at_start(&final_header)?;
+            self.manager.io_stats.journal_writes += 1;
+            self.manager.io_stats.journal_bytes += u64::try_from(final_header.len()).unwrap_or(0);
+            self.manager.journal.sync()?;
+            self.manager.io_stats.journal_syncs += 1;
+            self.hot_journal_active = true;
+        }
+
+        self.manager.pager.spill_dirty_pages_delete(evict_ids)?;
         Ok(())
     }
 
@@ -703,6 +869,7 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> WriteTransaction<'_,
     ) -> Result<(), TransactionError> {
         if !self.is_wal_mode
             && page_id.get() <= self.initial_db_pages
+            && !self.journaled_pages.contains(&page_id)
             && !self.pre_images.contains_key(&page_id)
         {
             let mut buf = vec![0_u8; page_size];

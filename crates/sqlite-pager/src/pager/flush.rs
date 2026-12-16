@@ -1,7 +1,7 @@
 #[cfg(test)]
 use super::RightmostLeafHint;
 use super::{
-    Arc, CacheValidationState, DatabaseVersionSnapshot, PageId, Pager, PagerError,
+    Arc, CacheValidationState, DatabaseVersionSnapshot, PageId, Pager, PagerError, StorageError,
     WritablePageStore, patch_header_bytes,
 };
 
@@ -51,6 +51,64 @@ impl<S: WritablePageStore> Pager<S> {
         Ok(())
     }
 
+    /// Spills the specified non-pinned, non-Page-1 dirty pages directly to the main
+    /// database file in `DELETE` journal mode and evicts them from `cache.dirty`.
+    ///
+    /// Callers (`WriteTransaction`) must have already written and synced the pre-images
+    /// of `pages_to_evict` to the rollback `-journal` before invoking this method.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PagerError::Storage`] if the store is read-only or writing fails.
+    pub fn spill_dirty_pages_delete(
+        &mut self,
+        pages_to_evict: &[PageId],
+    ) -> Result<usize, PagerError> {
+        if !self.store.is_writable() {
+            return Err(PagerError::Storage(StorageError::ReadOnly));
+        }
+        if self.store.is_in_memory() || pages_to_evict.is_empty() {
+            return Ok(0);
+        }
+
+        let (evict_pairs, logical_count) = {
+            let guard = self
+                .cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (
+                guard.collect_evictable_dirty(Some(pages_to_evict)),
+                guard.logical_page_count(),
+            )
+        };
+        if evict_pairs.is_empty() {
+            return Ok(0);
+        }
+
+        let stored_count = self.store.page_count();
+        if logical_count > stored_count {
+            self.store.allocate_pages(logical_count - stored_count)?;
+        }
+
+        self.write_coalesced_page_runs(&evict_pairs)?;
+
+        let evicted_ids: Vec<PageId> = evict_pairs.iter().map(|(id, _)| *id).collect();
+        let evicted_count = evicted_ids.len();
+        {
+            let mut guard = self
+                .cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.evict_spilled_dirty_pages(&evicted_ids);
+        }
+
+        self.has_unsynced_delete_spill = true;
+        self.spilled_pages_ever.extend(evicted_ids);
+        self.spill_stats.dirty_pages_spilled += u64::try_from(evicted_count).unwrap_or(0);
+        self.spill_stats.spill_batches += 1;
+        Ok(evicted_count)
+    }
+
     fn flush_inner(
         &mut self,
         update_header_on_commit: bool,
@@ -64,7 +122,10 @@ impl<S: WritablePageStore> Pager<S> {
             (guard.dirty_snapshot()?, guard.logical_page_count())
         };
 
-        if dirty.is_empty() && logical_count == self.store.page_count() {
+        if dirty.is_empty()
+            && logical_count == self.store.page_count()
+            && !self.has_unsynced_delete_spill
+        {
             return Ok(0);
         }
 
@@ -111,6 +172,11 @@ impl<S: WritablePageStore> Pager<S> {
             dirty.insert(0, (p1, Arc::new(p1_buf)));
         }
 
+        if logical_count < self.store.page_count() {
+            self.store
+                .truncate_pages(logical_count, p1_cached_refresh.as_deref())?;
+        }
+
         #[cfg(feature = "write-profile")]
         let db_write_t0 = std::time::Instant::now();
         let (flushed_ids, write_calls, runs) =
@@ -144,6 +210,8 @@ impl<S: WritablePageStore> Pager<S> {
         drop(guard);
 
         self.change_counter_updated = false;
+        self.has_unsynced_delete_spill = false;
+        self.spilled_pages_ever.clear();
         Ok(total_pages_written)
     }
 
@@ -223,19 +291,27 @@ impl<S: WritablePageStore> Pager<S> {
 
     /// Discards all uncommitted dirty frames from the cache without writing them to storage.
     pub fn discard_dirty_pages(&mut self) {
-        let committed_count = self
-            .wal_overlay
-            .as_ref()
-            .map_or_else(|| self.store.page_count(), |w| w.committed_db_pages);
+        let (committed_count, wal_read_mark) = self.wal_overlay.as_ref().map_or_else(
+            || (self.store.page_count(), None),
+            |w| (w.committed_db_pages, Some(w.read_mark)),
+        );
         let mut guard = self
             .cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.drop_dirty_frames(committed_count);
+        if let Some(read_mark) = wal_read_mark {
+            guard.invalidate_wal_clean_above(read_mark);
+        }
         drop(guard);
         self.validation = CacheValidationState::Unvalidated;
         self.change_counter_updated = false;
+        self.has_unsynced_delete_spill = false;
+        self.spilled_pages_ever.clear();
+        self.discard_uncommitted_wal_spill();
         self.rightmost_table_hints.clear();
+        self.table_write_cursors.clear();
+        self.index_write_cursors.clear();
         self.statement_undo = None;
         self.savepoint_stack.clear();
     }
@@ -257,6 +333,8 @@ impl<S: WritablePageStore> Pager<S> {
         drop(guard);
         self.change_counter_updated = false;
         self.rightmost_table_hints.clear();
+        self.table_write_cursors.clear();
+        self.index_write_cursors.clear();
         self.record_committed_snapshot()
     }
 

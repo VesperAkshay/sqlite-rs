@@ -67,7 +67,9 @@ pub use schema::{DatabaseStats, IndexStats, SchemaError, TableStats};
 pub use sqlite_journal::{
     FileJournalStore, JournalError, JournalStore, MemoryJournalStore, WalError, WalStore,
 };
-pub use sqlite_pager::{CacheStats, PagerError, WalSyncMode};
+pub use sqlite_pager::{
+    CacheStats, CursorWriteStats, DirtyPageSpillStats, PagerError, WalSyncMode,
+};
 pub use sqlite_storage::{
     DatabaseFile, LockableStore, MemoryPageStore, PageId, PageSize, StorageError, WritablePageStore,
 };

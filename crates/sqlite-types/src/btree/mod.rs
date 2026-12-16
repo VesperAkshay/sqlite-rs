@@ -5,6 +5,7 @@ mod cursor;
 mod index_mutate;
 mod mutate;
 mod page;
+mod write_cursor;
 
 use crate::RecordError;
 
@@ -31,6 +32,7 @@ pub use mutate::{
     plan_table_delete, plan_table_insert, plan_table_update,
 };
 pub use page::{BtreePage, BtreePageType, BtreePageView, decode_btree_page};
+pub use write_cursor::{CursorWriteStats, IndexWriteCursor, TableWriteCursor};
 
 /// Errors returned while decoding a B-tree page, cell, or tree structure.
 #[derive(Debug, Clone, PartialEq, Eq)]

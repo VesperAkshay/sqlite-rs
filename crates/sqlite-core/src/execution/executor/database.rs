@@ -125,6 +125,7 @@ pub struct OpenOptions {
     create_if_missing: bool,
     page_size: Option<PageSize>,
     cache_capacity: usize,
+    max_dirty_pages: Option<usize>,
     busy_timeout: Duration,
     max_operator_memory: usize,
     temp_store: crate::execution::TempStore,
@@ -148,6 +149,7 @@ impl OpenOptions {
             create_if_missing: true,
             page_size: None,
             cache_capacity: DEFAULT_CACHE_CAPACITY,
+            max_dirty_pages: None,
             busy_timeout: Duration::ZERO,
             max_operator_memory: crate::execution::DEFAULT_MAX_OPERATOR_MEMORY,
             temp_store: crate::execution::TempStore::Default,
@@ -181,6 +183,13 @@ impl OpenOptions {
     #[must_use]
     pub const fn cache_capacity(mut self, capacity: usize) -> Self {
         self.cache_capacity = capacity;
+        self
+    }
+
+    /// Sets the maximum number of dirty pages held in memory before spilling to disk.
+    #[must_use]
+    pub const fn max_dirty_pages(mut self, pages: usize) -> Self {
+        self.max_dirty_pages = Some(pages);
         self
     }
 
@@ -242,6 +251,9 @@ impl OpenOptions {
         };
         let journal = FileJournalStore::for_database(path_ref);
         let mut db = Database::from_parts(store, journal, self.cache_capacity)?;
+        if let Some(max_dirty) = self.max_dirty_pages {
+            db.set_max_dirty_pages(max_dirty);
+        }
         if !self.busy_timeout.is_zero() {
             db.set_busy_timeout(self.busy_timeout);
         }
@@ -306,6 +318,23 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
     /// Sets the per-operator memory budget in bytes (`0` = unlimited).
     pub const fn set_max_operator_memory(&mut self, bytes: usize) {
         self.max_operator_memory = bytes;
+    }
+
+    /// Sets the maximum number of dirty pages held in memory before spilling to disk.
+    pub fn set_max_dirty_pages(&mut self, pages: usize) {
+        self.tx_manager.set_max_dirty_pages(pages);
+    }
+
+    /// Returns the dirty-page and subjournal spill statistics for the latest transaction.
+    #[must_use]
+    pub const fn last_dirty_page_spill_stats(&self) -> super::DirtyPageSpillStats {
+        self.tx_manager.dirty_page_spill_stats()
+    }
+
+    /// Returns persistent B-tree write cursor telemetry.
+    #[must_use]
+    pub fn cursor_write_stats(&self) -> super::CursorWriteStats {
+        self.tx_manager.cursor_write_stats()
     }
 
     /// Returns the configured temporary storage mode (`PRAGMA temp_store`).

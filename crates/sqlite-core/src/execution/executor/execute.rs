@@ -380,6 +380,45 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
                     ref schema,
                     ref name,
                     ref arg,
+                } if name.eq_ignore_ascii_case("cache_size") => {
+                    crate::execution::pragma::validate_pragma_schema(schema.as_deref())?;
+                    if let Some(arg) = arg {
+                        let pages = match arg {
+                            crate::sql::PragmaArg::Integer(n) => match (*n).cmp(&0) {
+                                std::cmp::Ordering::Greater => {
+                                    usize::try_from(*n).unwrap_or(usize::MAX)
+                                }
+                                std::cmp::Ordering::Less => {
+                                    let kib = n.unsigned_abs();
+                                    let ps = u64::from(self.tx_manager.pager().page_size().get());
+                                    usize::try_from((kib.saturating_mul(1024)) / ps.max(1))
+                                        .unwrap_or(usize::MAX)
+                                        .max(1)
+                                }
+                                std::cmp::Ordering::Equal => 4_096,
+                            },
+                            _ => {
+                                return Err(EngineError::Execution(
+                                    "cache_size must be an integer".to_owned(),
+                                ));
+                            }
+                        };
+                        self.tx_manager.set_max_dirty_pages(pages);
+                        results.push(ExecutionResult::Ok);
+                    } else {
+                        let cap = self.tx_manager.pager().stats().capacity;
+                        results.push(ExecutionResult::Query(QueryResult {
+                            columns: vec!["cache_size".to_owned()],
+                            rows: vec![vec![super::Value::Integer(
+                                i64::try_from(cap).unwrap_or(i64::MAX),
+                            )]],
+                        }));
+                    }
+                }
+                Statement::Pragma {
+                    ref schema,
+                    ref name,
+                    ref arg,
                 } if name.eq_ignore_ascii_case("temp_store") => {
                     crate::execution::pragma::validate_pragma_schema(schema.as_deref())?;
                     if let Some(arg) = arg {

@@ -7,7 +7,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use sqlite_journal::{FileJournalStore, JournalStore, MemoryJournalStore};
-use sqlite_pager::{BtreeMutation, BtreeScanMetrics, CacheStats, Pager, PagerStreamError};
+use sqlite_pager::{
+    BtreeMutation, BtreeScanMetrics, CacheStats, CursorWriteStats, DirtyPageSpillStats, Pager,
+    PagerStreamError,
+};
 use sqlite_storage::{
     DatabaseFile, LockableStore, MemoryPageStore, PageId, PageSize, PageStore, WritablePageStore,
 };

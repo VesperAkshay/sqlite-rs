@@ -209,6 +209,23 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
         self.pager.is_in_memory()
     }
 
+    /// Configures the maximum number of dirty pages held in memory before spilling to disk.
+    pub fn set_max_dirty_pages(&self, max_dirty_pages: usize) {
+        self.pager.set_max_dirty_pages(max_dirty_pages);
+    }
+
+    /// Returns the dirty-page and subjournal spill statistics for the latest transaction.
+    #[must_use]
+    pub const fn dirty_page_spill_stats(&self) -> super::DirtyPageSpillStats {
+        self.pager.spill_stats()
+    }
+
+    /// Returns persistent B-tree write cursor telemetry.
+    #[must_use]
+    pub fn cursor_write_stats(&self) -> super::CursorWriteStats {
+        self.pager.cursor_write_stats()
+    }
+
     /// Returns `true` when the database header selects WAL mode (`read_version == 2`).
     #[must_use]
     pub fn is_wal_mode(&self) -> bool {
@@ -673,6 +690,7 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
             });
         }
         let initial_db_pages = self.pager.page_count();
+        self.pager.reset_spill_stats();
         self.nonce_counter = self.nonce_counter.wrapping_add(0x9E37_79B9);
         let nonce = self.nonce_counter;
 
@@ -683,6 +701,7 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
             initial_db_pages,
             nonce,
             pre_images: BTreeMap::new(),
+            journaled_pages: super::HashSet::new(),
             max_rowids: Vec::new(),
             hot_journal_active: false,
             schema_modified: false,

@@ -582,6 +582,7 @@ impl<'a, S: WritablePageStore + LockableStore, J: JournalStore> ReadTransaction<
             .take()
             .ok_or(TransactionError::NotActive(self.state))?;
         let initial_db_pages = manager.pager.page_count();
+        manager.pager.reset_spill_stats();
         manager.nonce_counter = manager.nonce_counter.wrapping_add(0x9E37_79B9);
         let nonce = manager.nonce_counter;
         Ok(WriteTransaction {
@@ -591,6 +592,7 @@ impl<'a, S: WritablePageStore + LockableStore, J: JournalStore> ReadTransaction<
             initial_db_pages,
             nonce,
             pre_images: BTreeMap::new(),
+            journaled_pages: super::HashSet::new(),
             max_rowids: Vec::new(),
             hot_journal_active: false,
             schema_modified: false,

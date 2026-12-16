@@ -204,6 +204,13 @@ pub(crate) enum BatchUndoOp {
         was_dirty: bool,
         prev_bytes: Vec<u8>,
     },
+    SpilledFullPage {
+        page_id: PageId,
+        was_dirty: bool,
+        subjournal_idx: usize,
+        offset: u64,
+        len: usize,
+    },
     PatchRanges {
         page_id: PageId,
         was_dirty: bool,
@@ -217,6 +224,7 @@ pub(crate) enum BatchUndoOp {
 pub(crate) struct PageCache {
     capacity: usize,
     max_dirty_pages: usize,
+    in_memory: bool,
     logical_page_count: u32,
     base_gen: u64,
     clean: HashMap<CacheKey, CacheFrame>,
@@ -239,6 +247,7 @@ impl PageCache {
         Ok(Self {
             capacity,
             max_dirty_pages: capacity,
+            in_memory: false,
             logical_page_count: initial_page_count,
             base_gen: 0,
             clean: HashMap::with_capacity(capacity),
@@ -251,8 +260,20 @@ impl PageCache {
         })
     }
 
+    pub(crate) fn set_in_memory(&mut self, in_memory: bool) {
+        self.in_memory = in_memory;
+    }
+
     pub(crate) fn set_max_dirty_pages(&mut self, max_dirty_pages: usize) {
         self.max_dirty_pages = max_dirty_pages.max(self.capacity);
+    }
+
+    pub(crate) fn max_dirty_pages(&self) -> usize {
+        self.max_dirty_pages
+    }
+
+    pub(crate) fn needs_dirty_spill(&self, extra: usize) -> bool {
+        !self.in_memory && self.dirty.len().saturating_add(extra) > self.max_dirty_pages
     }
 
     pub(crate) const fn logical_page_count(&self) -> u32 {
@@ -650,6 +671,28 @@ impl PageCache {
         }
     }
 
+    fn restore_dirty_from_undo(&mut self, page_id: PageId, prev_bytes: Vec<u8>) {
+        if let Some(frame) = self.dirty.get_mut(&page_id) {
+            let swapped = std::mem::replace(Arc::make_mut(&mut frame.data), prev_bytes);
+            frame.dirty = true;
+            frame.validated_freeblocks_usable = None;
+            self.recycle_buffer(swapped);
+        } else {
+            self.dirty.insert(
+                page_id,
+                CacheFrame {
+                    data: Arc::new(prev_bytes),
+                    pin_count: 0,
+                    write_locked: false,
+                    dirty: true,
+                    validated_freeblocks_usable: None,
+                    lru_slot: None,
+                },
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn rollback_batch(
         &mut self,
         undo: &mut Vec<BatchUndoOp>,
@@ -657,6 +700,8 @@ impl PageCache {
         arena: &[u8],
         allocated: &[PageId],
         initial_logical_count: u32,
+        was_spilled: impl Fn(PageId) -> bool,
+        mut read_spilled: impl FnMut(usize, u64, &mut [u8]) -> bool,
     ) {
         for &page_id in allocated {
             if let Some(frame) = self.dirty.remove(&page_id) {
@@ -674,36 +719,37 @@ impl PageCache {
                     prev_bytes,
                 } => {
                     if allocated.contains(&page_id) {
-                        // Newly allocated pages were already removed from `self.dirty` above;
-                        // never re-insert them when unwinding a subsequent batch's undo op.
                         self.recycle_buffer(prev_bytes);
                         continue;
                     }
-                    if was_dirty {
-                        if let Some(frame) = self.dirty.get_mut(&page_id) {
-                            let swapped =
-                                std::mem::replace(Arc::make_mut(&mut frame.data), prev_bytes);
-                            frame.dirty = true;
-                            frame.validated_freeblocks_usable = None;
-                            self.recycle_buffer(swapped);
-                        } else {
-                            self.dirty.insert(
-                                page_id,
-                                CacheFrame {
-                                    data: Arc::new(prev_bytes),
-                                    pin_count: 0,
-                                    write_locked: false,
-                                    dirty: true,
-                                    validated_freeblocks_usable: None,
-                                    lru_slot: None,
-                                },
-                            );
-                        }
+                    if was_dirty || was_spilled(page_id) {
+                        self.restore_dirty_from_undo(page_id, prev_bytes);
                     } else {
                         if let Some(frame) = self.dirty.remove(&page_id) {
                             self.recycle_arc(frame.data);
                         }
                         self.recycle_buffer(prev_bytes);
+                    }
+                }
+                BatchUndoOp::SpilledFullPage {
+                    page_id,
+                    was_dirty,
+                    subjournal_idx,
+                    offset,
+                    len,
+                } => {
+                    if allocated.contains(&page_id) {
+                        continue;
+                    }
+                    if was_dirty || was_spilled(page_id) {
+                        let mut prev_bytes = self.alloc_buffer(len);
+                        if read_spilled(subjournal_idx, offset, &mut prev_bytes) {
+                            self.restore_dirty_from_undo(page_id, prev_bytes);
+                        } else {
+                            self.recycle_buffer(prev_bytes);
+                        }
+                    } else if let Some(frame) = self.dirty.remove(&page_id) {
+                        self.recycle_arc(frame.data);
                     }
                 }
                 BatchUndoOp::PatchRanges {
@@ -713,7 +759,7 @@ impl PageCache {
                     end_range_idx,
                     shift,
                 } => {
-                    if !was_dirty {
+                    if !was_dirty && !was_spilled(page_id) {
                         if let Some(frame) = self.dirty.remove(&page_id) {
                             self.recycle_arc(frame.data);
                         }
@@ -816,11 +862,15 @@ impl PageCache {
 
     fn ensure_dirty_capacity(&mut self, extra_dirty: usize) -> Result<(), PagerError> {
         if self.dirty.len() + extra_dirty > self.max_dirty_pages {
-            return Err(PagerError::NoEvictableFrame);
+            if self.in_memory {
+                self.max_dirty_pages = self.dirty.len() + extra_dirty;
+            } else {
+                return Err(PagerError::NoEvictableFrame);
+            }
         }
         while self.clean.len() + self.dirty.len() + extra_dirty > self.capacity {
             if !self.evict_one_clean_lru() {
-                if self.max_dirty_pages > self.capacity {
+                if self.in_memory || self.max_dirty_pages > self.capacity {
                     break;
                 }
                 return Err(PagerError::NoEvictableFrame);
@@ -1123,6 +1173,71 @@ impl PageCache {
         }
     }
 
+    pub(crate) fn invalidate_wal_clean_above(&mut self, max_frame: u32) {
+        self.retain_clean(|key, frame| key.wal_frame <= max_frame || frame.pin_count > 0);
+    }
+
+    pub(crate) fn collect_evictable_dirty(
+        &self,
+        filter: Option<&[PageId]>,
+    ) -> Vec<(PageId, Arc<Vec<u8>>)> {
+        let filter_set: Option<std::collections::HashSet<PageId>> =
+            filter.map(|ids| ids.iter().copied().collect());
+        let mut out = Vec::new();
+        for (&page_id, frame) in &self.dirty {
+            if page_id.get() == 1 || !frame.dirty || frame.pin_count > 0 || frame.write_locked {
+                continue;
+            }
+            if filter_set
+                .as_ref()
+                .is_some_and(|set| !set.contains(&page_id))
+            {
+                continue;
+            }
+            out.push((page_id, Arc::clone(&frame.data)));
+        }
+        out.sort_by_key(|(page_id, _)| *page_id);
+        out
+    }
+
+    pub(crate) fn evict_spilled_dirty_pages(&mut self, page_ids: &[PageId]) {
+        if page_ids.is_empty() {
+            return;
+        }
+        let evicted_set: std::collections::HashSet<PageId> = page_ids.iter().copied().collect();
+        for &page_id in &evicted_set {
+            if let Some(frame) = self.dirty.get(&page_id)
+                && frame.pin_count == 0
+                && !frame.write_locked
+                && let Some(removed) = self.dirty.remove(&page_id)
+            {
+                self.recycle_arc(removed.data);
+            }
+        }
+        self.retain_clean(|key, frame| !evicted_set.contains(&key.page_id) || frame.pin_count > 0);
+    }
+
+    pub(crate) fn insert_dirty_bytes_for_rollback(&mut self, page_id: PageId, bytes: Vec<u8>) {
+        if let Some(frame) = self.dirty.get_mut(&page_id) {
+            let swapped = std::mem::replace(Arc::make_mut(&mut frame.data), bytes);
+            frame.dirty = true;
+            frame.validated_freeblocks_usable = None;
+            self.recycle_buffer(swapped);
+        } else {
+            self.dirty.insert(
+                page_id,
+                CacheFrame {
+                    data: Arc::new(bytes),
+                    pin_count: 0,
+                    write_locked: false,
+                    dirty: true,
+                    validated_freeblocks_usable: None,
+                    lru_slot: None,
+                },
+            );
+        }
+    }
+
     pub(crate) fn dirty_page_ids(&self) -> Vec<PageId> {
         let mut ids: Vec<PageId> = self
             .dirty
@@ -1151,6 +1266,10 @@ impl PageCache {
                 }
                 new_dirty_needed += 1;
             }
+        }
+
+        if self.in_memory {
+            return Ok(());
         }
 
         if self.dirty.len() + new_dirty_needed > self.max_dirty_pages {
@@ -1279,7 +1398,7 @@ mod tests {
             was_dirty: true,
             prev_bytes: vec![0xBB_u8; 4096],
         }];
-        cache.rollback_batch(&mut undo, &[], &[], &[p_new], 1);
+        cache.rollback_batch(&mut undo, &[], &[], &[p_new], 1, |_| false, |_, _, _| false);
 
         assert_eq!(cache.logical_page_count(), 1);
         assert!(
@@ -1352,7 +1471,7 @@ mod tests {
             was_dirty: true,
             prev_bytes: vec![2_u8; 512],
         }];
-        cache.rollback_batch(&mut undo, &[], &[], &[], 2);
+        cache.rollback_batch(&mut undo, &[], &[], &[], 2, |_| false, |_, _, _| false);
         assert!(
             !cache
                 .touch_and_borrow_in_batch_with_trust(p2, key, 512)

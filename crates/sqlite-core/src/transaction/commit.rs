@@ -31,8 +31,11 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> WriteTransaction<'_,
 
         let dirty = self.manager.pager.dirty_pages();
         let grew = self.manager.pager.page_count() > self.initial_db_pages;
+        let has_spilled = self.hot_journal_active
+            || !self.journaled_pages.is_empty()
+            || self.manager.pager.spill_stats().dirty_pages_spilled > 0;
 
-        if dirty.is_empty() && !grew {
+        if dirty.is_empty() && !grew && !has_spilled {
             let _ = self.manager.pager.store_mut().release_lock();
             let _ = self.manager.pager.store_mut().release_wal_writer_lock();
             self.commit_phase = CommitPhase::Committed;
@@ -207,38 +210,50 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> WriteTransaction<'_,
             page_size,
         })?;
 
-        // Phase 1: Write initial journal header (nRec = 0) and pre-image records, then sync.
+        // Phase 1: Write initial journal header (nRec = 0) if not already active,
+        // append remaining pre-image records, then sync.
         #[cfg(feature = "write-profile")]
         let jwrite1_started = Instant::now();
-        self.manager.journal.create_with_header(&initial_header)?;
-        let initial_len = u64::try_from(initial_header.len()).unwrap_or(0);
-        self.manager.io_stats.journal_writes += 1;
-        self.manager.io_stats.journal_bytes += initial_len;
-        let (appended_bytes, append_calls) = self.manager.append_pre_images_chunked(
-            self.pre_images
-                .iter()
-                .map(|(&page_id, orig_bytes)| (page_id, orig_bytes.as_slice())),
-            self.nonce,
-        )?;
+        let initial_len = if self.hot_journal_active {
+            0
+        } else {
+            self.manager.journal.create_with_header(&initial_header)?;
+            let len = u64::try_from(initial_header.len()).unwrap_or(0);
+            self.manager.io_stats.journal_writes += 1;
+            self.manager.io_stats.journal_bytes += len;
+            len
+        };
+        let (appended_bytes, append_calls) = if self.pre_images.is_empty() {
+            (0, 0)
+        } else {
+            self.manager.append_pre_images_chunked(
+                self.pre_images
+                    .iter()
+                    .map(|(&page_id, orig_bytes)| (page_id, orig_bytes.as_slice())),
+                self.nonce,
+            )?
+        };
         #[cfg(feature = "write-profile")]
         let mut profiled_journal_bytes = initial_len + appended_bytes;
         #[cfg(not(feature = "write-profile"))]
-        let _ = (appended_bytes, append_calls);
+        let _ = (initial_len, appended_bytes, append_calls);
         #[cfg(feature = "write-profile")]
         let jwrite1_ns = jwrite1_started.elapsed().as_nanos();
 
         #[cfg(feature = "write-profile")]
         let jsync1_started = Instant::now();
-        self.manager.journal.sync()?;
-        self.manager.io_stats.journal_syncs += 1;
+        if !self.hot_journal_active || !self.pre_images.is_empty() {
+            self.manager.journal.sync()?;
+            self.manager.io_stats.journal_syncs += 1;
+        }
         #[cfg(feature = "write-profile")]
         let jsync1_ns = jsync1_started.elapsed().as_nanos();
 
         // Phase 2: Finalize nRec in journal header and sync -> journal is now hot.
         #[cfg(feature = "write-profile")]
         let jwrite2_started = Instant::now();
-        let record_count =
-            u32::try_from(self.pre_images.len()).map_err(|_| JournalError::InvalidHeader)?;
+        let total_records = self.journaled_pages.len() + self.pre_images.len();
+        let record_count = u32::try_from(total_records).map_err(|_| JournalError::InvalidHeader)?;
         let final_header = encode_journal_header(&JournalHeader {
             record_count,
             nonce: self.nonce,

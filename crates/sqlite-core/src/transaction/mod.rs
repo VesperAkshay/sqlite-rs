@@ -1,6 +1,6 @@
 //! Crash-safe transaction management with 5-state locking and rollback journaling.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -9,8 +9,8 @@ use sqlite_journal::{
     WalHeader, WalStore, encode_journal_header, encode_journal_record_into, recover_hot_journal,
 };
 use sqlite_pager::{
-    BtreeMutation, BtreeScanMetrics, CacheStats, CacheValidationOutcome, Pager, PagerError,
-    PagerStreamError, WalSyncMode,
+    BtreeMutation, BtreeScanMetrics, CacheStats, CacheValidationOutcome, CursorWriteStats,
+    DirtyPageSpillStats, Pager, PagerError, PagerStreamError, WalSyncMode,
 };
 use sqlite_storage::{LockLevel, LockableStore, PageId, PageSize, StorageError, WritablePageStore};
 use sqlite_types::{IndexColumnSpec, IndexRangeBound, ScanControl, TableLeafCell, Value};

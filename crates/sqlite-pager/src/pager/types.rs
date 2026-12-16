@@ -3,6 +3,17 @@ use super::{
     WalChecksum, WalHeader, WalIndex, WalStore,
 };
 
+/// Telemetry counters for dirty-page and subjournal disk spilling.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DirtyPageSpillStats {
+    /// Total dirty pages evicted/spilled to disk before transaction commit.
+    pub dirty_pages_spilled: u64,
+    /// Number of dirty-page spill batches executed.
+    pub spill_batches: u64,
+    /// Total savepoint/statement-undo pre-image pages spilled to disk subjournal.
+    pub subjournal_pages_spilled: u64,
+}
+
 /// Error returned by [`super::Pager::visit_table_stream_with_metrics`].
 #[derive(Debug)]
 pub enum PagerStreamError<E> {
@@ -170,4 +181,5 @@ pub(super) struct StatementUndoLog {
     pub(super) allocated: Vec<PageId>,
     pub(super) initial_logical_count: u32,
     pub(super) initial_change_counter_updated: bool,
+    pub(super) subjournals: Vec<super::spill::SubjournalSpill>,
 }

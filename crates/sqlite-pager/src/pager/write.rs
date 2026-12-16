@@ -1,10 +1,10 @@
+use super::spill::maybe_spill_undo_log;
 use super::{
     Arc, BatchUndoOp, BtreeError, BtreeMutation, BtreeWorkspace, DirtyPageBatch, PageId, PageMut,
     Pager, PagerBatchWorkspace, PagerError, StorageError, Value, WritablePageStore,
-    append_freelist_pages_ws, apply_free_tree, apply_index_delete, apply_index_insert,
-    apply_table_delete, apply_table_insert, apply_table_update, insert_table_leaf_cell,
-    mutation_root_page, patch_header_bytes, read_clean_source_with_overlay,
-    resolve_clean_key_with_overlay, restore_pager_batch_scratch,
+    append_freelist_pages_ws, apply_free_tree, insert_table_leaf_cell, mutation_root_page,
+    patch_header_bytes, read_clean_source_with_overlay, resolve_clean_key_with_overlay,
+    restore_pager_batch_scratch,
 };
 
 type CapturedPreimage = (PageId, Option<(bool, Vec<u8>)>);
@@ -215,8 +215,12 @@ impl<S: WritablePageStore> Pager<S> {
         let next_free = initial_logical_count
             .checked_add(1)
             .ok_or(PagerError::InvalidPageId(u32::MAX))?;
-        let p1_clean_key =
-            resolve_clean_key_with_overlay(self.wal_overlay.as_ref(), page_one, guard.base_gen());
+        let p1_clean_key = resolve_clean_key_with_overlay(
+            self.wal_overlay.as_ref(),
+            &self.spilled_wal_frames,
+            page_one,
+            guard.base_gen(),
+        );
         let (first_trunk, total_free) = if let Ok(p1) =
             guard.batch_frame_slice(page_one, p1_clean_key)
             && p1.len() >= 40
@@ -256,10 +260,13 @@ impl<S: WritablePageStore> Pager<S> {
         batch_scratch.clear();
         let saved_rightmost_hints = self.rightmost_table_hints.clone();
         let rightmost_hints = std::mem::take(&mut self.rightmost_table_hints);
+        let mut table_cursors = std::mem::take(&mut self.table_write_cursors);
+        let mut index_cursors = std::mem::take(&mut self.index_write_cursors);
 
         let mut ws = PagerBatchWorkspace {
             store: &mut self.store,
             wal_overlay: self.wal_overlay.as_ref(),
+            spilled_wal_frames: &self.spilled_wal_frames,
             cache: &mut guard,
             page_len,
             usable_size,
@@ -307,31 +314,82 @@ impl<S: WritablePageStore> Pager<S> {
                         root_page,
                         rowid,
                         values,
-                    } => apply_table_insert(&mut ws, root_page.get(), *rowid, values),
+                    } => {
+                        let rp = root_page.get();
+                        let pos =
+                            if let Some(idx) = table_cursors.iter().position(|(p, _)| *p == rp) {
+                                idx
+                            } else {
+                                table_cursors.push((rp, super::TableWriteCursor::new(rp)));
+                                table_cursors.len() - 1
+                            };
+                        table_cursors[pos].1.insert(&mut ws, *rowid, values)
+                    }
                     BtreeMutation::TableUpdate {
                         root_page,
                         old_rowid,
                         new_rowid,
                         values,
                     } => {
-                        apply_table_update(&mut ws, root_page.get(), *old_rowid, *new_rowid, values)
+                        let rp = root_page.get();
+                        let pos =
+                            if let Some(idx) = table_cursors.iter().position(|(p, _)| *p == rp) {
+                                idx
+                            } else {
+                                table_cursors.push((rp, super::TableWriteCursor::new(rp)));
+                                table_cursors.len() - 1
+                            };
+                        table_cursors[pos]
+                            .1
+                            .update(&mut ws, *old_rowid, *new_rowid, values)
                     }
                     BtreeMutation::TableDelete { root_page, rowid } => {
-                        apply_table_delete(&mut ws, root_page.get(), *rowid)
+                        let rp = root_page.get();
+                        let pos =
+                            if let Some(idx) = table_cursors.iter().position(|(p, _)| *p == rp) {
+                                idx
+                            } else {
+                                table_cursors.push((rp, super::TableWriteCursor::new(rp)));
+                                table_cursors.len() - 1
+                            };
+                        table_cursors[pos].1.delete(&mut ws, *rowid)
                     }
                     BtreeMutation::IndexInsert {
                         root_page,
                         specs,
                         unique,
                         entry,
-                    } => apply_index_insert(&mut ws, root_page.get(), specs, *unique, entry),
+                    } => {
+                        let rp = root_page.get();
+                        let pos =
+                            if let Some(idx) = index_cursors.iter().position(|(p, _)| *p == rp) {
+                                idx
+                            } else {
+                                index_cursors.push((rp, super::IndexWriteCursor::new(rp)));
+                                index_cursors.len() - 1
+                            };
+                        index_cursors[pos].1.insert(&mut ws, specs, *unique, entry)
+                    }
                     BtreeMutation::IndexDelete {
                         root_page,
                         specs,
                         entry,
-                    } => apply_index_delete(&mut ws, root_page.get(), specs, entry),
+                    } => {
+                        let rp = root_page.get();
+                        let pos =
+                            if let Some(idx) = index_cursors.iter().position(|(p, _)| *p == rp) {
+                                idx
+                            } else {
+                                index_cursors.push((rp, super::IndexWriteCursor::new(rp)));
+                                index_cursors.len() - 1
+                            };
+                        index_cursors[pos].1.delete(&mut ws, specs, entry)
+                    }
                     BtreeMutation::FreeTree { root_page } => {
-                        apply_free_tree(&mut ws, root_page.get())
+                        let rp = root_page.get();
+                        table_cursors.retain(|(p, _)| *p != rp);
+                        index_cursors.retain(|(p, _)| *p != rp);
+                        apply_free_tree(&mut ws, rp)
                     }
                 };
 
@@ -400,6 +458,8 @@ impl<S: WritablePageStore> Pager<S> {
                 &undo_arena,
                 &allocated,
                 initial_logical_count,
+                |_| false,
+                |_, _, _| false,
             );
             drop(guard);
             restore_pager_batch_scratch(
@@ -410,6 +470,14 @@ impl<S: WritablePageStore> Pager<S> {
                 scratch,
                 saved_rightmost_hints,
             );
+            for (_, c) in &mut table_cursors {
+                c.invalidate();
+            }
+            for (_, c) in &mut index_cursors {
+                c.invalidate();
+            }
+            self.table_write_cursors = table_cursors;
+            self.index_write_cursors = index_cursors;
             return Err(err);
         }
 
@@ -461,6 +529,9 @@ impl<S: WritablePageStore> Pager<S> {
                 stmt_undo.undo.push(op);
             }
             stmt_undo.allocated.append(&mut allocated);
+            let max_undo_bytes = cache.max_dirty_pages().saturating_mul(page_len);
+            let sj_spilled = maybe_spill_undo_log(stmt_undo, max_undo_bytes, cache);
+            self.spill_stats.subjournal_pages_spilled += sj_spilled;
         } else {
             for op in undo.drain(..) {
                 if let BatchUndoOp::FullPage {
@@ -489,6 +560,8 @@ impl<S: WritablePageStore> Pager<S> {
             scratch,
             rightmost_hints,
         );
+        self.table_write_cursors = table_cursors;
+        self.index_write_cursors = index_cursors;
         if patched_header {
             self.change_counter_updated = true;
         }
@@ -627,8 +700,9 @@ impl<S: WritablePageStore> Pager<S> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.apply_dirty_batch(dirty_batch, new_count)?;
+        let max_undo_bytes = guard.max_dirty_pages().saturating_mul(page_len);
         drop(guard);
-        self.push_captured_preimages_to_active_undo(pre_images);
+        self.push_captured_preimages_to_active_undo(pre_images, max_undo_bytes);
         if bump_change_counter {
             self.change_counter_updated = true;
         }
@@ -662,7 +736,11 @@ impl<S: WritablePageStore> Pager<S> {
         Ok(captured)
     }
 
-    fn push_captured_preimages_to_active_undo(&mut self, captured: Vec<CapturedPreimage>) {
+    fn push_captured_preimages_to_active_undo(
+        &mut self,
+        captured: Vec<CapturedPreimage>,
+        max_undo_bytes: usize,
+    ) {
         let Some(target) = self
             .statement_undo
             .as_mut()
@@ -680,6 +758,13 @@ impl<S: WritablePageStore> Pager<S> {
                 }),
             }
         }
+        let mut guard = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let sj_spilled = maybe_spill_undo_log(target, max_undo_bytes, &mut guard);
+        drop(guard);
+        self.spill_stats.subjournal_pages_spilled += sj_spilled;
     }
 
     /// Updates a signed 32-bit big-endian integer field in Page 1's header at byte
@@ -713,8 +798,9 @@ impl<S: WritablePageStore> Pager<S> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.apply_dirty_batch(batch, new_count)?;
+        let max_undo_bytes = guard.max_dirty_pages().saturating_mul(page_len);
         drop(guard);
-        self.push_captured_preimages_to_active_undo(pre_images);
+        self.push_captured_preimages_to_active_undo(pre_images, max_undo_bytes);
         Ok(())
     }
 }

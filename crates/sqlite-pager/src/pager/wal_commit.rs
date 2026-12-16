@@ -5,6 +5,145 @@ use super::{
 };
 
 impl<S: WritablePageStore> Pager<S> {
+    /// Appends all non-pinned, non-Page-1 dirty pages to `-wal` as uncommitted frames
+    /// (`db_size = 0`) with chained Format 3 checksums, records `(page_id -> frame_idx)`
+    /// in `spilled_wal_frames`, and evicts them from `cache.dirty`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PagerError`] if the store is read-only, reading Page 1 fails,
+    /// encoding WAL headers/frames fails, or writing to `wal_store` fails.
+    #[allow(clippy::too_many_lines)]
+    pub fn spill_dirty_pages_wal(
+        &mut self,
+        _wal_gen: u64,
+        wal_store: &mut dyn WalStore,
+        wal_index: &mut WalIndex,
+        prev_generation: Option<WalGeneration>,
+    ) -> Result<usize, PagerError> {
+        if !self.store.is_writable() {
+            return Err(PagerError::Storage(StorageError::ReadOnly));
+        }
+        if self.store.is_in_memory() {
+            return Ok(0);
+        }
+
+        let (evict_pairs, logical_count, p1_dirty_bytes) = {
+            let guard = self
+                .cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let pairs = guard.collect_evictable_dirty(None);
+            let p1 = PageId::new(1).map_err(PagerError::Storage)?;
+            let p1_bytes = guard
+                .dirty_snapshot()
+                .ok()
+                .and_then(|snap| snap.into_iter().find(|(id, _)| *id == p1).map(|(_, b)| b));
+            (pairs, guard.logical_page_count(), p1_bytes)
+        };
+        if evict_pairs.is_empty() {
+            return Ok(0);
+        }
+
+        let page_size = self.store.page_size();
+        let (header, start_frame, prev_cksum) = if let Some(hdr) = self.uncommitted_wal_header {
+            let next_f = self
+                .uncommitted_wal_next_frame
+                .ok_or(WalError::InvalidFrame)?;
+            let cksum = self.uncommitted_wal_cksum.ok_or(WalError::InvalidFrame)?;
+            (hdr, next_f, cksum)
+        } else {
+            let p1 = PageId::new(1).map_err(PagerError::Storage)?;
+            let p1_buf = if let Some(arc) = p1_dirty_bytes {
+                arc.as_ref().clone()
+            } else {
+                self.read_committed_page_for_wal(p1, wal_index, wal_store)?
+            };
+            let change_counter = if p1_buf.len() >= 28 {
+                u32::from_be_bytes([p1_buf[24], p1_buf[25], p1_buf[26], p1_buf[27]])
+            } else {
+                0
+            };
+            let (hdr, first_frame, first_cksum, need_reset_index, wrote_header) =
+                resolve_or_init_wal_stream(
+                    page_size,
+                    logical_count,
+                    change_counter,
+                    wal_store,
+                    wal_index,
+                    prev_generation,
+                )?;
+            self.uncommitted_wal_header = Some(hdr);
+            self.uncommitted_wal_start_frame = Some(first_frame);
+            self.uncommitted_wal_next_frame = Some(first_frame);
+            self.uncommitted_wal_cksum = Some(first_cksum);
+            self.uncommitted_wal_need_reset_index = need_reset_index;
+            self.uncommitted_wal_wrote_header = wrote_header;
+            (hdr, first_frame, first_cksum)
+        };
+
+        let frame_stride = WAL_FRAME_HEADER_SIZE + page_size.as_usize();
+        self.wal_frame_buf.clear();
+        self.wal_frame_buf.reserve(evict_pairs.len() * frame_stride);
+        let mut running_cksum = prev_cksum;
+        for (page_id, data) in &evict_pairs {
+            running_cksum = encode_wal_frame_into(
+                &header,
+                running_cksum,
+                *page_id,
+                0,
+                data,
+                &mut self.wal_frame_buf,
+            )?;
+        }
+
+        wal_store.write_frames_at(start_frame, page_size, &self.wal_frame_buf)?;
+
+        let count_u32 = u32::try_from(evict_pairs.len()).map_err(|_| WalError::InvalidFrame)?;
+        let next_frame = start_frame
+            .checked_add(count_u32)
+            .ok_or(WalError::InvalidFrame)?;
+        self.uncommitted_wal_next_frame = Some(next_frame);
+        self.uncommitted_wal_cksum = Some(running_cksum);
+
+        let mut evicted_ids = Vec::with_capacity(evict_pairs.len());
+        for (idx, (page_id, _)) in evict_pairs.iter().enumerate() {
+            let offset_u32 = u32::try_from(idx).map_err(|_| WalError::InvalidFrame)?;
+            let frame_idx = start_frame
+                .checked_add(offset_u32)
+                .ok_or(WalError::InvalidFrame)?;
+            self.spilled_wal_frames.insert(*page_id, frame_idx);
+            self.uncommitted_wal_pages.push(*page_id);
+            self.spilled_pages_ever.insert(*page_id);
+            evicted_ids.push(*page_id);
+        }
+
+        let evicted_count = evicted_ids.len();
+        {
+            let mut guard = self
+                .cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.evict_spilled_dirty_pages(&evicted_ids);
+        }
+
+        self.spill_stats.dirty_pages_spilled += u64::try_from(evicted_count).unwrap_or(0);
+        self.spill_stats.spill_batches += 1;
+        Ok(evicted_count)
+    }
+
+    /// Clears uncommitted WAL spill tracking state (used on rollback or abort).
+    pub fn discard_uncommitted_wal_spill(&mut self) {
+        self.spilled_wal_frames.clear();
+        self.uncommitted_wal_header = None;
+        self.uncommitted_wal_start_frame = None;
+        self.uncommitted_wal_next_frame = None;
+        self.uncommitted_wal_cksum = None;
+        self.uncommitted_wal_pages.clear();
+        self.uncommitted_wal_wrote_header = false;
+        self.uncommitted_wal_need_reset_index = false;
+    }
+
     /// Commits all dirty cached pages as one atomic transaction appended to `-wal`.
     ///
     /// Newly allocated pages are written **only** to `-wal` (recorded via
@@ -42,7 +181,10 @@ impl<S: WritablePageStore> Pager<S> {
         let current_committed_pages = wal_index
             .snapshot_db_pages(wal_index.max_committed_frame())
             .unwrap_or_else(|| self.store.page_count());
-        if dirty.is_empty() && logical_count == current_committed_pages {
+        if dirty.is_empty()
+            && logical_count == current_committed_pages
+            && self.uncommitted_wal_pages.is_empty()
+        {
             return Ok(WalCommitOutcome {
                 frames_written: 0,
                 start_frame: 0,
@@ -68,6 +210,11 @@ impl<S: WritablePageStore> Pager<S> {
                 extra_p1_buf = Some(Arc::clone(&p1_arc));
                 dirty.insert(0, (p1, p1_arc));
             }
+        } else if dirty.is_empty() && !self.uncommitted_wal_pages.is_empty() {
+            let p1_buf = self.read_committed_page_for_wal(p1, wal_index, wal_store)?;
+            let p1_arc = Arc::new(p1_buf);
+            extra_p1_buf = Some(Arc::clone(&p1_arc));
+            dirty.push((p1, p1_arc));
         }
 
         let (change_counter, schema_cookie_bytes) =
@@ -87,20 +234,36 @@ impl<S: WritablePageStore> Pager<S> {
         let page_size = self.store.page_size();
         #[cfg(feature = "write-profile")]
         let resolve_t0 = std::time::Instant::now();
-        let (header, start_frame, prev_cksum, need_reset_index, wrote_header) =
-            resolve_or_init_wal_stream(
-                page_size,
-                logical_count,
-                change_counter,
-                wal_store,
-                wal_index,
-                prev_generation,
-            )?;
+        let (header, overall_start_frame, start_frame, prev_cksum, need_reset_index, wrote_header) =
+            if let Some(hdr) = self.uncommitted_wal_header {
+                let overall_start = self
+                    .uncommitted_wal_start_frame
+                    .ok_or(WalError::InvalidFrame)?;
+                let next_f = self
+                    .uncommitted_wal_next_frame
+                    .ok_or(WalError::InvalidFrame)?;
+                let cksum = self.uncommitted_wal_cksum.ok_or(WalError::InvalidFrame)?;
+                (
+                    hdr,
+                    overall_start,
+                    next_f,
+                    cksum,
+                    self.uncommitted_wal_need_reset_index,
+                    self.uncommitted_wal_wrote_header,
+                )
+            } else {
+                let (hdr, first_f, cksum, reset_idx, wrote_hdr) = resolve_or_init_wal_stream(
+                    page_size,
+                    logical_count,
+                    change_counter,
+                    wal_store,
+                    wal_index,
+                    prev_generation,
+                )?;
+                (hdr, first_f, first_f, cksum, reset_idx, wrote_hdr)
+            };
         #[cfg(feature = "write-profile")]
         let resolve_ns = resolve_t0.elapsed().as_nanos();
-        if need_reset_index {
-            wal_index.reset_generation(WalGeneration::from(header), header.checksum);
-        }
 
         let frame_stride = WAL_FRAME_HEADER_SIZE + page_size.as_usize();
         self.wal_frame_buf.clear();
@@ -143,9 +306,16 @@ impl<S: WritablePageStore> Pager<S> {
             p.wal_sync_ns += sync_ns;
         });
 
+        if need_reset_index {
+            wal_index.reset_generation(WalGeneration::from(header), header.checksum);
+        }
+
+        let mut all_committed_page_ids = std::mem::take(&mut self.uncommitted_wal_pages);
+        all_committed_page_ids.extend_from_slice(&committed_page_ids);
+
         let end_frame = wal_index.record_committed_transaction(
-            start_frame,
-            &committed_page_ids,
+            overall_start_frame,
+            &all_committed_page_ids,
             logical_count,
             running_cksum,
         )?;
@@ -162,11 +332,15 @@ impl<S: WritablePageStore> Pager<S> {
             self.wal_schema_cookie = schema_cookie_bytes;
         }
         self.change_counter_updated = false;
+        self.spilled_pages_ever.clear();
+        self.discard_uncommitted_wal_spill();
         self.rightmost_table_hints.clear();
+        self.table_write_cursors.clear();
+        self.index_write_cursors.clear();
 
         Ok(WalCommitOutcome {
-            frames_written: committed_page_ids.len(),
-            start_frame,
+            frames_written: all_committed_page_ids.len(),
+            start_frame: overall_start_frame,
             end_frame,
             committed_db_pages: logical_count,
             wal_header: Some(header),
@@ -288,6 +462,8 @@ impl<S: WritablePageStore> Pager<S> {
         }
         self.change_counter_updated = false;
         self.rightmost_table_hints.clear();
+        self.table_write_cursors.clear();
+        self.index_write_cursors.clear();
 
         Ok(WalCommitOutcome {
             frames_written: committed_page_ids.len(),
@@ -307,11 +483,15 @@ impl<S: WritablePageStore> Pager<S> {
         wal_store: &dyn WalStore,
     ) -> Result<Vec<u8>, PagerError> {
         let mut buf = vec![0_u8; self.store.page_size().as_usize()];
-        let mx = wal_index.max_committed_frame();
-        if let Some(frame_idx) = wal_index.lookup_page(page_id, mx) {
+        if let Some(&frame_idx) = self.spilled_wal_frames.get(&page_id) {
             wal_store.read_frame_payload_into(frame_idx, self.store.page_size(), &mut buf)?;
         } else {
-            self.store.read_page(page_id, &mut buf)?;
+            let mx = wal_index.max_committed_frame();
+            if let Some(frame_idx) = wal_index.lookup_page(page_id, mx) {
+                wal_store.read_frame_payload_into(frame_idx, self.store.page_size(), &mut buf)?;
+            } else {
+                self.store.read_page(page_id, &mut buf)?;
+            }
         }
         Ok(buf)
     }
