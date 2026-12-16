@@ -1,11 +1,11 @@
 use super::{
     BoundColumn, EngineError, ExecutionStats, ExecutorSubqueryContext, Expr, HashJoinKey,
     IndexSeekRequest, JoinType, OuterFrame, PhysicalOperator, QueryReader, QueryResult,
-    RangeBoundExpr, SubqueryEnv, TableSchema, TopNCollector, Value, eval_bound_expr_ref_with_sq,
+    RangeBoundExpr, SubqueryEnv, TableSchema, Value, eval_bound_expr_ref_with_sq,
     eval_bound_expr_with_params, eval_bound_expr_with_sq, eval_expr_with_params,
     eval_in_probe_keys, eval_index_seek_bounds, eval_physical_query_with_ctx, eval_rowid_scan,
     is_truthy, is_truthy_ref, materialize_row, materialize_row_owned, probe_index_nested_loop_row,
-    resolve_order_by_collations, sort_entries,
+    resolve_order_by_collations,
 };
 
 pub(super) fn apply_limit(
@@ -76,14 +76,14 @@ pub(super) fn eval_sort_with_ctx<R: QueryReader>(
         });
     }
     let collations = resolve_order_by_collations(row_columns, projections, order_by);
-    let mut entries = if top_n.is_none() {
-        Vec::with_capacity(source_rows.len())
-    } else {
-        Vec::new()
-    };
-    let mut top_n_collector = top_n.map(|k| TopNCollector::new(k, order_by, &collations));
+    let mut sorter = crate::execution::spill::sort::ExternalSorter::new(
+        order_by.to_vec(),
+        collations,
+        top_n,
+        crate::execution::current_spill_config(),
+        crate::execution::current_spill_tracker(),
+    );
     let params = ctx.params;
-    let mut buffered_bytes = 0usize;
 
     for row in source_rows {
         let mut projected = Vec::with_capacity(projections.len());
@@ -125,23 +125,10 @@ pub(super) fn eval_sort_with_ctx<R: QueryReader>(
                 sq,
             )?);
         }
-        if let Some(ref mut collector) = top_n_collector {
-            collector.push(projected, sort_keys);
-        } else {
-            buffered_bytes = buffered_bytes
-                .saturating_add(crate::execution::estimate_row_bytes(&projected))
-                .saturating_add(crate::execution::estimate_row_bytes(&sort_keys));
-            crate::execution::check_operator_memory("Sort", buffered_bytes)?;
-            entries.push((projected, sort_keys));
-        }
+        sorter.push(projected, sort_keys)?;
     }
 
-    let rows = if let Some(collector) = top_n_collector {
-        collector.into_sorted_rows(ctx.stats)
-    } else {
-        sort_entries(&mut entries, order_by, &collations, ctx.stats);
-        entries.into_iter().map(|(row, _)| row).collect()
-    };
+    let rows = sorter.finish_into_rows(ctx.stats)?;
     Ok(QueryResult {
         columns: headers,
         rows,

@@ -60,7 +60,7 @@ pub mod __internal {
 pub use execution::{
     ConstraintKind, Database, DeferredSession, EngineError, ExecutionResult, ExecutionStats,
     FromSql, MappedRows, OpenOptions, Params, PreparedStatement, QueryResult, ReadSession, Row,
-    Rows, Savepoint, ToSql, TransactionSession,
+    Rows, Savepoint, TempStore, ToSql, TransactionSession,
 };
 pub use planner::PlanError;
 pub use schema::{DatabaseStats, IndexStats, SchemaError, TableStats};

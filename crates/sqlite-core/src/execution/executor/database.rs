@@ -19,6 +19,9 @@ pub struct Database<S: LockableStore, J> {
     pub(super) foreign_keys_enabled: bool,
     pub(super) recursive_triggers: bool,
     pub(super) max_operator_memory: usize,
+    pub(super) temp_store: crate::execution::TempStore,
+    pub(super) max_temp_spill_bytes: Option<usize>,
+    pub(super) temp_dir: Option<std::path::PathBuf>,
 }
 
 impl Database<DatabaseFile, FileJournalStore> {
@@ -124,6 +127,9 @@ pub struct OpenOptions {
     cache_capacity: usize,
     busy_timeout: Duration,
     max_operator_memory: usize,
+    temp_store: crate::execution::TempStore,
+    max_temp_spill_bytes: Option<usize>,
+    temp_dir: Option<std::path::PathBuf>,
 }
 
 impl Default for OpenOptions {
@@ -144,6 +150,9 @@ impl OpenOptions {
             cache_capacity: DEFAULT_CACHE_CAPACITY,
             busy_timeout: Duration::ZERO,
             max_operator_memory: crate::execution::DEFAULT_MAX_OPERATOR_MEMORY,
+            temp_store: crate::execution::TempStore::Default,
+            max_temp_spill_bytes: None,
+            temp_dir: None,
         }
     }
 
@@ -183,10 +192,31 @@ impl OpenOptions {
     }
 
     /// Sets the per-operator memory budget (in bytes) for buffered query operators (`HashJoin`,
-    /// `Sort`, `Aggregate`, `Distinct`). `0` disables the limit.
+    /// `Sort`, `Aggregate`, `Distinct`, `Window`). `0` disables the limit.
     #[must_use]
     pub const fn max_operator_memory(mut self, bytes: usize) -> Self {
         self.max_operator_memory = bytes;
+        self
+    }
+
+    /// Sets the temporary spill storage mode (`PRAGMA temp_store`).
+    #[must_use]
+    pub const fn temp_store(mut self, mode: crate::execution::TempStore) -> Self {
+        self.temp_store = mode;
+        self
+    }
+
+    /// Sets an upper bound on total temporary spill bytes written per query.
+    #[must_use]
+    pub const fn max_temp_spill_bytes(mut self, bytes: usize) -> Self {
+        self.max_temp_spill_bytes = Some(bytes);
+        self
+    }
+
+    /// Sets a custom directory for temporary spill files (defaults to `std::env::temp_dir()`).
+    #[must_use]
+    pub fn temp_dir<P: AsRef<Path>>(mut self, dir: P) -> Self {
+        self.temp_dir = Some(dir.as_ref().to_path_buf());
         self
     }
 
@@ -216,6 +246,9 @@ impl OpenOptions {
             db.set_busy_timeout(self.busy_timeout);
         }
         db.set_max_operator_memory(self.max_operator_memory);
+        db.set_temp_store(self.temp_store);
+        db.max_temp_spill_bytes = self.max_temp_spill_bytes;
+        db.temp_dir = self.temp_dir;
         Ok(db)
     }
 }
@@ -258,6 +291,9 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
             foreign_keys_enabled: false,
             recursive_triggers: false,
             max_operator_memory: crate::execution::DEFAULT_MAX_OPERATOR_MEMORY,
+            temp_store: crate::execution::TempStore::Default,
+            max_temp_spill_bytes: None,
+            temp_dir: None,
         })
     }
 
@@ -270,6 +306,37 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
     /// Sets the per-operator memory budget in bytes (`0` = unlimited).
     pub const fn set_max_operator_memory(&mut self, bytes: usize) {
         self.max_operator_memory = bytes;
+    }
+
+    /// Returns the configured temporary storage mode (`PRAGMA temp_store`).
+    #[must_use]
+    pub const fn temp_store(&self) -> crate::execution::TempStore {
+        self.temp_store
+    }
+
+    /// Sets the temporary storage mode (`PRAGMA temp_store`).
+    pub const fn set_temp_store(&mut self, mode: crate::execution::TempStore) {
+        self.temp_store = mode;
+    }
+
+    /// Sets the maximum total temporary spill bytes allowed per query (`None` = unlimited).
+    pub const fn set_max_temp_spill_bytes(&mut self, bytes: Option<usize>) {
+        self.max_temp_spill_bytes = bytes;
+    }
+
+    /// Sets a custom directory for temporary spill files (`None` = `std::env::temp_dir()`).
+    pub fn set_temp_dir(&mut self, dir: Option<std::path::PathBuf>) {
+        self.temp_dir = dir;
+    }
+
+    pub(crate) fn spill_config(&self) -> crate::execution::spill::SpillConfig {
+        crate::execution::spill::SpillConfig {
+            work_mem_bytes: self.max_operator_memory,
+            max_spill_bytes: self.max_temp_spill_bytes,
+            temp_store: self.temp_store,
+            is_memory_db: self.tx_manager.is_in_memory(),
+            temp_dir: self.temp_dir.clone(),
+        }
     }
 
     /// Returns the rowid of the most recent successful row `INSERT` on this connection.
@@ -593,6 +660,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
         }
         validate_query_statement(&stmt.statement)?;
         params.bind_to(stmt)?;
+        let spill_config = self.spill_config();
         let rtx = self.tx_manager.begin_read()?;
         let pager = rtx.pager();
         let cookie = rtx.current_schema_cookie();
@@ -614,7 +682,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
             self.session_counters,
             Some(&mut self.last_execution_stats),
         )?;
-        rows.set_max_operator_memory(self.max_operator_memory);
+        rows.set_spill_config(spill_config);
         Ok(rows)
     }
 

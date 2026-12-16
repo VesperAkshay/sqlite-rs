@@ -9,6 +9,7 @@ pub mod prepared;
 pub(crate) mod row_value;
 pub(crate) mod scalars;
 pub mod scan;
+pub(crate) mod spill;
 mod stream;
 pub mod vacuum;
 pub mod window;
@@ -30,6 +31,7 @@ pub use executor::{
     TransactionSession,
 };
 pub use prepared::{FromSql, Params, PreparedStatement, Row, ToSql};
+pub use spill::TempStore;
 
 /// Execution counters collected while running a query plan.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -56,6 +58,12 @@ pub struct ExecutionStats {
     pub owned_values_allocated: u64,
     /// Number of full intermediate table/join `Vec<Value>` rows materialized during execution.
     pub rows_materialized: u64,
+    /// Number of temporary spill files created during external operator execution.
+    pub spill_files_created: u64,
+    /// Total bytes written to temporary spill files during execution.
+    pub spill_bytes_written: u64,
+    /// Total bytes read from temporary spill files during execution.
+    pub spill_bytes_read: u64,
 }
 
 /// Tabular rows returned by a `SELECT` statement.
@@ -169,22 +177,66 @@ pub const DEFAULT_MAX_OPERATOR_MEMORY: usize = 64 * 1024 * 1024;
 std::thread_local! {
     static OPERATOR_MEMORY_LIMIT: std::cell::Cell<usize> =
         const { std::cell::Cell::new(DEFAULT_MAX_OPERATOR_MEMORY) };
+    static SPILL_CONFIG: std::cell::RefCell<spill::SpillConfig> =
+        std::cell::RefCell::new(spill::SpillConfig::default());
+    static SPILL_TRACKER: std::cell::RefCell<Option<spill::SpillTracker>> =
+        const { std::cell::RefCell::new(None) };
 }
 
-struct OperatorMemoryGuard(usize);
+struct OperatorMemoryGuard {
+    limit: usize,
+    config: spill::SpillConfig,
+    tracker: Option<spill::SpillTracker>,
+}
 
 impl Drop for OperatorMemoryGuard {
     fn drop(&mut self) {
-        OPERATOR_MEMORY_LIMIT.with(|c| c.set(self.0));
+        OPERATOR_MEMORY_LIMIT.with(|c| c.set(self.limit));
+        SPILL_CONFIG.with(|c| *c.borrow_mut() = std::mem::take(&mut self.config));
+        SPILL_TRACKER.with(|c| *c.borrow_mut() = self.tracker.take());
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn with_operator_memory_budget<R>(limit_bytes: usize, f: impl FnOnce() -> R) -> R {
-    let prev = OPERATOR_MEMORY_LIMIT.with(|c| c.replace(limit_bytes));
-    let _guard = OperatorMemoryGuard(prev);
+    let config = spill::SpillConfig::memory_only(limit_bytes);
+    with_spill_context(config, f)
+}
+
+pub(crate) fn with_spill_context<R>(config: spill::SpillConfig, f: impl FnOnce() -> R) -> R {
+    let tracker = spill::SpillTracker::new(&config);
+    let limit = OPERATOR_MEMORY_LIMIT.with(|c| c.replace(config.work_mem_bytes));
+    let prev_config = SPILL_CONFIG.with(|c| c.replace(config));
+    let prev_tracker = SPILL_TRACKER.with(|c| c.replace(Some(tracker)));
+    let _guard = OperatorMemoryGuard {
+        limit,
+        config: prev_config,
+        tracker: prev_tracker,
+    };
     f()
 }
 
+pub(crate) fn current_spill_config() -> spill::SpillConfig {
+    SPILL_CONFIG.with(|c| c.borrow().clone())
+}
+
+pub(crate) fn current_spill_tracker() -> spill::SpillTracker {
+    SPILL_TRACKER.with(|c| {
+        c.borrow()
+            .clone()
+            .unwrap_or_else(|| spill::SpillTracker::new(&current_spill_config()))
+    })
+}
+
+pub(crate) fn flush_spill_stats(stats: &mut ExecutionStats) {
+    SPILL_TRACKER.with(|c| {
+        if let Some(ref tracker) = *c.borrow() {
+            tracker.flush_into_execution_stats(stats);
+        }
+    });
+}
+
+#[allow(dead_code)]
 pub(crate) fn check_operator_memory(
     operator: &'static str,
     used_bytes: usize,

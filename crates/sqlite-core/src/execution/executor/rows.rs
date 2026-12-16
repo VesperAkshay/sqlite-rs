@@ -370,12 +370,12 @@ pub struct Rows<'tx, S: LockableStore + WritablePageStore, J: JournalStore> {
     session_counters: (i64, usize),
     last_execution_stats: Option<&'tx mut ExecutionStats>,
     before_cache_stats: CacheStats,
-    max_operator_memory: usize,
+    spill_config: crate::execution::spill::SpillConfig,
 }
 
 impl<'tx, S: LockableStore + WritablePageStore, J: JournalStore> Rows<'tx, S, J> {
-    pub(super) const fn set_max_operator_memory(&mut self, bytes: usize) {
-        self.max_operator_memory = bytes;
+    pub(super) fn set_spill_config(&mut self, config: crate::execution::spill::SpillConfig) {
+        self.spill_config = config;
     }
 
     /// Returns the result column headers.
@@ -400,9 +400,11 @@ impl<'tx, S: LockableStore + WritablePageStore, J: JournalStore> Rows<'tx, S, J>
             cache: std::mem::take(&mut self.cache),
             ctes: std::mem::take(&mut self.ctes),
         };
-        let res = crate::execution::with_operator_memory_budget(self.max_operator_memory, || {
+        let res = crate::execution::with_spill_context(self.spill_config.clone(), || {
             with_session_counters(self.session_counters.0, self.session_counters.1, || {
-                self.stream.next_row(&mut ctx)
+                let out = self.stream.next_row(&mut ctx);
+                crate::execution::flush_spill_stats(ctx.stats);
+                out
             })
         });
         self.subqueries = ctx.subqueries;
@@ -459,7 +461,7 @@ impl<'tx, S: LockableStore + WritablePageStore, J: JournalStore> Rows<'tx, S, J>
             session_counters,
             last_execution_stats,
             before_cache_stats: empty_cache_stats(),
-            max_operator_memory: crate::execution::DEFAULT_MAX_OPERATOR_MEMORY,
+            spill_config: crate::execution::spill::SpillConfig::default(),
         }
     }
 }
@@ -616,7 +618,7 @@ pub(super) fn open_rows_from_plan<
         session_counters,
         last_execution_stats,
         before_cache_stats,
-        max_operator_memory: crate::execution::DEFAULT_MAX_OPERATOR_MEMORY,
+        spill_config: crate::execution::spill::SpillConfig::default(),
     })
 }
 

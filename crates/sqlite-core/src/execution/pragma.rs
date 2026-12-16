@@ -257,6 +257,29 @@ pub(crate) fn parse_foreign_keys_arg(arg: &PragmaArg) -> Result<bool, EngineErro
     }
 }
 
+pub(crate) fn parse_temp_store_arg(
+    arg: &PragmaArg,
+) -> Result<crate::execution::TempStore, EngineError> {
+    use crate::execution::TempStore;
+    match arg {
+        PragmaArg::Integer(n) => TempStore::from_i64(*n)
+            .ok_or_else(|| EngineError::Execution(format!("unsupported temp_store value '{n}'"))),
+        PragmaArg::Ident(s) | PragmaArg::String(s) => {
+            if s.eq_ignore_ascii_case("default") || s == "0" {
+                Ok(TempStore::Default)
+            } else if s.eq_ignore_ascii_case("file") || s == "1" {
+                Ok(TempStore::File)
+            } else if s.eq_ignore_ascii_case("memory") || s == "2" {
+                Ok(TempStore::Memory)
+            } else {
+                Err(EngineError::Execution(format!(
+                    "unsupported temp_store value '{s}'"
+                )))
+            }
+        }
+    }
+}
+
 pub(crate) fn validate_pragma_schema(schema: Option<&str>) -> Result<(), EngineError> {
     if let Some(schema_name) = schema
         && !schema_name.eq_ignore_ascii_case("main")

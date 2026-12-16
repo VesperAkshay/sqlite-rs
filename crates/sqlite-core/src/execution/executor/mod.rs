@@ -17,9 +17,9 @@ use sqlite_types::{
 };
 
 use crate::execution::aggregate::{
-    SqliteGroupKey, StreamingAggregator, TopNCollector, compare_sort_keys,
-    compute_aggregate_needed_cols, deduplicate_rows, eval_aggregate_with_sq,
-    resolve_order_by_collations, sort_entries,
+    SqliteGroupKey, StreamingAggregator, compare_sort_keys, compute_aggregate_needed_cols,
+    deduplicate_rows, deduplicate_rows_ordered, eval_aggregate_with_sq,
+    resolve_order_by_collations,
 };
 use crate::execution::expression::{
     AggregateBinding, CompiledFilter, LazyIndexRow, LazyTableRow, OuterFrame, SubqueryDriver,

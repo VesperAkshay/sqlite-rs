@@ -486,6 +486,7 @@ pub(super) fn run_query_with_metrics<R: QueryReader>(
     stats.cache_hits = after.hits.saturating_sub(before.hits);
     stats.cache_misses = after.misses.saturating_sub(before.misses);
     stats.rows_returned = u64::try_from(result.rows.len()).unwrap_or(u64::MAX);
+    crate::execution::flush_spill_stats(&mut stats);
     Ok((result, stats))
 }
 

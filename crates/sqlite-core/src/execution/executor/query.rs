@@ -2,12 +2,12 @@ use super::{
     BTreeSet, Collation, CompoundOp, EngineError, ExecutionStats, ExecutorSubqueryContext, Expr,
     Literal, MAX_RECURSIVE_CTE_ITERATIONS, MAX_RECURSIVE_CTE_ROWS, OrderByItem, OuterFrame,
     PhysicalCte, PhysicalOperator, ProjectedColumn, QueryReader, QueryResult, SqliteGroupKey,
-    SubqueryEnv, Value, apply_limit, compare_sort_keys, deduplicate_rows, eval_aggregate_with_sq,
-    eval_limit_window, eval_projection_with_ctx, eval_row_stream_with_ctx, eval_sort_with_ctx,
-    eval_streaming_aggregate, eval_streaming_index_aggregate, eval_streaming_index_join_aggregate,
-    eval_streaming_index_projection, eval_streaming_projection, eval_streaming_rowid_projection,
-    eval_streaming_sort, sort_entries, unwrap_index_scan_with_filter,
-    unwrap_rowid_scan_with_filter, unwrap_table_scan_with_filter,
+    SubqueryEnv, Value, apply_limit, compare_sort_keys, deduplicate_rows, deduplicate_rows_ordered,
+    eval_aggregate_with_sq, eval_limit_window, eval_projection_with_ctx, eval_row_stream_with_ctx,
+    eval_sort_with_ctx, eval_streaming_aggregate, eval_streaming_index_aggregate,
+    eval_streaming_index_join_aggregate, eval_streaming_index_projection,
+    eval_streaming_projection, eval_streaming_rowid_projection, eval_streaming_sort,
+    unwrap_index_scan_with_filter, unwrap_rowid_scan_with_filter, unwrap_table_scan_with_filter,
 };
 
 #[allow(clippy::too_many_lines)]
@@ -295,7 +295,11 @@ pub(in crate::execution) fn eval_physical_query_with_ctx<R: QueryReader>(
         }
         PhysicalOperator::Distinct { input } => {
             let mut result = eval_physical_query_with_ctx(input, ctx, outer)?;
-            result.rows = deduplicate_rows(result.rows)?;
+            result.rows = if operator_preserves_order(input) {
+                deduplicate_rows_ordered(result.rows)?
+            } else {
+                deduplicate_rows(result.rows)?
+            };
             Ok(result)
         }
         PhysicalOperator::ConstantRow
@@ -488,18 +492,21 @@ pub(super) fn sort_compound_rows(
         collations.push(coll);
     }
 
-    let mut entries: Vec<(Vec<Value>, Vec<Value>)> = rows
-        .drain(..)
-        .map(|row| {
-            let keys = col_indices
-                .iter()
-                .map(|&idx| row.get(idx).cloned().unwrap_or(Value::Null))
-                .collect();
-            (row, keys)
-        })
-        .collect();
-    sort_entries(&mut entries, order_by, &collations, stats);
-    *rows = entries.into_iter().map(|(r, _)| r).collect();
+    let mut sorter = crate::execution::spill::sort::ExternalSorter::new(
+        order_by.to_vec(),
+        collations,
+        None,
+        crate::execution::current_spill_config(),
+        crate::execution::current_spill_tracker(),
+    );
+    for row in rows.drain(..) {
+        let keys = col_indices
+            .iter()
+            .map(|&idx| row.get(idx).cloned().unwrap_or(Value::Null))
+            .collect();
+        sorter.push(row, keys)?;
+    }
+    *rows = sorter.finish_into_rows(stats)?;
     let _ = compare_sort_keys;
     Ok(())
 }
@@ -715,5 +722,16 @@ pub(super) fn slice_rows(
     match take {
         Some(n) => iter.take(n).collect(),
         None => iter.collect(),
+    }
+}
+
+fn operator_preserves_order(op: &PhysicalOperator) -> bool {
+    match op {
+        PhysicalOperator::Sort { .. } | PhysicalOperator::IndexRangeScan { .. } => true,
+        PhysicalOperator::Window { order_by, .. } => !order_by.is_empty(),
+        PhysicalOperator::Projection { input, .. }
+        | PhysicalOperator::Filter { input, .. }
+        | PhysicalOperator::SubqueryScope { input, .. } => operator_preserves_order(input),
+        _ => false,
     }
 }

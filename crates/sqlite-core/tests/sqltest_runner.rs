@@ -121,15 +121,12 @@ impl Oracle {
         }
     }
 
-    fn is_pre_346(&self) -> bool {
+    fn version_tuple(&self) -> Option<(u32, u32, u32)> {
         let ver = match self {
             Self::SqliteCli { version, .. } | Self::PythonSqlite { version, .. } => version,
-            Self::None => return false,
+            Self::None => return None,
         };
-        let mut parts = ver.split('.');
-        let major: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-        let minor: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-        (major, minor) < (3, 46)
+        parse_sqlite_version(ver)
     }
 
     fn run_sql(&self, db_path: &Path, sql: &str) -> Option<Result<Vec<String>, String>> {
@@ -173,6 +170,72 @@ fn resolve_oracle() -> Oracle {
     Oracle::None
 }
 
+fn parse_sqlite_version(raw: &str) -> Option<(u32, u32, u32)> {
+    let token = raw.split_whitespace().next()?;
+    let mut parts = token.split('.');
+    let major: u32 = parts.next()?.parse().ok()?;
+    let minor: u32 = parts.next().unwrap_or("0").parse().ok()?;
+    let patch: u32 = parts.next().unwrap_or("0").parse().ok()?;
+    Some((major, minor, patch))
+}
+
+fn is_android_sdk_path(path: &Path) -> bool {
+    let lower = path.to_string_lossy().to_ascii_lowercase();
+    lower.contains("android") && (lower.contains("sdk") || lower.contains("platform-tools"))
+}
+
+fn find_sqlite_cli_in_paths(dirs: &[PathBuf], exe_name: &str) -> Option<PathBuf> {
+    for dir in dirs {
+        let candidate = dir.join(exe_name);
+        if is_android_sdk_path(&candidate) {
+            continue;
+        }
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn should_skip_oracle_mismatch(
+    oracle_ver: Option<(u32, u32, u32)>,
+    test_name: &str,
+    sql: &str,
+) -> Option<&'static str> {
+    let ver = oracle_ver?;
+    if ver < (3, 44, 0) {
+        let lower = sql.to_ascii_lowercase();
+        if lower.contains("concat(")
+            || lower.contains("concat_ws(")
+            || sql.contains("%e")
+            || sql.contains("%F")
+            || sql.contains("%I")
+            || sql.contains("%k")
+            || sql.contains("%l")
+            || sql.contains("%p")
+            || sql.contains("%P")
+            || sql.contains("%R")
+            || sql.contains("%T")
+            || sql.contains("%u")
+        {
+            return Some("pre-3.44.0 oracle");
+        }
+    }
+    if ver < (3, 46, 0) {
+        return Some("pre-3.46.0 oracle");
+    }
+    if ver < (3, 49, 0) && test_name == "iif_two_arg_and_multi_branch" {
+        return Some("pre-3.49.0 oracle (2-arg/multi-branch iif)");
+    }
+    if ver < (3, 50, 2) && test_name == "concat_ws_skips_null_keeps_empty" {
+        return Some("pre-3.50.2 oracle (concat_ws empty-string bug)");
+    }
+    if ver < (3, 54, 0) && test_name == "strftime-subsecond-rounding" {
+        return Some("pre-3.54.0 oracle (strftime %f sub-ms truncation)");
+    }
+    None
+}
+
 fn find_sqlite_cli() -> Option<PathBuf> {
     if let Ok(explicit) = std::env::var("SQLITE3_BIN")
         && !explicit.trim().is_empty()
@@ -189,12 +252,21 @@ fn find_sqlite_cli() -> Option<PathBuf> {
         "sqlite3"
     };
 
+    #[cfg(target_os = "macos")]
+    {
+        let brew_dirs = [
+            PathBuf::from("/opt/homebrew/opt/sqlite/bin"),
+            PathBuf::from("/usr/local/opt/sqlite/bin"),
+        ];
+        if let Some(found) = find_sqlite_cli_in_paths(&brew_dirs, exe_name) {
+            return Some(found);
+        }
+    }
+
     if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            let candidate = dir.join(exe_name);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
+        let dirs: Vec<PathBuf> = std::env::split_paths(&path_var).collect();
+        if let Some(found) = find_sqlite_cli_in_paths(&dirs, exe_name) {
+            return Some(found);
         }
     }
 
@@ -203,6 +275,14 @@ fn find_sqlite_cli() -> Option<PathBuf> {
         let msys = PathBuf::from(r"C:\msys64\ucrt64\bin\sqlite3.exe");
         if msys.is_file() {
             return Some(msys);
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        let std_dirs = [PathBuf::from("/usr/bin"), PathBuf::from("/usr/local/bin")];
+        if let Some(found) = find_sqlite_cli_in_paths(&std_dirs, exe_name) {
+            return Some(found);
         }
     }
 
@@ -236,7 +316,8 @@ fn run_sqlite_cli(cli: &Path, db_path: &Path, sql: &str) -> Result<Vec<String>, 
             .map_err(|e| format!("failed to spawn {}: {e}", cli.display()))?;
         if let Some(mut stdin) = child.stdin.take() {
             stdin
-                .write_all(stmt.as_bytes())
+                .write_all(b"PRAGMA legacy_alter_table = OFF;\n")
+                .and_then(|()| stdin.write_all(stmt.as_bytes()))
                 .and_then(|()| stdin.write_all(b"\n"))
                 .map_err(|e| format!("failed to write UTF-8 SQL to {}: {e}", cli.display()))?;
         }
@@ -1108,14 +1189,20 @@ fn run_sqltest_file(
                     None => true,
                 };
                 if !rust_ok || !oracle_ok {
-                    if rust_ok && oracle.is_pre_346() {
+                    if rust_ok
+                        && let Some(reason) = should_skip_oracle_mismatch(
+                            oracle.version_tuple(),
+                            &case.name,
+                            &case.sql,
+                        )
+                    {
                         let oracle_note = match &oracle_res {
                             Some(Ok(rows)) => rows.join(" | "),
                             Some(Err(e)) => format!("ERROR: {e}"),
                             None => String::new(),
                         };
                         eprintln!(
-                            "[sqltest_runner] oracle-version-skip {file}::{name} ({mode:?}): sqlite-rs matched expect, legacy oracle returned `{oracle_note}`",
+                            "[sqltest_runner] oracle-version-skip {file}::{name} ({mode:?}, {reason}): sqlite-rs matched expect, legacy oracle returned `{oracle_note}`",
                             file = file.display(),
                             name = case.name,
                         );
@@ -1154,14 +1241,20 @@ fn run_sqltest_file(
                     None => true,
                 };
                 if !rust_errored || !oracle_errored {
-                    if rust_errored && oracle.is_pre_346() {
+                    if rust_errored
+                        && let Some(reason) = should_skip_oracle_mismatch(
+                            oracle.version_tuple(),
+                            &case.name,
+                            &case.sql,
+                        )
+                    {
                         let oracle_note = match &oracle_res {
                             Some(Ok(rows)) => format!("OK ({} rows)", rows.len()),
                             Some(Err(e)) => format!("ERROR: {e}"),
                             None => String::new(),
                         };
                         eprintln!(
-                            "[sqltest_runner] oracle-version-skip {file}::{name} ({mode:?}): sqlite-rs errored as expected, legacy oracle returned `{oracle_note}`",
+                            "[sqltest_runner] oracle-version-skip {file}::{name} ({mode:?}, {reason}): sqlite-rs errored as expected, legacy oracle returned `{oracle_note}`",
                             file = file.display(),
                             name = case.name,
                         );
@@ -1364,4 +1457,80 @@ fn temp_dir_cleans_up_on_drop() {
         assert!(leaked_path.exists());
     }
     assert!(!leaked_path.exists());
+}
+
+#[test]
+fn parses_sqlite_versions_and_gates_oracle_checks() {
+    assert_eq!(
+        parse_sqlite_version("3.54.1 2026-01-01 00:00:00"),
+        Some((3, 54, 1))
+    );
+    assert_eq!(parse_sqlite_version("3.46.1"), Some((3, 46, 1)));
+    assert_eq!(parse_sqlite_version("3.37.2"), Some((3, 37, 2)));
+    assert_eq!(parse_sqlite_version("invalid"), None);
+
+    // SQLite 3.54.1 must never skip any oracle check.
+    for (name, sql) in [
+        ("iif_two_arg_and_multi_branch", "SELECT iif(1, 2);"),
+        (
+            "concat_ws_skips_null_keeps_empty",
+            "SELECT concat_ws(',', '', 'a');",
+        ),
+        (
+            "strftime-subsecond-rounding",
+            "SELECT strftime('%f', '2024-01-01 00:00:09.9999');",
+        ),
+        ("concat_basic", "SELECT concat('a', 1);"),
+    ] {
+        assert_eq!(
+            should_skip_oracle_mismatch(Some((3, 54, 1)), name, sql),
+            None
+        );
+    }
+
+    // SQLite 3.46.1 gates 3.49/3.50.2/3.54 behaviors cleanly.
+    assert!(
+        should_skip_oracle_mismatch(
+            Some((3, 46, 1)),
+            "iif_two_arg_and_multi_branch",
+            "SELECT 1;"
+        )
+        .is_some()
+    );
+    assert!(
+        should_skip_oracle_mismatch(
+            Some((3, 46, 1)),
+            "concat_ws_skips_null_keeps_empty",
+            "SELECT 1;"
+        )
+        .is_some()
+    );
+    assert!(
+        should_skip_oracle_mismatch(Some((3, 46, 1)), "strftime-subsecond-rounding", "SELECT 1;")
+            .is_some()
+    );
+}
+
+#[test]
+fn filters_out_android_sdk_sqlite_paths() {
+    let temp = TempDir::new("sdk_filter").expect("create temp dir");
+    let android_dir = temp
+        .path()
+        .join("Android")
+        .join("sdk")
+        .join("platform-tools");
+    let good_dir = temp.path().join("usr").join("bin");
+    std::fs::create_dir_all(&android_dir).unwrap();
+    std::fs::create_dir_all(&good_dir).unwrap();
+    let android_bin = android_dir.join("sqlite3");
+    let good_bin = good_dir.join("sqlite3");
+    std::fs::write(&android_bin, b"").unwrap();
+    std::fs::write(&good_bin, b"").unwrap();
+
+    assert!(is_android_sdk_path(&android_bin));
+    assert!(!is_android_sdk_path(&good_bin));
+    assert_eq!(
+        find_sqlite_cli_in_paths(&[android_dir, good_dir], "sqlite3"),
+        Some(good_bin)
+    );
 }

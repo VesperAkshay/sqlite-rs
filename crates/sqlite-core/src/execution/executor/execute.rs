@@ -83,6 +83,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
 
         let mut ops = Vec::new();
         let mut counters = self.session_counters;
+        let spill_config = self.spill_config();
         let outcome = {
             let mut tx = self.tx_manager.begin()?;
             tx.set_autocommit(true);
@@ -98,17 +99,19 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
                 let plan = ensure_compiled_parts(statement, cached, &self.schema, None)?;
                 #[cfg(feature = "write-profile")]
                 let exec_started = std::time::Instant::now();
-                let res = super::trigger::with_recursive_triggers(self.recursive_triggers, || {
-                    execute_in_tx_ref(
-                        &mut tx,
-                        &mut self.schema,
-                        &mut self.last_execution_stats,
-                        &mut counters,
-                        plan,
-                        &mut ops,
-                        params,
-                        self.foreign_keys_enabled,
-                    )
+                let res = crate::execution::with_spill_context(spill_config, || {
+                    super::trigger::with_recursive_triggers(self.recursive_triggers, || {
+                        execute_in_tx_ref(
+                            &mut tx,
+                            &mut self.schema,
+                            &mut self.last_execution_stats,
+                            &mut counters,
+                            plan,
+                            &mut ops,
+                            params,
+                            self.foreign_keys_enabled,
+                        )
+                    })
                 });
                 if res.is_err() {
                     super::trigger::clear_pending_raise();
@@ -163,10 +166,10 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
         stmt: &mut PreparedStatement,
     ) -> Result<ExecutionResult, EngineError> {
         let sync_mode = self.tx_manager.sync_mode();
+        let spill_config = self.spill_config();
         let schema = &mut self.schema;
         let tx_manager = &mut self.tx_manager;
         let counters = self.session_counters;
-        let mem_limit = self.max_operator_memory;
         let (outcome, exec_stats) =
             tx_manager.with_shared_read_validated(|pager, validation| {
                 schema.refresh_from_pager(pager, validation.schema_cookie)?;
@@ -180,7 +183,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
                 match physical {
                     PhysicalPlan::Query(op) => {
                         let (query, exec_stats) =
-                            crate::execution::with_operator_memory_budget(mem_limit, || {
+                            crate::execution::with_spill_context(spill_config.clone(), || {
                                 with_session_counters(counters.0, counters.1, || {
                                     run_query_with_metrics(op, &mut &*pager, params)
                                 })
@@ -377,6 +380,22 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
                     ref schema,
                     ref name,
                     ref arg,
+                } if name.eq_ignore_ascii_case("temp_store") => {
+                    crate::execution::pragma::validate_pragma_schema(schema.as_deref())?;
+                    if let Some(arg) = arg {
+                        self.temp_store = crate::execution::pragma::parse_temp_store_arg(arg)?;
+                        results.push(ExecutionResult::Ok);
+                    } else {
+                        results.push(ExecutionResult::Query(QueryResult {
+                            columns: vec!["temp_store".to_owned()],
+                            rows: vec![vec![super::Value::Integer(self.temp_store.as_i64())]],
+                        }));
+                    }
+                }
+                Statement::Pragma {
+                    ref schema,
+                    ref name,
+                    ref arg,
                 } if name.eq_ignore_ascii_case("max_operator_memory") => {
                     crate::execution::pragma::validate_pragma_schema(schema.as_deref())?;
                     if let Some(arg) = arg {
@@ -520,10 +539,10 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
         stmt: Statement,
     ) -> Result<ExecutionResult, EngineError> {
         let sync_mode = self.tx_manager.sync_mode();
+        let spill_config = self.spill_config();
         let schema = &mut self.schema;
         let tx_manager = &mut self.tx_manager;
         let counters = self.session_counters;
-        let mem_limit = self.max_operator_memory;
         let (outcome, exec_stats) =
             tx_manager.with_shared_read_validated(|pager, validation| {
                 schema.refresh_from_pager(pager, validation.schema_cookie)?;
@@ -534,7 +553,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
                 match physical {
                     PhysicalPlan::Query(op) => {
                         let (query, exec_stats) =
-                            crate::execution::with_operator_memory_budget(mem_limit, || {
+                            crate::execution::with_spill_context(spill_config.clone(), || {
                                 with_session_counters(counters.0, counters.1, || {
                                     run_query_with_metrics(&op, &mut &*pager, &[])
                                 })
@@ -581,6 +600,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
     ) -> Result<ExecutionResult, EngineError> {
         let mut ops = Vec::new();
         let mut counters = self.session_counters;
+        let spill_config = self.spill_config();
         let outcome = {
             let mut tx = self.tx_manager.begin()?;
             tx.set_autocommit(true);
@@ -612,17 +632,19 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
                         p.plan_calls += 1;
                     });
                 }
-                let res = super::trigger::with_recursive_triggers(self.recursive_triggers, || {
-                    execute_in_tx_ref(
-                        &mut tx,
-                        &mut self.schema,
-                        &mut self.last_execution_stats,
-                        &mut counters,
-                        &plan,
-                        &mut ops,
-                        &[],
-                        self.foreign_keys_enabled,
-                    )
+                let res = crate::execution::with_spill_context(spill_config, || {
+                    super::trigger::with_recursive_triggers(self.recursive_triggers, || {
+                        execute_in_tx_ref(
+                            &mut tx,
+                            &mut self.schema,
+                            &mut self.last_execution_stats,
+                            &mut counters,
+                            &plan,
+                            &mut ops,
+                            &[],
+                            self.foreign_keys_enabled,
+                        )
+                    })
                 });
                 if res.is_err() && super::trigger::is_raise_rollback() {
                     super::trigger::clear_pending_raise();
@@ -680,6 +702,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
 
         let started_with_savepoint = initial_savepoint.is_some();
         let mut counters = self.session_counters;
+        let spill_config = self.spill_config();
         let outcome = {
             let rtx = self.tx_manager.begin_read()?;
             let cookie = rtx.current_schema_cookie();
@@ -883,16 +906,18 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
                         }
                     }
                     other => {
-                        match execute_in_deferred_tx(
-                            &mut active,
-                            &mut self.schema,
-                            &mut self.last_execution_stats,
-                            &mut counters,
-                            &other,
-                            &mut insert_ops,
-                            &[],
-                            self.foreign_keys_enabled,
-                        ) {
+                        match crate::execution::with_spill_context(spill_config.clone(), || {
+                            execute_in_deferred_tx(
+                                &mut active,
+                                &mut self.schema,
+                                &mut self.last_execution_stats,
+                                &mut counters,
+                                &other,
+                                &mut insert_ops,
+                                &[],
+                                self.foreign_keys_enabled,
+                            )
+                        }) {
                             Ok(res) => results.push(res),
                             Err(err) => {
                                 end = BlockEnd::Failed(err);

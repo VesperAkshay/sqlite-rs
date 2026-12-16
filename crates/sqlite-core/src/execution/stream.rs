@@ -317,6 +317,7 @@ macro_rules! build_stream_body {
                     probe_keys: Vec::with_capacity(hash_keys.len()),
                     next_entry_idx: None,
                     matched: false,
+                    spilled_results: None,
                 }))
             }
             PhysicalOperator::SubqueryScan { input, .. } => {
@@ -989,9 +990,11 @@ struct HashJoinStream<'op, R: QueryReader> {
     probe_keys: Vec<Value>,
     next_entry_idx: Option<usize>,
     matched: bool,
+    spilled_results: Option<std::vec::IntoIter<Vec<Value>>>,
 }
 
 impl<R: QueryReader> HashJoinStream<'_, R> {
+    #[allow(clippy::too_many_lines)]
     fn build_hash_table(
         &mut self,
         ctx: &mut ExecutorSubqueryContext<'_, R>,
@@ -1042,7 +1045,118 @@ impl<R: QueryReader> HashJoinStream<'_, R> {
                 .saturating_add(super::estimate_row_bytes(&brow))
                 .saturating_add(super::estimate_row_bytes(&keys))
                 .saturating_add(std::mem::size_of::<HashBuildEntry>());
-            super::check_operator_memory("HashJoin", buffered_bytes)?;
+            let spill_cfg = super::current_spill_config();
+            if spill_cfg.check_or_should_spill("HashJoin", buffered_bytes)? {
+                let mut spill_join = super::spill::hash_join::SpillableHashJoin::new(
+                    self.join_type,
+                    self.build_on_left,
+                    self.left_columns.len(),
+                    self.right_columns.len(),
+                    self.hash_keys.to_vec(),
+                    self.side_affs.clone(),
+                    spill_cfg,
+                    super::current_spill_tracker(),
+                );
+                let existing_rows = std::mem::take(&mut self.build_rows);
+                let existing_entries = std::mem::take(&mut self.entries);
+                self.heads.clear();
+                for (existing_row, entry) in existing_rows.into_iter().zip(existing_entries) {
+                    spill_join.push_build_row(existing_row, entry.keys)?;
+                }
+                spill_join.push_build_row(brow, keys)?;
+                while let Some(next_brow) = bstream.next_row(ctx)? {
+                    let mut bkeys = Vec::with_capacity(self.hash_keys.len());
+                    let mut b_has_null = false;
+                    for (k, hk) in self.hash_keys.iter().enumerate() {
+                        let (expr, aff) = if self.build_on_left {
+                            (&hk.left_expr, self.side_affs[k].0)
+                        } else {
+                            (&hk.right_expr, self.side_affs[k].1)
+                        };
+                        let params = ctx.params;
+                        let sq = if ctx.has_active_scope(self.outer) {
+                            Some(SubqueryEnv {
+                                driver: ctx,
+                                outer: self.outer,
+                            })
+                        } else {
+                            None
+                        };
+                        let raw = eval_bound_expr_with_sq(
+                            expr,
+                            build_cols,
+                            &next_brow,
+                            &[],
+                            &[],
+                            params,
+                            sq,
+                        )?;
+                        let val = apply_optional_value_affinity(aff, raw);
+                        if matches!(val, Value::Null) {
+                            b_has_null = true;
+                            break;
+                        }
+                        bkeys.push(val);
+                    }
+                    if !b_has_null {
+                        spill_join.push_build_row(next_brow, bkeys)?;
+                    }
+                }
+                let probe_cols: &[BoundColumn] = if self.build_on_left {
+                    &self.right_columns
+                } else {
+                    &self.left_columns
+                };
+                while let Some(prow) = self.probe_stream.next_row(ctx)? {
+                    let mut pkeys = Vec::with_capacity(self.hash_keys.len());
+                    for (k, hk) in self.hash_keys.iter().enumerate() {
+                        let (expr, aff) = if self.build_on_left {
+                            (&hk.right_expr, self.side_affs[k].1)
+                        } else {
+                            (&hk.left_expr, self.side_affs[k].0)
+                        };
+                        let params = ctx.params;
+                        let sq = if ctx.has_active_scope(self.outer) {
+                            Some(SubqueryEnv {
+                                driver: ctx,
+                                outer: self.outer,
+                            })
+                        } else {
+                            None
+                        };
+                        let raw =
+                            eval_bound_expr_with_sq(expr, probe_cols, &prow, &[], &[], params, sq)?;
+                        let val = apply_optional_value_affinity(aff, raw);
+                        pkeys.push(val);
+                    }
+                    spill_join.push_probe_row(prow, pkeys)?;
+                }
+                let residual_pred = self.residual_on.as_deref();
+                let joined_cols = &self.joined_cols;
+                let outer = self.outer;
+                let results = spill_join.finish_with_residual(|combined| match residual_pred {
+                    Some(pred) => {
+                        let params = ctx.params;
+                        let sq = if ctx.has_active_scope(outer) {
+                            Some(SubqueryEnv { driver: ctx, outer })
+                        } else {
+                            None
+                        };
+                        Ok(is_truthy(&eval_bound_expr_with_sq(
+                            pred,
+                            joined_cols,
+                            combined,
+                            &[],
+                            &[],
+                            params,
+                            sq,
+                        )?))
+                    }
+                    None => Ok(true),
+                })?;
+                self.spilled_results = Some(results.into_iter());
+                return Ok(());
+            }
             let row_idx = self.build_rows.len();
             self.build_rows.push(brow);
             let hash = hash_join_keys(&keys, &self.hash_keys);
@@ -1065,6 +1179,9 @@ impl<R: QueryReader> RowStream<R> for HashJoinStream<'_, R> {
         ctx: &mut ExecutorSubqueryContext<'_, R>,
     ) -> Result<Option<Vec<Value>>, EngineError> {
         self.build_hash_table(ctx)?;
+        if let Some(ref mut iter) = self.spilled_results {
+            return Ok(iter.next());
+        }
 
         let probe_cols: &[BoundColumn] = if self.build_on_left {
             &self.right_columns

@@ -5,14 +5,13 @@ use std::cmp::Ordering;
 use sqlite_types::{Collation, Value};
 
 use crate::execution::aggregate::{
-    Accumulator, StreamingAggregator, compare_sort_keys, resolve_order_by_collations, sort_entries,
+    Accumulator, StreamingAggregator, compare_sort_keys, resolve_order_by_collations,
 };
 use crate::execution::expression::{
     AggregateBinding, SubqueryEnv, eval_bound_expr_with_sq, is_truthy,
 };
 use crate::execution::{
-    EngineError, ExecutionStats, QueryResult, check_operator_memory, estimate_row_bytes,
-    estimate_value_bytes,
+    EngineError, ExecutionStats, QueryResult, estimate_row_bytes, estimate_value_bytes,
 };
 use crate::planner::{PlannedWindow, ProjectedColumn, WindowAggregateSpec};
 use crate::schema::BoundColumn;
@@ -39,6 +38,8 @@ pub(crate) fn eval_window_with_sq(
     mut sq: Option<SubqueryEnv<'_, '_>>,
 ) -> Result<QueryResult, EngineError> {
     let headers: Vec<String> = projections.iter().map(|c| c.name.clone()).collect();
+    let spill_cfg = crate::execution::current_spill_config();
+    let spill_tracker = crate::execution::current_spill_tracker();
     let mut used_bytes = 0usize;
 
     let (inputs, agg_exprs): (Vec<RowInput>, &[Expr]) = if let Some(agg_spec) = aggregate {
@@ -64,7 +65,7 @@ pub(crate) fn eval_window_with_sq(
             used_bytes = used_bytes
                 .saturating_add(estimate_row_bytes(&row))
                 .saturating_add(estimate_row_bytes(&agg_values));
-            check_operator_memory("Window", used_bytes)?;
+            spill_cfg.check_or_should_spill("Window", used_bytes)?;
             out.push(RowInput { row, agg_values });
         }
         (out, agg_spec.aggregates.as_slice())
@@ -72,7 +73,7 @@ pub(crate) fn eval_window_with_sq(
         let mut out = Vec::with_capacity(source_rows.len());
         for row in source_rows {
             used_bytes = used_bytes.saturating_add(estimate_row_bytes(&row));
-            check_operator_memory("Window", used_bytes)?;
+            spill_cfg.check_or_should_spill("Window", used_bytes)?;
             out.push(RowInput {
                 row,
                 agg_values: Vec::new(),
@@ -95,7 +96,7 @@ pub(crate) fn eval_window_with_sq(
             .saturating_mul(windows.len())
             .saturating_mul(std::mem::size_of::<Value>()),
     );
-    check_operator_memory("Window", used_bytes)?;
+    spill_cfg.check_or_should_spill("Window", used_bytes)?;
 
     // Group windows that share identical (partition_by, order_by) so we sort once per spec.
     let mut groups: Vec<Vec<usize>> = Vec::new();
@@ -147,8 +148,68 @@ pub(crate) fn eval_window_with_sq(
                 key_bytes = key_bytes.saturating_add(estimate_value_bytes(&v));
                 okeys.push(v);
             }
-            check_operator_memory("Window", used_bytes.saturating_add(key_bytes))?;
+            spill_cfg.check_or_should_spill("Window", used_bytes.saturating_add(key_bytes))?;
             entries.push((row_id, pkeys, okeys));
+        }
+
+        if spill_cfg.check_or_should_spill("Window", used_bytes.saturating_add(key_bytes))? {
+            let win_entries: Vec<crate::execution::spill::window::WindowEntry> = entries
+                .into_iter()
+                .map(|(row_id, pkeys, okeys)| (row_id as u64, Vec::new(), pkeys, okeys))
+                .collect();
+            let partitioner = crate::execution::spill::window::SpillableWindowPartitions::new(
+                spill_cfg.clone(),
+                spill_tracker.clone(),
+            );
+            let mut sort_stats = ExecutionStats::default();
+            partitioner.sort_and_partition(
+                win_entries,
+                rep_spec.partition_by.len(),
+                &rep_spec.order_by,
+                &order_collations,
+                &mut sort_stats,
+                |part_slice_u64| {
+                    let part_slice: Vec<(usize, Vec<Value>, Vec<Value>)> = part_slice_u64
+                        .iter()
+                        .map(|(rid, _, okeys)| {
+                            (
+                                usize::try_from(*rid).unwrap_or(usize::MAX),
+                                Vec::new(),
+                                okeys.clone(),
+                            )
+                        })
+                        .collect();
+                    let (peer_group_id, group_bounds) =
+                        compute_peer_groups(&part_slice, &rep_spec.order_by, &order_collations);
+                    for &win_idx in &group {
+                        let pw = &windows[win_idx];
+                        let Expr::Window(ref call) = pw.expr else {
+                            continue;
+                        };
+                        eval_window_over_partition(
+                            win_idx,
+                            call,
+                            &pw.spec,
+                            &part_slice,
+                            &peer_group_id,
+                            &group_bounds,
+                            &order_collations,
+                            &inputs,
+                            row_columns,
+                            agg_exprs,
+                            params,
+                            stats,
+                            sq.as_mut().map(SubqueryEnv::reborrow),
+                            &mut win_values,
+                        )?;
+                    }
+                    Ok(())
+                },
+            )?;
+            stats.sort_comparisons = stats
+                .sort_comparisons
+                .saturating_add(sort_stats.sort_comparisons);
+            continue;
         }
 
         if !rep_spec.partition_by.is_empty() || !rep_spec.order_by.is_empty() {
@@ -266,13 +327,25 @@ pub(crate) fn eval_window_with_sq(
         out_entries.push((projected, sort_keys));
     }
 
-    if !order_by.is_empty() {
-        sort_entries(&mut out_entries, order_by, &order_collations, stats);
-    }
+    let rows = if order_by.is_empty() {
+        out_entries.into_iter().map(|(r, _)| r).collect()
+    } else {
+        let mut sorter = crate::execution::spill::sort::ExternalSorter::new(
+            order_by.to_vec(),
+            order_collations,
+            None,
+            spill_cfg,
+            spill_tracker,
+        );
+        for (row, keys) in out_entries {
+            sorter.push(row, keys)?;
+        }
+        sorter.finish_into_rows(stats)?
+    };
 
     Ok(QueryResult {
         columns: headers,
-        rows: out_entries.into_iter().map(|(r, _)| r).collect(),
+        rows,
     })
 }
 

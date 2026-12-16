@@ -2,9 +2,9 @@
 
 use std::cell::Cell;
 use std::cmp::Ordering;
+use std::collections::BinaryHeap;
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{BTreeSet, BinaryHeap};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
@@ -835,6 +835,8 @@ pub(crate) struct StreamingAggregator<'a> {
     scalar_sample: Option<Vec<Value>>,
     group_table: BorrowedGroupTable,
     buffered_bytes: usize,
+    needed_cols: Vec<bool>,
+    spill_partitioner: Option<super::spill::group::SpillableGroupPartitioner>,
 }
 
 impl<'a> StreamingAggregator<'a> {
@@ -875,6 +877,15 @@ impl<'a> StreamingAggregator<'a> {
             None
         };
 
+        let needed_cols = compute_aggregate_needed_cols(
+            row_columns,
+            group_by,
+            aggregates,
+            having,
+            projections,
+            order_by,
+        )?;
+
         Ok(Self {
             row_columns,
             group_by,
@@ -887,6 +898,8 @@ impl<'a> StreamingAggregator<'a> {
             scalar_sample: None,
             group_table: BorrowedGroupTable::new(),
             buffered_bytes: 0,
+            needed_cols,
+            spill_partitioner: None,
         })
     }
 
@@ -959,6 +972,42 @@ impl<'a> StreamingAggregator<'a> {
                 if let Some(idx) = self.group_table.find(&self.buckets, hash, key_slice) {
                     idx
                 } else {
+                    let next_bytes = self
+                        .buffered_bytes
+                        .saturating_add(std::mem::size_of::<GroupBucket>())
+                        .saturating_add(self.row_columns.len() * std::mem::size_of::<Value>())
+                        .saturating_add(64);
+                    if self.spill_partitioner.is_some()
+                        || super::current_spill_config()
+                            .check_or_should_spill("Aggregate", next_bytes)?
+                    {
+                        let partitioner = self.spill_partitioner.get_or_insert_with(|| {
+                            super::spill::group::SpillableGroupPartitioner::new(
+                                vec![Collation::Binary; self.group_by.len()],
+                                super::current_spill_config(),
+                                super::current_spill_tracker(),
+                            )
+                        });
+                        let owned_key = val.into_owned_counted(owned_allocs);
+                        let mut full_row = Vec::with_capacity(self.row_columns.len());
+                        for (idx, &needed) in self
+                            .needed_cols
+                            .iter()
+                            .enumerate()
+                            .take(self.row_columns.len())
+                        {
+                            if needed {
+                                full_row.push(
+                                    EvalVal::Borrowed(row.col_ref(idx)?)
+                                        .into_owned_counted(owned_allocs),
+                                );
+                            } else {
+                                full_row.push(Value::Null);
+                            }
+                        }
+                        partitioner.push_row(vec![owned_key], full_row)?;
+                        return Ok(());
+                    }
                     let owned_key = GroupKey::Single(val.into_owned_counted(owned_allocs));
                     let sample_row = materialize_sample_row(
                         row,
@@ -971,7 +1020,6 @@ impl<'a> StreamingAggregator<'a> {
                         .saturating_add(std::mem::size_of::<GroupBucket>())
                         .saturating_add(super::estimate_row_bytes(&sample_row))
                         .saturating_add(64);
-                    super::check_operator_memory("Aggregate", self.buffered_bytes)?;
                     let idx = self.buckets.len();
                     self.buckets.push(GroupBucket {
                         key: owned_key,
@@ -1006,6 +1054,43 @@ impl<'a> StreamingAggregator<'a> {
         let bucket_idx = if let Some(idx) = self.group_table.find(&self.buckets, hash, &key_vals) {
             idx
         } else {
+            let next_bytes = self
+                .buffered_bytes
+                .saturating_add(std::mem::size_of::<GroupBucket>())
+                .saturating_add(self.row_columns.len() * std::mem::size_of::<Value>())
+                .saturating_add(self.group_by.len() * std::mem::size_of::<Value>());
+            if self.spill_partitioner.is_some()
+                || super::current_spill_config().check_or_should_spill("Aggregate", next_bytes)?
+            {
+                let partitioner = self.spill_partitioner.get_or_insert_with(|| {
+                    super::spill::group::SpillableGroupPartitioner::new(
+                        vec![Collation::Binary; self.group_by.len()],
+                        super::current_spill_config(),
+                        super::current_spill_tracker(),
+                    )
+                });
+                let owned_keys: Vec<Value> = key_vals
+                    .into_iter()
+                    .map(|v| v.into_owned_counted(owned_allocs))
+                    .collect();
+                let mut full_row = Vec::with_capacity(self.row_columns.len());
+                for (idx, &needed) in self
+                    .needed_cols
+                    .iter()
+                    .enumerate()
+                    .take(self.row_columns.len())
+                {
+                    if needed {
+                        full_row.push(
+                            EvalVal::Borrowed(row.col_ref(idx)?).into_owned_counted(owned_allocs),
+                        );
+                    } else {
+                        full_row.push(Value::Null);
+                    }
+                }
+                partitioner.push_row(owned_keys, full_row)?;
+                return Ok(());
+            }
             let owned_key = GroupKey::from_refs(key_vals, owned_allocs);
             let sample_row = materialize_sample_row(
                 row,
@@ -1018,7 +1103,6 @@ impl<'a> StreamingAggregator<'a> {
                 .saturating_add(std::mem::size_of::<GroupBucket>())
                 .saturating_add(super::estimate_row_bytes(&sample_row))
                 .saturating_add(self.group_by.len() * std::mem::size_of::<Value>());
-            super::check_operator_memory("Aggregate", self.buffered_bytes)?;
             let idx = self.buckets.len();
             self.buckets.push(GroupBucket {
                 key: owned_key,
@@ -1052,7 +1136,7 @@ impl<'a> StreamingAggregator<'a> {
         self.finalize_with_sq(having, projections, order_by, params, stats, None)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub(crate) fn finalize_with_sq(
         mut self,
         having: Option<&Expr>,
@@ -1082,7 +1166,20 @@ impl<'a> StreamingAggregator<'a> {
         };
 
         let mut entries = Vec::with_capacity(buckets.len());
-        for bucket in buckets {
+        let mut sorter = if order_by.is_empty() {
+            None
+        } else {
+            let collations = resolve_order_by_collations(self.row_columns, projections, order_by);
+            Some(super::spill::sort::ExternalSorter::new(
+                order_by.to_vec(),
+                collations,
+                None,
+                super::current_spill_config(),
+                super::current_spill_tracker(),
+            ))
+        };
+
+        let mut emit_bucket = |bucket: GroupBucket| -> Result<(), EngineError> {
             let values: Vec<Value> = bucket
                 .accumulators
                 .into_iter()
@@ -1125,36 +1222,108 @@ impl<'a> StreamingAggregator<'a> {
                     sq.as_mut().map(SubqueryEnv::reborrow),
                 )?;
                 if !is_truthy(&cond) {
-                    continue;
+                    return Ok(());
                 }
             }
 
-            let mut sort_keys = Vec::with_capacity(order_by.len());
-            for item in order_by {
-                sort_keys.push(eval_bound_expr_with_sq(
-                    &item.expr,
-                    self.row_columns,
-                    &bucket.sample_row,
-                    &aliases,
-                    &bindings,
-                    params,
-                    sq.as_mut().map(SubqueryEnv::reborrow),
-                )?);
+            if let Some(ref mut ext_sorter) = sorter {
+                let mut sort_keys = Vec::with_capacity(order_by.len());
+                for item in order_by {
+                    sort_keys.push(eval_bound_expr_with_sq(
+                        &item.expr,
+                        self.row_columns,
+                        &bucket.sample_row,
+                        &aliases,
+                        &bindings,
+                        params,
+                        sq.as_mut().map(SubqueryEnv::reborrow),
+                    )?);
+                }
+                ext_sorter.push(projected, sort_keys)?;
+            } else {
+                entries.push(projected);
             }
-            entries.push((projected, sort_keys));
+            Ok(())
+        };
+
+        for bucket in buckets {
+            emit_bucket(bucket)?;
         }
 
-        if !order_by.is_empty() {
-            let collations = resolve_order_by_collations(self.row_columns, projections, order_by);
-            sort_entries(&mut entries, order_by, &collations, stats);
+        if let Some(partitioner) = self.spill_partitioner.take() {
+            let row_columns = self.row_columns;
+            let aggregates = self.aggregates;
+            let agg_sources = &self.agg_sources;
+            let sample_cols = &self.sample_cols;
+            let mut dummy_allocs = 0u64;
+            partitioner.for_each_partition(|iter| {
+                let mut part_buckets: Vec<GroupBucket> = Vec::new();
+                let mut part_table = BorrowedGroupTable::new();
+                for item in iter {
+                    let (gkeys, full_row) = item?;
+                    let key_refs: Vec<EvalVal<'_>> = gkeys
+                        .iter()
+                        .map(|v| EvalVal::Borrowed(v.as_ref()))
+                        .collect();
+                    let hash = hash_key_refs(&key_refs);
+                    let b_idx = if let Some(idx) = part_table.find(&part_buckets, hash, &key_refs) {
+                        idx
+                    } else {
+                        let owned_key = if gkeys.len() == 1 {
+                            GroupKey::Single(gkeys.into_iter().next().unwrap_or(Value::Null))
+                        } else {
+                            GroupKey::Multi(gkeys)
+                        };
+                        let slice = full_row.as_slice();
+                        let sample_row = materialize_sample_row(
+                            &slice,
+                            row_columns.len(),
+                            sample_cols,
+                            &mut dummy_allocs,
+                        )?;
+                        let idx = part_buckets.len();
+                        part_buckets.push(GroupBucket {
+                            key: owned_key,
+                            hash,
+                            sample_row,
+                            accumulators: init_accumulators(aggregates)?,
+                        });
+                        part_table.insert(&part_buckets, idx);
+                        idx
+                    };
+                    let bucket = &mut part_buckets[b_idx];
+                    let slice = full_row.as_slice();
+                    for ((acc, expr), &src) in bucket
+                        .accumulators
+                        .iter_mut()
+                        .zip(aggregates)
+                        .zip(agg_sources)
+                    {
+                        acc.step_fast(expr, src, row_columns, &slice, params, &mut dummy_allocs)?;
+                    }
+                }
+                for bucket in part_buckets {
+                    emit_bucket(bucket)?;
+                }
+                Ok(())
+            })?;
+            stats.owned_values_allocated =
+                stats.owned_values_allocated.saturating_add(dummy_allocs);
         }
+
+        let rows = if let Some(ext_sorter) = sorter {
+            ext_sorter.finish_into_rows(stats)?
+        } else {
+            entries
+        };
 
         Ok(QueryResult {
             columns: headers,
-            rows: entries.into_iter().map(|(r, _)| r).collect(),
+            rows,
         })
     }
 
+    #[allow(clippy::too_many_lines)]
     pub(crate) fn finalize_groups_with_sq(
         mut self,
         having: Option<&Expr>,
@@ -1180,7 +1349,7 @@ impl<'a> StreamingAggregator<'a> {
         };
 
         let mut groups = Vec::with_capacity(buckets.len());
-        for bucket in buckets {
+        let mut emit_group = |bucket: GroupBucket| -> Result<(), EngineError> {
             let values: Vec<Value> = bucket
                 .accumulators
                 .into_iter()
@@ -1203,10 +1372,74 @@ impl<'a> StreamingAggregator<'a> {
                     sq.as_mut().map(SubqueryEnv::reborrow),
                 )?;
                 if !is_truthy(&cond) {
-                    continue;
+                    return Ok(());
                 }
             }
             groups.push((bucket.sample_row, values));
+            Ok(())
+        };
+
+        for bucket in buckets {
+            emit_group(bucket)?;
+        }
+
+        if let Some(partitioner) = self.spill_partitioner.take() {
+            let row_columns = self.row_columns;
+            let aggregates = self.aggregates;
+            let agg_sources = &self.agg_sources;
+            let sample_cols = &self.sample_cols;
+            let mut dummy_allocs = 0u64;
+            partitioner.for_each_partition(|iter| {
+                let mut part_buckets: Vec<GroupBucket> = Vec::new();
+                let mut part_table = BorrowedGroupTable::new();
+                for item in iter {
+                    let (gkeys, full_row) = item?;
+                    let key_refs: Vec<EvalVal<'_>> = gkeys
+                        .iter()
+                        .map(|v| EvalVal::Borrowed(v.as_ref()))
+                        .collect();
+                    let hash = hash_key_refs(&key_refs);
+                    let b_idx = if let Some(idx) = part_table.find(&part_buckets, hash, &key_refs) {
+                        idx
+                    } else {
+                        let owned_key = if gkeys.len() == 1 {
+                            GroupKey::Single(gkeys.into_iter().next().unwrap_or(Value::Null))
+                        } else {
+                            GroupKey::Multi(gkeys)
+                        };
+                        let slice = full_row.as_slice();
+                        let sample_row = materialize_sample_row(
+                            &slice,
+                            row_columns.len(),
+                            sample_cols,
+                            &mut dummy_allocs,
+                        )?;
+                        let idx = part_buckets.len();
+                        part_buckets.push(GroupBucket {
+                            key: owned_key,
+                            hash,
+                            sample_row,
+                            accumulators: init_accumulators(aggregates)?,
+                        });
+                        part_table.insert(&part_buckets, idx);
+                        idx
+                    };
+                    let bucket = &mut part_buckets[b_idx];
+                    let slice = full_row.as_slice();
+                    for ((acc, expr), &src) in bucket
+                        .accumulators
+                        .iter_mut()
+                        .zip(aggregates)
+                        .zip(agg_sources)
+                    {
+                        acc.step_fast(expr, src, row_columns, &slice, params, &mut dummy_allocs)?;
+                    }
+                }
+                for bucket in part_buckets {
+                    emit_group(bucket)?;
+                }
+                Ok(())
+            })?;
         }
         Ok(groups)
     }
@@ -1422,18 +1655,39 @@ impl TopNCollector {
             .map(|e| e.row)
             .collect()
     }
+
+    pub(crate) fn into_entries(self, stats: &mut ExecutionStats) -> Vec<(Vec<Value>, Vec<Value>)> {
+        stats.sort_comparisons = stats
+            .sort_comparisons
+            .saturating_add(self.meta.comparisons.get());
+        self.heap
+            .into_sorted_vec()
+            .into_iter()
+            .map(|e| (e.row, e.keys))
+            .collect()
+    }
 }
 
 pub(crate) fn deduplicate_rows(rows: Vec<Vec<Value>>) -> Result<Vec<Vec<Value>>, EngineError> {
-    let mut seen: BTreeSet<SqliteGroupKey> = BTreeSet::new();
-    let mut out = Vec::with_capacity(rows.len());
-    let mut buffered_bytes = 0usize;
+    let mut distinct = super::spill::group::SpillableDistinct::new(
+        super::current_spill_config(),
+        super::current_spill_tracker(),
+    );
     for row in rows {
-        if seen.insert(SqliteGroupKey(row.clone())) {
-            buffered_bytes = buffered_bytes.saturating_add(super::estimate_row_bytes(&row) * 2);
-            super::check_operator_memory("Distinct", buffered_bytes)?;
-            out.push(row);
-        }
+        distinct.push_row(row)?;
     }
-    Ok(out)
+    distinct.finish_into_rows()
+}
+
+pub(crate) fn deduplicate_rows_ordered(
+    rows: Vec<Vec<Value>>,
+) -> Result<Vec<Vec<Value>>, EngineError> {
+    let mut distinct = super::spill::group::SpillableDistinct::new_ordered(
+        super::current_spill_config(),
+        super::current_spill_tracker(),
+    );
+    for row in rows {
+        distinct.push_row(row)?;
+    }
+    distinct.finish_into_rows()
 }

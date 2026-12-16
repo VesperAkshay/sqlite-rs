@@ -2,12 +2,12 @@ use super::{
     AggregateBinding, BoundColumn, Cell, CompiledFilter, EngineError, ExecutionStats,
     ExecutorSubqueryContext, Expr, IndexColumnSpec, IndexSeekRequest, JoinType, LazyTableRow,
     OrderByItem, OuterFrame, PhysicalOperator, ProjectedColumn, QueryReader, QueryResult,
-    RecordScratch, ScanControl, StreamingAggregator, SubqueryEnv, TableSchema, TopNCollector,
-    Value, apply_value_affinity, collect_expr_required_cols, compute_aggregate_needed_cols,
+    RecordScratch, ScanControl, StreamingAggregator, SubqueryEnv, TableSchema, Value,
+    apply_value_affinity, collect_expr_required_cols, compute_aggregate_needed_cols,
     eval_bound_expr_ref, eval_bound_expr_with_params, eval_bound_expr_with_sq, eval_row_stream,
     expr_has_column_ref, for_each_index_nested_loop_match, is_plain_count_all, is_truthy,
     materialize_row, max_record_cols_needed, parse_filtered_record, resolve_bound_column_index,
-    resolve_order_by_collations, sort_entries,
+    resolve_order_by_collations,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -227,9 +227,13 @@ pub(super) fn eval_streaming_sort<R: QueryReader>(
     }
     let all_max_cols = max_record_cols_needed(&all_needed, rowid_alias);
 
-    let mut entries = Vec::new();
-    let mut top_n_collector = top_n.map(|k| TopNCollector::new(k, order_by, &collations));
-    let mut buffered_bytes = 0usize;
+    let mut sorter = crate::execution::spill::sort::ExternalSorter::new(
+        order_by.to_vec(),
+        collations,
+        top_n,
+        crate::execution::current_spill_config(),
+        crate::execution::current_spill_tracker(),
+    );
     let mut scratch = RecordScratch::new();
     let decoded_cell = Cell::new(0_u64);
     let mut owned_allocs = 0_u64;
@@ -270,27 +274,14 @@ pub(super) fn eval_streaming_sort<R: QueryReader>(
             let val = eval_bound_expr_ref(&item.expr, row_columns, &lazy, &aliases, &[], params)?;
             sort_keys.push(val.into_owned_counted(&mut owned_allocs));
         }
-        if let Some(ref mut collector) = top_n_collector {
-            collector.push(projected, sort_keys);
-        } else {
-            buffered_bytes = buffered_bytes
-                .saturating_add(crate::execution::estimate_row_bytes(&projected))
-                .saturating_add(crate::execution::estimate_row_bytes(&sort_keys));
-            crate::execution::check_operator_memory("Sort", buffered_bytes)?;
-            entries.push((projected, sort_keys));
-        }
+        sorter.push(projected, sort_keys)?;
         Ok(ScanControl::Continue)
     };
     reader.visit_table_stream_with_metrics(schema.root_page, stats, &mut on_row)?;
 
     stats.values_decoded = stats.values_decoded.saturating_add(decoded_cell.get());
     stats.owned_values_allocated = stats.owned_values_allocated.saturating_add(owned_allocs);
-    let rows = if let Some(collector) = top_n_collector {
-        collector.into_sorted_rows(stats)
-    } else {
-        sort_entries(&mut entries, order_by, &collations, stats);
-        entries.into_iter().map(|(row, _)| row).collect()
-    };
+    let rows = sorter.finish_into_rows(stats)?;
     Ok(QueryResult {
         columns: headers,
         rows,
