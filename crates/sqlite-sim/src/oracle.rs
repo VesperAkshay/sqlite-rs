@@ -36,10 +36,12 @@ pub enum OracleOutcome {
 
 /// Resolves the `sqlite3` reference executable path across Windows, Linux, and macOS.
 ///
-/// Matches `crates/sqlite-core/tests/common/mod.rs` search precedence cleanly:
+/// Precedence:
 /// 1. `SQLITE3_BIN`
 /// 2. `upstream/sqlite-build/sqlite3(.exe)`
-/// 3. `sqlite3` on `PATH` (including Chocolatey shim unwrap on Windows)
+/// 3. On macOS, Homebrew SQLite (`/opt/homebrew/opt/sqlite/bin`, `/usr/local/opt/sqlite/bin`)
+/// 4. `sqlite3` on `PATH` (skipping Android SDK `platform-tools`, unwrapping Chocolatey shims)
+/// 5. Platform fallbacks (`C:\msys64\ucrt64\bin\sqlite3.exe` on Windows, `/usr/bin/sqlite3` on Unix)
 #[must_use]
 pub fn resolve_sqlite3_bin() -> PathBuf {
     if let Ok(explicit) = std::env::var("SQLITE3_BIN")
@@ -53,10 +55,10 @@ pub fn resolve_sqlite3_bin() -> PathBuf {
         .canonicalize()
         .unwrap_or_else(|_| PathBuf::from("."));
     let build_dir = root.join("upstream/sqlite-build");
-    let candidates = if cfg!(windows) {
-        ["sqlite3.exe", "sqlite3"]
+    let candidates: &[&str] = if cfg!(windows) {
+        &["sqlite3.exe", "sqlite3"]
     } else {
-        ["sqlite3", "sqlite3.exe"]
+        &["sqlite3", "sqlite3.exe"]
     };
     for name in candidates {
         let candidate = build_dir.join(name);
@@ -65,18 +67,61 @@ pub fn resolve_sqlite3_bin() -> PathBuf {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    {
+        let brew_dirs = [
+            PathBuf::from("/opt/homebrew/opt/sqlite/bin"),
+            PathBuf::from("/usr/local/opt/sqlite/bin"),
+        ];
+        if let Some(found) = find_sqlite3_in_paths(&brew_dirs, candidates) {
+            return found;
+        }
+    }
+
     if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            for name in candidates {
-                let candidate = dir.join(name);
-                if candidate.is_file() {
-                    return unwrap_chocolatey_shim(candidate);
-                }
-            }
+        let dirs: Vec<PathBuf> = std::env::split_paths(&path_var).collect();
+        if let Some(found) = find_sqlite3_in_paths(&dirs, candidates) {
+            return found;
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        let msys = PathBuf::from(r"C:\msys64\ucrt64\bin\sqlite3.exe");
+        if msys.is_file() {
+            return msys;
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        let usr_bin = PathBuf::from("/usr/bin/sqlite3");
+        if usr_bin.is_file() {
+            return usr_bin;
         }
     }
 
     build_dir.join(candidates[0])
+}
+
+fn is_android_sdk_path(path: &Path) -> bool {
+    let lower = path.to_string_lossy().to_ascii_lowercase();
+    lower.contains("android") && (lower.contains("sdk") || lower.contains("platform-tools"))
+}
+
+fn find_sqlite3_in_paths(dirs: &[PathBuf], candidates: &[&str]) -> Option<PathBuf> {
+    for dir in dirs {
+        for name in candidates {
+            let candidate = dir.join(name);
+            if is_android_sdk_path(&candidate) {
+                continue;
+            }
+            if candidate.is_file() {
+                return Some(unwrap_chocolatey_shim(candidate));
+            }
+        }
+    }
+    None
 }
 
 fn unwrap_chocolatey_shim(candidate: PathBuf) -> PathBuf {
@@ -304,19 +349,19 @@ fn build_epoch_script(
     let mut line_num = 1_usize;
     let mut line_to_step = BTreeMap::new();
 
+    if is_initial_epoch || !is_disk {
+        match auto_vacuum {
+            sqlite_types::AutoVacuumMode::None => script.push_str("PRAGMA auto_vacuum = NONE;\n"),
+            sqlite_types::AutoVacuumMode::Full => script.push_str("PRAGMA auto_vacuum = FULL;\n"),
+            sqlite_types::AutoVacuumMode::Incremental => {
+                script.push_str("PRAGMA auto_vacuum = INCREMENTAL;\n");
+            }
+        }
+        script.push_str("PRAGMA legacy_alter_table = OFF;\n");
+        line_num += 2;
+    }
     if is_disk {
         if is_initial_epoch {
-            match auto_vacuum {
-                sqlite_types::AutoVacuumMode::None => {}
-                sqlite_types::AutoVacuumMode::Full => {
-                    script.push_str("PRAGMA auto_vacuum = FULL;\n");
-                    line_num += 1;
-                }
-                sqlite_types::AutoVacuumMode::Incremental => {
-                    script.push_str("PRAGMA auto_vacuum = INCREMENTAL;\n");
-                    line_num += 1;
-                }
-            }
             match journal_mode {
                 SimJournalMode::Delete => script.push_str("PRAGMA journal_mode = DELETE;\n"),
                 SimJournalMode::Wal => script.push_str("PRAGMA journal_mode = WAL;\n"),
@@ -548,4 +593,44 @@ fn parse_hex_blob_field(line: &str, bytes: &[u8], start: usize) -> Result<(Value
         out.push((hi << 4) | lo);
     }
     Ok((Value::Blob(out), pos + 1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filters_out_android_sdk_sqlite_paths() {
+        let temp = std::env::temp_dir().join(format!("sim-oracle-test-{}", std::process::id()));
+        let android_dir = temp.join("Android").join("sdk").join("platform-tools");
+        let good_dir = temp.join("usr").join("bin");
+        std::fs::create_dir_all(&android_dir).unwrap();
+        std::fs::create_dir_all(&good_dir).unwrap();
+        let android_bin = android_dir.join("sqlite3");
+        let good_bin = good_dir.join("sqlite3");
+        std::fs::write(&android_bin, b"").unwrap();
+        std::fs::write(&good_bin, b"").unwrap();
+
+        assert!(is_android_sdk_path(&android_bin));
+        assert!(!is_android_sdk_path(&good_bin));
+        assert_eq!(
+            find_sqlite3_in_paths(&[android_dir, good_dir], &["sqlite3"]),
+            Some(good_bin)
+        );
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn epoch_script_normalizes_auto_vacuum_and_legacy_alter_table() {
+        let (script, _) = build_epoch_script(
+            &[],
+            true,
+            true,
+            SimJournalMode::Wal,
+            sqlite_types::AutoVacuumMode::None,
+        );
+        assert!(script.contains("PRAGMA auto_vacuum = NONE;\n"));
+        assert!(script.contains("PRAGMA legacy_alter_table = OFF;\n"));
+        assert!(script.contains("PRAGMA journal_mode = WAL;\n"));
+    }
 }
