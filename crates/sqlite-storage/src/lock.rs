@@ -100,7 +100,7 @@ pub(crate) fn transition_lock(
     let desired_os = compute_aggregate_os_lock(&state.handles);
     if desired_os != state.os_lock {
         if let Err(err) = reconcile_os_lock(key, state, desired_os, os_file) {
-            if current == LockLevel::Unlocked {
+            if state.os_lock.is_none() || current == LockLevel::Unlocked {
                 state.handles.remove(&handle_id);
             } else {
                 state.handles.insert(handle_id, current);
@@ -229,11 +229,9 @@ fn release_sidecar_lock(holder: File, path: Option<PathBuf>) {
     }
     #[cfg(not(unix))]
     {
+        let _ = path;
         let _ = holder.unlock();
         drop(holder);
-        if let Some(p) = path {
-            let _ = std::fs::remove_file(p);
-        }
     }
 }
 
@@ -317,7 +315,9 @@ fn reconcile_os_lock(
         let mut acquired_pen = false;
 
         if prev_os.is_none() {
-            if let LockKey::File(db_path) = key {
+            if state.pen_holder.is_none()
+                && let LockKey::File(db_path) = key
+            {
                 probe_pending_absent(&pending_lock_path_for(db_path))?;
             }
             let holder = file.try_clone()?;
@@ -388,6 +388,24 @@ fn reconcile_os_lock(
                                 state.os_holder = Some(old_holder);
                             } else {
                                 state.os_lock = None;
+                                if let Some(pen) = state.pen_holder.take() {
+                                    let path = match key {
+                                        LockKey::File(db_path) => {
+                                            Some(pending_lock_path_for(db_path))
+                                        }
+                                        LockKey::Memory(_) => None,
+                                    };
+                                    release_sidecar_lock(pen, path);
+                                }
+                                if let Some(res) = state.res_holder.take() {
+                                    let path = match key {
+                                        LockKey::File(db_path) => {
+                                            Some(reserved_lock_path_for(db_path))
+                                        }
+                                        LockKey::Memory(_) => None,
+                                    };
+                                    release_sidecar_lock(res, path);
+                                }
                             }
                             Err(err)
                         } else {
