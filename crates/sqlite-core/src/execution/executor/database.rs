@@ -262,7 +262,12 @@ impl OpenOptions {
             DatabaseFile::create(path_ref, page_size)?
         };
         let journal = FileJournalStore::for_database(path_ref);
-        let mut tx_manager = TransactionManager::open(store, journal, self.cache_capacity)?;
+        let mut tx_manager = TransactionManager::open_with_busy_timeout(
+            store,
+            journal,
+            self.cache_capacity,
+            self.busy_timeout,
+        )?;
         if !self.busy_timeout.is_zero() {
             tx_manager.set_busy_timeout(self.busy_timeout);
         }

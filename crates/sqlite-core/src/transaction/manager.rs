@@ -39,7 +39,23 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
     /// Returns [`TransactionError`] if locking, hot-journal recovery, WAL recovery,
     /// or pager initialization fails.
     pub fn open(store: S, journal: J, cache_capacity: usize) -> Result<Self, TransactionError> {
-        Self::open_internal(store, journal, None, cache_capacity)
+        Self::open_internal(store, journal, None, cache_capacity, Duration::ZERO)
+    }
+
+    /// Opens a transaction manager with an explicit `busy_timeout` used if an active
+    /// or hot rollback journal is present during startup.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransactionError`] if locking, hot-journal recovery, WAL recovery,
+    /// or pager initialization fails.
+    pub fn open_with_busy_timeout(
+        store: S,
+        journal: J,
+        cache_capacity: usize,
+        busy_timeout: Duration,
+    ) -> Result<Self, TransactionError> {
+        Self::open_internal(store, journal, None, cache_capacity, busy_timeout)
     }
 
     /// Opens a transaction manager using an explicit [`WalStore`] implementation
@@ -55,7 +71,7 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
         wal: Box<dyn WalStore + Send>,
         cache_capacity: usize,
     ) -> Result<Self, TransactionError> {
-        Self::open_internal(store, journal, Some(wal), cache_capacity)
+        Self::open_internal(store, journal, Some(wal), cache_capacity, Duration::ZERO)
     }
 
     fn open_internal(
@@ -63,6 +79,7 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
         mut journal: J,
         custom_wal: Option<Box<dyn WalStore + Send>>,
         cache_capacity: usize,
+        busy_timeout: Duration,
     ) -> Result<Self, TransactionError> {
         let mut last_recovery = RecoveryReport {
             journal_present: false,
@@ -72,14 +89,50 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
         };
 
         if journal.exists()? {
-            store.acquire_lock(LockLevel::Shared)?;
-            let res = (|| -> Result<RecoveryReport, TransactionError> {
-                store.acquire_lock(LockLevel::Pending)?;
-                store.acquire_lock(LockLevel::Exclusive)?;
-                Ok(recover_hot_journal(&mut store, &mut journal)?)
-            })();
-            let _ = store.release_lock();
-            last_recovery = res?;
+            let deadline = Instant::now() + busy_timeout;
+            let mut backoff = Duration::from_millis(1);
+            loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let attempt = (|| -> Result<RecoveryReport, TransactionError> {
+                    store.acquire_lock_with_timeout(LockLevel::Shared, remaining)?;
+                    store.acquire_lock_with_timeout(
+                        LockLevel::Pending,
+                        deadline.saturating_duration_since(Instant::now()),
+                    )?;
+                    store.acquire_lock_with_timeout(
+                        LockLevel::Exclusive,
+                        deadline.saturating_duration_since(Instant::now()),
+                    )?;
+                    if journal.exists()? {
+                        Ok(recover_hot_journal(&mut store, &mut journal)?)
+                    } else {
+                        Ok(RecoveryReport {
+                            journal_present: false,
+                            headers_replayed: 0,
+                            pages_restored: 0,
+                            database_truncated: false,
+                        })
+                    }
+                })();
+                let _ = store.release_lock();
+                match attempt {
+                    Ok(report) => {
+                        last_recovery = report;
+                        break;
+                    }
+                    Err(TransactionError::Storage(StorageError::Busy))
+                        if Instant::now() < deadline =>
+                    {
+                        let sleep_for =
+                            backoff.min(deadline.saturating_duration_since(Instant::now()));
+                        if !sleep_for.is_zero() {
+                            std::thread::sleep(sleep_for);
+                        }
+                        backoff = (backoff * 2).min(Duration::from_millis(10));
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
         }
 
         let (wal, wal_coord) = match custom_wal {
