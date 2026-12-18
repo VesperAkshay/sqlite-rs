@@ -59,7 +59,9 @@ pub(crate) fn build_vacuum_shadow_pages_with_mode<S: PageStore>(
     let effective_mode = target_mode.unwrap_or_else(|| pager.auto_vacuum_mode());
 
     let page_size = pager.page_size();
-    let shadow_store = MemoryPageStore::new_empty(page_size)?;
+    let reserved_bytes_per_page = target_page_one[20];
+    let shadow_store =
+        MemoryPageStore::new_empty_with_reserved(page_size, reserved_bytes_per_page)?;
     let shadow_journal = MemoryJournalStore::new();
     let mut shadow_tx = TransactionManager::open(shadow_store, shadow_journal, 128)?;
     let mut shadow_catalog = Catalog::default();
@@ -215,6 +217,7 @@ fn rebuild_tables_and_rows<S: PageStore>(
             strict,
             without_rowid,
             raw_sql,
+            ..
         } = parse_statement(&table.raw_sql)?
         else {
             return Err(EngineError::Execution(format!(
@@ -289,6 +292,7 @@ fn rebuild_explicit_indexes(
             columns,
             where_clause,
             raw_sql,
+            ..
         } = parse_statement(&index.raw_sql)?
         else {
             return Err(EngineError::Execution(format!(

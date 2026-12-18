@@ -501,22 +501,44 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> WriteTransaction<'_,
     /// Returns [`TransactionError`] if the transaction is not active or any mutation in `ops` fails.
     pub fn execute_mutations(&mut self, ops: &[BtreeMutation]) -> Result<(), TransactionError> {
         self.prepare_btree_mutation()?;
-        if ops.len() > 16 {
-            for chunk in ops.chunks(16) {
-                if self.manager.pager.needs_dirty_spill(8) {
-                    self.maybe_spill_dirty_pages()?;
-                }
-                self.execute_mutation_chunk(chunk)?;
-            }
-            if self.manager.pager.needs_dirty_spill(0) {
+        for chunk in ops.chunks(16) {
+            if self.manager.pager.needs_dirty_spill(8) {
                 self.maybe_spill_dirty_pages()?;
             }
-            return Ok(());
+            match self.execute_mutation_chunk(chunk) {
+                Ok(()) => {}
+                Err(TransactionError::Pager(PagerError::NoEvictableFrame))
+                    if !self.manager.pager.is_in_memory() =>
+                {
+                    self.maybe_spill_dirty_pages()?;
+                    for op in chunk {
+                        if self.manager.pager.needs_dirty_spill(8) {
+                            self.maybe_spill_dirty_pages()?;
+                        }
+                        match self.execute_mutation_chunk(std::slice::from_ref(op)) {
+                            Ok(()) => {}
+                            Err(TransactionError::Pager(PagerError::NoEvictableFrame)) => {
+                                self.maybe_spill_dirty_pages()?;
+                                if let Err(TransactionError::Pager(PagerError::NoEvictableFrame)) =
+                                    self.execute_mutation_chunk(std::slice::from_ref(op))
+                                {
+                                    let prev_max = self.manager.pager.max_dirty_pages();
+                                    let dirty_now = self.manager.pager.dirty_pages().len();
+                                    self.manager
+                                        .pager
+                                        .set_max_dirty_pages(prev_max.max(dirty_now) * 2 + 4096);
+                                    let res = self.execute_mutation_chunk(std::slice::from_ref(op));
+                                    self.manager.pager.set_max_dirty_pages(prev_max);
+                                    res?;
+                                }
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    }
+                }
+                Err(err) => return Err(err),
+            }
         }
-        if self.manager.pager.needs_dirty_spill(8) {
-            self.maybe_spill_dirty_pages()?;
-        }
-        self.execute_mutation_chunk(ops)?;
         if self.manager.pager.needs_dirty_spill(0) {
             self.maybe_spill_dirty_pages()?;
         }

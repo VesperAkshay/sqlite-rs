@@ -2,13 +2,13 @@
 
 ## `sqlite-rs` Original Implementation
 
-All Rust crates in this repository (`sqlite-types`, `sqlite-storage`, `sqlite-pager`, `sqlite-journal`, `sqlite-core`, and `sqlite-cli`) are original `#![forbid(unsafe_code)]` Rust source code licensed under the [MIT License](LICENSE).
+All Rust crates in this repository (`sqlite-types`, `sqlite-storage`, `sqlite-pager`, `sqlite-journal`, `sqlite-core`, `sqlite-cli`, and `sqlite-sim`) are original `#![forbid(unsafe_code)]` Rust source code licensed under the [MIT License](LICENSE).
 
-- **Third-party Rust dependencies**: None. `Cargo.lock` contains only the six workspace crates and depends solely on the Rust standard library (`std`).
+- **Third-party Rust dependencies**: None. `Cargo.lock` contains only the seven workspace crates and depends solely on the Rust standard library (`std`).
 
 ## Upstream SQLite Algorithmic & Format Provenance
 
-`sqlite-rs` implements on-disk compatibility with SQLite Format 3 databases and rollback journals (`DELETE` mode). Selected core database algorithms and binary invariants were informed by studying the public-domain SQLite 3.55.0 C source distribution (`sqlite-autoconf` / `tsrc`), specifically:
+`sqlite-rs` implements on-disk compatibility with SQLite Format 3 databases, rollback journals (`DELETE` mode), and write-ahead logs (`WAL` mode). Selected core database algorithms and binary invariants were informed by studying the public-domain SQLite 3.54.1 / 3.55.0 C source distribution (`sqlite-autoconf` / `tsrc`), specifically:
 
 - **B-tree navigation, record comparison, and binary-search page layout**: `btree.c` (`sqlite3BtreeTableMoveto`, `sqlite3BtreeIndexMoveto`, `sqlite3BtreeUpdateMeta`) and `vdbeaux.c` (`vdbeRecordCompareDebug`, `sqlite3VdbeSerialGet`).
 - **Pager cache validation, change-counter maintenance, and 5-state locking**: `pager.c` (`sqlite3PagerSharedLock`, `pager_write_changecounter`, `pager_incr_changecounter`).

@@ -90,6 +90,9 @@ pub(crate) fn plan_join_pipeline(
                 inner_predicates.push(conj);
                 continue;
             }
+        } else if select.joins.is_empty() && inner_tables.len() == 1 {
+            pushed_single[0].push(conj);
+            continue;
         }
         residual_where.push(conj);
     }

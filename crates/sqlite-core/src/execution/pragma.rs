@@ -209,6 +209,20 @@ pub(crate) fn execute_read_pragma<R: PragmaStoreReader>(
         "application_id" => read_i32_header_pragma(reader, "application_id", 68, arg),
         "journal_mode" => handle_journal_mode_pragma(reader, arg),
         "synchronous" => handle_synchronous_pragma(arg, sync_mode),
+        "encoding" => match arg {
+            None => Ok(single_cell_query(
+                "encoding",
+                Value::Text("UTF-8".to_owned()),
+            )),
+            Some(PragmaArg::String(s) | PragmaArg::Ident(s))
+                if s.eq_ignore_ascii_case("UTF-8") || s.eq_ignore_ascii_case("UTF8") =>
+            {
+                Ok(ExecutionResult::Ok)
+            }
+            Some(_) => Err(EngineError::Execution(
+                "unsupported text encoding: only UTF-8 is supported".to_owned(),
+            )),
+        },
         "foreign_keys" => {
             // Inside an active transaction, PRAGMA foreign_keys = ... is a silent no-op in SQLite.
             if arg.is_some() {
@@ -219,6 +233,17 @@ pub(crate) fn execute_read_pragma<R: PragmaStoreReader>(
                     Value::Integer(i64::from(u8::from(foreign_keys_enabled))),
                 ))
             }
+        }
+        "query_only" => {
+            if arg.is_some() {
+                Ok(ExecutionResult::Ok)
+            } else {
+                Ok(query_only_query_result(false))
+            }
+        }
+        "database_list" => {
+            expect_no_arg("database_list", arg)?;
+            Ok(database_list_query_result(None))
         }
         "foreign_key_list" => handle_foreign_key_list_pragma(catalog, arg),
         "foreign_key_check" => handle_foreign_key_check_pragma(reader, catalog, arg),
@@ -284,7 +309,10 @@ pub(crate) fn execute_write_pragma<S: LockableStore + WritablePageStore, J: Jour
     )
 }
 
-pub(crate) fn parse_foreign_keys_arg(arg: &PragmaArg) -> Result<bool, EngineError> {
+pub(crate) fn parse_bool_pragma_arg(
+    pragma_name: &str,
+    arg: &PragmaArg,
+) -> Result<bool, EngineError> {
     match arg {
         PragmaArg::Integer(n) => Ok(*n != 0),
         PragmaArg::Ident(s) | PragmaArg::String(s) => {
@@ -302,11 +330,35 @@ pub(crate) fn parse_foreign_keys_arg(arg: &PragmaArg) -> Result<bool, EngineErro
                 Ok(false)
             } else {
                 Err(EngineError::Execution(format!(
-                    "unsupported foreign_keys value '{s}'"
+                    "unsupported {pragma_name} value '{s}'"
                 )))
             }
         }
     }
+}
+
+pub(crate) fn parse_foreign_keys_arg(arg: &PragmaArg) -> Result<bool, EngineError> {
+    parse_bool_pragma_arg("foreign_keys", arg)
+}
+
+pub(crate) fn parse_query_only_arg(arg: &PragmaArg) -> Result<bool, EngineError> {
+    parse_bool_pragma_arg("query_only", arg)
+}
+
+pub(crate) fn query_only_query_result(enabled: bool) -> ExecutionResult {
+    single_cell_query("query_only", Value::Integer(i64::from(u8::from(enabled))))
+}
+
+pub(crate) fn database_list_query_result(main_path: Option<&std::path::Path>) -> ExecutionResult {
+    let file_str = main_path.map_or_else(String::new, |p| p.to_string_lossy().into_owned());
+    ExecutionResult::Query(QueryResult {
+        columns: vec!["seq".to_owned(), "name".to_owned(), "file".to_owned()],
+        rows: vec![vec![
+            Value::Integer(0),
+            Value::Text("main".to_owned()),
+            Value::Text(file_str),
+        ]],
+    })
 }
 
 pub(crate) fn parse_temp_store_arg(

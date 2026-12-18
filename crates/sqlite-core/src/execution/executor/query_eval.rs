@@ -249,14 +249,24 @@ pub(super) fn eval_row_stream_with_ctx<R: QueryReader>(
             }
             Ok(out)
         }
-        other => eval_row_stream(other, ctx.reader, ctx.params, ctx.stats),
+        other => eval_row_stream_with_outer(other, ctx.reader, outer, ctx.params, ctx.stats),
     }
 }
 
-#[allow(clippy::too_many_lines)]
 pub(super) fn eval_row_stream<R: QueryReader>(
     op: &PhysicalOperator,
     reader: &mut R,
+    params: &[Value],
+    stats: &mut ExecutionStats,
+) -> Result<Vec<Vec<Value>>, EngineError> {
+    eval_row_stream_with_outer(op, reader, &[], params, stats)
+}
+
+#[allow(clippy::too_many_lines)]
+fn eval_row_stream_with_outer<R: QueryReader>(
+    op: &PhysicalOperator,
+    reader: &mut R,
+    outer: &[OuterFrame<'_>],
     params: &[Value],
     stats: &mut ExecutionStats,
 ) -> Result<Vec<Vec<Value>>, EngineError> {
@@ -319,6 +329,7 @@ pub(super) fn eval_row_stream<R: QueryReader>(
             range_lower.as_ref(),
             range_upper.as_ref(),
             *reverse,
+            outer,
             params,
             reader,
             stats,
@@ -341,6 +352,7 @@ pub(super) fn eval_row_stream<R: QueryReader>(
             in_list.as_deref(),
             *reverse,
             *covering,
+            outer,
             params,
             reader,
             stats,
@@ -409,7 +421,7 @@ pub(super) fn eval_row_stream<R: QueryReader>(
             row_columns,
             predicate,
         } => {
-            let mut rows = eval_row_stream(input, reader, params, stats)?;
+            let mut rows = eval_row_stream_with_outer(input, reader, outer, params, stats)?;
             let mut write_idx = 0usize;
             for read_idx in 0..rows.len() {
                 let cond = eval_bound_expr_with_params(
@@ -678,20 +690,35 @@ pub(super) fn eval_index_range_scan<R: QueryReader>(
     in_list: Option<&[Expr]>,
     reverse: bool,
     covering: bool,
+    outer: &[OuterFrame<'_>],
     params: &[Value],
     reader: &mut R,
     stats: &mut ExecutionStats,
 ) -> Result<Vec<Vec<Value>>, EngineError> {
-    let Some(bounds) =
-        eval_index_seek_bounds(schema, index, eq_prefix, range_lower, range_upper, params)?
+    let Some(bounds) = eval_index_seek_bounds(
+        schema,
+        index,
+        eq_prefix,
+        range_lower,
+        range_upper,
+        outer,
+        params,
+    )?
     else {
         return Ok(Vec::new());
     };
 
     let specs = index.specs();
     let entries = if let Some(list) = in_list {
-        let probe_keys =
-            eval_in_probe_keys(schema, index, bounds.eq_vals.len(), list, reverse, params)?;
+        let probe_keys = eval_in_probe_keys(
+            schema,
+            index,
+            bounds.eq_vals.len(),
+            list,
+            reverse,
+            outer,
+            params,
+        )?;
         if probe_keys.is_empty() {
             return Ok(Vec::new());
         }

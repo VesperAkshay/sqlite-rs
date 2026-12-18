@@ -1,6 +1,6 @@
 [package]
 name = "sqlite-sim"
-description = "Deterministic simulation, differential oracle, and trace-shrinking harness for sqlite-rs"
+description = "Deterministic simulation, differential oracle, swarm fuzzer, fault injection, and trace shrinker for sqlite-rs"
 publish = false
 version.workspace = true
 edition.workspace = true

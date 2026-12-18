@@ -475,3 +475,157 @@ fn strict_generated_overflow_or_ignore_instead_of_and_aggregates_delete_and_wal(
         sqlite3_integrity_ok(&path);
     }
 }
+
+fn run_sqlite3_query(db_path: &Path, sql: &str) -> String {
+    let sqlite = common::resolve_sqlite3_bin();
+    let out = Command::new(&sqlite)
+        .arg(db_path)
+        .arg("-batch")
+        .arg("-noheader")
+        .arg(sql)
+        .output()
+        .expect("run sqlite3 query");
+    assert!(
+        out.status.success(),
+        "sqlite3 failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout)
+        .replace("\r\n", "\n")
+        .trim()
+        .to_owned()
+}
+
+#[test]
+fn or_factoring_unlocks_hash_join_and_preserves_3vl() {
+    for mode in ["delete", "wal"] {
+        let dir = TestDir::new("or_factor", mode);
+        let path = dir.db_path();
+        {
+            let mut db = open_db_in_mode(&path, mode);
+            db.execute(
+                "CREATE TABLE part (p_partkey INT PRIMARY KEY, p_brand TEXT, p_size INT);
+                 CREATE TABLE lineitem (l_partkey INT, l_quantity INT, l_shipmode TEXT);
+                 INSERT INTO part VALUES (1, 'B1', 5), (2, 'B2', 10), (3, 'B3', 15), (NULL, 'B1', 5);
+                 INSERT INTO lineitem VALUES (1, 5, 'AIR'), (2, 15, 'AIR'), (3, 25, 'RAIL'), (NULL, 5, 'AIR');
+                 CREATE TABLE t3vl (a INT, b INT, c INT);
+                 INSERT INTO t3vl VALUES (NULL, 0, 0), (NULL, 1, 0), (NULL, NULL, 0), (1, 0, 1), (0, 1, 1);",
+            )
+            .unwrap();
+
+            let eqp = db
+                .query(
+                    "EXPLAIN QUERY PLAN
+                     SELECT p_partkey, l_quantity
+                     FROM lineitem, part
+                     WHERE (p_partkey = l_partkey AND p_brand = 'B1' AND l_shipmode = 'AIR')
+                        OR (p_partkey = l_partkey AND p_brand = 'B2' AND l_shipmode = 'AIR');",
+                )
+                .unwrap();
+            let eqp_text: String = eqp
+                .rows
+                .iter()
+                .filter_map(|r| match r.last() {
+                    Some(Value::Text(s)) => Some(s.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                eqp_text.contains("HASH") || eqp_text.contains("SEARCH"),
+                "expected HashJoin or index join after OR factoring, got:\n{eqp_text}"
+            );
+
+            let join_sql = "SELECT p_partkey, l_quantity
+                 FROM lineitem, part
+                 WHERE (p_partkey = l_partkey AND p_brand = 'B1' AND l_shipmode = 'AIR')
+                    OR (p_partkey = l_partkey AND p_brand = 'B2' AND l_shipmode = 'AIR')
+                 ORDER BY p_partkey;";
+            let rs_join = db.query(join_sql).unwrap();
+
+            let tvl_sql = "SELECT a, b, c FROM t3vl WHERE (a = 1 AND b = 1) OR (a = 1 AND c = 1) ORDER BY a, b, c;";
+            let rs_tvl = db.query(tvl_sql).unwrap();
+            let abs_sql = "SELECT a, b FROM t3vl WHERE (a = 1 AND b = 1) OR (a = 1) ORDER BY a, b;";
+            let rs_abs = db.query(abs_sql).unwrap();
+
+            assert_eq!(rs_join.rows.len(), 2);
+            assert_eq!(rs_tvl.rows.len(), 1);
+            assert_eq!(rs_abs.rows.len(), 1);
+            if mode == "wal" {
+                db.execute("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+            }
+        }
+        let out_join = run_sqlite3_query(
+            &path,
+            "SELECT p_partkey, l_quantity FROM lineitem, part WHERE (p_partkey = l_partkey AND p_brand = 'B1' AND l_shipmode = 'AIR') OR (p_partkey = l_partkey AND p_brand = 'B2' AND l_shipmode = 'AIR') ORDER BY p_partkey;",
+        );
+        assert_eq!(out_join, "1|5\n2|15");
+        assert_eq!(
+            run_sqlite3_query(
+                &path,
+                "SELECT a, b, c FROM t3vl WHERE (a = 1 AND b = 1) OR (a = 1 AND c = 1) ORDER BY a, b, c;",
+            ),
+            "1|0|1"
+        );
+        assert_eq!(
+            run_sqlite3_query(
+                &path,
+                "SELECT a, b FROM t3vl WHERE (a = 1 AND b = 1) OR (a = 1) ORDER BY a, b;",
+            ),
+            "1|0"
+        );
+        sqlite3_integrity_ok(&path);
+    }
+}
+
+#[test]
+fn correlated_exists_uses_index_seek_and_preserves_nulls() {
+    for mode in ["delete", "wal"] {
+        let dir = TestDir::new("corr_exists", mode);
+        let path = dir.db_path();
+        let exists_sql = "SELECT o_orderkey, o_tag FROM orders
+             WHERE EXISTS (SELECT 1 FROM lineitem WHERE l_orderkey = o_orderkey AND l_flag = 1)
+             ORDER BY o_orderkey;";
+        let not_exists_sql = "SELECT o_orderkey, o_tag FROM orders
+             WHERE NOT EXISTS (SELECT 1 FROM lineitem WHERE l_orderkey = o_orderkey AND l_flag = 1)
+             ORDER BY o_orderkey;";
+        let self_sql = "SELECT t1.id FROM self_t AS t1
+             WHERE EXISTS (SELECT 1 FROM self_t AS t2 WHERE t2.k = t1.k AND t2.id <> t1.id)
+             ORDER BY t1.id;";
+        {
+            let mut db = open_db_in_mode(&path, mode);
+            db.execute(
+                "CREATE TABLE orders (o_orderkey INT PRIMARY KEY, o_tag TEXT);
+                 CREATE TABLE lineitem (l_orderkey INT, l_flag INT);
+                 CREATE INDEX idx_li_ok ON lineitem(l_orderkey);
+                 INSERT INTO orders VALUES (1, 'hit'), (2, 'miss_flag'), (3, 'miss_none'), (NULL, 'null_ok');
+                 INSERT INTO lineitem VALUES (1, 1), (1, 0), (2, 0), (NULL, 1);
+                 CREATE TABLE self_t (id INT PRIMARY KEY, k INT);
+                 CREATE INDEX idx_self_k ON self_t(k);
+                 INSERT INTO self_t VALUES (1, 10), (2, 10), (3, 20);",
+            )
+            .unwrap();
+
+            let rs_exists = db.query(exists_sql).unwrap();
+            let rs_not_exists = db.query(not_exists_sql).unwrap();
+            let rs_self = db.query(self_sql).unwrap();
+
+            assert_eq!(
+                rs_exists.rows,
+                vec![vec![Value::Integer(1), Value::Text("hit".to_owned())]]
+            );
+            assert_eq!(rs_not_exists.rows.len(), 3);
+            assert_eq!(
+                rs_self.rows,
+                vec![vec![Value::Integer(1)], vec![Value::Integer(2)]]
+            );
+            if mode == "wal" {
+                db.execute("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+            }
+        }
+        assert_eq!(run_sqlite3_query(&path, exists_sql), "1|hit");
+        assert_eq!(run_sqlite3_query(&path, not_exists_sql).lines().count(), 3);
+        assert_eq!(run_sqlite3_query(&path, self_sql), "1\n2");
+        sqlite3_integrity_ok(&path);
+    }
+}

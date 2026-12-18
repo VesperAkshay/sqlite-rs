@@ -19,6 +19,7 @@ pub(super) fn execute_in_tx_ref<S: LockableStore + WritablePageStore, J: Journal
 ) -> Result<ExecutionResult, EngineError> {
     match plan {
         PhysicalPlan::CreateTable {
+            if_not_exists,
             name,
             columns,
             constraints,
@@ -26,6 +27,12 @@ pub(super) fn execute_in_tx_ref<S: LockableStore + WritablePageStore, J: Journal
             without_rowid,
             raw_sql,
         } => {
+            if *if_not_exists
+                && (schema.catalog.get_table(name).is_some()
+                    || schema.catalog.get_view(name).is_some())
+            {
+                return Ok(ExecutionResult::Ok);
+            }
             schema.catalog.create_table_with_options(
                 tx,
                 name.clone(),
@@ -39,6 +46,7 @@ pub(super) fn execute_in_tx_ref<S: LockableStore + WritablePageStore, J: Journal
             Ok(ExecutionResult::Ok)
         }
         PhysicalPlan::CreateIndex {
+            if_not_exists,
             name,
             table,
             unique,
@@ -46,6 +54,9 @@ pub(super) fn execute_in_tx_ref<S: LockableStore + WritablePageStore, J: Journal
             where_clause,
             raw_sql,
         } => {
+            if *if_not_exists && schema.catalog.get_index(name).is_some() {
+                return Ok(ExecutionResult::Ok);
+            }
             schema.catalog.create_index(
                 tx,
                 name.clone(),
@@ -58,6 +69,7 @@ pub(super) fn execute_in_tx_ref<S: LockableStore + WritablePageStore, J: Journal
             schema.bump_generation();
             Ok(ExecutionResult::Ok)
         }
+        PhysicalPlan::Reindex { target } => execute_reindex(tx, schema, target.as_deref()),
         PhysicalPlan::Analyze { target } => {
             schema.stats = schema.catalog.analyze(tx, target.as_deref())?;
             schema.bump_generation();
@@ -303,6 +315,160 @@ pub(super) fn execute_in_tx_ref<S: LockableStore + WritablePageStore, J: Journal
             "cannot VACUUM from within a transaction".to_owned(),
         )),
     }
+}
+
+fn parse_collation_name(name: &str) -> Option<sqlite_types::Collation> {
+    if name.eq_ignore_ascii_case("BINARY") {
+        Some(sqlite_types::Collation::Binary)
+    } else if name.eq_ignore_ascii_case("NOCASE") {
+        Some(sqlite_types::Collation::NoCase)
+    } else if name.eq_ignore_ascii_case("RTRIM") {
+        Some(sqlite_types::Collation::Rtrim)
+    } else {
+        None
+    }
+}
+
+fn execute_reindex<S: LockableStore + WritablePageStore, J: JournalStore>(
+    tx: &mut WriteTransaction<'_, S, J>,
+    schema: &mut SchemaState,
+    target: Option<&str>,
+) -> Result<ExecutionResult, EngineError> {
+    let indexes_to_rebuild: Vec<crate::schema::IndexSchema> = match target {
+        None => schema.catalog.indexes().to_vec(),
+        Some(name) => {
+            if let Some(coll) = parse_collation_name(name) {
+                schema
+                    .catalog
+                    .indexes()
+                    .iter()
+                    .filter(|idx| idx.columns.iter().any(|c| c.collation == coll))
+                    .cloned()
+                    .collect()
+            } else if name.eq_ignore_ascii_case("expressions") {
+                schema
+                    .catalog
+                    .indexes()
+                    .iter()
+                    .filter(|idx| idx.columns.iter().any(|c| c.expr.is_some()))
+                    .cloned()
+                    .collect()
+            } else if schema.catalog.get_table(name).is_some() {
+                schema.catalog.indexes_for_table(name)
+            } else if let Some(idx) = schema.catalog.get_index(name) {
+                vec![idx.clone()]
+            } else {
+                return Err(EngineError::Execution(format!(
+                    "no such collation/index/table: {name}"
+                )));
+            }
+        }
+    };
+
+    for index in &indexes_to_rebuild {
+        rebuild_index(tx, &schema.catalog, index)?;
+    }
+    schema.bump_generation();
+    Ok(ExecutionResult::Ok)
+}
+
+fn rebuild_index<S: LockableStore + WritablePageStore, J: JournalStore>(
+    tx: &mut WriteTransaction<'_, S, J>,
+    catalog: &crate::schema::Catalog,
+    index: &crate::schema::IndexSchema,
+) -> Result<(), EngineError> {
+    let table = catalog.get_table(&index.table_name).ok_or_else(|| {
+        EngineError::Execution(format!(
+            "missing table '{}' for index '{}'",
+            index.table_name, index.name
+        ))
+    })?;
+    let specs = index.specs();
+    let existing_entries = tx.read_index(index.root_page)?;
+    let plain_cols: Vec<Option<usize>> = index.columns.iter().map(|c| c.column_index).collect();
+    let wr_suffix = if table.without_rowid {
+        crate::schema::without_rowid::without_rowid_secondary_index_suffix(table, &plain_cols)
+    } else {
+        Vec::new()
+    };
+
+    let build_entry_for_row =
+        |full_row: Vec<Value>, rowid_opt: Option<i64>| -> Result<Option<Vec<Value>>, EngineError> {
+            if let Some(ref pred) = index.where_clause {
+                let val = eval_expr_with_params(pred, &table.columns, &full_row, &[], &[])?;
+                if !crate::execution::expression::is_truthy(&val) {
+                    return Ok(None);
+                }
+            }
+            let mut entry = Vec::with_capacity(
+                index.columns.len()
+                    + if table.without_rowid {
+                        wr_suffix.len()
+                    } else {
+                        1
+                    },
+            );
+            for col_schema in &index.columns {
+                if let Some(col_idx) = col_schema.column_index {
+                    entry.push(full_row.get(col_idx).cloned().unwrap_or(Value::Null));
+                } else if let Some(ref expr) = col_schema.expr {
+                    let val = eval_expr_with_params(expr, &table.columns, &full_row, &[], &[])?;
+                    entry.push(val);
+                } else {
+                    entry.push(Value::Null);
+                }
+            }
+            if table.without_rowid {
+                for &pk_col in &wr_suffix {
+                    entry.push(full_row.get(pk_col).cloned().unwrap_or(Value::Null));
+                }
+            } else if let Some(rowid) = rowid_opt {
+                entry.push(Value::Integer(rowid));
+            }
+            Ok(Some(entry))
+        };
+
+    let mut new_entries = Vec::new();
+    if table.without_rowid {
+        let raw_entries = tx.read_index(table.root_page)?;
+        new_entries.reserve(raw_entries.len());
+        for raw_entry in raw_entries {
+            let full_row =
+                crate::schema::without_rowid::decode_without_rowid_record(table, &raw_entry)
+                    .map_err(|e| EngineError::Execution(e.to_string()))?;
+            if let Some(entry) = build_entry_for_row(full_row, None)? {
+                new_entries.push(entry);
+            }
+        }
+    } else {
+        let existing_rows = tx.read_table(table.root_page)?;
+        new_entries.reserve(existing_rows.len());
+        for cell in existing_rows {
+            let full_row = materialize_row(table, &cell);
+            if let Some(entry) = build_entry_for_row(full_row, Some(cell.rowid))? {
+                new_entries.push(entry);
+            }
+        }
+    }
+
+    let mut ops = Vec::with_capacity(existing_entries.len() + new_entries.len());
+    for entry in existing_entries {
+        ops.push(BtreeMutation::IndexDelete {
+            root_page: index.root_page,
+            specs: specs.clone(),
+            entry,
+        });
+    }
+    for entry in new_entries {
+        ops.push(BtreeMutation::IndexInsert {
+            root_page: index.root_page,
+            specs: specs.clone(),
+            unique: index.unique,
+            entry,
+        });
+    }
+    tx.execute_mutations(&ops)?;
+    Ok(())
 }
 
 impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {

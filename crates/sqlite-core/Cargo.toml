@@ -1,6 +1,6 @@
 [package]
 name = "sqlite-core"
-description = "SQL parser, catalog, cost-based planner, streaming executor, and transactions for sqlite-rs"
+description = "SQL parser, catalog, cost-based planner, streaming/spilling executor, and ACID transactions for sqlite-rs"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

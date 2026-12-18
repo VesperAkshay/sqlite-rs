@@ -415,9 +415,9 @@ fn run_sqlite_suite(
             "PRAGMA journal_mode = DELETE;\nPRAGMA synchronous = FULL;\n.timer on\n{insert_dml}\n.timer off"
         );
         if let Ok(times) = run_sqlite_timers(bin, &p, &timed)
-            && let Some(&last) = times.last()
+            && !times.is_empty()
         {
-            insert_samples.push(last);
+            insert_samples.push(times.iter().sum::<f64>());
         }
         let _ = fs::remove_file(&p);
     }

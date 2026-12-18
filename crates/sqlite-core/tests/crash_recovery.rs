@@ -114,6 +114,7 @@ impl PageStore for MirrorCrashDb {
     fn read_version_window(&self) -> Result<Option<([u8; 20], u64)>, StorageError> {
         let mut disk = self.shared.lock().unwrap();
         if disk.crash_at == CrashAt::AfterJournalDeleteBeforeSnapshot
+            && disk.db_writes > 0
             && !disk.journal.exists().unwrap_or(true)
         {
             disk.crashed = true;

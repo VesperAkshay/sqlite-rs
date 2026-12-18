@@ -299,6 +299,85 @@ pub fn eval_expr_with_params(
     .map(EvalVal::into_owned)
 }
 
+struct NoSubqueryDriver;
+
+impl SubqueryDriver for NoSubqueryDriver {
+    fn eval_scalar(
+        &mut self,
+        _: &crate::sql::QueryExpr,
+        _: &[OuterFrame<'_>],
+    ) -> Result<Value, EngineError> {
+        Err(EngineError::Execution(
+            "subquery not allowed in index bound".to_owned(),
+        ))
+    }
+
+    fn eval_exists(
+        &mut self,
+        _: &crate::sql::QueryExpr,
+        _: &[OuterFrame<'_>],
+    ) -> Result<bool, EngineError> {
+        Err(EngineError::Execution(
+            "subquery not allowed in index bound".to_owned(),
+        ))
+    }
+
+    fn eval_in_subquery(
+        &mut self,
+        _: &crate::sql::QueryExpr,
+        _: &[OuterFrame<'_>],
+    ) -> Result<(Vec<Value>, Option<Affinity>, Collation), EngineError> {
+        Err(EngineError::Execution(
+            "subquery not allowed in index bound".to_owned(),
+        ))
+    }
+
+    fn eval_row_scalar(
+        &mut self,
+        _: &crate::sql::QueryExpr,
+        _: &[OuterFrame<'_>],
+    ) -> Result<Option<Vec<Value>>, EngineError> {
+        Err(EngineError::Execution(
+            "subquery not allowed in index bound".to_owned(),
+        ))
+    }
+
+    fn eval_in_row_subquery(
+        &mut self,
+        _: &crate::sql::QueryExpr,
+        _: &[OuterFrame<'_>],
+    ) -> Result<(usize, Vec<Vec<Value>>), EngineError> {
+        Err(EngineError::Execution(
+            "subquery not allowed in index bound".to_owned(),
+        ))
+    }
+}
+
+pub(crate) fn eval_expr_with_outer(
+    expr: &Expr,
+    outer: &[OuterFrame<'_>],
+    params: &[Value],
+) -> Result<Value, EngineError> {
+    if outer.is_empty() {
+        return eval_expr_with_params(expr, &[], &[], &[], params);
+    }
+    let mut driver = NoSubqueryDriver;
+    let empty_row: &[Value] = &[];
+    eval_expr_in_scope(
+        expr,
+        ColumnScope::Plain(&[]),
+        &empty_row,
+        &[],
+        &[],
+        params,
+        Some(SubqueryEnv {
+            driver: &mut driver,
+            outer,
+        }),
+    )
+    .map(EvalVal::into_owned)
+}
+
 /// Evaluates an [`Expr`] against bound multi-table columns, projection aliases, aggregate
 /// bindings, and bound SQL parameters.
 ///

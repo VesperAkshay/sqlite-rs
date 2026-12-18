@@ -220,6 +220,7 @@ impl Parser<'_> {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn parse_statement(&mut self) -> Result<Statement, SqlError> {
         let start_byte = self.current_offset();
         if self.consume_keyword(Keyword::Create) {
@@ -310,6 +311,19 @@ impl Parser<'_> {
                 _ => None,
             };
             Ok(Statement::Vacuum { schema })
+        } else if self.consume_ident_eq("REINDEX") {
+            let target = match self.peek() {
+                Some(Token {
+                    kind: TokenKind::Identifier(_),
+                    ..
+                }) => Some(self.expect_identifier()?),
+                Some(Token {
+                    kind: TokenKind::Keyword(kw),
+                    ..
+                }) if kw.is_non_reserved_ident() => Some(self.expect_identifier()?),
+                _ => None,
+            };
+            Ok(Statement::Reindex { target })
         } else {
             Err(self.error_here("unsupported or invalid SQL statement"))
         }
@@ -503,6 +517,13 @@ impl Parser<'_> {
         start_byte: usize,
         unique: bool,
     ) -> Result<Statement, SqlError> {
+        let if_not_exists = if self.consume_keyword(Keyword::If) {
+            self.expect_keyword(Keyword::Not)?;
+            self.expect_keyword(Keyword::Exists)?;
+            true
+        } else {
+            false
+        };
         let name = self.expect_identifier()?;
         self.expect_keyword(Keyword::On)?;
         let table = self.expect_identifier()?;
@@ -556,6 +577,7 @@ impl Parser<'_> {
         let raw_sql = self.sql[start_byte..end_byte].trim().to_owned();
 
         Ok(Statement::CreateIndex {
+            if_not_exists,
             name,
             table,
             unique,
@@ -568,6 +590,13 @@ impl Parser<'_> {
     #[allow(clippy::too_many_lines)]
     fn parse_create_table(&mut self, start_byte: usize) -> Result<Statement, SqlError> {
         self.expect_keyword(Keyword::Table)?;
+        let if_not_exists = if self.consume_keyword(Keyword::If) {
+            self.expect_keyword(Keyword::Not)?;
+            self.expect_keyword(Keyword::Exists)?;
+            true
+        } else {
+            false
+        };
         let name = self.expect_identifier()?;
         self.expect_kind(&TokenKind::LParen)?;
 
@@ -695,6 +724,7 @@ impl Parser<'_> {
         let raw_sql = self.sql[start_byte..end_byte].trim().to_owned();
 
         Ok(Statement::CreateTable {
+            if_not_exists,
             name,
             columns,
             constraints,
@@ -740,6 +770,7 @@ impl Parser<'_> {
         let col_name = self.expect_identifier()?;
         let mut type_parts = Vec::new();
         let mut primary_key = false;
+        let mut autoincrement = false;
         let mut not_null = false;
         let mut unique = false;
         let mut default_value = None;
@@ -761,7 +792,9 @@ impl Parser<'_> {
                     self.expect_keyword(Keyword::Key)?;
                     let _ =
                         self.consume_keyword(Keyword::Asc) || self.consume_keyword(Keyword::Desc);
-                    let _ = self.consume_ident_eq("AUTOINCREMENT");
+                    if self.consume_ident_eq("AUTOINCREMENT") {
+                        autoincrement = true;
+                    }
                     primary_key = true;
                 }
                 TokenKind::Keyword(Keyword::Collate) => {
@@ -878,6 +911,7 @@ impl Parser<'_> {
                 name: col_name,
                 data_type: type_parts.join(" "),
                 primary_key,
+                autoincrement,
                 pk_ordinal: u16::from(primary_key),
                 not_null,
                 unique,

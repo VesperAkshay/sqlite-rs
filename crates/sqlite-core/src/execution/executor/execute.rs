@@ -11,6 +11,9 @@ use super::{
     try_execute_cached_insert, upgrade_deferred_to_write, validate_pragma_schema,
     wal_autocheckpoint_query_result, wal_checkpoint_query_result, with_session_counters,
 };
+use crate::execution::pragma::{
+    database_list_query_result, parse_query_only_arg, query_only_query_result,
+};
 use sqlite_types::Value;
 
 fn is_or_fail_constraint_err(plan: &PhysicalPlan, err: &EngineError) -> bool {
@@ -84,6 +87,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
         let mut ops = Vec::new();
         let mut counters = self.session_counters;
         let spill_config = self.spill_config();
+        let prev_gen = self.schema.catalog_generation;
         let outcome = {
             let mut tx = self.tx_manager.begin()?;
             tx.set_autocommit(true);
@@ -153,7 +157,14 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
             }
         };
         if outcome.is_ok() {
-            self.schema.loaded_schema_cookie = self.tx_manager.pager().current_schema_cookie();
+            let current_cookie = self.tx_manager.pager().current_schema_cookie();
+            if self.schema.catalog_generation == prev_gen
+                && current_cookie != self.schema.loaded_schema_cookie
+            {
+                let _ = self.schema.reload(&mut self.tx_manager);
+            } else {
+                self.schema.loaded_schema_cookie = current_cookie;
+            }
         } else {
             let _ = self.schema.reload(&mut self.tx_manager);
         }
@@ -521,6 +532,32 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
                     }
                 }
                 Statement::Pragma {
+                    ref schema,
+                    ref name,
+                    ref arg,
+                } if name.eq_ignore_ascii_case("query_only") => {
+                    validate_pragma_schema(schema.as_deref())?;
+                    if let Some(arg) = arg {
+                        self.query_only = parse_query_only_arg(arg)?;
+                        results.push(ExecutionResult::Ok);
+                    } else {
+                        results.push(query_only_query_result(self.query_only));
+                    }
+                }
+                Statement::Pragma {
+                    ref schema,
+                    ref name,
+                    ref arg,
+                } if name.eq_ignore_ascii_case("database_list") => {
+                    validate_pragma_schema(schema.as_deref())?;
+                    if arg.is_some() {
+                        return Err(EngineError::Execution(
+                            "PRAGMA database_list takes no arguments".to_owned(),
+                        ));
+                    }
+                    results.push(database_list_query_result(self.db_path.as_deref()));
+                }
+                Statement::Pragma {
                     ref name, ref arg, ..
                 } if !is_mutating_pragma(name, arg.as_ref()) => {
                     results.push(self.execute_shared_read_statement(stmt)?);
@@ -540,6 +577,11 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
                     results.push(self.execute_synchronous_pragma(schema.as_deref(), arg)?);
                 }
                 Statement::Vacuum { schema } => {
+                    if self.query_only {
+                        return Err(EngineError::Execution(
+                            "attempt to write a readonly database".to_owned(),
+                        ));
+                    }
                     results.push(self.execute_vacuum(schema.as_deref())?);
                 }
                 write_stmt => {
@@ -568,6 +610,11 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
             )));
         }
 
+        if self.query_only {
+            return Err(EngineError::Execution(
+                "attempt to write a readonly database".to_owned(),
+            ));
+        }
         if requested.eq_ignore_ascii_case("wal") {
             self.tx_manager.switch_to_wal_mode()?;
             self.schema.reload(&mut self.tx_manager)?;
@@ -698,9 +745,15 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
         &mut self,
         stmt: Statement,
     ) -> Result<ExecutionResult, EngineError> {
+        if self.query_only {
+            return Err(EngineError::Execution(
+                "attempt to write a readonly database".to_owned(),
+            ));
+        }
         let mut ops = Vec::new();
         let mut counters = self.session_counters;
         let spill_config = self.spill_config();
+        let prev_gen = self.schema.catalog_generation;
         let outcome = {
             let mut tx = self.tx_manager.begin()?;
             tx.set_autocommit(true);
@@ -775,7 +828,14 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
             }
         };
         if outcome.is_ok() {
-            self.schema.loaded_schema_cookie = self.tx_manager.pager().current_schema_cookie();
+            let current_cookie = self.tx_manager.pager().current_schema_cookie();
+            if self.schema.catalog_generation == prev_gen
+                && current_cookie != self.schema.loaded_schema_cookie
+            {
+                let _ = self.schema.reload(&mut self.tx_manager);
+            } else {
+                self.schema.loaded_schema_cookie = current_cookie;
+            }
         } else {
             let _ = self.schema.reload(&mut self.tx_manager);
         }
@@ -825,6 +885,48 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
             }
 
             for inner_stmt in iter {
+                if let Statement::Pragma {
+                    ref schema,
+                    ref name,
+                    ref arg,
+                } = inner_stmt
+                {
+                    if name.eq_ignore_ascii_case("query_only") {
+                        if let Err(err) = validate_pragma_schema(schema.as_deref()) {
+                            end = BlockEnd::Failed(err);
+                            break;
+                        }
+                        if let Some(arg) = arg {
+                            match parse_query_only_arg(arg) {
+                                Ok(v) => {
+                                    self.query_only = v;
+                                    results.push(ExecutionResult::Ok);
+                                }
+                                Err(err) => {
+                                    end = BlockEnd::Failed(err);
+                                    break;
+                                }
+                            }
+                        } else {
+                            results.push(query_only_query_result(self.query_only));
+                        }
+                        continue;
+                    }
+                    if name.eq_ignore_ascii_case("database_list") {
+                        if let Err(err) = validate_pragma_schema(schema.as_deref()) {
+                            end = BlockEnd::Failed(err);
+                            break;
+                        }
+                        if arg.is_some() {
+                            end = BlockEnd::Failed(EngineError::Execution(
+                                "PRAGMA database_list takes no arguments".to_owned(),
+                            ));
+                            break;
+                        }
+                        results.push(database_list_query_result(self.db_path.as_deref()));
+                        continue;
+                    }
+                }
                 if let Statement::Insert {
                     with: None,
                     conflict_action: ConflictAction::Abort,
@@ -839,6 +941,12 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
                     && on_conflict.is_empty()
                     && returning.is_empty()
                 {
+                    if self.query_only {
+                        end = BlockEnd::Failed(EngineError::Execution(
+                            "attempt to write a readonly database".to_owned(),
+                        ));
+                        break;
+                    }
                     let mut last_rowid_out = None;
                     let res = (|| -> Result<usize, EngineError> {
                         let tx = upgrade_deferred_to_write(&mut active, &mut self.schema)?;
@@ -883,6 +991,19 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
                         break;
                     }
                 };
+                if self.query_only
+                    && matches!(
+                        inner_stmt,
+                        Statement::Insert { .. }
+                            | Statement::Update { .. }
+                            | Statement::Delete { .. }
+                    )
+                {
+                    end = BlockEnd::Failed(EngineError::Execution(
+                        "attempt to write a readonly database".to_owned(),
+                    ));
+                    break;
+                }
                 if let Some(view_res) = try_execute_view_dml(
                     &mut active,
                     &mut self.schema,
@@ -1006,6 +1127,19 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
                         }
                     }
                     other => {
+                        let is_read_op = matches!(
+                            other,
+                            PhysicalPlan::Query(_) | PhysicalPlan::ExplainQueryPlan(_)
+                        ) || matches!(
+                            other,
+                            PhysicalPlan::Pragma { ref name, ref arg, .. } if !is_mutating_pragma(name, arg.as_ref())
+                        );
+                        if self.query_only && !is_read_op {
+                            end = BlockEnd::Failed(EngineError::Execution(
+                                "attempt to write a readonly database".to_owned(),
+                            ));
+                            break;
+                        }
                         match crate::execution::with_spill_context(spill_config.clone(), || {
                             execute_in_deferred_tx(
                                 &mut active,
@@ -1056,6 +1190,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 pub(super) fn rewrite_dml_with_ctes(stmt: Statement) -> Result<Statement, EngineError> {
     use crate::planner::dml_cte::validate_dml_with_clause;
     match stmt {
@@ -1105,6 +1240,37 @@ pub(super) fn rewrite_dml_with_ctes(stmt: Statement) -> Result<Statement, Engine
                 columns,
                 source,
                 on_conflict,
+                returning,
+            })
+        }
+        Statement::Update {
+            with: Some(w),
+            conflict_action,
+            table,
+            alias,
+            mut assignments,
+            from,
+            joins,
+            mut filter,
+            returning,
+        } => {
+            validate_dml_with_clause(&w)?;
+            for (_, expr) in &mut assignments {
+                attach_with_to_expr(expr, &w);
+            }
+            if let Some(ref mut expr) = filter {
+                attach_with_to_expr(expr, &w);
+            }
+            let keep_with = from.is_some().then_some(w);
+            Ok(Statement::Update {
+                with: keep_with,
+                conflict_action,
+                table,
+                alias,
+                assignments,
+                from,
+                joins,
+                filter,
                 returning,
             })
         }

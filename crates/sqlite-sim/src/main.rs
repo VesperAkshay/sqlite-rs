@@ -34,7 +34,8 @@ fn print_usage() {
          \x20 --steps <N>                     Steps per seed trace (default: 200)\n\
          \x20 --profile <name>                dml-heavy|ddl-churn|prepared-and-schema|full-mix\n\
          \x20 --mode <name>                   memory|disk (default: disk)\n\
-         \x20 --differential                  Require SQLite 3.55.0 differential oracle\n\
+         \x20 --journal-mode <name>           delete|wal (default: delete)\n\
+         \x20 --differential                  Require SQLite differential oracle (auto-enabled if sqlite3 is found)\n\
          \x20 --no-differential               Disable differential oracle\n\
          \x20 --swarm                         Enable per-seed feature masking & budget randomization\n\
          \x20 --doublecheck                   Re-run each seed and assert determinism\n\

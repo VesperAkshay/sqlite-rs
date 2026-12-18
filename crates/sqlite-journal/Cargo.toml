@@ -1,6 +1,6 @@
 [package]
 name = "sqlite-journal"
-description = "SQLite DELETE-mode rollback journal serialization and hot-journal crash recovery for sqlite-rs"
+description = "SQLite Format 3 rollback journal, WAL (-wal), subjournal spill, and crash recovery for sqlite-rs"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

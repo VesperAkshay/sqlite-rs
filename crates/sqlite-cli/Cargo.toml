@@ -1,6 +1,6 @@
 [package]
 name = "sqlite-cli"
-description = "Interactive SQLite-compatible command-line shell for sqlite-rs"
+description = "Interactive SQLite Format 3 compatible command-line shell (sqlite-rs)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

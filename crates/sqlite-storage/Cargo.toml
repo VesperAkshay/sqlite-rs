@@ -1,6 +1,6 @@
 [package]
 name = "sqlite-storage"
-description = "Random-access SQLite page stores and 5-state OS/in-memory locking for sqlite-rs"
+description = "Random-access SQLite page stores, 5-state/sidecar OS locking, and durable file sync for sqlite-rs"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

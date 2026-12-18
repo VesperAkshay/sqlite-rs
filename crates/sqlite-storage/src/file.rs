@@ -456,7 +456,31 @@ impl DatabaseFile {
         }
 
         let mut header_bytes = [0_u8; 100];
-        file.read_exact(&mut header_bytes)?;
+        #[cfg(windows)]
+        let (file_len, cached_modified) = {
+            const ERROR_LOCK_VIOLATION: i32 = 33;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            loop {
+                file.seek(SeekFrom::Start(0))?;
+                match file.read_exact(&mut header_bytes) {
+                    Ok(()) => {
+                        let meta = file.metadata()?;
+                        break (meta.len(), meta.modified().ok());
+                    }
+                    Err(err)
+                        if err.raw_os_error() == Some(ERROR_LOCK_VIOLATION)
+                            && std::time::Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                    Err(err) => return Err(err.into()),
+                }
+            }
+        };
+        #[cfg(not(windows))]
+        {
+            file.read_exact(&mut header_bytes)?;
+        }
 
         let (header, usable_size) =
             match decode_database_header_with_file_len(&header_bytes, file_len) {
@@ -1024,7 +1048,31 @@ pub fn init_empty_database_page_one(page1: &mut [u8], page_size: PageSize) {
 
     // Initialize empty LeafTable (0x0D) B-tree header at offset 100 for sqlite_schema.
     page1[100] = 0x0D;
-    page1[105..107].copy_from_slice(&encoded_size.to_be_bytes());
+    let encoded_usable: u16 = if page_size.get() == 65_536 {
+        0
+    } else {
+        encoded_size
+    };
+    page1[105..107].copy_from_slice(&encoded_usable.to_be_bytes());
+}
+
+/// Initializes `page1` for a brand-new 1-page SQLite Format 3 database with `reserved_bytes_per_page`.
+pub fn init_empty_database_page_one_with_reserved(
+    page1: &mut [u8],
+    page_size: PageSize,
+    reserved_bytes_per_page: u8,
+) {
+    init_empty_database_page_one(page1, page_size);
+    page1[20] = reserved_bytes_per_page;
+    let usable = page_size
+        .as_usize()
+        .saturating_sub(usize::from(reserved_bytes_per_page));
+    let encoded_usable: u16 = if usable == 65_536 {
+        0
+    } else {
+        u16::try_from(usable).unwrap_or(0)
+    };
+    page1[105..107].copy_from_slice(&encoded_usable.to_be_bytes());
 }
 
 /// In-memory [`WritablePageStore`] and [`LockableStore`] backed by a shared byte buffer.
@@ -1078,8 +1126,21 @@ impl MemoryPageStore {
     ///
     /// Returns [`StorageError`] if initialization fails.
     pub fn new_empty(page_size: PageSize) -> Result<Self, StorageError> {
+        Self::new_empty_with_reserved(page_size, 0)
+    }
+
+    /// Creates an empty in-memory SQLite database initialized with a valid 1-page
+    /// `sqlite_schema` leaf root and `reserved_bytes_per_page` reserved bytes per page.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if initialization or reserved-size validation fails.
+    pub fn new_empty_with_reserved(
+        page_size: PageSize,
+        reserved_bytes_per_page: u8,
+    ) -> Result<Self, StorageError> {
         let mut page1 = vec![0_u8; page_size.as_usize()];
-        init_empty_database_page_one(&mut page1, page_size);
+        init_empty_database_page_one_with_reserved(&mut page1, page_size, reserved_bytes_per_page);
         Self::from_bytes(page1)
     }
 

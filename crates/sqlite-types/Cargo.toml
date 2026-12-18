@@ -1,6 +1,6 @@
 [package]
 name = "sqlite-types"
-description = "SQLite Format 3 headers, records, varints, collations, and B-tree page/cell primitives"
+description = "SQLite Format 3 headers, B-tree/WITHOUT ROWID pages, ptrmap, records, varints, and collations"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -9,7 +9,23 @@ permissions:
   contents: write
 
 jobs:
+  verify-version:
+    name: Verify tag matches Cargo.toml version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check tag matches workspace.package.version
+        run: |
+          pkg_version=$(sed -n '/^\[workspace\.package\]/,/^\[/{s/^version = "\([^"]*\)"/\1/p}' Cargo.toml)
+          expected_tag="v${pkg_version}"
+          if [ "${GITHUB_REF_NAME}" != "${expected_tag}" ]; then
+            echo "Tag ${GITHUB_REF_NAME} does not match Cargo.toml workspace.package.version (${expected_tag})" >&2
+            exit 1
+          fi
+          echo "Verified tag ${GITHUB_REF_NAME} == ${expected_tag}"
+
   release-artifacts:
+    needs: verify-version
     name: Build (${{ matrix.target }})
     strategy:
       fail-fast: false

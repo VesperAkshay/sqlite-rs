@@ -670,7 +670,8 @@ pub(crate) fn validate_preparable_statement(stmt: &Statement) -> Result<(), Engi
         | Statement::Select(_)
         | Statement::Analyze { .. }
         | Statement::Pragma { .. }
-        | Statement::Vacuum { .. } => Ok(()),
+        | Statement::Vacuum { .. }
+        | Statement::Reindex { .. } => Ok(()),
     }
 }
 
@@ -718,7 +719,8 @@ fn statement_contains_parameter(stmt: &Statement) -> bool {
         | Statement::RollbackTo { .. }
         | Statement::Analyze { .. }
         | Statement::Pragma { .. }
-        | Statement::Vacuum { .. } => false,
+        | Statement::Vacuum { .. }
+        | Statement::Reindex { .. } => false,
         Statement::ExplainQueryPlan(inner) => statement_contains_parameter(inner),
         Statement::Insert {
             with,

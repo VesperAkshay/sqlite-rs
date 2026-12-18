@@ -13,6 +13,351 @@ use super::{
     validate_insert_values,
 };
 use crate::schema::ColumnSchema;
+use crate::sql::Literal;
+use sqlite_storage::PageId;
+
+struct AutoincState {
+    seq_root_page: Option<PageId>,
+    seq_row: Option<(i64, i64)>,
+    max_seq: i64,
+    dirty: bool,
+}
+
+impl AutoincState {
+    fn find_sqlite_sequence_root<S: LockableStore + WritablePageStore, J: JournalStore>(
+        tx: &WriteTransaction<'_, S, J>,
+        catalog: Option<&Catalog>,
+    ) -> Result<Option<PageId>, EngineError> {
+        if let Some(root) = catalog
+            .and_then(|c| c.get_table("sqlite_sequence"))
+            .map(|t| t.root_page)
+        {
+            return Ok(Some(root));
+        }
+        let schema_page = PageId::new(1)?;
+        for cell in tx.read_table(schema_page)? {
+            if cell.values.len() < 4 {
+                continue;
+            }
+            let is_table =
+                matches!(&cell.values[0], Value::Text(t) if t.eq_ignore_ascii_case("table"));
+            let is_seq = matches!(&cell.values[1], Value::Text(n) if n.eq_ignore_ascii_case("sqlite_sequence"));
+            if is_table
+                && is_seq
+                && let Value::Integer(pg) = cell.values[3]
+                && let Ok(pg_u32) = u32::try_from(pg)
+                && let Ok(pid) = PageId::new(pg_u32)
+            {
+                return Ok(Some(pid));
+            }
+        }
+        Ok(None)
+    }
+
+    fn prepare<S: LockableStore + WritablePageStore, J: JournalStore>(
+        tx: &WriteTransaction<'_, S, J>,
+        catalog: Option<&Catalog>,
+        schema: &TableSchema,
+        highest_existing: Option<i64>,
+    ) -> Result<Option<Self>, EngineError> {
+        if !schema.has_autoincrement() {
+            return Ok(None);
+        }
+        let seq_root_page = Self::find_sqlite_sequence_root(tx, catalog)?;
+        let mut seq_row = None;
+        let mut current_seq = 0_i64;
+        if let Some(root) = seq_root_page {
+            for cell in tx.read_table(root)? {
+                if let Some(Value::Text(name)) = cell.values.first()
+                    && name.eq_ignore_ascii_case(&schema.name)
+                {
+                    let val = match cell.values.get(1) {
+                        Some(Value::Integer(v)) => *v,
+                        _ => 0,
+                    };
+                    seq_row = Some((cell.rowid, val));
+                    current_seq = val;
+                    break;
+                }
+            }
+        }
+        let max_seq = highest_existing.unwrap_or(0).max(current_seq);
+        Ok(Some(Self {
+            seq_root_page,
+            seq_row,
+            max_seq,
+            dirty: false,
+        }))
+    }
+
+    const fn next_auto_rowid(&self) -> Option<i64> {
+        self.max_seq.checked_add(1)
+    }
+
+    const fn record_rowid(&mut self, rowid: i64) {
+        if rowid > self.max_seq {
+            self.max_seq = rowid;
+            self.dirty = true;
+        }
+        if self.seq_row.is_none() {
+            self.dirty = true;
+        }
+    }
+
+    fn flush<S: LockableStore + WritablePageStore, J: JournalStore>(
+        &mut self,
+        tx: &mut WriteTransaction<'_, S, J>,
+        table_name: &str,
+    ) -> Result<(), EngineError> {
+        if !self.dirty {
+            return Ok(());
+        }
+        let root = if let Some(root) = self.seq_root_page {
+            root
+        } else if let Some(existing_root) = Self::find_sqlite_sequence_root(tx, None)? {
+            self.seq_root_page = Some(existing_root);
+            existing_root
+        } else {
+            let root = tx.allocate_table_leaf_page()?;
+            let schema_page = PageId::new(1)?;
+            let next_schema_rid = tx
+                .max_table_rowid(schema_page)?
+                .unwrap_or(0)
+                .checked_add(1)
+                .ok_or_else(|| EngineError::Execution("sqlite_schema rowid overflow".to_owned()))?;
+            tx.insert_table_row(
+                schema_page,
+                next_schema_rid,
+                &[
+                    Value::Text("table".to_owned()),
+                    Value::Text("sqlite_sequence".to_owned()),
+                    Value::Text("sqlite_sequence".to_owned()),
+                    Value::Integer(i64::from(root.get())),
+                    Value::Text("CREATE TABLE sqlite_sequence(name,seq)".to_owned()),
+                ],
+            )?;
+            tx.mark_schema_modified();
+            self.seq_root_page = Some(root);
+            root
+        };
+        if self.seq_row.is_none() {
+            for cell in tx.read_table(root)? {
+                if let Some(Value::Text(name)) = cell.values.first()
+                    && name.eq_ignore_ascii_case(table_name)
+                {
+                    let val = match cell.values.get(1) {
+                        Some(Value::Integer(v)) => *v,
+                        _ => 0,
+                    };
+                    self.seq_row = Some((cell.rowid, val));
+                    self.max_seq = self.max_seq.max(val);
+                    break;
+                }
+            }
+        }
+        if let Some((seq_rid, _)) = self.seq_row {
+            tx.update_table_row(
+                root,
+                seq_rid,
+                seq_rid,
+                &[
+                    Value::Text(table_name.to_owned()),
+                    Value::Integer(self.max_seq),
+                ],
+            )?;
+        } else {
+            let next_rid = tx
+                .max_table_rowid(root)?
+                .unwrap_or(0)
+                .checked_add(1)
+                .ok_or_else(|| {
+                    EngineError::Execution("sqlite_sequence rowid overflow".to_owned())
+                })?;
+            tx.insert_table_row(
+                root,
+                next_rid,
+                &[
+                    Value::Text(table_name.to_owned()),
+                    Value::Integer(self.max_seq),
+                ],
+            )?;
+            self.seq_row = Some((next_rid, self.max_seq));
+        }
+        self.dirty = false;
+        Ok(())
+    }
+}
+
+fn is_pseudo_rowid_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("rowid")
+        || name.eq_ignore_ascii_case("_rowid_")
+        || name.eq_ignore_ascii_case("oid")
+}
+
+pub(super) fn expr_references_pseudo_rowid(expr: &Expr, schema: &TableSchema) -> bool {
+    if schema.without_rowid {
+        return false;
+    }
+    let mut found = false;
+    crate::sql::visit_expr(expr, &mut |e| {
+        if let Expr::Column { name, .. } = e
+            && is_pseudo_rowid_name(name)
+            && schema.column_index(name).is_none()
+        {
+            found = true;
+        }
+    });
+    found
+}
+
+#[allow(clippy::too_many_lines)]
+pub(super) fn substitute_pseudo_rowid_expr(expr: &Expr, schema: &TableSchema, rowid: i64) -> Expr {
+    #[allow(clippy::too_many_lines)]
+    fn rewrite(expr: &Expr, schema: &TableSchema, rowid: i64) -> Expr {
+        match expr {
+            Expr::Column { name, .. }
+                if is_pseudo_rowid_name(name) && schema.column_index(name).is_none() =>
+            {
+                Expr::Literal(Literal::Integer(rowid))
+            }
+            Expr::Unary { op, expr } => Expr::Unary {
+                op: *op,
+                expr: Box::new(rewrite(expr, schema, rowid)),
+            },
+            Expr::Binary { left, op, right } => Expr::Binary {
+                left: Box::new(rewrite(left, schema, rowid)),
+                op: *op,
+                right: Box::new(rewrite(right, schema, rowid)),
+            },
+            Expr::Between {
+                expr,
+                negated,
+                low,
+                high,
+            } => Expr::Between {
+                expr: Box::new(rewrite(expr, schema, rowid)),
+                negated: *negated,
+                low: Box::new(rewrite(low, schema, rowid)),
+                high: Box::new(rewrite(high, schema, rowid)),
+            },
+            Expr::InList {
+                expr,
+                negated,
+                list,
+            } => Expr::InList {
+                expr: Box::new(rewrite(expr, schema, rowid)),
+                negated: *negated,
+                list: list.iter().map(|e| rewrite(e, schema, rowid)).collect(),
+            },
+            Expr::InSubquery {
+                expr,
+                negated,
+                query,
+            } => Expr::InSubquery {
+                expr: Box::new(rewrite(expr, schema, rowid)),
+                negated: *negated,
+                query: query.clone(),
+            },
+            Expr::Function {
+                name,
+                args,
+                distinct,
+                wildcard,
+                filter,
+            } => Expr::Function {
+                name: name.clone(),
+                args: args.iter().map(|a| rewrite(a, schema, rowid)).collect(),
+                distinct: *distinct,
+                wildcard: *wildcard,
+                filter: filter.as_ref().map(|f| Box::new(rewrite(f, schema, rowid))),
+            },
+            Expr::Case {
+                operand,
+                when_clauses,
+                else_clause,
+            } => Expr::Case {
+                operand: operand
+                    .as_ref()
+                    .map(|o| Box::new(rewrite(o, schema, rowid))),
+                when_clauses: when_clauses
+                    .iter()
+                    .map(|(w, t)| (rewrite(w, schema, rowid), rewrite(t, schema, rowid)))
+                    .collect(),
+                else_clause: else_clause
+                    .as_ref()
+                    .map(|e| Box::new(rewrite(e, schema, rowid))),
+            },
+            Expr::Cast { expr, type_name } => Expr::Cast {
+                expr: Box::new(rewrite(expr, schema, rowid)),
+                type_name: type_name.clone(),
+            },
+            Expr::Collate { expr, collation } => Expr::Collate {
+                expr: Box::new(rewrite(expr, schema, rowid)),
+                collation: collation.clone(),
+            },
+            Expr::Like {
+                expr,
+                negated,
+                pattern,
+                escape,
+                is_glob,
+            } => Expr::Like {
+                expr: Box::new(rewrite(expr, schema, rowid)),
+                negated: *negated,
+                pattern: Box::new(rewrite(pattern, schema, rowid)),
+                escape: escape.as_ref().map(|e| Box::new(rewrite(e, schema, rowid))),
+                is_glob: *is_glob,
+            },
+            Expr::RowValue(items) => {
+                Expr::RowValue(items.iter().map(|i| rewrite(i, schema, rowid)).collect())
+            }
+            other => other.clone(),
+        }
+    }
+    rewrite(expr, schema, rowid)
+}
+
+fn append_pseudo_rowid_bound_cols(
+    qualifier: &str,
+    schema: &TableSchema,
+    cols: &mut Vec<BoundColumn>,
+) {
+    if schema.without_rowid {
+        return;
+    }
+    for rname in ["rowid", "_rowid_", "oid"] {
+        if schema.column_index(rname).is_none() {
+            cols.push(BoundColumn {
+                qualifier: qualifier.to_owned(),
+                column: ColumnSchema {
+                    name: rname.to_owned(),
+                    data_type: "INTEGER".to_owned(),
+                    affinity: Affinity::Integer,
+                    collation: Collation::Binary,
+                    primary_key: false,
+                    pk_ordinal: 0,
+                    is_rowid_alias: false,
+                    not_null: false,
+                    unique: false,
+                    default_value: Value::Null,
+                    default_sql: None,
+                    generated: None,
+                },
+            });
+        }
+    }
+}
+
+fn append_pseudo_rowid_values(schema: &TableSchema, rowid: i64, values: &mut Vec<Value>) {
+    if schema.without_rowid {
+        return;
+    }
+    for rname in ["rowid", "_rowid_", "oid"] {
+        if schema.column_index(rname).is_none() {
+            values.push(Value::Integer(rowid));
+        }
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn try_execute_cached_insert<S: LockableStore + WritablePageStore, J: JournalStore>(
@@ -143,6 +488,10 @@ fn coerce_values_row(
         };
         coerced.push(coerce_column_value(schema, col_idx, raw_val)?);
     }
+    if let Some(Some(rid_expr)) = row_exprs.get(schema.columns.len()) {
+        let raw_rid = eval_expr_with_params(rid_expr, &schema.columns, &[], &[], params)?;
+        coerced.push(apply_value_affinity(Affinity::Integer, raw_rid));
+    }
     Ok(coerced)
 }
 
@@ -156,8 +505,16 @@ fn coerce_select_row(
         .iter()
         .map(|col| col.default_value.clone())
         .collect();
+    let mut explicit_rowid: Option<Value> = None;
     for (&col_idx, raw_val) in target.column_mapping.iter().zip(src_row) {
-        coerced[col_idx] = coerce_column_value(schema, col_idx, raw_val)?;
+        if col_idx == usize::MAX {
+            explicit_rowid = Some(apply_value_affinity(Affinity::Integer, raw_val));
+        } else {
+            coerced[col_idx] = coerce_column_value(schema, col_idx, raw_val)?;
+        }
+    }
+    if let Some(rid_val) = explicit_rowid {
+        coerced.push(rid_val);
     }
     Ok(coerced)
 }
@@ -181,13 +538,19 @@ fn execute_insert_select_streaming<S: LockableStore + WritablePageStore, J: Jour
         } else {
             tx.max_table_rowid(target.schema.root_page)?
         };
-        let mut next_auto_rowid = highest_existing.unwrap_or(0).checked_add(1);
-        let mut batch_rowids = HashSet::new();
-        let mut fallback_rng_state = if !target.schema.without_rowid && next_auto_rowid.is_none() {
-            tx.next_fallback_rowid_seed(target.schema.root_page)
+        let mut autoinc = AutoincState::prepare(tx, None, &target.schema, highest_existing)?;
+        let mut next_auto_rowid = if let Some(ref ai) = autoinc {
+            ai.next_auto_rowid()
         } else {
-            0
+            highest_existing.unwrap_or(0).checked_add(1)
         };
+        let mut batch_rowids = HashSet::new();
+        let mut fallback_rng_state =
+            if !target.schema.without_rowid && next_auto_rowid.is_none() && autoinc.is_none() {
+                tx.next_fallback_rowid_seed(target.schema.root_page)
+            } else {
+                0
+            };
         let mut row_count = 0usize;
         let mut last_inserted_rowid = None;
 
@@ -256,6 +619,9 @@ fn execute_insert_select_streaming<S: LockableStore + WritablePageStore, J: Jour
                 )?;
                 if !target.schema.without_rowid {
                     last_inserted_rowid = Some(rowid);
+                    if let Some(ref mut ai) = autoinc {
+                        ai.record_rowid(rowid);
+                    }
                 }
                 row_count += 1;
                 push_insert_row_ops(target, rowid, coerced, ops)?;
@@ -264,6 +630,12 @@ fn execute_insert_select_streaming<S: LockableStore + WritablePageStore, J: Jour
 
         tx.execute_mutations(ops)?;
         ops.clear();
+        if let Some(ref mut ai) = autoinc {
+            ai.flush(tx, &target.schema.name)?;
+        }
+        if let Some(ref mut ai) = autoinc {
+            ai.flush(tx, &target.schema.name)?;
+        }
         Ok((row_count, last_inserted_rowid))
     })();
     match res {
@@ -661,7 +1033,13 @@ pub(super) fn execute_insert_with_ops<S: LockableStore + WritablePageStore, J: J
             last_rowid_out,
         )
     } else {
-        execute_upsert_rows(
+        let highest_before = if schema.without_rowid {
+            None
+        } else {
+            tx.max_table_rowid(schema.root_page)?
+        };
+        let mut autoinc = AutoincState::prepare(tx, Some(catalog), schema, highest_before)?;
+        let res = execute_upsert_rows(
             tx,
             catalog,
             foreign_keys_enabled,
@@ -669,7 +1047,19 @@ pub(super) fn execute_insert_with_ops<S: LockableStore + WritablePageStore, J: J
             materialized_rows,
             ops,
             params,
-        )
+        )?;
+        if let Some(ref mut ai) = autoinc
+            && res.0 > 0
+        {
+            if let Some(rid) = res.1 {
+                ai.record_rowid(rid);
+            }
+            if let Some(max_rid) = tx.max_table_rowid(schema.root_page)? {
+                ai.record_rowid(max_rid);
+            }
+            ai.flush(tx, &schema.name)?;
+        }
+        Ok(res)
     }
 }
 
@@ -706,14 +1096,20 @@ fn execute_insert_rows_with_policy<S: LockableStore + WritablePageStore, J: Jour
         } else {
             tx.max_table_rowid(schema.root_page)?
         };
-        let mut next_auto_rowid = highest_existing.unwrap_or(0).checked_add(1);
+        let mut autoinc = AutoincState::prepare(tx, Some(catalog), schema, highest_existing)?;
+        let mut next_auto_rowid = if let Some(ref ai) = autoinc {
+            ai.next_auto_rowid()
+        } else {
+            highest_existing.unwrap_or(0).checked_add(1)
+        };
         let mut batch_rowids =
             (!schema.without_rowid && row_count > 1).then(|| HashSet::with_capacity(row_count));
-        let mut fallback_rng_state = if !schema.without_rowid && next_auto_rowid.is_none() {
-            tx.next_fallback_rowid_seed(schema.root_page)
-        } else {
-            0
-        };
+        let mut fallback_rng_state =
+            if !schema.without_rowid && next_auto_rowid.is_none() && autoinc.is_none() {
+                tx.next_fallback_rowid_seed(schema.root_page)
+            } else {
+                0
+            };
         let mut last_inserted_rowid = None;
         let mut ret_rows = (!plan.returning.is_empty()).then(|| Vec::with_capacity(row_count));
         let check_fk = foreign_keys_enabled && !schema.foreign_keys.is_empty();
@@ -783,6 +1179,9 @@ fn execute_insert_rows_with_policy<S: LockableStore + WritablePageStore, J: Jour
             }
             if !schema.without_rowid {
                 last_inserted_rowid = Some(rowid);
+                if let Some(ref mut ai) = autoinc {
+                    ai.record_rowid(rowid);
+                }
             }
             let op_start = ops.len();
             push_insert_row_ops(target, rowid, coerced, ops)?;
@@ -826,6 +1225,9 @@ fn execute_insert_rows_with_policy<S: LockableStore + WritablePageStore, J: Jour
         } else {
             batch_res?;
         }
+        if let Some(ref mut ai) = autoinc {
+            ai.flush(tx, &schema.name)?;
+        }
         let ret = ret_rows.map(|rows| QueryResult {
             columns: plan.returning.iter().map(|p| p.name.clone()).collect(),
             rows,
@@ -840,6 +1242,12 @@ fn execute_insert_rows_with_policy<S: LockableStore + WritablePageStore, J: Jour
         tx.begin_statement_undo()?;
     }
     let res = (|| -> Result<(usize, Option<i64>, Option<QueryResult>), EngineError> {
+        let highest_init = if schema.without_rowid {
+            None
+        } else {
+            tx.max_table_rowid(schema.root_page)?
+        };
+        let mut autoinc = AutoincState::prepare(tx, Some(catalog), schema, highest_init)?;
         let mut changed = 0usize;
         let mut last_inserted_rowid = None;
         let mut fallback_rng_state = 0u64;
@@ -892,8 +1300,12 @@ fn execute_insert_rows_with_policy<S: LockableStore + WritablePageStore, J: Jour
                 0
             } else {
                 let highest_existing = tx.max_table_rowid(schema.root_page)?;
-                let mut next_auto_rowid = highest_existing.unwrap_or(0).checked_add(1);
-                if next_auto_rowid.is_none() && fallback_rng_state == 0 {
+                let mut next_auto_rowid = if let Some(ref ai) = autoinc {
+                    highest_existing.unwrap_or(0).max(ai.max_seq).checked_add(1)
+                } else {
+                    highest_existing.unwrap_or(0).checked_add(1)
+                };
+                if next_auto_rowid.is_none() && fallback_rng_state == 0 && autoinc.is_none() {
                     fallback_rng_state = tx.next_fallback_rowid_seed(schema.root_page);
                 }
                 let (rowid, _) = match resolve_insert_rowid(
@@ -1062,6 +1474,9 @@ fn execute_insert_rows_with_policy<S: LockableStore + WritablePageStore, J: Jour
                     if !schema.without_rowid {
                         last_inserted_rowid = Some(rowid);
                         *last_rowid_out = Some(rowid);
+                        if let Some(ref mut ai) = autoinc {
+                            ai.record_rowid(rowid);
+                        }
                     }
                     if let (Some(rr), Some(row)) = (&mut ret_rows, ret_row) {
                         rr.push(row);
@@ -1081,6 +1496,9 @@ fn execute_insert_rows_with_policy<S: LockableStore + WritablePageStore, J: Jour
         }
         if foreign_keys_enabled && !deferred_fk.is_empty() {
             super::fk::verify_deferred_parent_checks(tx, catalog, &deferred_fk)?;
+        }
+        if let Some(ref mut ai) = autoinc {
+            ai.flush(tx, &schema.name)?;
         }
         let ret = ret_rows.map(|rows| QueryResult {
             columns: plan.returning.iter().map(|p| p.name.clone()).collect(),
@@ -1124,9 +1542,17 @@ pub(super) fn execute_insert_direct<S: LockableStore + WritablePageStore, J: Jou
             .iter()
             .map(|col| col.default_value.clone())
             .collect();
+        let mut explicit_rowid: Option<Value> = None;
         for (&col_idx, expr) in target.column_mapping.iter().zip(row_exprs) {
             let raw_val = eval_expr_with_params(expr, &schema.columns, &[], &[], &[])?;
-            coerced[col_idx] = coerce_column_value(schema, col_idx, raw_val)?;
+            if col_idx == usize::MAX {
+                explicit_rowid = Some(apply_value_affinity(Affinity::Integer, raw_val));
+            } else {
+                coerced[col_idx] = coerce_column_value(schema, col_idx, raw_val)?;
+            }
+        }
+        if let Some(rid_val) = explicit_rowid {
+            coerced.push(rid_val);
         }
         Ok(coerced)
     })
@@ -1159,17 +1585,23 @@ where
     } else {
         tx.max_table_rowid(target.schema.root_page)?
     };
-    let mut next_auto_rowid = highest_existing.unwrap_or(0).checked_add(1);
+    let mut autoinc = AutoincState::prepare(tx, None, &target.schema, highest_existing)?;
+    let mut next_auto_rowid = if let Some(ref ai) = autoinc {
+        ai.next_auto_rowid()
+    } else {
+        highest_existing.unwrap_or(0).checked_add(1)
+    };
     let mut batch_rowids = if !target.schema.without_rowid && row_count > 1 {
         Some(HashSet::with_capacity(row_count))
     } else {
         None
     };
-    let mut fallback_rng_state = if !target.schema.without_rowid && next_auto_rowid.is_none() {
-        tx.next_fallback_rowid_seed(target.schema.root_page)
-    } else {
-        0
-    };
+    let mut fallback_rng_state =
+        if !target.schema.without_rowid && next_auto_rowid.is_none() && autoinc.is_none() {
+            tx.next_fallback_rowid_seed(target.schema.root_page)
+        } else {
+            0
+        };
     let mut last_inserted_rowid = None;
     let use_per_row_abort = !target.schema.without_rowid
         && last_rowid_out.is_some()
@@ -1237,6 +1669,9 @@ where
         )?;
         if !target.schema.without_rowid {
             last_inserted_rowid = Some(rowid);
+            if let Some(ref mut ai) = autoinc {
+                ai.record_rowid(rowid);
+            }
         }
         let op_start = ops.len();
         push_insert_row_ops(target, rowid, coerced, ops)?;
@@ -1284,6 +1719,9 @@ where
         {
             **out = Some(rowid);
         }
+    }
+    if let Some(ref mut ai) = autoinc {
+        ai.flush(tx, &target.schema.name)?;
     }
     Ok((row_count, last_inserted_rowid))
 }
@@ -1493,9 +1931,9 @@ pub(super) struct PendingUpdate {
     pub(super) table_values: Vec<Value>,
 }
 
-#[allow(clippy::too_many_lines)]
 type UpdateTargetRow = (i64, Vec<Value>, Option<Vec<Value>>);
 
+#[allow(clippy::too_many_lines)]
 fn collect_update_targets<S: LockableStore + WritablePageStore, J: JournalStore>(
     tx: &WriteTransaction<'_, S, J>,
     plan: &UpdatePlan,
@@ -1503,6 +1941,11 @@ fn collect_update_targets<S: LockableStore + WritablePageStore, J: JournalStore>
     from_op: Option<&PhysicalOperator>,
     params: &[Value],
 ) -> Result<(Vec<BoundColumn>, Vec<UpdateTargetRow>), EngineError> {
+    let target_qualifier = plan.alias.as_deref().unwrap_or(&plan.schema.name);
+    let has_pseudo_rowid_filter = plan
+        .filter
+        .as_ref()
+        .is_some_and(|pred| expr_references_pseudo_rowid(pred, &plan.schema));
     if let (Some(from_plan), Some(from_op)) = (&plan.from, from_op) {
         let from_res = {
             let mut reader = tx;
@@ -1513,6 +1956,29 @@ fn collect_update_targets<S: LockableStore + WritablePageStore, J: JournalStore>
         let mut combined_columns =
             BoundColumn::from_table(&from_plan.target_qualifier, &plan.schema);
         combined_columns.extend(from_plan.from_columns.iter().cloned());
+        if has_pseudo_rowid_filter {
+            append_pseudo_rowid_bound_cols(
+                &from_plan.target_qualifier,
+                &plan.schema,
+                &mut combined_columns,
+            );
+        }
+
+        let phys_sqs = if !plan.subqueries.is_empty() && plan.filter.is_some() {
+            PhysicalPlanner::compile_subqueries(plan.subqueries.clone(), &DatabaseStats::default())
+        } else {
+            Vec::new()
+        };
+        let mut sq_stats = ExecutionStats::default();
+        let mut tx_ref: &WriteTransaction<'_, S, J> = tx;
+        let mut sq_ctx = (!phys_sqs.is_empty()).then(|| super::reader::ExecutorSubqueryContext {
+            reader: &mut tx_ref,
+            params,
+            stats: &mut sq_stats,
+            cache: vec![None; phys_sqs.len()],
+            subqueries: phys_sqs,
+            ctes: Vec::new(),
+        });
 
         let mut matched = Vec::with_capacity(target_rows.len());
         let mut scratch = Vec::with_capacity(combined_columns.len());
@@ -1522,15 +1988,33 @@ fn collect_update_targets<S: LockableStore + WritablePageStore, J: JournalStore>
                 scratch.clear();
                 scratch.extend(old_row.iter().cloned());
                 scratch.extend(from_row.iter().cloned());
+                if has_pseudo_rowid_filter {
+                    append_pseudo_rowid_values(&plan.schema, old_rowid, &mut scratch);
+                }
                 if let Some(ref pred) = plan.filter {
-                    let cond = eval_bound_expr_with_params(
-                        pred,
-                        &combined_columns,
-                        &scratch,
-                        &[],
-                        &[],
-                        params,
-                    )?;
+                    let cond = if let Some(ref mut ctx) = sq_ctx {
+                        eval_bound_expr_with_sq(
+                            pred,
+                            &combined_columns,
+                            &scratch,
+                            &[],
+                            &[],
+                            params,
+                            Some(SubqueryEnv {
+                                driver: ctx,
+                                outer: &[],
+                            }),
+                        )?
+                    } else {
+                        eval_bound_expr_with_params(
+                            pred,
+                            &combined_columns,
+                            &scratch,
+                            &[],
+                            &[],
+                            params,
+                        )?
+                    };
                     if !is_truthy(&cond) {
                         continue;
                     }
@@ -1541,11 +2025,70 @@ fn collect_update_targets<S: LockableStore + WritablePageStore, J: JournalStore>
                 matched.push((old_rowid, old_row, Some(c_row)));
             }
         }
-        Ok((combined_columns, matched))
+        let mut out_columns = BoundColumn::from_table(&from_plan.target_qualifier, &plan.schema);
+        out_columns.extend(from_plan.from_columns.iter().cloned());
+        Ok((out_columns, matched))
+    } else if !plan.subqueries.is_empty()
+        && let Some(ref pred) = plan.filter
+    {
+        let all_rows = collect_dml_target_rows(tx, &plan.schema, None, access, params)?;
+        let mut cols = BoundColumn::from_table(target_qualifier, &plan.schema);
+        let mut eval_cols = cols.clone();
+        if has_pseudo_rowid_filter {
+            append_pseudo_rowid_bound_cols(target_qualifier, &plan.schema, &mut eval_cols);
+        }
+        let phys_sqs =
+            PhysicalPlanner::compile_subqueries(plan.subqueries.clone(), &DatabaseStats::default());
+        let mut sq_stats = ExecutionStats::default();
+        let mut tx_ref: &WriteTransaction<'_, S, J> = tx;
+        let mut sq_ctx = super::reader::ExecutorSubqueryContext {
+            reader: &mut tx_ref,
+            params,
+            stats: &mut sq_stats,
+            cache: vec![None; phys_sqs.len()],
+            subqueries: phys_sqs,
+            ctes: Vec::new(),
+        };
+        let mut matched = Vec::new();
+        for (rid, row) in all_rows {
+            let cond = if has_pseudo_rowid_filter {
+                let mut eval_row = row.clone();
+                append_pseudo_rowid_values(&plan.schema, rid, &mut eval_row);
+                eval_bound_expr_with_sq(
+                    pred,
+                    &eval_cols,
+                    &eval_row,
+                    &[],
+                    &[],
+                    params,
+                    Some(SubqueryEnv {
+                        driver: &mut sq_ctx,
+                        outer: &[],
+                    }),
+                )?
+            } else {
+                eval_bound_expr_with_sq(
+                    pred,
+                    &eval_cols,
+                    &row,
+                    &[],
+                    &[],
+                    params,
+                    Some(SubqueryEnv {
+                        driver: &mut sq_ctx,
+                        outer: &[],
+                    }),
+                )?
+            };
+            if is_truthy(&cond) {
+                matched.push((rid, row, None));
+            }
+        }
+        cols.shrink_to_fit();
+        Ok((cols, matched))
     } else {
         let target_rows =
             collect_dml_target_rows(tx, &plan.schema, plan.filter.as_ref(), access, params)?;
-        let target_qualifier = plan.alias.as_deref().unwrap_or(&plan.schema.name);
         let cols = BoundColumn::from_table(target_qualifier, &plan.schema);
         let rows = target_rows
             .into_iter()
@@ -2322,7 +2865,11 @@ pub(super) fn execute_delete<S: LockableStore + WritablePageStore, J: JournalSto
     let target_rows = if !plan.subqueries.is_empty()
         && let Some(pred) = plan.filter.as_ref()
     {
-        let bound_cols = BoundColumn::from_table(&plan.schema.name, &plan.schema);
+        let has_pseudo = expr_references_pseudo_rowid(pred, &plan.schema);
+        let mut bound_cols = BoundColumn::from_table(&plan.schema.name, &plan.schema);
+        if has_pseudo {
+            append_pseudo_rowid_bound_cols(&plan.schema.name, &plan.schema, &mut bound_cols);
+        }
         let phys_sqs: Vec<PhysicalSubquery> =
             PhysicalPlanner::compile_subqueries(plan.subqueries.clone(), &DatabaseStats::default());
         let all_rows = collect_dml_target_rows(tx, &plan.schema, None, access, params)?;
@@ -2338,18 +2885,35 @@ pub(super) fn execute_delete<S: LockableStore + WritablePageStore, J: JournalSto
         };
         let mut matched = Vec::new();
         for (rowid, row) in all_rows {
-            let cond = eval_bound_expr_with_sq(
-                pred,
-                &bound_cols,
-                &row,
-                &[],
-                &[],
-                params,
-                Some(SubqueryEnv {
-                    driver: &mut sq_ctx,
-                    outer: &[],
-                }),
-            )?;
+            let cond = if has_pseudo {
+                let mut eval_row = row.clone();
+                append_pseudo_rowid_values(&plan.schema, rowid, &mut eval_row);
+                eval_bound_expr_with_sq(
+                    pred,
+                    &bound_cols,
+                    &eval_row,
+                    &[],
+                    &[],
+                    params,
+                    Some(SubqueryEnv {
+                        driver: &mut sq_ctx,
+                        outer: &[],
+                    }),
+                )?
+            } else {
+                eval_bound_expr_with_sq(
+                    pred,
+                    &bound_cols,
+                    &row,
+                    &[],
+                    &[],
+                    params,
+                    Some(SubqueryEnv {
+                        driver: &mut sq_ctx,
+                        outer: &[],
+                    }),
+                )?
+            };
             if is_truthy(&cond) {
                 matched.push((rowid, row));
             }
@@ -2616,9 +3180,10 @@ pub(super) fn eval_rowid_bound(
     affinity: Affinity,
     is_lower: bool,
     inclusive: bool,
+    outer: &[crate::execution::expression::OuterFrame<'_>],
     params: &[Value],
 ) -> Result<RowidBoundEval, EngineError> {
-    let raw = eval_expr_with_params(expr, &[], &[], &[], params)?;
+    let raw = crate::execution::expression::eval_expr_with_outer(expr, outer, params)?;
     let coerced = apply_value_affinity(affinity, raw);
     Ok(match coerced {
         Value::Null => RowidBoundEval::Empty,
@@ -2706,6 +3271,7 @@ pub(in crate::execution) fn eval_index_seek_bounds(
     eq_prefix: &[Expr],
     range_lower: Option<&RangeBoundExpr>,
     range_upper: Option<&RangeBoundExpr>,
+    outer: &[crate::execution::expression::OuterFrame<'_>],
     params: &[Value],
 ) -> Result<Option<EvalIndexSeekBounds>, EngineError> {
     let mut eq_vals = Vec::with_capacity(eq_prefix.len());
@@ -2720,7 +3286,7 @@ pub(in crate::execution) fn eval_index_seek_bounds(
             eq_vals.push(Value::Null);
             continue;
         }
-        let raw = eval_expr_with_params(expr, &[], &[], &[], params)?;
+        let raw = crate::execution::expression::eval_expr_with_outer(expr, outer, params)?;
         if matches!(raw, Value::Null) {
             return Ok(None);
         }
@@ -2741,7 +3307,7 @@ pub(in crate::execution) fn eval_index_seek_bounds(
     };
 
     let lower_bound = if let Some(bound) = range_lower {
-        let raw = eval_expr_with_params(&bound.expr, &[], &[], &[], params)?;
+        let raw = crate::execution::expression::eval_expr_with_outer(&bound.expr, outer, params)?;
         if matches!(raw, Value::Null) {
             return Ok(None);
         }
@@ -2755,7 +3321,7 @@ pub(in crate::execution) fn eval_index_seek_bounds(
     };
 
     let upper_bound = if let Some(bound) = range_upper {
-        let raw = eval_expr_with_params(&bound.expr, &[], &[], &[], params)?;
+        let raw = crate::execution::expression::eval_expr_with_outer(&bound.expr, outer, params)?;
         if matches!(raw, Value::Null) {
             return Ok(None);
         }
@@ -2784,11 +3350,14 @@ pub(super) fn collect_dml_target_rows<S: LockableStore + WritablePageStore, J: J
 ) -> Result<Vec<(i64, Vec<Value>)>, EngineError> {
     match access {
         DmlAccessPlan::RowidEq { expr } => {
-            let Some(pk_idx) = schema.rowid_alias_index() else {
+            if schema.without_rowid {
                 return collect_dml_range_rows(tx, schema, filter, None, None, params);
-            };
+            }
+            let aff = schema
+                .rowid_alias_index()
+                .map_or(Affinity::Integer, |pk_idx| schema.columns[pk_idx].affinity);
             let raw = eval_expr_with_params(expr, &[], &[], &[], params)?;
-            let coerced = schema.columns[pk_idx].apply_affinity(raw);
+            let coerced = apply_value_affinity(aff, raw);
             let Value::Integer(rowid) = coerced else {
                 return Ok(Vec::new());
             };
@@ -2797,7 +3366,12 @@ pub(super) fn collect_dml_target_rows<S: LockableStore + WritablePageStore, J: J
             };
             let row = materialize_row_owned(schema, cell);
             if let Some(pred) = filter {
-                let cond = eval_expr_with_params(pred, &schema.columns, &row, &[], params)?;
+                let cond = if expr_references_pseudo_rowid(pred, schema) {
+                    let eff_pred = substitute_pseudo_rowid_expr(pred, schema, rowid);
+                    eval_expr_with_params(&eff_pred, &schema.columns, &row, &[], params)?
+                } else {
+                    eval_expr_with_params(pred, &schema.columns, &row, &[], params)?
+                };
                 if !is_truthy(&cond) {
                     return Ok(Vec::new());
                 }
@@ -2805,12 +3379,14 @@ pub(super) fn collect_dml_target_rows<S: LockableStore + WritablePageStore, J: J
             Ok(vec![(rowid, row)])
         }
         DmlAccessPlan::RowidRange { lower, upper } => {
-            let Some(pk_idx) = schema.rowid_alias_index() else {
+            if schema.without_rowid {
                 return collect_dml_range_rows(tx, schema, filter, None, None, params);
-            };
-            let aff = schema.columns[pk_idx].affinity;
+            }
+            let aff = schema
+                .rowid_alias_index()
+                .map_or(Affinity::Integer, |pk_idx| schema.columns[pk_idx].affinity);
             let lower_bound = if let Some(b) = lower {
-                match eval_rowid_bound(&b.expr, aff, true, b.inclusive, params)? {
+                match eval_rowid_bound(&b.expr, aff, true, b.inclusive, &[], params)? {
                     RowidBoundEval::Empty => return Ok(Vec::new()),
                     RowidBoundEval::Unbounded => None,
                     RowidBoundEval::Inclusive(k) => Some(k),
@@ -2819,7 +3395,7 @@ pub(super) fn collect_dml_target_rows<S: LockableStore + WritablePageStore, J: J
                 None
             };
             let upper_bound = if let Some(b) = upper {
-                match eval_rowid_bound(&b.expr, aff, false, b.inclusive, params)? {
+                match eval_rowid_bound(&b.expr, aff, false, b.inclusive, &[], params)? {
                     RowidBoundEval::Empty => return Ok(Vec::new()),
                     RowidBoundEval::Unbounded => None,
                     RowidBoundEval::Inclusive(k) => Some(k),
@@ -2864,8 +3440,15 @@ pub(super) fn collect_dml_index_seek_rows<S: LockableStore + WritablePageStore, 
     filter: Option<&Expr>,
     params: &[Value],
 ) -> Result<Vec<(i64, Vec<Value>)>, EngineError> {
-    let Some(bounds) =
-        eval_index_seek_bounds(schema, index, eq_prefix, range_lower, range_upper, params)?
+    let Some(bounds) = eval_index_seek_bounds(
+        schema,
+        index,
+        eq_prefix,
+        range_lower,
+        range_upper,
+        &[],
+        params,
+    )?
     else {
         return Ok(Vec::new());
     };
@@ -2906,7 +3489,12 @@ pub(super) fn collect_dml_index_seek_rows<S: LockableStore + WritablePageStore, 
             (rowid, materialize_row_owned(schema, cell))
         };
         if let Some(pred) = filter {
-            let cond = eval_expr_with_params(pred, &schema.columns, &row, &[], params)?;
+            let cond = if expr_references_pseudo_rowid(pred, schema) {
+                let eff_pred = substitute_pseudo_rowid_expr(pred, schema, rowid);
+                eval_expr_with_params(&eff_pred, &schema.columns, &row, &[], params)?
+            } else {
+                eval_expr_with_params(pred, &schema.columns, &row, &[], params)?
+            };
             if !is_truthy(&cond) {
                 continue;
             }
@@ -2941,10 +3529,16 @@ pub(super) fn collect_dml_range_rows<S: LockableStore + WritablePageStore, J: Jo
     let mut rows = Vec::new();
     let rowid_alias = schema.rowid_alias_index();
     let row_columns = BoundColumn::from_table(&schema.name, schema);
+    let filter_has_pseudo_rowid =
+        filter.is_some_and(|pred| expr_references_pseudo_rowid(pred, schema));
     let filter_max_cols = if let Some(pred) = filter {
-        let mut needed = vec![false; row_columns.len()];
-        collect_expr_required_cols(pred, &row_columns, &mut needed)?;
-        max_record_cols_needed(&needed, rowid_alias)
+        if filter_has_pseudo_rowid {
+            schema.columns.len()
+        } else {
+            let mut needed = vec![false; row_columns.len()];
+            collect_expr_required_cols(pred, &row_columns, &mut needed)?;
+            max_record_cols_needed(&needed, rowid_alias)
+        }
     } else {
         0
     };
@@ -2957,7 +3551,10 @@ pub(super) fn collect_dml_range_rows<S: LockableStore + WritablePageStore, J: Jo
                 .parse(payload, Some(filter_max_cols))
                 .map_err(|e| EngineError::Execution(format!("corrupt record header: {e}")))?;
             let lazy = LazyTableRow::new(rowid, rowid_alias, rec, &row_columns, &decoded_cell);
-            let cond = eval_bound_expr_ref(pred, &row_columns, &lazy, &[], &[], params)?;
+            let eff_pred_storage =
+                filter_has_pseudo_rowid.then(|| substitute_pseudo_rowid_expr(pred, schema, rowid));
+            let eff_pred = eff_pred_storage.as_ref().unwrap_or(pred);
+            let cond = eval_bound_expr_ref(eff_pred, &row_columns, &lazy, &[], &[], params)?;
             if !is_truthy_ref(cond.as_ref()) {
                 return Ok(ScanControl::Continue);
             }
@@ -3052,9 +3649,38 @@ pub(super) fn resolve_insert_rowid<F>(
 where
     F: FnMut(i64) -> Result<bool, EngineError>,
 {
+    if record_values.len() > schema.columns.len() {
+        return match &record_values[schema.columns.len()] {
+            Value::Null => {
+                if next_auto_rowid.is_none() && schema.has_autoincrement() {
+                    return Err(EngineError::Execution(
+                        "database or disk is full".to_owned(),
+                    ));
+                }
+                allocate_auto_rowid(next_auto_rowid, fallback_rng_state, rowid_exists)
+            }
+            Value::Integer(explicit) => {
+                let rowid = *explicit;
+                if next_auto_rowid.is_some_and(|next| rowid >= next) {
+                    *next_auto_rowid = rowid.checked_add(1);
+                }
+                Ok((rowid, false))
+            }
+            _ => Err(EngineError::Execution(
+                "datatype mismatch for rowid".to_owned(),
+            )),
+        };
+    }
     if let Some(alias_idx) = rowid_alias_idx {
         match &record_values[alias_idx] {
-            Value::Null => allocate_auto_rowid(next_auto_rowid, fallback_rng_state, rowid_exists),
+            Value::Null => {
+                if next_auto_rowid.is_none() && schema.has_autoincrement() {
+                    return Err(EngineError::Execution(
+                        "database or disk is full".to_owned(),
+                    ));
+                }
+                allocate_auto_rowid(next_auto_rowid, fallback_rng_state, rowid_exists)
+            }
             Value::Integer(explicit) => {
                 let rowid = *explicit;
                 if next_auto_rowid.is_some_and(|next| rowid >= next) {
@@ -3070,6 +3696,11 @@ where
             ))),
         }
     } else {
+        if next_auto_rowid.is_none() && schema.has_autoincrement() {
+            return Err(EngineError::Execution(
+                "database or disk is full".to_owned(),
+            ));
+        }
         allocate_auto_rowid(next_auto_rowid, fallback_rng_state, rowid_exists)
     }
 }

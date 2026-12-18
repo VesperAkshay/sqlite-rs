@@ -1,6 +1,6 @@
 [package]
 name = "sqlite-pager"
-description = "Bounded LRU page cache, RAII page pins, and atomic B-tree mutation batches for sqlite-rs"
+description = "O(1) LRU page cache, WAL MVCC snapshots, dirty-page spill, and atomic B-tree mutations for sqlite-rs"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

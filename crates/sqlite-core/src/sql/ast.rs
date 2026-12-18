@@ -3,8 +3,10 @@
 /// A parsed top-level SQL statement.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Statement {
-    /// `CREATE TABLE <name> (<columns...>, [<constraints...>])`
+    /// `CREATE TABLE [IF NOT EXISTS] <name> (<columns...>, [<constraints...>])`
     CreateTable {
+        /// Whether `IF NOT EXISTS` was specified.
+        if_not_exists: bool,
         /// Table name.
         name: String,
         /// Declared columns.
@@ -18,8 +20,10 @@ pub enum Statement {
         /// Original `CREATE TABLE` DDL snippet stored in `sqlite_schema.sql`.
         raw_sql: String,
     },
-    /// `CREATE [UNIQUE] INDEX <name> ON <table> (<columns...>) [WHERE <expr>]`
+    /// `CREATE [UNIQUE] INDEX [IF NOT EXISTS] <name> ON <table> (<columns...>) [WHERE <expr>]`
     CreateIndex {
+        /// Whether `IF NOT EXISTS` was specified.
+        if_not_exists: bool,
         /// Index name.
         name: String,
         /// Target table name.
@@ -75,6 +79,11 @@ pub enum Statement {
         name: String,
         /// Whether `IF EXISTS` was specified.
         if_exists: bool,
+    },
+    /// `REINDEX [<table_or_index_name>]`
+    Reindex {
+        /// Optional target table or index name (`None` = reindex all).
+        target: Option<String>,
     },
     /// `ALTER TABLE <table> RENAME ... | ADD [COLUMN] ...`
     AlterTable {
@@ -313,6 +322,7 @@ pub struct GeneratedColumnDef {
 
 /// Column definition inside a `CREATE TABLE` or `ALTER TABLE ... ADD COLUMN` statement.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct ColumnDef {
     /// Column name.
     pub name: String,
@@ -320,6 +330,8 @@ pub struct ColumnDef {
     pub data_type: String,
     /// Whether `PRIMARY KEY` was specified on this column.
     pub primary_key: bool,
+    /// Whether `AUTOINCREMENT` was specified on this `PRIMARY KEY` column.
+    pub autoincrement: bool,
     /// 1-based ordinal within the table's `PRIMARY KEY` (`0` if not in PK).
     pub pk_ordinal: u16,
     /// Whether `NOT NULL` was specified on this column.

@@ -768,3 +768,84 @@ fn symmetric_vacuum_growth_and_same_size_headers() {
 
     cleanup(&db_path);
 }
+
+#[test]
+fn vacuum_preserves_reserved_bytes_per_page_and_usable_size() {
+    let db_path = temp_db_path("reserved_space_32");
+    cleanup(&db_path);
+
+    let page_size = sqlite_core::PageSize::new(4096).unwrap();
+    let page1 = sqlite_core::MemoryPageStore::new_empty_with_reserved(page_size, 32)
+        .unwrap()
+        .to_bytes();
+    std::fs::write(&db_path, &page1).unwrap();
+
+    {
+        let mut db = Database::open(&db_path).unwrap();
+        db.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, tag TEXT, payload TEXT);")
+            .unwrap();
+        db.execute("CREATE INDEX idx_items_tag ON items(tag);")
+            .unwrap();
+        for i in 1..=80_i64 {
+            let tag = format!("tag_{:03}", i % 17);
+            let payload = format!("p{i:03}_{}", "x".repeat(140));
+            db.execute(&format!(
+                "INSERT INTO items (id, tag, payload) VALUES ({i}, '{tag}', '{payload}');"
+            ))
+            .unwrap();
+        }
+        db.execute("DELETE FROM items WHERE id <= 40;").unwrap();
+        db.execute("VACUUM;").unwrap();
+
+        let integrity = db.query("PRAGMA integrity_check;").unwrap().rows;
+        assert_eq!(integrity, vec![vec![Value::Text("ok".to_owned())]]);
+        let count = db.query("SELECT COUNT(*) FROM items;").unwrap().rows;
+        assert_eq!(count, vec![vec![Value::Integer(40)]]);
+        let indexed = db
+            .query("SELECT COUNT(*) FROM items WHERE tag = 'tag_001';")
+            .unwrap()
+            .rows;
+        assert_eq!(indexed.len(), 1);
+    }
+
+    let raw = std::fs::read(&db_path).unwrap();
+    assert_eq!(raw[20], 32, "reserved_bytes_per_page must remain 32");
+    assert_eq!(raw.len() % 4096, 0);
+    // Verify reserved tail [4064..4096] on every B-tree page was never overwritten.
+    for (idx, page) in raw.as_chunks::<4096>().0.iter().enumerate() {
+        let ptype = if idx == 0 { page[100] } else { page[0] };
+        if matches!(ptype, 0x02 | 0x05 | 0x0A | 0x0D) {
+            assert!(
+                page[4064..4096].iter().all(|&b| b == 0),
+                "page {} reserved tail [4064..4096] was overwritten",
+                idx + 1
+            );
+        }
+    }
+
+    let sqlite_bin = common::resolve_sqlite3_bin();
+    if Command::new(&sqlite_bin)
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        assert_eq!(run_sqlite(&db_path, "PRAGMA integrity_check;"), "ok");
+    } else if Command::new("python3")
+        .args(["-c", "import sqlite3"])
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        let out = Command::new("python3")
+            .args([
+                "-c",
+                "import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); print(c.execute('PRAGMA integrity_check;').fetchone()[0])",
+            ])
+            .arg(&db_path)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "ok");
+    }
+
+    cleanup(&db_path);
+}

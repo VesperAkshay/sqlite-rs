@@ -131,6 +131,8 @@ pub struct PhysicalInsertPlan {
 pub enum PhysicalPlan {
     /// Create a new table and register it in `sqlite_schema`.
     CreateTable {
+        /// Whether `IF NOT EXISTS` was specified.
+        if_not_exists: bool,
         /// Target table name.
         name: String,
         /// Declared column definitions.
@@ -146,6 +148,8 @@ pub enum PhysicalPlan {
     },
     /// Create a new index over an existing table and populate it atomically.
     CreateIndex {
+        /// Whether `IF NOT EXISTS` was specified.
+        if_not_exists: bool,
         /// Index name.
         name: String,
         /// Target table name.
@@ -158,6 +162,11 @@ pub enum PhysicalPlan {
         where_clause: Option<Expr>,
         /// Original `CREATE [UNIQUE] INDEX` DDL string.
         raw_sql: String,
+    },
+    /// Rebuild one or all secondary indexes (`REINDEX [<target>]`).
+    Reindex {
+        /// Optional target table or index name.
+        target: Option<String>,
     },
     /// Create a new view and register it in `sqlite_schema`.
     CreateView {
@@ -526,6 +535,7 @@ impl PhysicalPlanner {
     pub fn plan_with_stats(logical: LogicalPlan, stats: &DatabaseStats) -> PhysicalPlan {
         match logical {
             LogicalPlan::CreateTable {
+                if_not_exists,
                 name,
                 columns,
                 constraints,
@@ -533,6 +543,7 @@ impl PhysicalPlanner {
                 without_rowid,
                 raw_sql,
             } => PhysicalPlan::CreateTable {
+                if_not_exists,
                 name,
                 columns,
                 constraints,
@@ -541,6 +552,7 @@ impl PhysicalPlanner {
                 raw_sql,
             },
             LogicalPlan::CreateIndex {
+                if_not_exists,
                 name,
                 table,
                 unique,
@@ -548,6 +560,7 @@ impl PhysicalPlanner {
                 where_clause,
                 raw_sql,
             } => PhysicalPlan::CreateIndex {
+                if_not_exists,
                 name,
                 table,
                 unique,
@@ -555,6 +568,7 @@ impl PhysicalPlanner {
                 where_clause,
                 raw_sql,
             },
+            LogicalPlan::Reindex { target } => PhysicalPlan::Reindex { target },
             LogicalPlan::CreateView {
                 if_not_exists,
                 name,
@@ -987,6 +1001,10 @@ pub fn explain_physical_plan(plan: &PhysicalPlan) -> Vec<Vec<Value>> {
         PhysicalPlan::CreateIndex { name, table, .. } => {
             lines.push(format!("CREATE INDEX {name} ON {table}"));
         }
+        PhysicalPlan::Reindex { target } => match target {
+            Some(t) => lines.push(format!("REINDEX {t}")),
+            None => lines.push("REINDEX".to_owned()),
+        },
         PhysicalPlan::CreateView { name, .. } => lines.push(format!("CREATE VIEW {name}")),
         PhysicalPlan::CreateTrigger(def) => lines.push(format!("CREATE TRIGGER {}", def.name)),
         PhysicalPlan::DropTrigger { name, .. } => lines.push(format!("DROP TRIGGER {name}")),
@@ -1171,9 +1189,20 @@ fn collect_op_lines(op: &PhysicalOperator, out: &mut Vec<String>) {
             collect_op_lines(input, out);
             out.push("USE TEMP B-TREE FOR ORDER BY".to_owned());
         }
-        PhysicalOperator::Projection { input, .. }
-        | PhysicalOperator::SubqueryScope { input, .. } => {
+        PhysicalOperator::Projection { input, .. } => {
             collect_op_lines(input, out);
+        }
+        PhysicalOperator::SubqueryScope { input, subqueries } => {
+            collect_op_lines(input, out);
+            for sq in subqueries {
+                let label = if sq.is_correlated {
+                    "CORRELATED SUBQUERY"
+                } else {
+                    "SUBQUERY"
+                };
+                out.push(label.to_owned());
+                collect_op_lines(&sq.op, out);
+            }
         }
         PhysicalOperator::Limit {
             input,
@@ -1339,13 +1368,13 @@ fn select_dml_access_plan(
     if let Some(pk_idx) = schema.rowid_alias_index() {
         let pk_name = &schema.columns[pk_idx].name;
         let used = vec![false; conjuncts.len()];
-        if let Some((_, expr)) = find_eq_conjunct(&conjuncts, &used, pk_name) {
+        if let Some((_, expr)) = find_eq_conjunct(&conjuncts, &used, pk_name, None) {
             return DmlAccessPlan::RowidEq { expr };
         }
         let mut lower = None;
         let mut upper = None;
         for conj in &conjuncts {
-            let _ = try_apply_range_conjunct(conj, pk_name, &mut lower, &mut upper);
+            let _ = try_apply_range_conjunct(conj, pk_name, None, &mut lower, &mut upper);
         }
         if lower.is_some() || upper.is_some() {
             return DmlAccessPlan::RowidRange { lower, upper };
@@ -1717,20 +1746,31 @@ fn select_rowid_candidate(select: &SelectPlan, conjuncts: &[Expr]) -> Option<Row
     let pk_idx = select.schema.rowid_alias_index()?;
     let pk_name = &select.schema.columns[pk_idx].name;
     let mut used = vec![false; conjuncts.len()];
+    let outer_scope = Some(OuterBoundScope {
+        table_cols: &select.output_columns,
+        table_qualifier: &select.from_qualifier,
+    });
 
-    let eq_expr = if let Some((c_idx, rhs)) = find_eq_conjunct(conjuncts, &used, pk_name) {
-        used[c_idx] = true;
-        Some(rhs)
-    } else {
-        None
-    };
+    let eq_expr =
+        if let Some((c_idx, rhs)) = find_eq_conjunct(conjuncts, &used, pk_name, outer_scope) {
+            used[c_idx] = true;
+            Some(rhs)
+        } else {
+            None
+        };
 
     let mut range_lower = None;
     let mut range_upper = None;
     if eq_expr.is_none() {
         for (c_idx, conj) in conjuncts.iter().enumerate() {
             if !used[c_idx]
-                && try_apply_range_conjunct(conj, pk_name, &mut range_lower, &mut range_upper)
+                && try_apply_range_conjunct(
+                    conj,
+                    pk_name,
+                    outer_scope,
+                    &mut range_lower,
+                    &mut range_upper,
+                )
             {
                 used[c_idx] = true;
             }
@@ -2026,6 +2066,10 @@ fn evaluate_index_candidate(
     }
     let mut used = vec![false; conjuncts.len()];
     let mut eq_prefix = Vec::new();
+    let outer_scope = Some(OuterBoundScope {
+        table_cols: &select.output_columns,
+        table_qualifier: &select.from_qualifier,
+    });
 
     for idx_col in &index.columns {
         if let Some(col_idx) = idx_col.column_index {
@@ -2033,7 +2077,7 @@ fn evaluate_index_candidate(
                 break;
             }
             let col_name = &select.schema.columns[col_idx].name;
-            if let Some((c_idx, rhs)) = find_eq_conjunct(conjuncts, &used, col_name) {
+            if let Some((c_idx, rhs)) = find_eq_conjunct(conjuncts, &used, col_name, outer_scope) {
                 used[c_idx] = true;
                 eq_prefix.push(rhs);
             } else {
@@ -2064,7 +2108,13 @@ fn evaluate_index_candidate(
                 if used[c_idx] {
                     continue;
                 }
-                if try_apply_range_conjunct(conj, col_name, &mut range_lower, &mut range_upper) {
+                if try_apply_range_conjunct(
+                    conj,
+                    col_name,
+                    outer_scope,
+                    &mut range_lower,
+                    &mut range_upper,
+                ) {
                     used[c_idx] = true;
                 }
             }
@@ -2333,7 +2383,31 @@ fn try_apply_expr_range_conjunct(
     false
 }
 
-fn find_eq_conjunct(conjuncts: &[Expr], used: &[bool], col_name: &str) -> Option<(usize, Expr)> {
+#[derive(Clone, Copy)]
+struct OuterBoundScope<'a> {
+    table_cols: &'a [BoundColumn],
+    table_qualifier: &'a str,
+}
+
+fn col_matches_target(
+    table: Option<&str>,
+    name: &str,
+    col_name: &str,
+    outer_scope: Option<OuterBoundScope<'_>>,
+) -> bool {
+    name.eq_ignore_ascii_case(col_name)
+        && match (table, outer_scope) {
+            (Some(q), Some(scope)) => q.eq_ignore_ascii_case(scope.table_qualifier),
+            _ => true,
+        }
+}
+
+fn find_eq_conjunct(
+    conjuncts: &[Expr],
+    used: &[bool],
+    col_name: &str,
+    outer_scope: Option<OuterBoundScope<'_>>,
+) -> Option<(usize, Expr)> {
     for (idx, expr) in conjuncts.iter().enumerate() {
         if used[idx] {
             continue;
@@ -2345,13 +2419,15 @@ fn find_eq_conjunct(conjuncts: &[Expr], used: &[bool], col_name: &str) -> Option
         } = expr
         {
             match (left.as_ref(), right.as_ref()) {
-                (Expr::Column { name, .. }, val)
-                    if name.eq_ignore_ascii_case(col_name) && is_bind_constant_expr(val) =>
+                (Expr::Column { table, name }, val)
+                    if col_matches_target(table.as_deref(), name, col_name, outer_scope)
+                        && is_seek_bound_expr(val, outer_scope) =>
                 {
                     return Some((idx, val.clone()));
                 }
-                (val, Expr::Column { name, .. })
-                    if name.eq_ignore_ascii_case(col_name) && is_bind_constant_expr(val) =>
+                (val, Expr::Column { table, name })
+                    if col_matches_target(table.as_deref(), name, col_name, outer_scope)
+                        && is_seek_bound_expr(val, outer_scope) =>
                 {
                     return Some((idx, val.clone()));
                 }
@@ -2361,8 +2437,8 @@ fn find_eq_conjunct(conjuncts: &[Expr], used: &[bool], col_name: &str) -> Option
             op: crate::sql::UnaryOp::IsNull,
             expr: inner,
         } = expr
-            && let Expr::Column { name, .. } = inner.as_ref()
-            && name.eq_ignore_ascii_case(col_name)
+            && let Expr::Column { table, name } = inner.as_ref()
+            && col_matches_target(table.as_deref(), name, col_name, outer_scope)
         {
             return Some((
                 idx,
@@ -2379,6 +2455,7 @@ fn find_eq_conjunct(conjuncts: &[Expr], used: &[bool], col_name: &str) -> Option
 fn try_apply_range_conjunct(
     expr: &Expr,
     col_name: &str,
+    outer_scope: Option<OuterBoundScope<'_>>,
     range_lower: &mut Option<RangeBoundExpr>,
     range_upper: &mut Option<RangeBoundExpr>,
 ) -> bool {
@@ -2388,10 +2465,10 @@ fn try_apply_range_conjunct(
         high,
         negated: false,
     } = expr
-        && let Expr::Column { name, .. } = sub.as_ref()
-        && name.eq_ignore_ascii_case(col_name)
-        && is_bind_constant_expr(low)
-        && is_bind_constant_expr(high)
+        && let Expr::Column { table, name } = sub.as_ref()
+        && col_matches_target(table.as_deref(), name, col_name, outer_scope)
+        && is_seek_bound_expr(low, outer_scope)
+        && is_seek_bound_expr(high, outer_scope)
         && range_lower.is_none()
         && range_upper.is_none()
     {
@@ -2411,43 +2488,51 @@ fn try_apply_range_conjunct(
     };
 
     let (bound_is_lower, inclusive, val_expr) = match (left.as_ref(), op, right.as_ref()) {
-        (Expr::Column { name, .. }, BinaryOp::Gt, val)
-            if name.eq_ignore_ascii_case(col_name) && is_bind_constant_expr(val) =>
+        (Expr::Column { table, name }, BinaryOp::Gt, val)
+            if col_matches_target(table.as_deref(), name, col_name, outer_scope)
+                && is_seek_bound_expr(val, outer_scope) =>
         {
             (true, false, val.clone())
         }
-        (Expr::Column { name, .. }, BinaryOp::Gte, val)
-            if name.eq_ignore_ascii_case(col_name) && is_bind_constant_expr(val) =>
+        (Expr::Column { table, name }, BinaryOp::Gte, val)
+            if col_matches_target(table.as_deref(), name, col_name, outer_scope)
+                && is_seek_bound_expr(val, outer_scope) =>
         {
             (true, true, val.clone())
         }
-        (Expr::Column { name, .. }, BinaryOp::Lt, val)
-            if name.eq_ignore_ascii_case(col_name) && is_bind_constant_expr(val) =>
+        (Expr::Column { table, name }, BinaryOp::Lt, val)
+            if col_matches_target(table.as_deref(), name, col_name, outer_scope)
+                && is_seek_bound_expr(val, outer_scope) =>
         {
             (false, false, val.clone())
         }
-        (Expr::Column { name, .. }, BinaryOp::Lte, val)
-            if name.eq_ignore_ascii_case(col_name) && is_bind_constant_expr(val) =>
+        (Expr::Column { table, name }, BinaryOp::Lte, val)
+            if col_matches_target(table.as_deref(), name, col_name, outer_scope)
+                && is_seek_bound_expr(val, outer_scope) =>
         {
             (false, true, val.clone())
         }
-        (val, BinaryOp::Lt, Expr::Column { name, .. })
-            if name.eq_ignore_ascii_case(col_name) && is_bind_constant_expr(val) =>
+        (val, BinaryOp::Lt, Expr::Column { table, name })
+            if col_matches_target(table.as_deref(), name, col_name, outer_scope)
+                && is_seek_bound_expr(val, outer_scope) =>
         {
             (true, false, val.clone())
         }
-        (val, BinaryOp::Lte, Expr::Column { name, .. })
-            if name.eq_ignore_ascii_case(col_name) && is_bind_constant_expr(val) =>
+        (val, BinaryOp::Lte, Expr::Column { table, name })
+            if col_matches_target(table.as_deref(), name, col_name, outer_scope)
+                && is_seek_bound_expr(val, outer_scope) =>
         {
             (true, true, val.clone())
         }
-        (val, BinaryOp::Gt, Expr::Column { name, .. })
-            if name.eq_ignore_ascii_case(col_name) && is_bind_constant_expr(val) =>
+        (val, BinaryOp::Gt, Expr::Column { table, name })
+            if col_matches_target(table.as_deref(), name, col_name, outer_scope)
+                && is_seek_bound_expr(val, outer_scope) =>
         {
             (false, false, val.clone())
         }
-        (val, BinaryOp::Gte, Expr::Column { name, .. })
-            if name.eq_ignore_ascii_case(col_name) && is_bind_constant_expr(val) =>
+        (val, BinaryOp::Gte, Expr::Column { table, name })
+            if col_matches_target(table.as_deref(), name, col_name, outer_scope)
+                && is_seek_bound_expr(val, outer_scope) =>
         {
             (false, true, val.clone())
         }
@@ -2740,17 +2825,163 @@ fn collect_expr_col_indices(expr: &Expr, schema: &TableSchema, out: &mut Vec<usi
     });
 }
 
-pub(crate) fn flatten_and(expr: &Expr, out: &mut Vec<Expr>) {
+fn is_pure_factorable_expr(expr: &Expr) -> bool {
+    try_visit_expr(expr, &mut |e| match e {
+        Expr::Exists { .. }
+        | Expr::InSubquery { .. }
+        | Expr::ScalarSubquery(_)
+        | Expr::Window(_)
+        | Expr::Raise(_) => Err(()),
+        Expr::Function { name, .. }
+            if matches!(
+                name.to_ascii_lowercase().as_str(),
+                "random" | "randomblob" | "changes" | "total_changes" | "last_insert_rowid"
+            ) =>
+        {
+            Err(())
+        }
+        _ => Ok(true),
+    })
+    .is_ok()
+}
+
+fn flatten_or_branches(expr: &Expr, out: &mut Vec<Expr>) {
     if let Expr::Binary {
         left,
-        op: BinaryOp::And,
+        op: BinaryOp::Or,
         right,
     } = expr
     {
-        flatten_and(left, out);
-        flatten_and(right, out);
+        flatten_or_branches(left, out);
+        flatten_or_branches(right, out);
     } else {
-        out.push(expr.clone());
+        out.push(factor_or_conjuncts(expr));
+    }
+}
+
+fn conjuncts_match(a: &Expr, b: &Expr) -> bool {
+    if a == b {
+        return true;
+    }
+    if let (
+        Expr::Binary {
+            left: l1,
+            op: BinaryOp::Eq,
+            right: r1,
+        },
+        Expr::Binary {
+            left: l2,
+            op: BinaryOp::Eq,
+            right: r2,
+        },
+    ) = (a, b)
+    {
+        return (l1 == l2 && r1 == r2) || (l1 == r2 && r1 == l2);
+    }
+    false
+}
+
+/// Factors identical pure `AND` conjuncts shared across every branch of an `OR` tree:
+/// `(A AND B1) OR (A AND B2)` -> `A AND (B1 OR B2)` (3VL-equivalent in Kleene logic).
+pub(crate) fn factor_or_conjuncts(expr: &Expr) -> Expr {
+    match expr {
+        Expr::Binary {
+            left,
+            op: BinaryOp::And,
+            right,
+        } => Expr::Binary {
+            left: Box::new(factor_or_conjuncts(left)),
+            op: BinaryOp::And,
+            right: Box::new(factor_or_conjuncts(right)),
+        },
+        Expr::Binary {
+            op: BinaryOp::Or, ..
+        } => {
+            let mut branches = Vec::new();
+            flatten_or_branches(expr, &mut branches);
+            let mut branch_conjs: Vec<Vec<Expr>> = Vec::with_capacity(branches.len());
+            for b in &branches {
+                let mut conjs = Vec::new();
+                flatten_and(b, &mut conjs);
+                branch_conjs.push(conjs);
+            }
+            if branch_conjs.len() < 2 {
+                return branches.into_iter().next().unwrap_or_else(|| expr.clone());
+            }
+            let mut common = Vec::new();
+            let first = branch_conjs[0].clone();
+            for cand in first {
+                if !is_pure_factorable_expr(&cand) {
+                    continue;
+                }
+                if branch_conjs
+                    .iter()
+                    .all(|b| b.iter().any(|e| conjuncts_match(e, &cand)))
+                {
+                    for b in &mut branch_conjs {
+                        if let Some(pos) = b.iter().position(|e| conjuncts_match(e, &cand)) {
+                            b.remove(pos);
+                        }
+                    }
+                    common.push(cand);
+                }
+            }
+            if common.is_empty() {
+                let mut iter = branches.into_iter();
+                let head = iter.next().expect("non-empty branches");
+                return iter.fold(head, |acc, next| Expr::Binary {
+                    left: Box::new(acc),
+                    op: BinaryOp::Or,
+                    right: Box::new(next),
+                });
+            }
+            let rebuilt_branches: Vec<Expr> = branch_conjs
+                .into_iter()
+                .map(|conjs| {
+                    combine_conjuncts(&conjs).unwrap_or(Expr::Literal(Literal::Integer(1)))
+                })
+                .collect();
+            let mut iter = rebuilt_branches.into_iter();
+            let or_head = iter.next().expect("non-empty branches");
+            let or_expr = iter.fold(or_head, |acc, next| Expr::Binary {
+                left: Box::new(acc),
+                op: BinaryOp::Or,
+                right: Box::new(next),
+            });
+            common.push(or_expr);
+            combine_conjuncts(&common).expect("non-empty common + or")
+        }
+        _ => expr.clone(),
+    }
+}
+
+pub(crate) fn flatten_and(expr: &Expr, out: &mut Vec<Expr>) {
+    match expr {
+        Expr::Binary {
+            left,
+            op: BinaryOp::And,
+            right,
+        } => {
+            flatten_and(left, out);
+            flatten_and(right, out);
+        }
+        Expr::Binary {
+            op: BinaryOp::Or, ..
+        } => {
+            let factored = factor_or_conjuncts(expr);
+            if let Expr::Binary {
+                left,
+                op: BinaryOp::And,
+                right,
+            } = factored
+            {
+                flatten_and(&left, out);
+                flatten_and(&right, out);
+            } else {
+                out.push(factored);
+            }
+        }
+        _ => out.push(expr.clone()),
     }
 }
 
@@ -2764,16 +2995,38 @@ pub(crate) fn combine_conjuncts(conjuncts: &[Expr]) -> Option<Expr> {
     }))
 }
 
-fn is_bind_constant_expr(expr: &Expr) -> bool {
+fn is_seek_bound_expr(expr: &Expr, outer_scope: Option<OuterBoundScope<'_>>) -> bool {
     try_visit_expr(expr, &mut |e| match e {
-        Expr::Column { .. }
-        | Expr::Function { .. }
+        Expr::Column { table, name } => match outer_scope {
+            Some(scope) => {
+                let is_outer = match table.as_deref() {
+                    Some(q) => !q.eq_ignore_ascii_case(scope.table_qualifier),
+                    None => {
+                        !matches!(
+                            name.to_ascii_lowercase().as_str(),
+                            "rowid" | "_rowid_" | "oid"
+                        ) && !scope
+                            .table_cols
+                            .iter()
+                            .any(|c| c.column.name.eq_ignore_ascii_case(name))
+                    }
+                };
+                if is_outer { Ok(true) } else { Err(()) }
+            }
+            None => Err(()),
+        },
+        Expr::Function { .. }
         | Expr::Window(_)
         | Expr::Collate { .. }
         | Expr::InSubquery { .. }
         | Expr::Exists { .. }
-        | Expr::ScalarSubquery(_) => Err(()),
+        | Expr::ScalarSubquery(_)
+        | Expr::Raise(_) => Err(()),
         _ => Ok(true),
     })
     .is_ok()
+}
+
+fn is_bind_constant_expr(expr: &Expr) -> bool {
+    is_seek_bound_expr(expr, None)
 }

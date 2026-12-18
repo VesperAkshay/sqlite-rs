@@ -4,18 +4,21 @@
 
 use std::time::Duration;
 
-use sqlite_core::{
-    ConstraintKind, Database, EngineError, ErrorCode, OpenOptions, PageSize, params,
-};
+use sqlite_core::{ConstraintKind, EngineError, ErrorCode, OpenOptions, PageSize, params};
 
 fn main() -> Result<(), EngineError> {
-    // 1. In-memory database + OpenOptions builder preview
-    let mut db = Database::open_in_memory()?;
-    let _opts = OpenOptions::new()
+    // 1. Open a disk-backed database via OpenOptions (Database::open_in_memory() is also available)
+    let db_path = std::env::temp_dir().join(format!(
+        "sqlite_rs_api_quickstart_{}.db",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&db_path);
+    let mut db = OpenOptions::new()
         .create(true)
         .page_size(PageSize::new(4096)?)
         .cache_capacity(128)
-        .busy_timeout(Duration::from_millis(250));
+        .busy_timeout(Duration::from_millis(250))
+        .open(&db_path)?;
 
     db.execute(
         "CREATE TABLE accounts (
@@ -92,6 +95,8 @@ fn main() -> Result<(), EngineError> {
         }
     ));
 
+    drop(db);
+    let _ = std::fs::remove_file(&db_path);
     println!("api_quickstart completed successfully.");
     Ok(())
 }

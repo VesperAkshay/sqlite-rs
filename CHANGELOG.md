@@ -2,6 +2,30 @@
 
 All notable changes to `sqlite-rs` are documented in this file.
 
+## [0.8.0] - 2026-12-18
+
+### Added
+- **SQL Completeness, Date/Time & `.sqltest` Differential Runner (`N8.0`):**
+  - Added a declarative `.sqltest` differential test runner (`sqltest_runner`) verifying byte-for-byte parity against SQLite `3.54.1` (`8/8` suites, `0` skips).
+  - Added `||` string concatenation, full row-value comparisons (`=`, `!=`, `<`, `<=`, `>`, `>=`, `IS`, `IS NOT`, `BETWEEN`, `IN`, multi-column scalar/IN subqueries), built-in SQLite date/time functions (`date`, `time`, `datetime`, `julianday`, `unixepoch`, `strftime`, `timediff`, `CURRENT_DATE`, `CURRENT_TIME`, `CURRENT_TIMESTAMP`), and core scalar functions (`printf`/`format`, `unicode`, `char`, `hex`, `unhex`, `iif`, `sign`, `concat`, `concat_ws`, `octet_length`).
+  - Added `ALTER TABLE ... DROP [COLUMN]`, `WITH` / `WITH RECURSIVE` CTEs on `INSERT` and `DELETE`, and `INSTEAD OF` triggers on `VIEW`s.
+- **External Execution Spill (`N8.1`):**
+  - Added external temp-file execution spill (`Sort`, Grace `HashJoin`, `GROUP BY`, `DISTINCT`, `Window`) under `OpenOptions::max_operator_memory` and `PRAGMA temp_store = DEFAULT | FILE | MEMORY`.
+- **Unbounded Dirty-Page Spill & Persistent B-Tree Write Cursors (`N8.2`):**
+  - Added dirty-page transaction spill beyond cache capacity across `DELETE` rollback journals, `WAL`, and `SubjournalSpill`, plus `PRAGMA cache_size` and persistent `TableWriteCursor` / `IndexWriteCursor`.
+- **`WITHOUT ROWID` & `PRAGMA auto_vacuum` (`N8.3`):**
+  - Added `WITHOUT ROWID` clustered primary-key tables (including `STRICT, WITHOUT ROWID`, secondary-index PK suffixes, and bidirectional SQLite Format 3 interop).
+  - Added `PRAGMA auto_vacuum = NONE | FULL | INCREMENTAL` and `PRAGMA incremental_vacuum[(N)]` with Format 3 pointer-map pages and crash-recovery parity.
+- **Planner Optimizations, Swarm Fuzzing & TPC-H (`N8.4`):**
+  - Added `sqlite-sim` `--swarm` randomized configuration/weight exploration, `--doublecheck` determinism verification, embedded spill/optimizer equivalence properties, and pure-`std` `tpch_bench` (`SF=0.01`, RAM + `64 KiB` spill).
+  - Added common-conjunct `OR` factoring (`(A AND B1) OR (A AND B2)` → `A AND (B1 OR B2)`, unlocking `HashJoin` on TPC-H Q19) and outer-column `IndexRangeScan`/`RowidScan` bound pushdown (bringing correlated `EXISTS` on TPC-H Q4 to `0.92x` vs. SQLite C).
+
+### Fixed
+- **N8.4 Differential & Fault-Injection Hardening:**
+  - Fixed `auto_vacuum` pointer-map `modified_pages` tracking on newly allocated split/overflow pages in `UndoState` (`allocated_mut` / `try_mutate_leaf_in_place`), pre-image snapshotting on non-WAL `auto_vacuum` page truncation, `DeferredSession` premature WAL write-lock escalation on non-`VALUES` statements, `WITHOUT ROWID` `last_insert_rowid()` preservation, multi-row `UPDATE` row-by-row `UNIQUE` checks, `STRICT` + `GENERATED` `i64` overflow under `INSERT OR IGNORE`, `BEFORE` trigger firing inside explicit `BEGIN`, `ALTER TABLE` trigger `NEW.*`/`OLD.*` and view revalidation, and `SUM`/`TOTAL`/`AVG` numeric-prefix `TEXT`/`BLOB` coercion.
+  - **Post-N8.4 Correctness & Parity Hardening:** Added `DELETE`-mode sidecar locking and directory `fsync` durability, strict UTF-8-only header validation (`PRAGMA encoding`), `VACUUM` `:memory:` exit-0 parity, `AUTOINCREMENT`/`sqlite_sequence` persistence, `rowid`/`_rowid_`/`oid` alias parity, `REINDEX`, `CREATE TABLE/INDEX IF NOT EXISTS`, `PRAGMA query_only` and `PRAGMA database_list`, explicit `BEGIN` transaction semantics, and honest `Drop`-rollback handling.
+  - Certified with `150,000 / 150,000` differential steps (`600/600` seeds, `0` failures vs. SQLite `3.54.1`), `4,648` CLI `--fault-sweep --fault-sweep-io` cases, `sim_ci` (`19/19`), `fault_exhaustive` (`7/7`, `live_unusable = 0`), and archived [`benchmarks/baseline-v0.8.0.md`](benchmarks/baseline-v0.8.0.md).
+
 ## [0.7.0] - 2026-12-14
 
 ### Added

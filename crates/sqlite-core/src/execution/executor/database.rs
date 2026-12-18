@@ -23,6 +23,8 @@ pub struct Database<S: LockableStore, J> {
     pub(super) max_temp_spill_bytes: Option<usize>,
     pub(super) temp_dir: Option<std::path::PathBuf>,
     pub(super) pending_auto_vacuum: Option<sqlite_types::AutoVacuumMode>,
+    pub(super) query_only: bool,
+    pub(super) db_path: Option<std::path::PathBuf>,
 }
 
 impl Database<DatabaseFile, FileJournalStore> {
@@ -34,7 +36,10 @@ impl Database<DatabaseFile, FileJournalStore> {
         let path_ref = path.as_ref();
         let store = DatabaseFile::create(path_ref, page_size)?;
         let journal = FileJournalStore::for_database(path_ref);
-        Self::from_parts(store, journal, DEFAULT_CACHE_CAPACITY)
+        let mut db = Self::from_parts(store, journal, DEFAULT_CACHE_CAPACITY)?;
+        db.db_path =
+            Some(std::fs::canonicalize(path_ref).unwrap_or_else(|_| path_ref.to_path_buf()));
+        Ok(db)
     }
 
     /// Opens an existing SQLite database file on disk, recovering any hot journal first.
@@ -45,7 +50,10 @@ impl Database<DatabaseFile, FileJournalStore> {
         let path_ref = path.as_ref();
         let store = DatabaseFile::open_read_write(path_ref)?;
         let journal = FileJournalStore::for_database(path_ref);
-        Self::from_parts(store, journal, DEFAULT_CACHE_CAPACITY)
+        let mut db = Self::from_parts(store, journal, DEFAULT_CACHE_CAPACITY)?;
+        db.db_path =
+            Some(std::fs::canonicalize(path_ref).unwrap_or_else(|_| path_ref.to_path_buf()));
+        Ok(db)
     }
 
     /// Opens an existing SQLite database file on disk in read-only mode without modifying it.
@@ -56,7 +64,10 @@ impl Database<DatabaseFile, FileJournalStore> {
         let path_ref = path.as_ref();
         let store = DatabaseFile::open(path_ref)?;
         let journal = FileJournalStore::for_database(path_ref);
-        Self::from_parts(store, journal, DEFAULT_CACHE_CAPACITY)
+        let mut db = Self::from_parts(store, journal, DEFAULT_CACHE_CAPACITY)?;
+        db.db_path =
+            Some(std::fs::canonicalize(path_ref).unwrap_or_else(|_| path_ref.to_path_buf()));
+        Ok(db)
     }
 
     /// Opens an existing database file in read-write mode, or creates a new one if absent.
@@ -251,17 +262,20 @@ impl OpenOptions {
             DatabaseFile::create(path_ref, page_size)?
         };
         let journal = FileJournalStore::for_database(path_ref);
-        let mut db = Database::from_parts(store, journal, self.cache_capacity)?;
+        let mut tx_manager = TransactionManager::open(store, journal, self.cache_capacity)?;
+        if !self.busy_timeout.is_zero() {
+            tx_manager.set_busy_timeout(self.busy_timeout);
+        }
+        let mut db = Database::from_tx_manager(tx_manager)?;
         if let Some(max_dirty) = self.max_dirty_pages {
             db.set_max_dirty_pages(max_dirty);
-        }
-        if !self.busy_timeout.is_zero() {
-            db.set_busy_timeout(self.busy_timeout);
         }
         db.set_max_operator_memory(self.max_operator_memory);
         db.set_temp_store(self.temp_store);
         db.max_temp_spill_bytes = self.max_temp_spill_bytes;
         db.temp_dir = self.temp_dir;
+        db.db_path =
+            Some(std::fs::canonicalize(path_ref).unwrap_or_else(|_| path_ref.to_path_buf()));
         Ok(db)
     }
 }
@@ -308,6 +322,8 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
             max_temp_spill_bytes: None,
             temp_dir: None,
             pending_auto_vacuum: None,
+            query_only: false,
+            db_path: None,
         })
     }
 
@@ -386,6 +402,17 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
     #[must_use]
     pub fn is_writable(&self) -> bool {
         self.tx_manager.is_writable()
+    }
+
+    /// Returns `true` if `PRAGMA query_only` is enabled on this connection.
+    #[must_use]
+    pub const fn is_query_only(&self) -> bool {
+        self.query_only
+    }
+
+    /// Enables or disables `PRAGMA query_only` on this connection.
+    pub const fn set_query_only(&mut self, enabled: bool) {
+        self.query_only = enabled;
     }
 
     /// Configures how long lock acquisition waits when another handle holds a conflicting lock.
@@ -498,6 +525,8 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
             insert_ops: Vec::new(),
             savepoints: Vec::new(),
             foreign_keys_enabled: self.foreign_keys_enabled,
+            query_only: self.query_only,
+            db_path: self.db_path.clone(),
         })
     }
 
@@ -550,6 +579,11 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
     where
         F: FnOnce(&mut TransactionSession<'_, S, J>) -> Result<T, EngineError>,
     {
+        if self.query_only {
+            return Err(EngineError::Execution(
+                "attempt to write a readonly database".to_owned(),
+            ));
+        }
         let db_id = self.db_id;
         let (result, needs_reload) = {
             let tx = self.tx_manager.begin()?;
@@ -833,12 +867,18 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
         E: From<EngineError>,
         F: FnOnce(&mut TransactionSession<'_, S, J>) -> Result<T, E>,
     {
+        if self.query_only {
+            return Err(
+                EngineError::Execution("attempt to write a readonly database".to_owned()).into(),
+            );
+        }
         let db_id = self.db_id;
         let tx = self.tx_manager.begin().map_err(EngineError::from)?;
         if let Err(err) = self.schema.refresh_in_tx(&tx) {
             let _ = tx.rollback();
             return Err(err.into());
         }
+        let prev_gen = self.schema.catalog_generation;
         let (outcome, needs_reload) = {
             let mut session = TransactionSession {
                 db_id,
@@ -879,7 +919,14 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
         if needs_reload {
             let _ = self.schema.reload(&mut self.tx_manager);
         } else if outcome.is_ok() {
-            self.schema.loaded_schema_cookie = self.tx_manager.pager().current_schema_cookie();
+            let current_cookie = self.tx_manager.pager().current_schema_cookie();
+            if self.schema.catalog_generation == prev_gen
+                && current_cookie != self.schema.loaded_schema_cookie
+            {
+                let _ = self.schema.reload(&mut self.tx_manager);
+            } else {
+                self.schema.loaded_schema_cookie = current_cookie;
+            }
         }
         outcome
     }

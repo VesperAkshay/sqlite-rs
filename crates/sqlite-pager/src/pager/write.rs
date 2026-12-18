@@ -291,6 +291,7 @@ impl<S: WritablePageStore> Pager<S> {
 
         let mut patched_header = false;
         let mut run = || -> Result<(), PagerError> {
+            let mut freed_any_tree = false;
             for op in ops {
                 let root_page = mutation_root_page(op);
                 if root_page.get() >= ws.next_free {
@@ -390,6 +391,7 @@ impl<S: WritablePageStore> Pager<S> {
                         index_cursors[pos].1.delete(&mut ws, specs, entry)
                     }
                     BtreeMutation::FreeTree { root_page } => {
+                        freed_any_tree = true;
                         let rp = root_page.get();
                         table_cursors.retain(|(p, _)| *p != rp);
                         index_cursors.retain(|(p, _)| *p != rp);
@@ -454,6 +456,25 @@ impl<S: WritablePageStore> Pager<S> {
                 }
             }
 
+            let new_largest_root = if ws.auto_vacuum_enabled && freed_any_tree {
+                let schema_cells = sqlite_types::scan_table_btree(1, usable_size, |pg| {
+                    ws.current_page(pg).map(<[u8]>::to_vec)
+                })
+                .map_err(PagerError::Btree)?;
+                let mut max_root = 1_u32;
+                for cell in schema_cells {
+                    if let Some(sqlite_types::Value::Integer(rp)) = cell.values.get(3)
+                        && *rp > 1
+                        && let Ok(rp_u32) = u32::try_from(*rp)
+                    {
+                        max_root = max_root.max(rp_u32);
+                    }
+                }
+                Some(max_root)
+            } else {
+                None
+            };
+
             let new_logical_count = ws
                 .next_free
                 .checked_sub(1)
@@ -461,8 +482,12 @@ impl<S: WritablePageStore> Pager<S> {
             if new_logical_count > initial_logical_count
                 || !ws.freed.is_empty()
                 || ws.reused_freelist
+                || new_largest_root.is_some()
             {
                 let mut p1_buf = ws.take_page_or_pager_err(1)?;
+                if let Some(max_root) = new_largest_root {
+                    p1_buf[52..56].copy_from_slice(&max_root.to_be_bytes());
+                }
                 if ws.reused_freelist {
                     p1_buf[32..36].copy_from_slice(&ws.first_trunk.to_be_bytes());
                     p1_buf[36..40].copy_from_slice(&ws.total_free.to_be_bytes());

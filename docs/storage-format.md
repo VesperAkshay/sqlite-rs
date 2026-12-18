@@ -6,9 +6,9 @@
 
 - **Magic string**: `"SQLite format 3\0"` (16 bytes).
 - **Page size**: Big-endian `u16` (`512..=32768`, power of two; `1` encodes `65536`), usable size = `page_size - reserved_bytes`.
-- **Journal mode fields**: Write/read version = `1` (legacy rollback journal).
-- **Header counters & metadata**: File change counter (`24..28`), authoritative page count (`28..32`), first freelist trunk page (`32..36`), total freelist page count (`36..40`), schema cookie (`40..44`), schema format `4` (`44..48`), UTF-8 encoding `1` (`56..60`), signed `user_version` (`60..64`), signed `application_id` (`68..72`), and `version_valid_for` (`92..96`).
-- On `VACUUM`, `change_counter` and `schema_cookie` increment cleanly (`wrapping_add(1)`), `version_valid_for` (`92..96`) is synced with `change_counter`, freelist fields (`32..40`) are zeroed, and auto-vacuum header fields (`52..56` largest root page and `64..68` incremental vacuum) are cleared because the compacted database contains no pointer-map pages.
+- **Journal mode fields**: Write/read version = `1` (`DELETE` rollback journal) or `2` (`WAL` mode); read-only handles tolerate versions `> 2`.
+- **Header counters & metadata**: File change counter (`24..28`), authoritative page count (`28..32`), first freelist trunk page (`32..36`), total freelist page count (`36..40`), schema cookie (`40..44`), schema format `4` (`44..48`), UTF-8 encoding `1` (`56..60`; UTF-16 `2`/`3` databases are rejected without on-disk modification), signed `user_version` (`60..64`), signed `application_id` (`68..72`), and `version_valid_for` (`92..96`).
+- On `VACUUM`, `change_counter` and `schema_cookie` increment cleanly (`wrapping_add(1)`), `version_valid_for` (`92..96`) is synced with `change_counter`, freelist fields (`32..40`) are zeroed, and `auto_vacuum` header fields (`52..56` largest root page and `64..68` incremental vacuum) are updated/rebuilt according to the active `PRAGMA auto_vacuum` mode (`NONE` / `FULL` / `INCREMENTAL`).
 - On page 1, B-tree page content begins immediately at byte offset `100` (`sqlite_schema` root table).
 
 ## B-Tree Pages, Overflow & Short-Record `DEFAULT`s
@@ -40,7 +40,15 @@ Freed table B-tree, index B-tree, and overflow pages (from `DELETE`, `DROP TABLE
 - During commit, `Pager::execute_mutations` and `VACUUM` write and sync all pre-images to the rollback journal before modifying or truncating the database file, removing the journal only after database pages are flushed and synced.
 - **Post-truncation recovery**: If a crash occurs after a shrinking `VACUUM` truncates the file, `recover_hot_journal` inspects `initial_db_pages` in the journal header, grows the store back to `initial_db_pages` via `allocate_pages` before replaying records, and restores Page 1 last.
 
+## Write-Ahead Log (`WAL` Mode)
+
+- WAL path: `<db_path>-wal` (plus sidecar lock `<db_path>-wal-lck` for pure-Rust `std` coordination without `unsafe` `-shm` mmap).
+- **WAL header** (32 bytes): magic (`0x377F0682` LE / `0x377F0683` BE), format version `3007000`, `page_size`, `checkpoint_seq`, salt-1/salt-2, and cumulative header checksum.
+- **WAL frames**: 24-byte frame header (page number, commit-size `db_pages`, salt-1/salt-2, cumulative frame checksum) followed by `page_size` bytes.
+- Supports MVCC snapshot reads via `WalIndex`, `PRAGMA wal_checkpoint(PASSIVE | FULL | RESTART | TRUNCATE)`, and `PRAGMA wal_autocheckpoint`.
+
 ## System Tables
 
-- `sqlite_schema`: Stores `CREATE TABLE`, `CREATE INDEX`, and `sql IS NULL` `sqlite_autoindex_*` definitions at root page 1.
+- `sqlite_schema`: Stores `CREATE TABLE`, `CREATE INDEX`, `CREATE VIEW`, `CREATE TRIGGER`, and `sql IS NULL` `sqlite_autoindex_*` definitions at root page 1.
+- `sqlite_sequence`: Stores `(name, seq)` counters for `INTEGER PRIMARY KEY AUTOINCREMENT` tables.
 - `sqlite_stat1`: Populated by `ANALYZE` with space-separated equality/distinct estimate strings `(tbl, idx, stat)` and kept synchronized across `DROP`, `ALTER TABLE RENAME`, and `VACUUM`.

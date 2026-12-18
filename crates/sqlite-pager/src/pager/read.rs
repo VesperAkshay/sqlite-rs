@@ -59,6 +59,16 @@ impl<S: PageStore> Pager<S> {
         guard.set_max_dirty_pages(max_dirty_pages);
     }
 
+    /// Returns the configured maximum number of dirty pages allowed in memory before spilling.
+    #[must_use]
+    pub fn max_dirty_pages(&self) -> usize {
+        let guard = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.max_dirty_pages()
+    }
+
     /// Returns aggregated persistent B-tree write cursor statistics across active cursors.
     #[must_use]
     pub fn cursor_write_stats(&self) -> super::CursorWriteStats {

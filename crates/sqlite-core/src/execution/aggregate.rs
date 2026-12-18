@@ -273,29 +273,42 @@ impl Accumulator {
         params: &'r [Value],
         owned_allocs: &mut u64,
     ) -> Result<(), EngineError> {
+        self.step_fast_tracked(expr, arg_source, row_columns, row, params, owned_allocs)
+            .map(|_| ())
+    }
+
+    fn step_fast_tracked<'r, R: BorrowedRowAccess<'r>>(
+        &mut self,
+        expr: &'r Expr,
+        arg_source: ArgSource,
+        row_columns: &[BoundColumn],
+        row: &R,
+        params: &'r [Value],
+        owned_allocs: &mut u64,
+    ) -> Result<bool, EngineError> {
         if let Expr::Function {
             filter: Some(pred), ..
         } = expr
         {
             let cond = eval_bound_expr_ref(pred, row_columns, row, &[], &[], params)?;
             if !is_truthy_ref(cond.as_ref()) {
-                return Ok(());
+                return Ok(false);
             }
         }
         if let Self::CountAll(n) = self {
             *n = n.saturating_add(1);
-            return Ok(());
+            return Ok(false);
         }
         if let Self::GroupConcat { buf, distinct_seen } = self {
             let Expr::Function { args, .. } = expr else {
-                return Ok(());
+                return Ok(false);
             };
             let val = eval_bound_expr_ref(&args[0], row_columns, row, &[], &[], params)?;
             if matches!(val.as_ref(), ValueRef::Null) {
-                return Ok(());
+                return Ok(false);
             }
             if is_seen_distinct(distinct_seen.as_mut(), val.as_ref(), owned_allocs) {
-                return Ok(());
+                return Ok(false);
             }
             let item_text = value_to_text_cow(val.as_ref());
             if let Some(existing) = buf {
@@ -311,22 +324,20 @@ impl Accumulator {
             } else {
                 *buf = Some(item_text.into_owned());
             }
-            return Ok(());
+            return Ok(false);
         }
         match arg_source {
-            ArgSource::Wildcard => Ok(()),
+            ArgSource::Wildcard => Ok(false),
             ArgSource::Column(col_idx) => {
                 let val = row.col_ref(col_idx)?;
-                self.step_borrowed(val, owned_allocs);
-                Ok(())
+                Ok(self.step_borrowed_tracked(val, owned_allocs))
             }
             ArgSource::General => {
                 let Expr::Function { args, .. } = expr else {
-                    return Ok(());
+                    return Ok(false);
                 };
                 let val = eval_bound_expr_ref(&args[0], row_columns, row, &[], &[], params)?;
-                self.step_borrowed(val.as_ref(), owned_allocs);
-                Ok(())
+                Ok(self.step_borrowed_tracked(val.as_ref(), owned_allocs))
             }
         }
     }
@@ -367,8 +378,13 @@ impl Accumulator {
     }
 
     pub(crate) fn step_borrowed(&mut self, val: ValueRef<'_>, owned_allocs: &mut u64) {
+        let _ = self.step_borrowed_tracked(val, owned_allocs);
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn step_borrowed_tracked(&mut self, val: ValueRef<'_>, owned_allocs: &mut u64) -> bool {
         if matches!(val, ValueRef::Null) {
-            return;
+            return false;
         }
 
         match self {
@@ -380,6 +396,7 @@ impl Accumulator {
                 if !is_seen_distinct(distinct_seen.as_mut(), val, owned_allocs) {
                     *count = count.saturating_add(1);
                 }
+                false
             }
             Self::SumOrAvg {
                 has_value,
@@ -393,7 +410,7 @@ impl Accumulator {
                 ..
             } => {
                 if is_seen_distinct(distinct_seen.as_mut(), val, owned_allocs) {
-                    return;
+                    return false;
                 }
                 *has_value = true;
                 *count = count.saturating_add(1);
@@ -439,6 +456,7 @@ impl Accumulator {
                         neumaier_add(float_sum, float_err, f);
                     }
                 }
+                false
             }
             Self::MinMax { is_max, best } => match best {
                 None => {
@@ -446,6 +464,7 @@ impl Accumulator {
                         *owned_allocs = owned_allocs.saturating_add(1);
                     }
                     *best = Some(val.to_owned());
+                    true
                 }
                 Some(curr) => {
                     let cmp =
@@ -461,6 +480,7 @@ impl Accumulator {
                         }
                         *curr = val.to_owned();
                     }
+                    replace
                 }
             },
             Self::GroupConcat { .. } => unreachable!("handled in step_fast"),
@@ -794,6 +814,19 @@ fn materialize_sample_row<'a, R: BorrowedRowAccess<'a>>(
     Ok(out)
 }
 
+fn init_minmax_sample_row<'a, R: BorrowedRowAccess<'a>>(
+    row: &R,
+    total_cols: usize,
+    gb_sample_cols: &[usize],
+    owned_allocs: &mut u64,
+) -> Result<Vec<Value>, EngineError> {
+    if gb_sample_cols.is_empty() {
+        Ok(vec![Value::Null; total_cols])
+    } else {
+        materialize_sample_row(row, total_cols, gb_sample_cols, owned_allocs)
+    }
+}
+
 /// Computes the union of columns needed during streaming aggregation (group keys,
 /// aggregate arguments, and any post-aggregate non-aggregated column references).
 pub(crate) fn compute_aggregate_needed_cols(
@@ -837,6 +870,8 @@ pub(crate) struct StreamingAggregator<'a> {
     agg_sources: Vec<ArgSource>,
     gb_cols: Vec<Option<usize>>,
     sample_cols: Vec<usize>,
+    gb_sample_cols: Vec<usize>,
+    track_minmax_row: bool,
     buckets: Vec<GroupBucket>,
     scalar_accs: Option<Vec<Accumulator>>,
     scalar_sample: Option<Vec<Value>>,
@@ -878,6 +913,38 @@ impl<'a> StreamingAggregator<'a> {
             .filter_map(|(idx, &flag)| flag.then_some(idx))
             .collect();
 
+        let track_minmax_row = !sample_cols.is_empty()
+            && aggregates.len() == 1
+            && matches!(
+                &aggregates[0],
+                Expr::Function {
+                    name,
+                    wildcard: false,
+                    args,
+                    filter: None,
+                    ..
+                } if args.len() == 1
+                    && (name.eq_ignore_ascii_case("MIN") || name.eq_ignore_ascii_case("MAX"))
+            );
+
+        let gb_sample_cols = if track_minmax_row && !group_by.is_empty() {
+            let mut gb_mask = vec![false; row_columns.len()];
+            for gb in group_by {
+                crate::execution::expression::collect_expr_required_cols(
+                    gb,
+                    row_columns,
+                    &mut gb_mask,
+                )?;
+            }
+            sample_cols
+                .iter()
+                .copied()
+                .filter(|&idx| gb_mask[idx])
+                .collect()
+        } else {
+            Vec::new()
+        };
+
         let scalar_accs = if group_by.is_empty() {
             Some(init_accumulators(aggregates)?)
         } else {
@@ -900,6 +967,8 @@ impl<'a> StreamingAggregator<'a> {
             agg_sources,
             gb_cols,
             sample_cols,
+            gb_sample_cols,
+            track_minmax_row,
             buckets: Vec::new(),
             scalar_accs,
             scalar_sample: None,
@@ -952,6 +1021,25 @@ impl<'a> StreamingAggregator<'a> {
         'a: 'r,
     {
         if let Some(accs) = &mut self.scalar_accs {
+            if self.track_minmax_row {
+                let updated = accs[0].step_fast_tracked(
+                    &self.aggregates[0],
+                    self.agg_sources[0],
+                    self.row_columns,
+                    row,
+                    params,
+                    owned_allocs,
+                )?;
+                if updated {
+                    self.scalar_sample = Some(materialize_sample_row(
+                        row,
+                        self.row_columns.len(),
+                        &self.sample_cols,
+                        owned_allocs,
+                    )?);
+                }
+                return Ok(());
+            }
             for ((acc, expr), &src) in accs.iter_mut().zip(self.aggregates).zip(&self.agg_sources) {
                 acc.step_fast(expr, src, self.row_columns, row, params, owned_allocs)?;
             }
@@ -1016,12 +1104,21 @@ impl<'a> StreamingAggregator<'a> {
                         return Ok(());
                     }
                     let owned_key = GroupKey::Single(val.into_owned_counted(owned_allocs));
-                    let sample_row = materialize_sample_row(
-                        row,
-                        self.row_columns.len(),
-                        &self.sample_cols,
-                        owned_allocs,
-                    )?;
+                    let sample_row = if self.track_minmax_row {
+                        init_minmax_sample_row(
+                            row,
+                            self.row_columns.len(),
+                            &self.gb_sample_cols,
+                            owned_allocs,
+                        )?
+                    } else {
+                        materialize_sample_row(
+                            row,
+                            self.row_columns.len(),
+                            &self.sample_cols,
+                            owned_allocs,
+                        )?
+                    };
                     self.buffered_bytes = self
                         .buffered_bytes
                         .saturating_add(std::mem::size_of::<GroupBucket>())
@@ -1038,13 +1135,32 @@ impl<'a> StreamingAggregator<'a> {
                     idx
                 };
             let bucket = &mut self.buckets[bucket_idx];
-            for ((acc, expr), &src) in bucket
-                .accumulators
-                .iter_mut()
-                .zip(self.aggregates)
-                .zip(&self.agg_sources)
-            {
-                acc.step_fast(expr, src, self.row_columns, row, params, owned_allocs)?;
+            if self.track_minmax_row {
+                let updated = bucket.accumulators[0].step_fast_tracked(
+                    &self.aggregates[0],
+                    self.agg_sources[0],
+                    self.row_columns,
+                    row,
+                    params,
+                    owned_allocs,
+                )?;
+                if updated {
+                    bucket.sample_row = materialize_sample_row(
+                        row,
+                        self.row_columns.len(),
+                        &self.sample_cols,
+                        owned_allocs,
+                    )?;
+                }
+            } else {
+                for ((acc, expr), &src) in bucket
+                    .accumulators
+                    .iter_mut()
+                    .zip(self.aggregates)
+                    .zip(&self.agg_sources)
+                {
+                    acc.step_fast(expr, src, self.row_columns, row, params, owned_allocs)?;
+                }
             }
             return Ok(());
         }
@@ -1099,12 +1215,21 @@ impl<'a> StreamingAggregator<'a> {
                 return Ok(());
             }
             let owned_key = GroupKey::from_refs(key_vals, owned_allocs);
-            let sample_row = materialize_sample_row(
-                row,
-                self.row_columns.len(),
-                &self.sample_cols,
-                owned_allocs,
-            )?;
+            let sample_row = if self.track_minmax_row {
+                init_minmax_sample_row(
+                    row,
+                    self.row_columns.len(),
+                    &self.gb_sample_cols,
+                    owned_allocs,
+                )?
+            } else {
+                materialize_sample_row(
+                    row,
+                    self.row_columns.len(),
+                    &self.sample_cols,
+                    owned_allocs,
+                )?
+            };
             self.buffered_bytes = self
                 .buffered_bytes
                 .saturating_add(std::mem::size_of::<GroupBucket>())
@@ -1121,13 +1246,32 @@ impl<'a> StreamingAggregator<'a> {
             idx
         };
         let bucket = &mut self.buckets[bucket_idx];
-        for ((acc, expr), &src) in bucket
-            .accumulators
-            .iter_mut()
-            .zip(self.aggregates)
-            .zip(&self.agg_sources)
-        {
-            acc.step_fast(expr, src, self.row_columns, row, params, owned_allocs)?;
+        if self.track_minmax_row {
+            let updated = bucket.accumulators[0].step_fast_tracked(
+                &self.aggregates[0],
+                self.agg_sources[0],
+                self.row_columns,
+                row,
+                params,
+                owned_allocs,
+            )?;
+            if updated {
+                bucket.sample_row = materialize_sample_row(
+                    row,
+                    self.row_columns.len(),
+                    &self.sample_cols,
+                    owned_allocs,
+                )?;
+            }
+        } else {
+            for ((acc, expr), &src) in bucket
+                .accumulators
+                .iter_mut()
+                .zip(self.aggregates)
+                .zip(&self.agg_sources)
+            {
+                acc.step_fast(expr, src, self.row_columns, row, params, owned_allocs)?;
+            }
         }
         Ok(())
     }
@@ -1262,6 +1406,8 @@ impl<'a> StreamingAggregator<'a> {
             let aggregates = self.aggregates;
             let agg_sources = &self.agg_sources;
             let sample_cols = &self.sample_cols;
+            let gb_sample_cols = &self.gb_sample_cols;
+            let track_minmax_row = self.track_minmax_row;
             let mut dummy_allocs = 0u64;
             partitioner.for_each_partition(|iter| {
                 let mut part_buckets: Vec<GroupBucket> = Vec::new();
@@ -1282,12 +1428,21 @@ impl<'a> StreamingAggregator<'a> {
                             GroupKey::Multi(gkeys)
                         };
                         let slice = full_row.as_slice();
-                        let sample_row = materialize_sample_row(
-                            &slice,
-                            row_columns.len(),
-                            sample_cols,
-                            &mut dummy_allocs,
-                        )?;
+                        let sample_row = if track_minmax_row {
+                            init_minmax_sample_row(
+                                &slice,
+                                row_columns.len(),
+                                gb_sample_cols,
+                                &mut dummy_allocs,
+                            )?
+                        } else {
+                            materialize_sample_row(
+                                &slice,
+                                row_columns.len(),
+                                sample_cols,
+                                &mut dummy_allocs,
+                            )?
+                        };
                         let idx = part_buckets.len();
                         part_buckets.push(GroupBucket {
                             key: owned_key,
@@ -1300,13 +1455,39 @@ impl<'a> StreamingAggregator<'a> {
                     };
                     let bucket = &mut part_buckets[b_idx];
                     let slice = full_row.as_slice();
-                    for ((acc, expr), &src) in bucket
-                        .accumulators
-                        .iter_mut()
-                        .zip(aggregates)
-                        .zip(agg_sources)
-                    {
-                        acc.step_fast(expr, src, row_columns, &slice, params, &mut dummy_allocs)?;
+                    if track_minmax_row {
+                        let updated = bucket.accumulators[0].step_fast_tracked(
+                            &aggregates[0],
+                            agg_sources[0],
+                            row_columns,
+                            &slice,
+                            params,
+                            &mut dummy_allocs,
+                        )?;
+                        if updated {
+                            bucket.sample_row = materialize_sample_row(
+                                &slice,
+                                row_columns.len(),
+                                sample_cols,
+                                &mut dummy_allocs,
+                            )?;
+                        }
+                    } else {
+                        for ((acc, expr), &src) in bucket
+                            .accumulators
+                            .iter_mut()
+                            .zip(aggregates)
+                            .zip(agg_sources)
+                        {
+                            acc.step_fast(
+                                expr,
+                                src,
+                                row_columns,
+                                &slice,
+                                params,
+                                &mut dummy_allocs,
+                            )?;
+                        }
                     }
                 }
                 for bucket in part_buckets {
@@ -1395,6 +1576,8 @@ impl<'a> StreamingAggregator<'a> {
             let aggregates = self.aggregates;
             let agg_sources = &self.agg_sources;
             let sample_cols = &self.sample_cols;
+            let gb_sample_cols = &self.gb_sample_cols;
+            let track_minmax_row = self.track_minmax_row;
             let mut dummy_allocs = 0u64;
             partitioner.for_each_partition(|iter| {
                 let mut part_buckets: Vec<GroupBucket> = Vec::new();
@@ -1415,12 +1598,21 @@ impl<'a> StreamingAggregator<'a> {
                             GroupKey::Multi(gkeys)
                         };
                         let slice = full_row.as_slice();
-                        let sample_row = materialize_sample_row(
-                            &slice,
-                            row_columns.len(),
-                            sample_cols,
-                            &mut dummy_allocs,
-                        )?;
+                        let sample_row = if track_minmax_row {
+                            init_minmax_sample_row(
+                                &slice,
+                                row_columns.len(),
+                                gb_sample_cols,
+                                &mut dummy_allocs,
+                            )?
+                        } else {
+                            materialize_sample_row(
+                                &slice,
+                                row_columns.len(),
+                                sample_cols,
+                                &mut dummy_allocs,
+                            )?
+                        };
                         let idx = part_buckets.len();
                         part_buckets.push(GroupBucket {
                             key: owned_key,
@@ -1433,13 +1625,39 @@ impl<'a> StreamingAggregator<'a> {
                     };
                     let bucket = &mut part_buckets[b_idx];
                     let slice = full_row.as_slice();
-                    for ((acc, expr), &src) in bucket
-                        .accumulators
-                        .iter_mut()
-                        .zip(aggregates)
-                        .zip(agg_sources)
-                    {
-                        acc.step_fast(expr, src, row_columns, &slice, params, &mut dummy_allocs)?;
+                    if track_minmax_row {
+                        let updated = bucket.accumulators[0].step_fast_tracked(
+                            &aggregates[0],
+                            agg_sources[0],
+                            row_columns,
+                            &slice,
+                            params,
+                            &mut dummy_allocs,
+                        )?;
+                        if updated {
+                            bucket.sample_row = materialize_sample_row(
+                                &slice,
+                                row_columns.len(),
+                                sample_cols,
+                                &mut dummy_allocs,
+                            )?;
+                        }
+                    } else {
+                        for ((acc, expr), &src) in bucket
+                            .accumulators
+                            .iter_mut()
+                            .zip(aggregates)
+                            .zip(agg_sources)
+                        {
+                            acc.step_fast(
+                                expr,
+                                src,
+                                row_columns,
+                                &slice,
+                                params,
+                                &mut dummy_allocs,
+                            )?;
+                        }
                     }
                 }
                 for bucket in part_buckets {

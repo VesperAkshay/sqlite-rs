@@ -229,6 +229,24 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> WriteTransaction<'_,
         #[cfg(feature = "write-profile")]
         let lock_ns = lock_started.elapsed().as_nanos();
 
+        if !self.hot_journal_active
+            && let Some(expected) = self.manager.pager.validated_snapshot()
+        {
+            let current = self.manager.pager.store().cached_version_window()?;
+            let changed = match current {
+                Some((window, physical_len)) => {
+                    window[0..16] != expected.db_file_vers
+                        || window[16..20] != expected.schema_cookie
+                        || physical_len != expected.physical_len
+                }
+                None => true,
+            };
+            if changed {
+                self.manager.pager.invalidate_clean_pages();
+                return Err(TransactionError::BusySnapshot);
+            }
+        }
+
         let page_size = self.manager.pager.page_size().get();
         let initial_header = encode_journal_header(&JournalHeader {
             record_count: 0,

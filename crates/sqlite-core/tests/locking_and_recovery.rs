@@ -685,3 +685,89 @@ fn fault_injection_multi_tree_and_flush_failures_preserve_atomic_state() {
     assert!(tx.commit().is_err());
     assert_eq!(tm.read_table(PageId::new(2).unwrap()).unwrap(), before);
 }
+
+#[test]
+fn delete_mode_multiprocess_concurrent_inserts_zero_lost_updates() {
+    use sqlite_core::Database;
+
+    if let Ok(worker_id_str) = std::env::var("SQLITE_RS_DELETE_MP_WORKER") {
+        let worker_id: i64 = worker_id_str.parse().unwrap();
+        let db_path = PathBuf::from(std::env::var("SQLITE_RS_DELETE_MP_DB").unwrap());
+        let mut db = sqlite_core::OpenOptions::new()
+            .busy_timeout(Duration::from_millis(10_000))
+            .open(&db_path)
+            .unwrap();
+        for seq in 1..=30_i64 {
+            let id = worker_id * 100 + seq;
+            db.execute(&format!(
+                "INSERT INTO items (id, worker, seq) VALUES ({id}, {worker_id}, {seq});"
+            ))
+            .unwrap();
+        }
+        return;
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "sqlite_rs_delete_mp_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("delete_mp.db");
+
+    {
+        let mut db =
+            Database::open_or_create(&db_path, sqlite_core::PageSize::new(4096).unwrap()).unwrap();
+        db.execute("PRAGMA journal_mode = DELETE;").unwrap();
+        db.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, worker INTEGER, seq INTEGER);")
+            .unwrap();
+    }
+
+    let exe = std::env::current_exe().unwrap();
+    let mut children = Vec::new();
+    for worker_id in [1_i64, 2_i64] {
+        let child = Command::new(&exe)
+            .args([
+                "--exact",
+                "delete_mode_multiprocess_concurrent_inserts_zero_lost_updates",
+            ])
+            .env("SQLITE_RS_DELETE_MP_WORKER", worker_id.to_string())
+            .env("SQLITE_RS_DELETE_MP_DB", &db_path)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        children.push((worker_id, child));
+    }
+
+    for (worker_id, child) in children {
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "worker {worker_id} failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let mut db = Database::open(&db_path).unwrap();
+    let count = db.query("SELECT COUNT(*) FROM items;").unwrap().rows;
+    assert_eq!(count, vec![vec![Value::Integer(60)]]);
+    let w1 = db
+        .query("SELECT COUNT(*) FROM items WHERE worker = 1;")
+        .unwrap()
+        .rows;
+    let w2 = db
+        .query("SELECT COUNT(*) FROM items WHERE worker = 2;")
+        .unwrap()
+        .rows;
+    assert_eq!(w1, vec![vec![Value::Integer(30)]]);
+    assert_eq!(w2, vec![vec![Value::Integer(30)]]);
+    let integrity = db.query("PRAGMA integrity_check;").unwrap().rows;
+    assert_eq!(integrity, vec![vec![Value::Text("ok".to_owned())]]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -23,18 +23,37 @@ pub(super) fn eval_streaming_projection<R: QueryReader>(
 ) -> Result<QueryResult, EngineError> {
     let headers: Vec<String> = columns.iter().map(|c| c.name.clone()).collect();
     let rowid_alias = schema.rowid_alias_index();
+    let filter_has_pseudo =
+        filter.is_some_and(|pred| super::dml::expr_references_pseudo_rowid(pred, schema));
 
     let mut filter_needed = vec![false; row_columns.len()];
-    if let Some(pred) = filter {
+    if let Some(pred) = filter
+        && !filter_has_pseudo
+    {
         collect_expr_required_cols(pred, row_columns, &mut filter_needed)?;
     }
-    let filter_max_cols = max_record_cols_needed(&filter_needed, rowid_alias);
+    let filter_max_cols = if filter_has_pseudo {
+        schema.columns.len()
+    } else {
+        max_record_cols_needed(&filter_needed, rowid_alias)
+    };
 
+    let proj_has_pseudo: Vec<bool> = columns
+        .iter()
+        .map(|p| super::dml::expr_references_pseudo_rowid(&p.expr, schema))
+        .collect();
+    let any_proj_pseudo = proj_has_pseudo.iter().any(|&b| b);
     let mut all_needed = filter_needed;
-    for proj in columns {
-        collect_expr_required_cols(&proj.expr, row_columns, &mut all_needed)?;
+    for (proj, &has_pseudo) in columns.iter().zip(&proj_has_pseudo) {
+        if !has_pseudo {
+            collect_expr_required_cols(&proj.expr, row_columns, &mut all_needed)?;
+        }
     }
-    let all_max_cols = max_record_cols_needed(&all_needed, rowid_alias);
+    let all_max_cols = if filter_has_pseudo || any_proj_pseudo {
+        schema.columns.len()
+    } else {
+        max_record_cols_needed(&all_needed, rowid_alias)
+    };
 
     let mut rows = Vec::new();
     let mut skipped = 0_usize;
@@ -42,9 +61,13 @@ pub(super) fn eval_streaming_projection<R: QueryReader>(
     let mut scratch = RecordScratch::new();
     let decoded_cell = Cell::new(0_u64);
     let mut owned_allocs = 0_u64;
-    let compiled_filter = filter
-        .map(|pred| CompiledFilter::compile(pred, row_columns, params))
-        .transpose()?;
+    let compiled_filter = if filter_has_pseudo {
+        None
+    } else {
+        filter
+            .map(|pred| CompiledFilter::compile(pred, row_columns, params))
+            .transpose()?
+    };
 
     let mut on_row = |rowid: i64, payload: &[u8]| -> Result<ScanControl, EngineError> {
         let Some(record) = parse_filtered_record(
@@ -63,6 +86,15 @@ pub(super) fn eval_streaming_projection<R: QueryReader>(
             return Ok(ScanControl::Continue);
         };
 
+        if filter_has_pseudo && let Some(pred) = filter {
+            let eff_pred = super::dml::substitute_pseudo_rowid_expr(pred, schema, rowid);
+            let lazy_f = LazyTableRow::new(rowid, rowid_alias, record, row_columns, &decoded_cell);
+            let pass = eval_bound_expr_ref(&eff_pred, row_columns, &lazy_f, &[], &[], params)?;
+            if !super::is_truthy_ref(pass.as_ref()) {
+                return Ok(ScanControl::Continue);
+            }
+        }
+
         if skipped < skip_target {
             skipped += 1;
             return Ok(ScanControl::Continue);
@@ -70,8 +102,11 @@ pub(super) fn eval_streaming_projection<R: QueryReader>(
 
         let lazy = LazyTableRow::new(rowid, rowid_alias, record, row_columns, &decoded_cell);
         let mut projected = Vec::with_capacity(columns.len());
-        for proj in columns {
-            let val = eval_bound_expr_ref(&proj.expr, row_columns, &lazy, &[], &[], params)?;
+        for (proj, &has_pseudo) in columns.iter().zip(&proj_has_pseudo) {
+            let eff_storage = has_pseudo
+                .then(|| super::dml::substitute_pseudo_rowid_expr(&proj.expr, schema, rowid));
+            let eff_expr = eff_storage.as_ref().unwrap_or(&proj.expr);
+            let val = eval_bound_expr_ref(eff_expr, row_columns, &lazy, &[], &[], params)?;
             projected.push(val.into_owned_counted(&mut owned_allocs));
         }
         rows.push(projected);

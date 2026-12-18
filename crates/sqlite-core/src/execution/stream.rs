@@ -86,6 +86,7 @@ macro_rules! build_stream_body {
                     eq_expr.as_ref(),
                     range_lower.as_ref(),
                     range_upper.as_ref(),
+                    $outer,
                     $ctx.params,
                 )?;
                 let state = match bounds {
@@ -128,6 +129,7 @@ macro_rules! build_stream_body {
                     eq_prefix,
                     range_lower.as_ref(),
                     range_upper.as_ref(),
+                    $outer,
                     $ctx.params,
                 )?
                 else {
@@ -142,6 +144,7 @@ macro_rules! build_stream_body {
                         bounds.eq_vals.len(),
                         list,
                         *reverse,
+                        $outer,
                         $ctx.params,
                     )?;
                     if keys.is_empty() {

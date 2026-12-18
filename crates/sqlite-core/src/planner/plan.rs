@@ -12,9 +12,9 @@ use crate::schema::{BoundColumn, Catalog, ColumnSchema, IndexSchema, TableSchema
 use crate::sql::{
     AlterTableAction, BinaryOp, ColumnDef, CompoundOp, ConflictAction, Expr, IndexColumnDef,
     InsertSource, JoinType, Literal, NamedWindowDef, OrderByItem, PragmaArg, QueryBody, QueryExpr,
-    SelectItem, SelectStatement, Statement, TableConstraint, TableRef, UpsertAction, UpsertClause,
-    WindowCall, WindowFrame, WindowFrameBound, WindowFrameUnits, WindowRef, WindowSpec, WithClause,
-    try_visit_expr, visit_expr,
+    SelectItem, SelectStatement, Statement, TableConstraint, TableRef, UnaryOp, UpsertAction,
+    UpsertClause, WindowCall, WindowFrame, WindowFrameBound, WindowFrameUnits, WindowRef,
+    WindowSpec, WithClause, try_visit_expr, visit_expr,
 };
 
 /// Logical plan for a single SQL statement.
@@ -22,6 +22,8 @@ use crate::sql::{
 pub enum LogicalPlan {
     /// Create a new table and register it in `sqlite_schema`.
     CreateTable {
+        /// Whether `IF NOT EXISTS` was specified.
+        if_not_exists: bool,
         /// Target table name.
         name: String,
         /// Declared column definitions.
@@ -37,6 +39,8 @@ pub enum LogicalPlan {
     },
     /// Create a new index over an existing table and register it in `sqlite_schema`.
     CreateIndex {
+        /// Whether `IF NOT EXISTS` was specified.
+        if_not_exists: bool,
         /// Index name.
         name: String,
         /// Indexed table name.
@@ -49,6 +53,11 @@ pub enum LogicalPlan {
         where_clause: Option<Expr>,
         /// Original `CREATE [UNIQUE] INDEX` SQL text.
         raw_sql: String,
+    },
+    /// Rebuild one or all secondary indexes (`REINDEX [<target>]`).
+    Reindex {
+        /// Optional target table or index name.
+        target: Option<String>,
     },
     /// Create a new view and register it in `sqlite_schema`.
     CreateView {
@@ -649,6 +658,7 @@ impl PlanBuilder {
     pub fn build(statement: Statement, catalog: &Catalog) -> Result<LogicalPlan, PlanError> {
         match statement {
             Statement::CreateTable {
+                if_not_exists,
                 name,
                 columns,
                 constraints,
@@ -658,6 +668,7 @@ impl PlanBuilder {
             } => {
                 validate_create_table_checks(&name, &columns, &constraints)?;
                 Ok(LogicalPlan::CreateTable {
+                    if_not_exists,
                     name,
                     columns,
                     constraints,
@@ -667,6 +678,7 @@ impl PlanBuilder {
                 })
             }
             Statement::CreateIndex {
+                if_not_exists,
                 name,
                 table,
                 unique,
@@ -680,6 +692,7 @@ impl PlanBuilder {
                     )));
                 }
                 Ok(LogicalPlan::CreateIndex {
+                    if_not_exists,
                     name,
                     table,
                     unique,
@@ -688,6 +701,7 @@ impl PlanBuilder {
                     raw_sql,
                 })
             }
+            Statement::Reindex { target } => Ok(LogicalPlan::Reindex { target }),
             Statement::CreateTrigger(def) => Ok(LogicalPlan::CreateTrigger(def)),
             Statement::DropTrigger { name, if_exists } => {
                 Ok(LogicalPlan::DropTrigger { name, if_exists })
@@ -961,6 +975,11 @@ impl PlanBuilder {
         let mut subqueries = Vec::new();
         let mut dummy_aggs = Vec::new();
         let mut dummy_outer = false;
+        let update_rowid_qualifiers = if schema.without_rowid {
+            Vec::new()
+        } else {
+            vec![alias.as_deref().unwrap_or(&schema.name).to_owned()]
+        };
         for (col_name, value_expr) in assignments {
             let idx = schema
                 .column_index(&col_name)
@@ -985,6 +1004,7 @@ impl PlanBuilder {
                 catalog,
                 ctes: &cte_scope,
                 outer_scopes: Vec::new(),
+                rowid_qualifiers: update_rowid_qualifiers.clone(),
                 subqueries: &mut subqueries,
                 used_outer: &mut dummy_outer,
             };
@@ -1004,6 +1024,7 @@ impl PlanBuilder {
                 catalog,
                 ctes: &cte_scope,
                 outer_scopes: Vec::new(),
+                rowid_qualifiers: update_rowid_qualifiers,
                 subqueries: &mut subqueries,
                 used_outer: &mut dummy_outer,
             };
@@ -1410,6 +1431,12 @@ impl PlanBuilder {
             resolve_table_ref(from_ref, 0, catalog, cte_scope)?;
 
         let mut seen_qualifiers = vec![from_qualifier.clone()];
+        let mut rowid_qualifiers =
+            if matches!(from_source, TableSource::BaseTable) && !from_schema.without_rowid {
+                vec![from_qualifier.clone()]
+            } else {
+                Vec::new()
+            };
         let mut output_columns = BoundColumn::from_table(&from_qualifier, &from_schema);
         let mut joins = Vec::with_capacity(stmt.joins.len());
         let mut dummy_aggs = Vec::new();
@@ -1424,6 +1451,9 @@ impl PlanBuilder {
                 return Err(PlanError::DuplicateTableAlias(qualifier));
             }
             seen_qualifiers.push(qualifier.clone());
+            if matches!(join_source, TableSource::BaseTable) && !join_schema.without_rowid {
+                rowid_qualifiers.push(qualifier.clone());
+            }
             output_columns.extend(BoundColumn::from_table(&qualifier, &join_schema));
 
             if let Some(ref on_expr) = join.on {
@@ -1431,6 +1461,7 @@ impl PlanBuilder {
                     catalog,
                     ctes: cte_scope,
                     outer_scopes: outer_scopes.to_vec(),
+                    rowid_qualifiers: rowid_qualifiers.clone(),
                     subqueries: &mut subqueries,
                     used_outer,
                 };
@@ -1463,6 +1494,7 @@ impl PlanBuilder {
                 catalog,
                 ctes: cte_scope,
                 outer_scopes: outer_scopes.to_vec(),
+                rowid_qualifiers: rowid_qualifiers.clone(),
                 subqueries: &mut subqueries,
                 used_outer,
             };
@@ -1481,6 +1513,7 @@ impl PlanBuilder {
                 catalog,
                 ctes: cte_scope,
                 outer_scopes: outer_scopes.to_vec(),
+                rowid_qualifiers: rowid_qualifiers.clone(),
                 subqueries: &mut subqueries,
                 used_outer,
             };
@@ -1494,16 +1527,18 @@ impl PlanBuilder {
             )?;
         }
         let mut group_by = stmt.group_by;
-        for gb in &mut group_by {
+        for (idx, gb) in group_by.iter_mut().enumerate() {
             let mut sq_ctx = SubqueryPlanCtx {
                 catalog,
                 ctes: cte_scope,
                 outer_scopes: outer_scopes.to_vec(),
+                rowid_qualifiers: rowid_qualifiers.clone(),
                 subqueries: &mut subqueries,
                 used_outer,
             };
             resolve_and_validate_group_by_expr(
                 gb,
+                idx + 1,
                 &output_columns,
                 &projections,
                 &mut dummy_aggs,
@@ -1517,6 +1552,7 @@ impl PlanBuilder {
                 catalog,
                 ctes: cte_scope,
                 outer_scopes: outer_scopes.to_vec(),
+                rowid_qualifiers: rowid_qualifiers.clone(),
                 subqueries: &mut subqueries,
                 used_outer,
             };
@@ -1546,6 +1582,7 @@ impl PlanBuilder {
                 catalog,
                 ctes: cte_scope,
                 outer_scopes: outer_scopes.to_vec(),
+                rowid_qualifiers: rowid_qualifiers.clone(),
                 subqueries: &mut subqueries,
                 used_outer,
             };
@@ -1564,6 +1601,7 @@ impl PlanBuilder {
                 catalog,
                 ctes: cte_scope,
                 outer_scopes: outer_scopes.to_vec(),
+                rowid_qualifiers,
                 subqueries: &mut subqueries,
                 used_outer,
             };
@@ -1634,6 +1672,7 @@ impl PlanBuilder {
                         catalog,
                         ctes: cte_scope,
                         outer_scopes: outer_scopes.to_vec(),
+                        rowid_qualifiers: Vec::new(),
                         subqueries: &mut subqueries,
                         used_outer,
                     };
@@ -1656,6 +1695,7 @@ impl PlanBuilder {
                 catalog,
                 ctes: cte_scope,
                 outer_scopes: outer_scopes.to_vec(),
+                rowid_qualifiers: Vec::new(),
                 subqueries: &mut subqueries,
                 used_outer,
             };
@@ -1679,6 +1719,7 @@ impl PlanBuilder {
                 catalog,
                 ctes: cte_scope,
                 outer_scopes: outer_scopes.to_vec(),
+                rowid_qualifiers: Vec::new(),
                 subqueries: &mut subqueries,
                 used_outer,
             };
@@ -1697,6 +1738,7 @@ impl PlanBuilder {
                 catalog,
                 ctes: cte_scope,
                 outer_scopes: outer_scopes.to_vec(),
+                rowid_qualifiers: Vec::new(),
                 subqueries: &mut subqueries,
                 used_outer,
             };
@@ -1738,6 +1780,7 @@ struct SubqueryPlanCtx<'a> {
     catalog: &'a Catalog,
     ctes: &'a [CteScopeEntry],
     outer_scopes: Vec<&'a [BoundColumn]>,
+    rowid_qualifiers: Vec<String>,
     subqueries: &'a mut Vec<LogicalSubquery>,
     used_outer: &'a mut bool,
 }
@@ -2181,13 +2224,83 @@ fn plan_has_aggregates(plan: &LogicalPlan) -> bool {
     }
 }
 
+fn format_ordinal(n: usize) -> String {
+    let suffix = match (n % 10, n % 100) {
+        (1, 11) | (2, 12) | (3, 13) => "th",
+        (1, _) => "st",
+        (2, _) => "nd",
+        (3, _) => "rd",
+        _ => "th",
+    };
+    format!("{n}{suffix}")
+}
+
+fn extract_group_by_ordinal(expr: &Expr) -> (Vec<String>, Option<i64>) {
+    let mut collations = Vec::new();
+    let mut inner = expr;
+    while let Expr::Collate {
+        expr: next,
+        collation,
+    } = inner
+    {
+        collations.push(collation.clone());
+        inner = next;
+    }
+    let pos = match inner {
+        Expr::Literal(Literal::Integer(n)) => Some(*n),
+        Expr::Unary {
+            op: UnaryOp::Negate,
+            expr: neg_inner,
+        } => {
+            if let Expr::Literal(Literal::Integer(n)) = neg_inner.as_ref() {
+                Some(n.checked_neg().unwrap_or(i64::MIN))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    (collations, pos)
+}
+
 fn resolve_and_validate_group_by_expr(
     gb: &mut Expr,
+    term_index: usize,
     output_columns: &[BoundColumn],
     projections: &[ProjectedColumn],
     dummy_aggs: &mut Vec<Expr>,
     mut sq_ctx: Option<&mut SubqueryPlanCtx<'_>>,
 ) -> Result<(), PlanError> {
+    let (collations, ordinal) = extract_group_by_ordinal(gb);
+    if let Some(pos) = ordinal {
+        let Some(one_based) = usize::try_from(pos)
+            .ok()
+            .filter(|&p| p >= 1 && p <= projections.len())
+        else {
+            return Err(PlanError::InvalidQuery(format!(
+                "{} GROUP BY term out of range - should be between 1 and {}",
+                format_ordinal(term_index),
+                projections.len()
+            )));
+        };
+        let mut resolved = projections[one_based - 1].expr.clone();
+        for collation in collations.into_iter().rev() {
+            resolved = Expr::Collate {
+                expr: Box::new(resolved),
+                collation,
+            };
+        }
+        validate_select_expr(
+            &resolved,
+            output_columns,
+            &[],
+            false,
+            dummy_aggs,
+            sq_ctx.as_deref_mut(),
+        )?;
+        *gb = resolved;
+        return Ok(());
+    }
     if let Expr::Column { table: None, name } = gb {
         let in_tables = output_columns
             .iter()
@@ -2329,10 +2442,16 @@ fn build_insert_rows(
                 actual: row_exprs.len(),
             });
         }
-        let mut slot_exprs = vec![None; target.schema.columns.len()];
+        let has_explicit_rowid = target.column_mapping.contains(&usize::MAX);
+        let slot_len = target.schema.columns.len() + usize::from(has_explicit_rowid);
+        let mut slot_exprs = vec![None; slot_len];
         for (&col_idx, expr) in target.column_mapping.iter().zip(row_exprs) {
             ensure_no_column_refs(&expr)?;
-            slot_exprs[col_idx] = Some(expr);
+            if col_idx == usize::MAX {
+                slot_exprs[target.schema.columns.len()] = Some(expr);
+            } else {
+                slot_exprs[col_idx] = Some(expr);
+            }
         }
         planned_rows.push(slot_exprs);
     }
@@ -2351,13 +2470,21 @@ fn resolve_insert_mapping(
         Some(cols) => {
             let mut indices = Vec::with_capacity(cols.len());
             for name in cols {
-                let idx = schema
-                    .column_index(name)
-                    .ok_or_else(|| PlanError::UnknownColumn {
+                let idx = if let Some(idx) = schema.column_index(name) {
+                    idx
+                } else if !schema.without_rowid
+                    && (name.eq_ignore_ascii_case("rowid")
+                        || name.eq_ignore_ascii_case("_rowid_")
+                        || name.eq_ignore_ascii_case("oid"))
+                {
+                    schema.rowid_alias_index().unwrap_or(usize::MAX)
+                } else {
+                    return Err(PlanError::UnknownColumn {
                         table: schema.name.clone(),
                         column: name.clone(),
-                    })?;
-                if schema.columns[idx].is_generated() {
+                    });
+                };
+                if idx != usize::MAX && schema.columns[idx].is_generated() {
                     return Err(PlanError::InvalidQuery(format!(
                         "cannot INSERT into generated column \"{}\"",
                         schema.columns[idx].name
@@ -2486,6 +2613,11 @@ fn validate_expr_columns(
         catalog,
         ctes: &[],
         outer_scopes: Vec::new(),
+        rowid_qualifiers: if schema.without_rowid {
+            Vec::new()
+        } else {
+            vec![schema.name.clone()]
+        },
         subqueries,
         used_outer: &mut dummy_outer,
     };
@@ -2535,17 +2667,25 @@ fn validate_select_expr_with_windows(
         ),
         Expr::Literal(_) | Expr::Parameter { .. } | Expr::Raise(_) => Ok(()),
         Expr::Column { table, name } => {
-            let (outer_scopes, used_outer): (&[&[BoundColumn]], Option<&mut bool>) =
-                match &mut sq_ctx {
-                    Some(ctx) => (&ctx.outer_scopes, Some(ctx.used_outer)),
-                    None => (&[], None),
-                };
+            let (outer_scopes, rowid_qualifiers, used_outer): (
+                &[&[BoundColumn]],
+                &[String],
+                Option<&mut bool>,
+            ) = match &mut sq_ctx {
+                Some(ctx) => (
+                    &ctx.outer_scopes,
+                    &ctx.rowid_qualifiers,
+                    Some(ctx.used_outer),
+                ),
+                None => (&[], &[], None),
+            };
             validate_column_ref(
                 table.as_deref(),
                 name,
                 columns,
                 projection_aliases,
                 outer_scopes,
+                rowid_qualifiers,
                 used_outer,
             )
         }
@@ -3046,12 +3186,19 @@ fn plan_expression_subquery(
     Ok(())
 }
 
+fn is_pseudo_rowid_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("rowid")
+        || name.eq_ignore_ascii_case("_rowid_")
+        || name.eq_ignore_ascii_case("oid")
+}
+
 fn validate_column_ref(
     table: Option<&str>,
     name: &str,
     columns: &[BoundColumn],
     projection_aliases: &[&str],
     outer_scopes: &[&[BoundColumn]],
+    rowid_qualifiers: &[String],
     used_outer: Option<&mut bool>,
 ) -> Result<(), PlanError> {
     if let Some(qualifier) = table {
@@ -3063,14 +3210,18 @@ fn validate_column_ref(
                 c.qualifier.eq_ignore_ascii_case(qualifier)
                     && c.column.name.eq_ignore_ascii_case(name)
             });
-            return if has_col {
-                Ok(())
-            } else {
-                Err(PlanError::UnknownColumn {
-                    table: qualifier.to_owned(),
-                    column: name.to_owned(),
-                })
-            };
+            if has_col
+                || (is_pseudo_rowid_name(name)
+                    && rowid_qualifiers
+                        .iter()
+                        .any(|rq| rq.eq_ignore_ascii_case(qualifier)))
+            {
+                return Ok(());
+            }
+            return Err(PlanError::UnknownColumn {
+                table: qualifier.to_owned(),
+                column: name.to_owned(),
+            });
         }
         for scope in outer_scopes.iter().rev() {
             if scope
@@ -3110,6 +3261,9 @@ fn validate_column_ref(
             return Err(PlanError::AmbiguousColumn(name.to_owned()));
         }
         if matches_count == 1 || in_aliases {
+            return Ok(());
+        }
+        if is_pseudo_rowid_name(name) && rowid_qualifiers.len() == 1 {
             return Ok(());
         }
         for scope in outer_scopes.iter().rev() {
@@ -4099,6 +4253,7 @@ mod tests {
                 strict,
                 without_rowid: _,
                 raw_sql,
+                ..
             } = crate::sql::parse_statement(
                 "CREATE TABLE Items (id INTEGER PRIMARY KEY, code TEXT NOT NULL);",
             )
@@ -4145,6 +4300,7 @@ mod tests {
                 columns,
                 where_clause,
                 raw_sql,
+                ..
             } = crate::sql::parse_statement("CREATE UNIQUE INDEX idx_code ON items(code);")
                 .unwrap()
             else {

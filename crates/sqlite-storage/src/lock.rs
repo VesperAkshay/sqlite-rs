@@ -48,6 +48,8 @@ struct ResourceLockState {
     handles: HashMap<u64, LockLevel>,
     os_lock: Option<LockLevel>,
     os_holder: Option<File>,
+    res_holder: Option<File>,
+    pen_holder: Option<File>,
     wal_writer_owner: Option<u64>,
     wal_epoch: u64,
 }
@@ -97,7 +99,7 @@ pub(crate) fn transition_lock(
 
     let desired_os = compute_aggregate_os_lock(&state.handles);
     if desired_os != state.os_lock {
-        if let Err(err) = reconcile_os_lock(state, desired_os, os_file) {
+        if let Err(err) = reconcile_os_lock(key, state, desired_os, os_file) {
             if current == LockLevel::Unlocked {
                 state.handles.remove(&handle_id);
             } else {
@@ -186,101 +188,289 @@ fn validate_escalation(
 
 fn compute_aggregate_os_lock(handles: &HashMap<u64, LockLevel>) -> Option<LockLevel> {
     let max = handles.values().copied().max()?;
-    if max >= LockLevel::Exclusive {
-        Some(LockLevel::Exclusive)
-    } else if max >= LockLevel::Shared {
-        Some(LockLevel::Shared)
-    } else {
+    if max == LockLevel::Unlocked {
         None
+    } else {
+        Some(max)
     }
 }
 
+fn reserved_lock_path_for(db_path: &Path) -> PathBuf {
+    let mut os = db_path.as_os_str().to_os_string();
+    os.push("-res-lck");
+    PathBuf::from(os)
+}
+
+fn pending_lock_path_for(db_path: &Path) -> PathBuf {
+    let mut os = db_path.as_os_str().to_os_string();
+    os.push("-pen-lck");
+    PathBuf::from(os)
+}
+
+fn probe_pending_absent(pen_path: &Path) -> Result<(), StorageError> {
+    let probe = match OpenOptions::new().read(true).open(pen_path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(map_lck_io_err(pen_path, err)),
+    };
+    map_try_lock(probe.try_lock_shared())?;
+    let _ = probe.unlock();
+    Ok(())
+}
+
+fn release_sidecar_lock(holder: File, path: Option<PathBuf>) {
+    #[cfg(unix)]
+    {
+        if let Some(p) = path {
+            let _ = std::fs::remove_file(p);
+        }
+        let _ = holder.unlock();
+        drop(holder);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = holder.unlock();
+        drop(holder);
+        if let Some(p) = path {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+fn acquire_sidecar_exclusive(path: &Path) -> Result<File, StorageError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        for _ in 0..16 {
+            let opened = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(path)?;
+            let meta = opened.metadata()?;
+            map_try_lock(opened.try_lock())?;
+            let expected = (meta.dev(), meta.ino());
+            if let Ok(path_meta) = std::fs::metadata(path)
+                && expected == (path_meta.dev(), path_meta.ino())
+            {
+                return Ok(opened);
+            }
+            let _ = opened.unlock();
+        }
+        Err(StorageError::Busy)
+    }
+    #[cfg(not(unix))]
+    {
+        let opened = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+            .map_err(|err| map_lck_io_err(path, err))?;
+        map_try_lock(opened.try_lock())?;
+        Ok(opened)
+    }
+}
+
+#[allow(clippy::too_many_lines)]
 fn reconcile_os_lock(
+    key: &LockKey,
     state: &mut ResourceLockState,
     desired_os: Option<LockLevel>,
     caller_file: Option<&File>,
 ) -> Result<(), StorageError> {
-    match (state.os_lock, desired_os) {
-        (None, Some(LockLevel::Shared)) => {
-            let Some(file) = caller_file else {
-                return Ok(());
+    let prev_os = state.os_lock;
+    if desired_os.is_none() {
+        if let Some(holder) = state.os_holder.take() {
+            holder.unlock()?;
+        }
+        if let Some(pen) = state.pen_holder.take() {
+            let path = match key {
+                LockKey::File(db_path) => Some(pending_lock_path_for(db_path)),
+                LockKey::Memory(_) => None,
             };
+            release_sidecar_lock(pen, path);
+        }
+        if let Some(res) = state.res_holder.take() {
+            let path = match key {
+                LockKey::File(db_path) => Some(reserved_lock_path_for(db_path)),
+                LockKey::Memory(_) => None,
+            };
+            release_sidecar_lock(res, path);
+        }
+        return Ok(());
+    }
+
+    let Some(file) = caller_file else {
+        return Ok(());
+    };
+
+    let want_res = desired_os >= Some(LockLevel::Reserved);
+    let want_pen = desired_os >= Some(LockLevel::Pending);
+    let want_excl = desired_os == Some(LockLevel::Exclusive);
+
+    if desired_os > prev_os {
+        let mut acquired_shared = false;
+        let mut acquired_res = false;
+        let mut acquired_pen = false;
+
+        if prev_os.is_none() {
+            if let LockKey::File(db_path) = key {
+                probe_pending_absent(&pending_lock_path_for(db_path))?;
+            }
             let holder = file.try_clone()?;
             map_try_lock(holder.try_lock_shared())?;
             state.os_holder = Some(holder);
-            Ok(())
+            acquired_shared = true;
         }
-        (None, Some(LockLevel::Exclusive)) => {
-            let Some(file) = caller_file else {
-                return Ok(());
-            };
-            let holder = file.try_clone()?;
-            map_try_lock(holder.try_lock())?;
-            state.os_holder = Some(holder);
-            Ok(())
-        }
-        (Some(LockLevel::Shared), Some(LockLevel::Exclusive)) => {
-            if let Some(old_holder) = state.os_holder.take() {
-                old_holder.unlock()?;
-                if let Some(file) = caller_file {
-                    let new_holder = file.try_clone()?;
-                    if let Err(err) = map_try_lock(new_holder.try_lock()) {
-                        let _ = old_holder.try_lock_shared();
-                        state.os_holder = Some(old_holder);
-                        return Err(err);
-                    }
-                    state.os_holder = Some(new_holder);
-                    Ok(())
-                } else {
-                    if let Err(err) = map_try_lock(old_holder.try_lock()) {
-                        let _ = old_holder.try_lock_shared();
-                        state.os_holder = Some(old_holder);
-                        return Err(err);
-                    }
-                    state.os_holder = Some(old_holder);
-                    Ok(())
+
+        if want_res
+            && state.res_holder.is_none()
+            && let LockKey::File(db_path) = key
+        {
+            match acquire_sidecar_exclusive(&reserved_lock_path_for(db_path)) {
+                Ok(res_file) => {
+                    state.res_holder = Some(res_file);
+                    acquired_res = true;
                 }
-            } else if let Some(file) = caller_file {
-                // `os_holder` may be `None` while checkpoint OS lock suspension is active;
-                // still acquire the OS `Exclusive` lock before advancing `state.os_lock`.
-                let new_holder = file.try_clone()?;
-                map_try_lock(new_holder.try_lock())?;
-                state.os_holder = Some(new_holder);
-                Ok(())
-            } else {
-                Ok(())
+                Err(err) => {
+                    if acquired_shared && let Some(holder) = state.os_holder.take() {
+                        let _ = holder.unlock();
+                    }
+                    return Err(err);
+                }
             }
         }
-        (Some(LockLevel::Exclusive), Some(LockLevel::Shared)) => {
-            if let Some(holder) = state.os_holder.as_ref() {
-                holder.unlock()?;
+
+        if want_pen
+            && state.pen_holder.is_none()
+            && let LockKey::File(db_path) = key
+        {
+            match acquire_sidecar_exclusive(&pending_lock_path_for(db_path)) {
+                Ok(pen_file) => {
+                    state.pen_holder = Some(pen_file);
+                    acquired_pen = true;
+                }
+                Err(err) => {
+                    if acquired_res && let Some(res) = state.res_holder.take() {
+                        release_sidecar_lock(res, Some(reserved_lock_path_for(db_path)));
+                    }
+                    if acquired_shared && let Some(holder) = state.os_holder.take() {
+                        let _ = holder.unlock();
+                    }
+                    return Err(err);
+                }
+            }
+        }
+
+        if want_excl && prev_os != Some(LockLevel::Exclusive) {
+            let excl_res = {
+                #[cfg(unix)]
+                {
+                    if let Some(holder) = state.os_holder.as_ref() {
+                        map_try_lock(holder.try_lock())
+                    } else {
+                        let new_holder = file.try_clone()?;
+                        map_try_lock(new_holder.try_lock())?;
+                        state.os_holder = Some(new_holder);
+                        Ok(())
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    if let Some(old_holder) = state.os_holder.take() {
+                        old_holder.unlock()?;
+                        let new_holder = file.try_clone()?;
+                        if let Err(err) = map_try_lock(new_holder.try_lock()) {
+                            if old_holder.try_lock_shared().is_ok() {
+                                state.os_holder = Some(old_holder);
+                            } else {
+                                state.os_lock = None;
+                            }
+                            Err(err)
+                        } else {
+                            state.os_holder = Some(new_holder);
+                            Ok(())
+                        }
+                    } else {
+                        let new_holder = file.try_clone()?;
+                        map_try_lock(new_holder.try_lock())?;
+                        state.os_holder = Some(new_holder);
+                        Ok(())
+                    }
+                }
+            };
+            if let Err(err) = excl_res {
+                if acquired_pen && let Some(pen) = state.pen_holder.take() {
+                    let path = match key {
+                        LockKey::File(db_path) => Some(pending_lock_path_for(db_path)),
+                        LockKey::Memory(_) => None,
+                    };
+                    release_sidecar_lock(pen, path);
+                }
+                if acquired_res && let Some(res) = state.res_holder.take() {
+                    let path = match key {
+                        LockKey::File(db_path) => Some(reserved_lock_path_for(db_path)),
+                        LockKey::Memory(_) => None,
+                    };
+                    release_sidecar_lock(res, path);
+                }
+                if acquired_shared && let Some(holder) = state.os_holder.take() {
+                    let _ = holder.unlock();
+                }
+                return Err(err);
+            }
+        }
+
+        return Ok(());
+    }
+
+    // Downgrading (Exclusive -> Shared/Reserved/Pending, Pending -> Shared/Reserved, etc.)
+    if prev_os == Some(LockLevel::Exclusive) && !want_excl {
+        if let Some(holder) = state.os_holder.as_ref() {
+            #[cfg(unix)]
+            {
                 if let Err(err) = map_try_lock(holder.try_lock_shared()) {
-                    // `holder.unlock()` already succeeded, so no OS lock is held anymore.
                     state.os_holder = None;
                     state.os_lock = None;
                     return Err(err);
                 }
-                Ok(())
-            } else if let Some(file) = caller_file {
-                let new_holder = file.try_clone()?;
-                if let Err(err) = map_try_lock(new_holder.try_lock_shared()) {
+            }
+            #[cfg(not(unix))]
+            {
+                holder.unlock()?;
+                if let Err(err) = map_try_lock(holder.try_lock_shared()) {
+                    state.os_holder = None;
                     state.os_lock = None;
                     return Err(err);
                 }
-                state.os_holder = Some(new_holder);
-                Ok(())
-            } else {
-                Ok(())
             }
-        }
-        (Some(_), None) => {
-            if let Some(holder) = state.os_holder.take() {
-                holder.unlock()?;
+        } else {
+            let new_holder = file.try_clone()?;
+            if let Err(err) = map_try_lock(new_holder.try_lock_shared()) {
+                state.os_lock = None;
+                return Err(err);
             }
-            Ok(())
+            state.os_holder = Some(new_holder);
         }
-        _ => Ok(()),
     }
+    if !want_pen && let Some(pen) = state.pen_holder.take() {
+        let path = match key {
+            LockKey::File(db_path) => Some(pending_lock_path_for(db_path)),
+            LockKey::Memory(_) => None,
+        };
+        release_sidecar_lock(pen, path);
+    }
+    if !want_res && let Some(res) = state.res_holder.take() {
+        let path = match key {
+            LockKey::File(db_path) => Some(reserved_lock_path_for(db_path)),
+            LockKey::Memory(_) => None,
+        };
+        release_sidecar_lock(res, path);
+    }
+    Ok(())
 }
 
 fn map_try_lock(res: Result<(), std::fs::TryLockError>) -> Result<(), StorageError> {
@@ -413,9 +603,12 @@ pub(crate) fn release_wal_writer_lock(
 fn map_lck_io_err(path: &Path, err: std::io::Error) -> StorageError {
     #[cfg(windows)]
     if err.kind() == std::io::ErrorKind::PermissionDenied
-        && std::fs::metadata(path)
-            .err()
-            .is_some_and(|meta_err| meta_err.kind() == std::io::ErrorKind::PermissionDenied)
+        && std::fs::metadata(path).err().is_some_and(|meta_err| {
+            matches!(
+                meta_err.kind(),
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound
+            )
+        })
     {
         return StorageError::Busy;
     }
@@ -596,13 +789,17 @@ pub fn set_wal_checkpoint_os_lock_suspended(
         return Ok(());
     };
     if suspend {
-        if state.os_lock == Some(LockLevel::Shared)
-            && let Some(holder) = state.os_holder.take()
+        if matches!(
+            state.os_lock,
+            Some(LockLevel::Shared | LockLevel::Reserved | LockLevel::Pending)
+        ) && let Some(holder) = state.os_holder.take()
         {
             holder.unlock()?;
         }
-    } else if state.os_lock == Some(LockLevel::Shared)
-        && state.os_holder.is_none()
+    } else if matches!(
+        state.os_lock,
+        Some(LockLevel::Shared | LockLevel::Reserved | LockLevel::Pending)
+    ) && state.os_holder.is_none()
         && let Some(file) = caller_file
     {
         let holder = file.try_clone()?;

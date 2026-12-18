@@ -4,8 +4,8 @@ use super::{
     ProjectedColumn, QueryReader, QueryResult, RangeBoundExpr, RecordScratch, RowidBoundEval,
     ScanControl, StreamingAggregator, TableLeafCell, TableSchema, Value, apply_value_affinity,
     collect_expr_required_cols, compute_aggregate_needed_cols, decode_record, eval_bound_expr_ref,
-    eval_bound_expr_with_params, eval_expr_with_params, eval_index_seek_bounds, eval_rowid_bound,
-    is_truthy, is_truthy_ref, materialize_row, max_record_cols_needed,
+    eval_bound_expr_with_params, eval_index_seek_bounds, eval_rowid_bound, is_truthy,
+    is_truthy_ref, materialize_row, max_record_cols_needed,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -127,19 +127,24 @@ pub(in crate::execution) fn eval_rowid_scan_bounds(
     eq_expr: Option<&Expr>,
     range_lower: Option<&RangeBoundExpr>,
     range_upper: Option<&RangeBoundExpr>,
+    outer: &[crate::execution::expression::OuterFrame<'_>],
     params: &[Value],
 ) -> Result<RowidScanBounds, EngineError> {
-    let Some(pk_idx) = schema.rowid_alias_index() else {
+    if schema.without_rowid {
         return Ok(RowidScanBounds::Range {
             lower: None,
             upper: None,
             extra_lower: None,
             extra_upper: None,
         });
-    };
-    let aff = schema.columns[pk_idx].affinity;
+    }
+    let aff = schema
+        .rowid_alias_index()
+        .map_or(sqlite_types::Affinity::Integer, |pk_idx| {
+            schema.columns[pk_idx].affinity
+        });
     if let Some(expr) = eq_expr {
-        let raw = eval_expr_with_params(expr, &[], &[], &[], params)?;
+        let raw = crate::execution::expression::eval_expr_with_outer(expr, outer, params)?;
         let coerced = apply_value_affinity(aff, raw);
         return Ok(match coerced {
             Value::Integer(rowid) => RowidScanBounds::Point(rowid),
@@ -149,10 +154,11 @@ pub(in crate::execution) fn eval_rowid_scan_bounds(
 
     let mut extra_lower = None;
     let lower = if let Some(b) = range_lower {
-        match eval_rowid_bound(&b.expr, aff, true, b.inclusive, params)? {
+        match eval_rowid_bound(&b.expr, aff, true, b.inclusive, outer, params)? {
             RowidBoundEval::Empty => return Ok(RowidScanBounds::Empty),
             RowidBoundEval::Unbounded => {
-                let raw = eval_expr_with_params(&b.expr, &[], &[], &[], params)?;
+                let raw =
+                    crate::execution::expression::eval_expr_with_outer(&b.expr, outer, params)?;
                 let coerced = apply_value_affinity(aff, raw);
                 if matches!(coerced, Value::Real(_)) {
                     extra_lower = Some((coerced, b.inclusive));
@@ -167,10 +173,11 @@ pub(in crate::execution) fn eval_rowid_scan_bounds(
 
     let mut extra_upper = None;
     let upper = if let Some(b) = range_upper {
-        match eval_rowid_bound(&b.expr, aff, false, b.inclusive, params)? {
+        match eval_rowid_bound(&b.expr, aff, false, b.inclusive, outer, params)? {
             RowidBoundEval::Empty => return Ok(RowidScanBounds::Empty),
             RowidBoundEval::Unbounded => {
-                let raw = eval_expr_with_params(&b.expr, &[], &[], &[], params)?;
+                let raw =
+                    crate::execution::expression::eval_expr_with_outer(&b.expr, outer, params)?;
                 let coerced = apply_value_affinity(aff, raw);
                 if matches!(coerced, Value::Real(_)) {
                     extra_upper = Some((coerced, b.inclusive));
@@ -251,6 +258,7 @@ pub(super) fn eval_streaming_rowid_projection<R: QueryReader>(
         scan.eq_expr,
         scan.range_lower,
         scan.range_upper,
+        &[],
         params,
     )?;
 
@@ -308,26 +316,49 @@ pub(super) fn eval_streaming_rowid_projection<R: QueryReader>(
             extra_upper,
         } => {
             let rowid_alias = scan.schema.rowid_alias_index();
+            let filter_has_pseudo = filter
+                .is_some_and(|pred| super::dml::expr_references_pseudo_rowid(pred, scan.schema));
             let mut filter_needed = vec![false; row_columns.len()];
-            if let Some(pred) = filter {
+            if let Some(pred) = filter
+                && !filter_has_pseudo
+            {
                 collect_expr_required_cols(pred, row_columns, &mut filter_needed)?;
             }
-            let filter_max_cols = max_record_cols_needed(&filter_needed, rowid_alias);
+            let filter_max_cols = if filter_has_pseudo {
+                scan.schema.columns.len()
+            } else {
+                max_record_cols_needed(&filter_needed, rowid_alias)
+            };
 
+            let proj_has_pseudo: Vec<bool> = columns
+                .iter()
+                .map(|p| super::dml::expr_references_pseudo_rowid(&p.expr, scan.schema))
+                .collect();
+            let any_proj_pseudo = proj_has_pseudo.iter().any(|&b| b);
             let mut all_needed = filter_needed;
-            for proj in columns {
-                collect_expr_required_cols(&proj.expr, row_columns, &mut all_needed)?;
+            for (proj, &has_pseudo) in columns.iter().zip(&proj_has_pseudo) {
+                if !has_pseudo {
+                    collect_expr_required_cols(&proj.expr, row_columns, &mut all_needed)?;
+                }
             }
-            let all_max_cols = max_record_cols_needed(&all_needed, rowid_alias);
+            let all_max_cols = if filter_has_pseudo || any_proj_pseudo {
+                scan.schema.columns.len()
+            } else {
+                max_record_cols_needed(&all_needed, rowid_alias)
+            };
 
             let mut rows = Vec::new();
             let mut skipped = 0_usize;
             let mut scratch = RecordScratch::new();
             let decoded_cell = Cell::new(0_u64);
             let mut owned_allocs = 0_u64;
-            let compiled_filter = filter
-                .map(|pred| CompiledFilter::compile(pred, row_columns, params))
-                .transpose()?;
+            let compiled_filter = if filter_has_pseudo {
+                None
+            } else {
+                filter
+                    .map(|pred| CompiledFilter::compile(pred, row_columns, params))
+                    .transpose()?
+            };
 
             let mut on_row = |rowid: i64, payload: &[u8]| -> Result<ScanControl, EngineError> {
                 if !rowid_matches_extra_bounds(rowid, extra_lower.as_ref(), extra_upper.as_ref()) {
@@ -349,6 +380,18 @@ pub(super) fn eval_streaming_rowid_projection<R: QueryReader>(
                     return Ok(ScanControl::Continue);
                 };
 
+                if filter_has_pseudo && let Some(pred) = filter {
+                    let eff_pred =
+                        super::dml::substitute_pseudo_rowid_expr(pred, scan.schema, rowid);
+                    let lazy_f =
+                        LazyTableRow::new(rowid, rowid_alias, record, row_columns, &decoded_cell);
+                    let cond =
+                        eval_bound_expr_ref(&eff_pred, row_columns, &lazy_f, &[], &[], params)?;
+                    if !super::is_truthy_ref(cond.as_ref()) {
+                        return Ok(ScanControl::Continue);
+                    }
+                }
+
                 if skipped < skip_target {
                     skipped += 1;
                     return Ok(ScanControl::Continue);
@@ -357,9 +400,12 @@ pub(super) fn eval_streaming_rowid_projection<R: QueryReader>(
                 let lazy =
                     LazyTableRow::new(rowid, rowid_alias, record, row_columns, &decoded_cell);
                 let mut projected = Vec::with_capacity(columns.len());
-                for proj in columns {
-                    let val =
-                        eval_bound_expr_ref(&proj.expr, row_columns, &lazy, &[], &[], params)?;
+                for (proj, &has_pseudo) in columns.iter().zip(&proj_has_pseudo) {
+                    let eff_storage = has_pseudo.then(|| {
+                        super::dml::substitute_pseudo_rowid_expr(&proj.expr, scan.schema, rowid)
+                    });
+                    let eff_expr = eff_storage.as_ref().unwrap_or(&proj.expr);
+                    let val = eval_bound_expr_ref(eff_expr, row_columns, &lazy, &[], &[], params)?;
                     projected.push(val.into_owned_counted(&mut owned_allocs));
                 }
                 rows.push(projected);
@@ -398,11 +444,12 @@ pub(super) fn eval_rowid_scan<R: QueryReader>(
     range_lower: Option<&RangeBoundExpr>,
     range_upper: Option<&RangeBoundExpr>,
     reverse: bool,
+    outer: &[crate::execution::expression::OuterFrame<'_>],
     params: &[Value],
     reader: &mut R,
     stats: &mut ExecutionStats,
 ) -> Result<Vec<Vec<Value>>, EngineError> {
-    match eval_rowid_scan_bounds(schema, eq_expr, range_lower, range_upper, params)? {
+    match eval_rowid_scan_bounds(schema, eq_expr, range_lower, range_upper, outer, params)? {
         RowidScanBounds::Empty => Ok(Vec::new()),
         RowidScanBounds::Point(rowid) => Ok(reader
             .lookup_table_row_with_metrics(schema.root_page, rowid, stats)?
@@ -446,6 +493,7 @@ pub(in crate::execution) fn eval_in_probe_keys(
     eq_len: usize,
     in_list: &[Expr],
     reverse: bool,
+    outer: &[crate::execution::expression::OuterFrame<'_>],
     params: &[Value],
 ) -> Result<Vec<Value>, EngineError> {
     let Some(idx_col) = index.columns.get(eq_len) else {
@@ -461,7 +509,7 @@ pub(in crate::execution) fn eval_in_probe_keys(
 
     let mut keys = Vec::with_capacity(in_list.len());
     for expr in in_list {
-        let raw = eval_expr_with_params(expr, &[], &[], &[], params)?;
+        let raw = crate::execution::expression::eval_expr_with_outer(expr, outer, params)?;
         if matches!(raw, Value::Null) {
             continue;
         }
@@ -580,6 +628,7 @@ pub(super) fn stream_index_scan_with_in_list<R: QueryReader>(
             bounds.eq_vals.len(),
             list,
             scan.reverse,
+            &[],
             params,
         )?;
         if probe_keys.is_empty() {
@@ -648,6 +697,7 @@ pub(super) fn eval_streaming_index_projection<R: QueryReader>(
         scan.eq_prefix,
         scan.range_lower,
         scan.range_upper,
+        &[],
         params,
     )?
     else {
@@ -865,6 +915,7 @@ pub(super) fn eval_streaming_index_aggregate<R: QueryReader>(
         scan.eq_prefix,
         scan.range_lower,
         scan.range_upper,
+        &[],
         params,
     )?
     else {

@@ -200,6 +200,20 @@ impl Catalog {
         self.version
     }
 
+    fn allocate_schema_rowid<S: LockableStore + WritablePageStore, J: JournalStore>(
+        &self,
+        tx: &mut WriteTransaction<'_, S, J>,
+    ) -> Result<i64, SchemaError> {
+        let on_disk_next = tx
+            .max_table_rowid(PageId::new(SQLITE_SCHEMA_ROOT_PAGE)?)?
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or_else(|| {
+                SchemaError::InvalidCatalogRow("sqlite_schema rowid overflow".to_owned())
+            })?;
+        Ok(self.next_schema_rowid.max(on_disk_next))
+    }
+
     /// Loads the catalog by reading `sqlite_schema` through `tx_mgr`.
     ///
     /// # Errors
@@ -389,7 +403,7 @@ impl Catalog {
                 entry,
             });
         }
-        let schema_rowid = self.next_schema_rowid;
+        let schema_rowid = self.allocate_schema_rowid(tx)?;
         ops.push(BtreeMutation::TableInsert {
             root_page: PageId::new(SQLITE_SCHEMA_ROOT_PAGE)?,
             rowid: schema_rowid,
@@ -447,7 +461,7 @@ impl Catalog {
             raw_sql,
         )?;
 
-        let mut rowid = self.next_schema_rowid;
+        let mut rowid = self.allocate_schema_rowid(tx)?;
         let schema_row = [
             Value::Text("table".to_owned()),
             Value::Text(schema.name.clone()),
@@ -662,7 +676,7 @@ impl Catalog {
             });
         }
 
-        let schema_rowid = self.next_schema_rowid;
+        let schema_rowid = self.allocate_schema_rowid(tx)?;
         ops.push(BtreeMutation::TableInsert {
             root_page: PageId::new(SQLITE_SCHEMA_ROOT_PAGE)?,
             rowid: schema_rowid,
@@ -859,6 +873,7 @@ impl Catalog {
             strict,
             without_rowid: _,
             raw_sql,
+            ..
         } = parse_statement(SQLITE_STAT1_SQL)?
         else {
             return Err(SchemaError::InvalidCatalogRow(
@@ -2041,7 +2056,7 @@ impl Catalog {
             return Err(SchemaError::ViewAlreadyExists(name));
         }
 
-        let schema_rowid = self.next_schema_rowid;
+        let schema_rowid = self.allocate_schema_rowid(tx)?;
         let row = [
             Value::Text("view".to_owned()),
             Value::Text(name.clone()),
@@ -2215,7 +2230,7 @@ impl Catalog {
             def.table.clone_from(&view.name);
         }
 
-        let schema_rowid = self.next_schema_rowid;
+        let schema_rowid = self.allocate_schema_rowid(tx)?;
         let row = [
             Value::Text("trigger".to_owned()),
             Value::Text(def.name.clone()),

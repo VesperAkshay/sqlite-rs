@@ -619,6 +619,7 @@ impl TableSchema {
         let mut seen = HashSet::with_capacity(columns.len());
         let mut pk_count = 0usize;
         let mut resolved = Vec::with_capacity(columns.len());
+        let mut autoinc_indices = Vec::new();
         let mut checks = Vec::new();
         let mut foreign_keys = Vec::new();
 
@@ -649,6 +650,9 @@ impl TableSchema {
                     deferrable: fk.deferrable,
                     initially_deferred: fk.initially_deferred,
                 });
+            }
+            if def.autoincrement {
+                autoinc_indices.push(resolved.len());
             }
             resolved.push(ColumnSchema::from_def(def));
         }
@@ -715,6 +719,20 @@ impl TableSchema {
                 col.is_rowid_alias = false;
             }
         }
+        if !autoinc_indices.is_empty() {
+            if without_rowid {
+                return Err(SchemaError::InvalidTableDefinition(
+                    "AUTOINCREMENT not allowed on WITHOUT ROWID tables".to_owned(),
+                ));
+            }
+            for idx in autoinc_indices {
+                if !resolved[idx].is_rowid_alias {
+                    return Err(SchemaError::InvalidTableDefinition(
+                        "AUTOINCREMENT is only allowed on an INTEGER PRIMARY KEY".to_owned(),
+                    ));
+                }
+            }
+        }
 
         let gen_eval_order = compute_generated_eval_order(&resolved)?;
 
@@ -762,6 +780,7 @@ impl TableSchema {
                 strict,
                 without_rowid,
                 raw_sql,
+                ..
             } => Self::from_create_table_with_options(
                 root_page,
                 name,
@@ -885,6 +904,18 @@ impl TableSchema {
     #[must_use]
     pub fn rowid_alias_index(&self) -> Option<usize> {
         self.columns.iter().position(|col| col.is_rowid_alias)
+    }
+
+    /// Returns `true` if this table has an `INTEGER PRIMARY KEY AUTOINCREMENT` column.
+    #[must_use]
+    pub fn has_autoincrement(&self) -> bool {
+        if self.without_rowid {
+            return false;
+        }
+        let Ok(Statement::CreateTable { columns, .. }) = parse_statement(&self.raw_sql) else {
+            return false;
+        };
+        columns.iter().any(|col| col.autoincrement)
     }
 
     /// Returns `true` if any column in this table is `VIRTUAL` generated.

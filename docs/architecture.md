@@ -1,6 +1,6 @@
 # Architecture Overview
 
-`sqlite-rs` is organized as a six-crate layered workspace where each layer enforces `#![forbid(unsafe_code)]` and exposes explicit invariants upward.
+`sqlite-rs` is organized as a seven-crate layered workspace (`sqlite-cli`, `sqlite-core`, `sqlite-pager`, `sqlite-journal`, `sqlite-storage`, `sqlite-types`, plus the `sqlite-sim` simulation/differential oracle crate) where each layer enforces `#![forbid(unsafe_code)]` and exposes explicit invariants upward.
 
 ## Layered crate stack
 
@@ -20,9 +20,9 @@
                  |                                  |
      +-----------v------------+          +----------v-----------+
      |      sqlite-pager      |          |    sqlite-journal    |
-     |  LRU cache, RAII pins, |          | Rollback journal     |
-     |  atomic multi-tree     |          | headers, records,    |
-     |  execute_mutations     |          | post-truncation rec. |
+     |  O(1) LRU, WAL MVCC,   |          | Rollback journal,    |
+     |  dirty-page spill,     |          | Format 3 -wal,       |
+     |  execute_mutations     |          | subjournal & recov.  |
      +-----------+------------+          +----------+-----------+
                  |                                  |
                  +----------------+-----------------+
@@ -30,7 +30,7 @@
                  +----------------v-----------------+
                  |          sqlite-storage          |
                  |  DatabaseFile, MemoryPageStore,  |
-                 |  truncate_pages, 5-state locks   |
+                 |  dir-fsync, 5-state & sidecar    |
                  +----------------+-----------------+
                                   |
                  +----------------v-----------------+
@@ -58,6 +58,6 @@
 
 ## Transaction, `VACUUM`, & crash-recovery lifecycle
 
-- **Normal writes**: Acquires `Unlocked -> Shared -> Reserved`, captures original pre-image pages into `<db>-journal`, syncs the journal, acquires `Pending -> Exclusive`, writes & syncs dirty DB pages, deletes the journal, updates the warm cache snapshot, and releases locks. `ROLLBACK` or dropping an uncommitted write transaction restores original pages and deletes the journal.
-- **`VACUUM` compaction**: Acquires exclusive write access after lock-first M2.4 validation (`recover_hot_journal`, `validate_cache`, `Catalog` reload), rejects `:memory:`, `--readonly`, and open transactions (`BEGIN` / `TransactionSession`), rebuilds a compacted in-memory shadow database (preserving rowids, overflow payloads, short-record `DEFAULT`s, `sqlite_stat1`, explicit indexes, and derived `sqlite_autoindex_*` constraints), patches Page 1 metadata (`change_counter`, `schema_cookie`, `version_valid_for`, zeroed freelist and auto-vacuum fields), journals pre-images of modified/truncated pages, copies compacted pages back, and truncates trailing pages cleanly via `truncate_pages`.
+- **Normal writes**: Acquires `Unlocked -> Shared -> Reserved`, captures original pre-image pages into `<db>-journal` (or appends frames to `<db>-wal` in `WAL` mode), syncs with directory `fsync` durability on creation/deletion, acquires `Pending -> Exclusive`, writes & syncs dirty DB pages, deletes the journal, updates the warm cache snapshot, and releases locks. `ROLLBACK` or dropping an uncommitted write transaction/session (`Drop`) restores original pages and deletes the journal (errors during `Drop` are absorbed after best-effort cleanup).
+- **`VACUUM` compaction**: Acquires exclusive write access after lock-first validation (`recover_hot_journal`, `validate_cache`, `Catalog` reload), treats `:memory:` as a no-op (exit-0 parity), rejects `--readonly` and open transactions (`BEGIN` / `TransactionSession`), rebuilds a compacted in-memory shadow database (preserving rowids, overflow payloads, short-record `DEFAULT`s, `sqlite_stat1`, `sqlite_sequence`, views, triggers, `WITHOUT ROWID`, explicit indexes, and derived `sqlite_autoindex_*` constraints), patches Page 1 metadata (`change_counter`, `schema_cookie`, `version_valid_for`, freelist and `auto_vacuum` fields), journals pre-images of modified/truncated pages, copies compacted pages back, and truncates trailing pages cleanly via `truncate_pages`.
 - **Hot-journal recovery**: On open (for read-write handles), leftover hot journals are validated and replayed under an `Exclusive` lock (`open_read_only` rejects hot-journal mutation with `StorageError::ReadOnly`). If a crash interrupted a shrinking `VACUUM` after `truncate_pages`, `recover_hot_journal` grows the store back to `initial_db_pages` from the journal header before replaying pre-images and restores Page 1 last.

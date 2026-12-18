@@ -14,8 +14,10 @@ The harness executes warmup iterations, measures repeated trials to compute **me
 
 ## Methodology & caveats
 
-- **`sqlite-rs` timing**: Measured around in-process `Database::execute`, `Database::execute_prepared`, `Database::query_with_stats`, and `Database::query_prepared_with_stats` calls on a 4096-byte-page disk database (`25` category rows, `2000` indexed item rows, `ANALYZE` statistics populated).
-- **SQLite 3.55.0 timing**: Measured via `.timer on` (`Run Time: real ...`) under explicit `PRAGMA journal_mode = DELETE; PRAGMA synchronous = FULL;` on the same schema, dataset, and queries. For result-returning queries, `.timer on` includes SQLite shell row formatting to piped stdout, whereas `sqlite-rs` measures `QueryResult` construction in memory.
+- **Synthetic datasets:** `bench_suite`, `scorecard_v040`, and `n5_3_query_bench` use synthetic `2000`-row tables/indexes (`4096`-byte pages, `25` categories, `ANALYZE` statistics populated), and `tpch_bench` uses a synthetic `SF=0.01` generator rather than official TPC-H `dbgen` output.
+- **`sqlite-rs` timing**: Measured around in-process `Database::execute`, `Database::execute_prepared`, `Database::query_with_stats`, and `Database::query_prepared_with_stats` calls (`QueryResult` construction in memory).
+- **Reference SQLite timing**: `bench_suite` (and `tpch_bench --verify-sqlite`) invokes a `sqlite3` CLI subprocess (`3.55.0` or `3.54.1` depending on the host/baseline) using `.timer on` (`Run Time: real ...`) under explicit `PRAGMA journal_mode = DELETE; PRAGMA synchronous = FULL;` on the same schema, dataset, and queries. For result-returning queries, `.timer on` includes SQLite shell row formatting to piped stdout, whereas `sqlite_c_bench.c` in `scorecard_v040` measures the in-process C API directly.
+- **Historical baselines**: [`baseline-v0.1.0.md`](baseline-v0.1.0.md) through [`baseline-v0.7.0.md`](baseline-v0.7.0.md) are immutable archives; `baseline-v0.8.0.md` reflects the Windows `x86_64` N8.4 release-gate run (not re-run on a quiet Windows host during Linux cleanup).
 - **Baselines**:
   - [v0.2.0 release baseline](baseline-v0.2.0.md)
   - [v0.1.0 Milestone K baseline](baseline-v0.1.0.md)

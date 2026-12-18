@@ -6,8 +6,11 @@ use super::{
     collect_exactly_one_row, collect_optional_row, ensure_compiled_parts, ensure_compiled_plan,
     execute_in_tx_ref, execute_read_pragma, explain_physical_plan, is_mutating_pragma,
     is_returning_dml_stmt, open_rows_from_plan, parse_statement_for_prepare, parse_statements,
-    run_query_with_metrics, try_execute_cached_insert, validate_preparable_statement,
-    validate_query_statement, with_session_counters,
+    run_query_with_metrics, try_execute_cached_insert, validate_pragma_schema,
+    validate_preparable_statement, validate_query_statement, with_session_counters,
+};
+use crate::execution::pragma::{
+    database_list_query_result, parse_query_only_arg, query_only_query_result,
 };
 
 fn is_or_rollback_constraint_err(plan: &PhysicalPlan, err: &EngineError) -> bool {
@@ -240,6 +243,8 @@ pub struct DeferredSession<'tx, S: LockableStore + WritablePageStore, J: Journal
     pub(super) insert_ops: Vec<BtreeMutation>,
     pub(super) savepoints: Vec<ActiveSavepoint>,
     pub(super) foreign_keys_enabled: bool,
+    pub(super) query_only: bool,
+    pub(super) db_path: Option<std::path::PathBuf>,
 }
 
 impl<S: LockableStore + WritablePageStore, J: JournalStore> DeferredSession<'_, S, J> {
@@ -283,6 +288,57 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> DeferredSession<'_, 
             if !self.is_active() {
                 return Err(EngineError::Execution(
                     "transaction already closed".to_owned(),
+                ));
+            }
+            if let Statement::Pragma {
+                ref schema,
+                ref name,
+                ref arg,
+            } = stmt
+            {
+                if name.eq_ignore_ascii_case("query_only") {
+                    validate_pragma_schema(schema.as_deref())?;
+                    if let Some(arg) = arg {
+                        self.query_only = parse_query_only_arg(arg)?;
+                        results.push(ExecutionResult::Ok);
+                    } else {
+                        results.push(query_only_query_result(self.query_only));
+                    }
+                    continue;
+                }
+                if name.eq_ignore_ascii_case("database_list") {
+                    validate_pragma_schema(schema.as_deref())?;
+                    if arg.is_some() {
+                        return Err(EngineError::Execution(
+                            "PRAGMA database_list takes no arguments".to_owned(),
+                        ));
+                    }
+                    results.push(database_list_query_result(self.db_path.as_deref()));
+                    continue;
+                }
+            }
+            if self.query_only
+                && matches!(
+                    stmt,
+                    Statement::Insert { .. }
+                        | Statement::Update { .. }
+                        | Statement::Delete { .. }
+                        | Statement::CreateTable { .. }
+                        | Statement::CreateIndex { .. }
+                        | Statement::CreateView { .. }
+                        | Statement::CreateTrigger { .. }
+                        | Statement::DropTable { .. }
+                        | Statement::DropIndex { .. }
+                        | Statement::DropView { .. }
+                        | Statement::DropTrigger { .. }
+                        | Statement::AlterTable { .. }
+                        | Statement::Reindex { .. }
+                        | Statement::Analyze { .. }
+                        | Statement::Vacuum { .. }
+                )
+            {
+                return Err(EngineError::Execution(
+                    "attempt to write a readonly database".to_owned(),
                 ));
             }
             if let Statement::Insert {

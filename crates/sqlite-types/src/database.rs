@@ -31,6 +31,9 @@ pub enum DatabaseError {
         read_version: u8,
     },
 
+    /// The database text encoding (`header[56..60]`) is unsupported (only UTF-8 is supported).
+    UnsupportedTextEncoding(u32),
+
     /// The database file length is inconsistent with its page size.
     InvalidFileSize,
 
@@ -57,6 +60,18 @@ impl std::fmt::Display for DatabaseError {
                 f,
                 "unsupported SQLite format version (write={write_version}, read={read_version})"
             ),
+            Self::UnsupportedTextEncoding(enc) => match enc {
+                2 => f.write_str(
+                    "unsupported database text encoding: UTF-16le (only UTF-8 is supported)",
+                ),
+                3 => f.write_str(
+                    "unsupported database text encoding: UTF-16be (only UTF-8 is supported)",
+                ),
+                _ => write!(
+                    f,
+                    "unsupported database text encoding: {enc} (only UTF-8 is supported)"
+                ),
+            },
             Self::InvalidFileSize => f.write_str("database file size is inconsistent with header"),
             Self::PageOutOfRange(page) => write!(f, "database page {page} is out of range"),
             Self::NotTableLeafPage => f.write_str("expected a table-leaf B-tree page"),
@@ -147,6 +162,14 @@ fn validate_format_versions(write_version: u8, read_version: u8) -> Result<(), D
     Ok(())
 }
 
+fn validate_text_encoding(text_encoding: u32) -> Result<(), DatabaseError> {
+    if text_encoding == 0 || text_encoding == 1 {
+        Ok(())
+    } else {
+        Err(DatabaseError::UnsupportedTextEncoding(text_encoding))
+    }
+}
+
 /// Decodes the first 100 bytes of an SQLite database file.
 ///
 /// The in-header page count (bytes 28..32) is authoritative only when it is
@@ -183,6 +206,9 @@ pub fn decode_database_header(database: &[u8]) -> Result<DatabaseHeader, Databas
     let write_version = database[18];
     let read_version = database[19];
     validate_format_versions(write_version, read_version)?;
+    let text_encoding =
+        u32::from_be_bytes([database[56], database[57], database[58], database[59]]);
+    validate_text_encoding(text_encoding)?;
 
     let change_counter =
         u32::from_be_bytes([database[24], database[25], database[26], database[27]]);
@@ -252,6 +278,13 @@ pub fn decode_database_header_with_file_len(
     let write_version = header_bytes[18];
     let read_version = header_bytes[19];
     validate_format_versions(write_version, read_version)?;
+    let text_encoding = u32::from_be_bytes([
+        header_bytes[56],
+        header_bytes[57],
+        header_bytes[58],
+        header_bytes[59],
+    ]);
+    validate_text_encoding(text_encoding)?;
 
     let change_counter = u32::from_be_bytes([
         header_bytes[24],

@@ -87,8 +87,12 @@ pub enum ErrorCode {
     Mismatch = 20,
     /// Library misuse.
     Misuse = 21,
+    /// Authorization denied.
+    Auth = 23,
+    /// File opened that is not a database file.
+    NotADb = 26,
     /// Unsupported feature.
-    NotImplemented = 23,
+    NotImplemented = 1001,
 }
 
 impl std::fmt::Display for ErrorCode {
@@ -113,7 +117,9 @@ impl std::fmt::Display for ErrorCode {
             Self::Constraint => "SQLITE_CONSTRAINT",
             Self::Mismatch => "SQLITE_MISMATCH",
             Self::Misuse => "SQLITE_MISUSE",
-            Self::NotImplemented => "SQLITE_NOTADB",
+            Self::Auth => "SQLITE_AUTH",
+            Self::NotADb => "SQLITE_NOTADB",
+            Self::NotImplemented => "SQLITE_NOTIMPLEMENTED",
         };
         write!(f, "{name} ({})", *self as i32)
     }
@@ -131,5 +137,13 @@ mod tests {
         assert_eq!(ErrorCode::Busy as i32, 5);
         assert_eq!(ErrorCode::Corrupt as i32, 11);
         assert_eq!(ErrorCode::Constraint as i32, 19);
+        assert_eq!(ErrorCode::Auth as i32, 23);
+        assert_eq!(ErrorCode::NotADb as i32, 26);
+        assert_eq!(ErrorCode::Auth.to_string(), "SQLITE_AUTH (23)");
+        assert_eq!(ErrorCode::NotADb.to_string(), "SQLITE_NOTADB (26)");
+        assert_eq!(
+            ErrorCode::NotImplemented.to_string(),
+            "SQLITE_NOTIMPLEMENTED (1001)"
+        );
     }
 }
