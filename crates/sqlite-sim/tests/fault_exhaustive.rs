@@ -433,3 +433,46 @@ fn exhaustive_wal_checkpoint_and_recovery_crash_sweep() {
         }
     }
 }
+
+#[test]
+#[ignore = "exhaustive auto_vacuum=FULL and tight dirty-page spill crash sweep; run in --release"]
+fn exhaustive_autovacuum_full_and_dirty_spill_crash_boundaries() {
+    let ps = default_ps();
+    let oracle = sqlite_sim::resolve_sqlite3_bin().is_file();
+    let pad = "Z".repeat(2_048);
+
+    for is_wal in [false, true] {
+        let mut ops = vec![sql_op("PRAGMA auto_vacuum = FULL;")];
+        if is_wal {
+            ops.push(sql_op("PRAGMA journal_mode = WAL;"));
+            ops.push(sql_op("PRAGMA wal_autocheckpoint = 0;"));
+        }
+        ops.push(sql_op("PRAGMA cache_size = 8;"));
+        ops.push(sql_op(
+            "CREATE TABLE av_crash (id INTEGER PRIMARY KEY, body TEXT);",
+        ));
+        ops.push(SimOp::Begin);
+        for id in 1..=24 {
+            ops.push(sql_op(&format!(
+                "INSERT INTO av_crash VALUES ({id}, '{pad}');"
+            )));
+        }
+        ops.push(SimOp::Commit);
+        let del_step = ops.len();
+        ops.push(sql_op("DELETE FROM av_crash WHERE id <= 18;"));
+
+        let report = run_fault_sweep(
+            &ops,
+            Some(del_step),
+            true,
+            TornWritePolicy::DropUnsynced,
+            ps,
+            oracle,
+        );
+        assert!(
+            report.failures.is_empty(),
+            "auto_vacuum=FULL + dirty-spill crash sweep failed (wal={is_wal}): {:?}",
+            report.failures
+        );
+    }
+}

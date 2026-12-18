@@ -106,8 +106,8 @@ pub(crate) fn plan_drop_column(
         canonical,
     )?;
 
-    // Reject if referenced by a FOREIGN KEY (child column on this table OR parent column anywhere).
-    validate_no_fk_references(catalog, table, canonical)?;
+    // Reject if referenced by a table-level FOREIGN KEY constraint on this table.
+    validate_no_fk_references(&parsed_constraints, canonical)?;
 
     // Reject if referenced by any VIEW in the catalog.
     validate_no_view_references(catalog, &table.name, canonical)?;
@@ -216,18 +216,15 @@ fn validate_no_table_expr_references(
 }
 
 fn validate_no_fk_references(
-    _catalog: &Catalog,
-    table: &TableSchema,
+    parsed_constraints: &[TableConstraint],
     col_name: &str,
 ) -> Result<(), SchemaError> {
-    // Child column on this table (SQLite `alter.c` re-parses the table's own `pFKey`
-    // and rejects dropping a child FK column, while allowing dropping an unindexed
-    // parent column even when `PRAGMA foreign_keys = ON`).
-    for fk in &table.foreign_keys {
-        if fk
-            .child_columns
-            .iter()
-            .any(|c| c.eq_ignore_ascii_case(col_name))
+    // SQLite `alter.c` removes the column definition (including any inline `REFERENCES`
+    // clause) and re-parses the table: only table-level `FOREIGN KEY (...)` constraints
+    // that still name `col_name` cause `unknown column` errors.
+    for constraint in parsed_constraints {
+        if let TableConstraint::ForeignKey { columns, .. } = constraint
+            && columns.iter().any(|c| c.eq_ignore_ascii_case(col_name))
         {
             return Err(SchemaError::InvalidAlterTable(format!(
                 "cannot drop column \"{col_name}\": column is part of a foreign key constraint"

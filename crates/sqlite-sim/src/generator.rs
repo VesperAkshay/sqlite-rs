@@ -2,6 +2,7 @@
 
 use std::fmt::Write as _;
 
+use sqlite_core::TempStore;
 use sqlite_types::Value;
 
 use crate::model::{ShadowIndex, ShadowPrepared, ShadowState, ShadowTable, ShadowView};
@@ -9,6 +10,7 @@ use crate::op::{
     ColumnSpec, ParityPolicy, PreparedBinding, SimOp, SimProfile, StoreMode, format_sql_literal,
 };
 use crate::rng::SimRng;
+use crate::swarm::SwarmConfig;
 
 const NUM_PREPARE_SLOTS: usize = 4;
 
@@ -18,16 +20,39 @@ const NUM_PREPARE_SLOTS: usize = 4;
 /// Linux, and macOS.
 #[must_use]
 pub fn generate_trace(seed: u64, profile: SimProfile, mode: StoreMode, steps: usize) -> Vec<SimOp> {
+    generate_trace_with_swarm(seed, profile, mode, steps, None)
+}
+
+/// Generates a deterministic sequence of simulation steps with optional [`SwarmConfig`]
+/// feature masking, weight scaling, and initial engine PRAGMA setup.
+#[must_use]
+pub fn generate_trace_with_swarm(
+    seed: u64,
+    profile: SimProfile,
+    mode: StoreMode,
+    steps: usize,
+    swarm: Option<&SwarmConfig>,
+) -> Vec<SimOp> {
     let mut rng = SimRng::from_seed(seed);
     let mut state = ShadowState::new();
-    let mut ops = Vec::with_capacity(steps.saturating_add(4));
+    let mut ops = Vec::with_capacity(steps.saturating_add(6));
 
     if steps == 0 {
         return ops;
     }
 
+    if let Some(cfg) = swarm
+        && cfg.budgets.temp_store == TempStore::File
+        && steps > 2
+    {
+        ops.push(SimOp::ExecSql {
+            sql: "PRAGMA temp_store = FILE;".to_owned(),
+            policy: ParityPolicy::OkOnly,
+        });
+    }
+
     // Bootstrap first table so early steps have targets immediately.
-    let init_op = gen_create_table(&mut rng, &mut state);
+    let init_op = gen_create_table(&mut rng, &mut state, swarm);
     ops.push(init_op);
 
     while ops.len() < steps {
@@ -45,7 +70,7 @@ pub fn generate_trace(seed: u64, profile: SimProfile, mode: StoreMode, steps: us
         }
 
         let was_in_tx = state.in_tx;
-        let next = pick_next_op(&mut rng, &mut state, profile, mode);
+        let next = pick_next_op(&mut rng, &mut state, profile, mode, swarm);
         let push_extra_post_vacuum = !was_in_tx
             && matches!(
                 &next,
@@ -90,34 +115,76 @@ fn pick_next_op(
     state: &mut ShadowState,
     profile: SimProfile,
     mode: StoreMode,
+    swarm: Option<&SwarmConfig>,
 ) -> SimOp {
     if state.tables.is_empty() {
-        return gen_create_table(rng, state);
+        return gen_create_table(rng, state, swarm);
     }
 
-    let weights = profile_weights(profile);
+    let mut weights = profile_weights(profile);
+    if let Some(cfg) = swarm {
+        weights[0] = cfg.scale_weight(weights[0], cfg.weights.insert_bp);
+        weights[1] = if cfg.features.update {
+            cfg.scale_weight(weights[1], cfg.weights.update_bp)
+        } else {
+            0
+        };
+        weights[2] = if cfg.features.delete {
+            cfg.scale_weight(weights[2], cfg.weights.delete_bp)
+        } else {
+            0
+        };
+        weights[3] = cfg.scale_weight(weights[3], cfg.weights.select_bp);
+        weights[6] = cfg.scale_weight(weights[6], cfg.weights.ddl_bp);
+        weights[7] =
+            if cfg.features.alter_add || cfg.features.alter_rename || cfg.features.alter_drop {
+                cfg.scale_weight(weights[7], cfg.weights.ddl_bp)
+            } else {
+                0
+            };
+        weights[8] = if cfg.features.pragma_checks || cfg.features.incremental_vacuum {
+            cfg.scale_weight(weights[8], cfg.weights.pragma_bp)
+        } else {
+            0
+        };
+        weights[9] = if cfg.features.vacuum {
+            cfg.scale_weight(weights[9], cfg.weights.ddl_bp)
+        } else {
+            0
+        };
+        weights[10] = if cfg.features.savepoint {
+            cfg.scale_weight(weights[10], cfg.weights.tx_bp)
+        } else {
+            0
+        };
+    }
+
     for _ in 0..4 {
         match rng.choose_weighted(&weights) {
-            0 => return gen_insert(rng, state),
-            1 => return gen_update(rng, state),
-            2 => return gen_delete(rng, state),
-            3 => return gen_select(rng, state),
+            0 => return gen_insert(rng, state, swarm),
+            1 => return gen_update(rng, state, swarm),
+            2 => return gen_delete(rng, state, swarm),
+            3 => return gen_select(rng, state, swarm),
             4 => return gen_prepare(rng, state),
             5 if !state.prepared.is_empty() => return gen_bind_and_exec(rng, state),
-            6 => return gen_ddl_create_drop(rng, state),
-            7 => return gen_alter_table(rng, state),
-            8 => return gen_pragma(rng, state, mode),
+            6 => return gen_ddl_create_drop(rng, state, swarm),
+            7 => return gen_alter_table(rng, state, swarm),
+            8 => return gen_pragma(rng, state, mode, swarm),
             9 if !state.in_tx => return gen_vacuum(rng, state, mode),
             10 => return gen_tx_control(rng, state),
             11 if !state.in_tx => return gen_lifecycle(rng, state, mode),
             _ => {}
         }
     }
-    gen_select(rng, state)
+    gen_select(rng, state, swarm)
 }
 
 #[allow(clippy::too_many_lines)]
-fn gen_create_table(rng: &mut SimRng, state: &mut ShadowState) -> SimOp {
+fn gen_create_table(
+    rng: &mut SimRng,
+    state: &mut ShadowState,
+    swarm: Option<&SwarmConfig>,
+) -> SimOp {
     let id = state.alloc_id();
     let table_name = format!("t_{id}");
     let default_num = match rng.gen_usize(3) {
@@ -125,8 +192,16 @@ fn gen_create_table(rng: &mut SimRng, state: &mut ShadowState) -> SimOp {
         1 => "-7".to_owned(),
         _ => "42".to_owned(),
     };
-    let parent_name = if !state.tables.is_empty() && rng.chance_pct(35) {
-        Some(pick_table(rng, state).name)
+    let allow_wr = swarm.is_none_or(|s| s.features.without_rowid);
+    let allow_strict_gen = swarm.is_none_or(|s| s.features.strict_and_generated);
+    let without_rowid = allow_wr && rng.chance_pct(25);
+    let parent_name = if !without_rowid && !state.tables.is_empty() && rng.chance_pct(35) {
+        let candidate = pick_table(rng, state);
+        if candidate.without_rowid {
+            None
+        } else {
+            Some(candidate.name)
+        }
     } else {
         None
     };
@@ -134,15 +209,15 @@ fn gen_create_table(rng: &mut SimRng, state: &mut ShadowState) -> SimOp {
         ColumnSpec {
             name: "id".to_owned(),
             col_type: "INTEGER".to_owned(),
-            not_null: false,
+            not_null: without_rowid,
             is_pk: true,
             default_sql: None,
         },
         ColumnSpec {
             name: "code".to_owned(),
             col_type: "INT".to_owned(),
-            not_null: rng.chance_pct(40),
-            is_pk: false,
+            not_null: without_rowid || rng.chance_pct(40),
+            is_pk: without_rowid,
             default_sql: Some(default_num),
         },
         ColumnSpec {
@@ -181,13 +256,13 @@ fn gen_create_table(rng: &mut SimRng, state: &mut ShadowState) -> SimOp {
         .iter()
         .map(|c| {
             let mut s = format!("{} {}", c.name, c.col_type);
-            if c.is_pk {
+            if c.is_pk && !without_rowid {
                 s.push_str(" PRIMARY KEY");
             }
-            if c.not_null {
+            if (without_rowid || !c.is_pk) && c.not_null {
                 s.push_str(" NOT NULL");
             }
-            if c.name == "code" && rng.chance_pct(35) {
+            if c.name == "code" && !without_rowid && rng.chance_pct(35) {
                 s.push_str(" UNIQUE");
             }
             if let Some(def) = &c.default_sql {
@@ -207,7 +282,7 @@ fn gen_create_table(rng: &mut SimRng, state: &mut ShadowState) -> SimOp {
             s
         })
         .collect();
-    let has_generated = rng.chance_pct(25);
+    let has_generated = allow_strict_gen && rng.chance_pct(25);
     if has_generated {
         let gen_kind = if rng.chance_pct(50) {
             "VIRTUAL"
@@ -218,14 +293,28 @@ fn gen_create_table(rng: &mut SimRng, state: &mut ShadowState) -> SimOp {
             "code_dbl INT GENERATED ALWAYS AS (COALESCE(code, 0) * 2) {gen_kind}"
         ));
     }
+    if without_rowid {
+        col_defs.push("PRIMARY KEY (id, code)".to_owned());
+    }
     if rng.chance_pct(40) {
         col_defs.push("CHECK (code IS NULL OR code >= -1000000)".to_owned());
     }
-    let strict = rng.chance_pct(25);
-    let strict_suffix = if strict { " STRICT" } else { "" };
+    let strict = allow_strict_gen && rng.chance_pct(25);
+    let option_suffix = match (strict, without_rowid) {
+        (true, true) => {
+            if rng.chance_pct(50) {
+                " STRICT, WITHOUT ROWID"
+            } else {
+                " WITHOUT ROWID, STRICT"
+            }
+        }
+        (true, false) => " STRICT",
+        (false, true) => " WITHOUT ROWID",
+        (false, false) => "",
+    };
 
     let sql = format!(
-        "CREATE TABLE {table_name} ({}){strict_suffix};",
+        "CREATE TABLE {table_name} ({}){option_suffix};",
         col_defs.join(", ")
     );
     state.create_table(ShadowTable {
@@ -235,6 +324,7 @@ fn gen_create_table(rng: &mut SimRng, state: &mut ShadowState) -> SimOp {
         sample_rowids: Vec::new(),
         near_max_rowid: false,
         strict,
+        without_rowid,
         has_generated,
     });
     SimOp::ExecSql {
@@ -250,7 +340,27 @@ fn pick_table(rng: &mut SimRng, state: &ShadowState) -> ShadowTable {
 }
 
 #[allow(clippy::too_many_lines)]
-fn gen_insert(rng: &mut SimRng, state: &mut ShadowState) -> SimOp {
+fn gen_insert(rng: &mut SimRng, state: &mut ShadowState, swarm: Option<&SwarmConfig>) -> SimOp {
+    if swarm.is_none_or(|s| s.features.view_and_instead_of)
+        && let Some(view) = state
+            .views
+            .values()
+            .find(|v| v.has_instead_of_trigger)
+            .cloned()
+        && rng.chance_pct(25)
+    {
+        let rid = 5000 + i64::try_from(rng.gen_usize(1000)).unwrap_or(0);
+        let c1 = i64::try_from(rng.gen_usize(100)).unwrap_or(1);
+        return SimOp::ExecSql {
+            sql: format!(
+                "INSERT INTO {} ({}) VALUES ({rid}, {c1}, 'v_ins');",
+                view.name,
+                view.columns.join(", ")
+            ),
+            policy: ParityPolicy::Strict,
+        };
+    }
+
     let key = {
         let keys: Vec<String> = state.tables.keys().cloned().collect();
         keys[rng.gen_usize(keys.len())].clone()
@@ -268,6 +378,25 @@ fn gen_insert(rng: &mut SimRng, state: &mut ShadowState) -> SimOp {
             policy: ParityPolicy::Strict,
         };
     };
+
+    if swarm.is_none_or(|s| s.features.cte_dml)
+        && tbl.columns.len() >= 3
+        && tbl.columns[0].name == "id"
+        && tbl.columns[1].name == "code"
+        && tbl.columns[2].name == "label"
+        && rng.chance_pct(15)
+    {
+        let base = pick_next_rowid(rng, tbl);
+        let sql = format!(
+            "WITH RECURSIVE cte(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM cte WHERE n < 4) \
+             INSERT OR IGNORE INTO {} (id, code, label) SELECT {base} + n, n, 'cte_' || n FROM cte;",
+            tbl.name
+        );
+        return SimOp::ExecSql {
+            sql,
+            policy: ParityPolicy::Strict,
+        };
+    }
 
     if has_partial_code_uniq && rng.chance_pct(25) {
         let rid = pick_next_rowid(rng, tbl);
@@ -436,10 +565,25 @@ fn pick_next_rowid(rng: &mut SimRng, tbl: &mut ShadowTable) -> i64 {
     rid
 }
 
-fn gen_update(rng: &mut SimRng, state: &ShadowState) -> SimOp {
+fn gen_update(rng: &mut SimRng, state: &ShadowState, swarm: Option<&SwarmConfig>) -> SimOp {
+    if swarm.is_none_or(|s| s.features.view_and_instead_of)
+        && let Some(view) = state
+            .views
+            .values()
+            .find(|v| v.has_instead_of_trigger)
+            .cloned()
+        && view.columns.len() >= 2
+        && rng.chance_pct(20)
+    {
+        let c1 = &view.columns[1];
+        return SimOp::ExecSql {
+            sql: format!("UPDATE {} SET {c1} = 77 WHERE id > 0;", view.name),
+            policy: ParityPolicy::Strict,
+        };
+    }
     let tbl = pick_table(rng, state);
     if tbl.columns.len() < 2 {
-        return gen_select(rng, state);
+        return gen_select(rng, state, swarm);
     }
     // Exercise UPDATE ... FROM (including self-join alias & cross-table join).
     if rng.chance_pct(20) {
@@ -449,7 +593,7 @@ fn gen_update(rng: &mut SimRng, state: &ShadowState) -> SimOp {
             tbl.clone()
         };
         let sql = format!(
-            "UPDATE {} SET code = s.code FROM (SELECT id, code FROM {} ORDER BY id ASC LIMIT 5) AS s WHERE {}.id = s.id;",
+            "UPDATE {} SET code = s.code FROM (SELECT id, MIN(code) AS code FROM {} GROUP BY id ORDER BY id ASC LIMIT 5) AS s WHERE {}.id = s.id;",
             tbl.name, src.name, tbl.name
         );
         return SimOp::ExecSql {
@@ -497,8 +641,30 @@ fn gen_update(rng: &mut SimRng, state: &ShadowState) -> SimOp {
     SimOp::ExecSql { sql, policy }
 }
 
-fn gen_delete(rng: &mut SimRng, state: &ShadowState) -> SimOp {
+fn gen_delete(rng: &mut SimRng, state: &ShadowState, swarm: Option<&SwarmConfig>) -> SimOp {
+    if swarm.is_none_or(|s| s.features.view_and_instead_of)
+        && let Some(view) = state
+            .views
+            .values()
+            .find(|v| v.has_instead_of_trigger)
+            .cloned()
+        && rng.chance_pct(20)
+    {
+        return SimOp::ExecSql {
+            sql: format!("DELETE FROM {} WHERE id > 5000;", view.name),
+            policy: ParityPolicy::Strict,
+        };
+    }
     let tbl = pick_table(rng, state);
+    if swarm.is_none_or(|s| s.features.cte_dml) && rng.chance_pct(20) {
+        return SimOp::ExecSql {
+            sql: format!(
+                "WITH cte(x) AS (SELECT id FROM {} ORDER BY id ASC LIMIT 2) DELETE FROM {} WHERE id IN (SELECT x FROM cte);",
+                tbl.name, tbl.name
+            ),
+            policy: ParityPolicy::Strict,
+        };
+    }
     let returning = if rng.chance_pct(20) {
         " RETURNING id, code"
     } else {
@@ -520,7 +686,7 @@ fn gen_delete(rng: &mut SimRng, state: &ShadowState) -> SimOp {
 }
 
 #[allow(clippy::too_many_lines)]
-fn gen_select(rng: &mut SimRng, state: &ShadowState) -> SimOp {
+fn gen_select(rng: &mut SimRng, state: &ShadowState, swarm: Option<&SwarmConfig>) -> SimOp {
     let tbl = pick_table(rng, state);
     if rng.chance_pct(8) {
         return SimOp::ExecSql {
@@ -532,6 +698,16 @@ fn gen_select(rng: &mut SimRng, state: &ShadowState) -> SimOp {
     let proj: Vec<&str> = tbl.columns.iter().map(|c| c.name.as_str()).collect();
     let col_list = proj.join(", ");
     let c1 = tbl.columns.get(1).map_or("id", |c| c.name.as_str());
+    let order_pk = if tbl.without_rowid {
+        "id ASC, code ASC"
+    } else {
+        "id ASC"
+    };
+    let order_pk_desc = if tbl.without_rowid {
+        "id DESC, code DESC"
+    } else {
+        "id DESC"
+    };
 
     match rng.gen_usize(30) {
         0 => {
@@ -539,7 +715,7 @@ fn gen_select(rng: &mut SimRng, state: &ShadowState) -> SimOp {
             let offset = rng.gen_usize(3);
             SimOp::ExecSql {
                 sql: format!(
-                    "SELECT {col_list} FROM {} ORDER BY id ASC LIMIT {limit} OFFSET {offset};",
+                    "SELECT {col_list} FROM {} ORDER BY {order_pk} LIMIT {limit} OFFSET {offset};",
                     tbl.name
                 ),
                 policy: ParityPolicy::Strict,
@@ -549,7 +725,7 @@ fn gen_select(rng: &mut SimRng, state: &ShadowState) -> SimOp {
             let not_kw = if rng.chance_pct(40) { "NOT " } else { "" };
             SimOp::ExecSql {
                 sql: format!(
-                    "SELECT {col_list} FROM {} WHERE {c1} {not_kw}IN (0, 42, -7, NULL) ORDER BY id DESC;",
+                    "SELECT {col_list} FROM {} WHERE {c1} {not_kw}IN (0, 42, -7, NULL) ORDER BY {order_pk_desc};",
                     tbl.name
                 ),
                 policy: ParityPolicy::Strict,
@@ -557,7 +733,7 @@ fn gen_select(rng: &mut SimRng, state: &ShadowState) -> SimOp {
         }
         2 => SimOp::ExecSql {
             sql: format!(
-                "SELECT {col_list} FROM {} WHERE id BETWEEN -50 AND 50 ORDER BY id ASC;",
+                "SELECT {col_list} FROM {} WHERE id BETWEEN -50 AND 50 ORDER BY {order_pk};",
                 tbl.name
             ),
             policy: ParityPolicy::Strict,
@@ -624,7 +800,7 @@ fn gen_select(rng: &mut SimRng, state: &ShadowState) -> SimOp {
         }
         9 => SimOp::ExecSql {
             sql: format!(
-                "SELECT sub.id, sub.v FROM (SELECT id, {c1} AS v FROM {} WHERE id >= 0) AS sub ORDER BY sub.id ASC LIMIT 10;",
+                "SELECT sub.id, sub.v FROM (SELECT id, {c1} AS v FROM {} WHERE id >= 0) AS sub ORDER BY sub.id ASC, sub.v ASC LIMIT 10;",
                 tbl.name
             ),
             policy: ParityPolicy::Strict,
@@ -635,7 +811,7 @@ fn gen_select(rng: &mut SimRng, state: &ShadowState) -> SimOp {
         },
         11 => SimOp::ExecSql {
             sql: format!(
-                "WITH a AS (SELECT id, {c1} AS v FROM {} WHERE id <= 25), b AS (SELECT id, v FROM a WHERE v IS NOT NULL) SELECT id, v FROM b ORDER BY id ASC LIMIT 8;",
+                "WITH a AS (SELECT id, {c1} AS v FROM {} WHERE id <= 25), b AS (SELECT id, v FROM a WHERE v IS NOT NULL) SELECT id, v FROM b ORDER BY id ASC, v ASC LIMIT 8;",
                 tbl.name
             ),
             policy: ParityPolicy::Strict,
@@ -644,7 +820,7 @@ fn gen_select(rng: &mut SimRng, state: &ShadowState) -> SimOp {
             let not_kw = if rng.chance_pct(50) { "NOT " } else { "" };
             SimOp::ExecSql {
                 sql: format!(
-                    "SELECT id, (SELECT MAX(s.{c1}) FROM {} AS s WHERE s.id <= t.id) FROM {} AS t WHERE t.{c1} {not_kw}IN (SELECT u.{c1} FROM {} AS u WHERE u.id >= t.id OR u.{c1} IS NULL) ORDER BY id ASC LIMIT 10;",
+                    "SELECT id, (SELECT MAX(s.{c1}) FROM {} AS s WHERE s.id <= t.id) FROM {} AS t WHERE t.{c1} {not_kw}IN (SELECT u.{c1} FROM {} AS u WHERE u.id >= t.id OR u.{c1} IS NULL) ORDER BY id ASC, {c1} ASC LIMIT 10;",
                     tbl.name, tbl.name, tbl.name
                 ),
                 policy: ParityPolicy::Strict,
@@ -697,10 +873,13 @@ fn gen_select(rng: &mut SimRng, state: &ShadowState) -> SimOp {
             let v_keys: Vec<&String> = state.views.keys().collect();
             let v = &state.views[v_keys[rng.gen_usize(v_keys.len())]];
             let sql = match rng.gen_usize(3) {
-                0 => format!("SELECT * FROM {} ORDER BY id ASC LIMIT 10;", v.name),
+                0 => format!(
+                    "SELECT * FROM {} ORDER BY id ASC, code ASC LIMIT 10;",
+                    v.name
+                ),
                 1 => format!("SELECT COUNT(*) FROM {};", v.name),
                 _ => format!(
-                    "SELECT v.id, t.code FROM {} AS v JOIN {} AS t ON v.id = t.id ORDER BY v.id ASC LIMIT 10;",
+                    "SELECT v.id, t.code FROM {} AS v JOIN {} AS t ON v.id = t.id ORDER BY v.id ASC, t.code ASC LIMIT 10;",
                     v.name, tbl.name
                 ),
             };
@@ -746,33 +925,33 @@ fn gen_select(rng: &mut SimRng, state: &ShadowState) -> SimOp {
         },
         24 => SimOp::ExecSql {
             sql: format!(
-                "SELECT id, ROW_NUMBER() OVER (ORDER BY code ASC NULLS LAST, id ASC), RANK() OVER (ORDER BY code ASC NULLS LAST), DENSE_RANK() OVER (ORDER BY code ASC NULLS LAST), PERCENT_RANK() OVER (ORDER BY code ASC NULLS LAST), CUME_DIST() OVER (ORDER BY code ASC NULLS LAST) FROM {} ORDER BY id ASC LIMIT 12;",
+                "SELECT id, ROW_NUMBER() OVER (ORDER BY code ASC NULLS LAST, id ASC), RANK() OVER (ORDER BY code ASC NULLS LAST), DENSE_RANK() OVER (ORDER BY code ASC NULLS LAST), PERCENT_RANK() OVER (ORDER BY code ASC NULLS LAST), CUME_DIST() OVER (ORDER BY code ASC NULLS LAST) FROM {} ORDER BY {order_pk} LIMIT 12;",
                 tbl.name
             ),
             policy: ParityPolicy::Strict,
         },
         25 => SimOp::ExecSql {
             sql: format!(
-                "SELECT id, LAG(code, 1, -1) OVER (ORDER BY id ASC), LEAD(code, 1, 999) OVER (ORDER BY id ASC), FIRST_VALUE(code) OVER (ORDER BY id ASC ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING), LAST_VALUE(code) OVER (ORDER BY id ASC ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) FROM {} ORDER BY id ASC LIMIT 12;",
+                "SELECT id, LAG(code, 1, -1) OVER (ORDER BY {order_pk}), LEAD(code, 1, 999) OVER (ORDER BY {order_pk}), FIRST_VALUE(code) OVER (ORDER BY {order_pk} ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING), LAST_VALUE(code) OVER (ORDER BY {order_pk} ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) FROM {} ORDER BY {order_pk} LIMIT 12;",
                 tbl.name
             ),
             policy: ParityPolicy::Strict,
         },
         26 => SimOp::ExecSql {
             sql: format!(
-                "SELECT id, SUM(code) OVER w, COUNT(*) OVER (w ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW) FROM {} WINDOW w AS (PARTITION BY label ORDER BY code ASC, id ASC) ORDER BY id ASC LIMIT 12;",
+                "SELECT id, SUM(code) OVER w, COUNT(*) OVER (w ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW) FROM {} WINDOW w AS (PARTITION BY label ORDER BY code ASC, id ASC) ORDER BY {order_pk} LIMIT 12;",
                 tbl.name
             ),
             policy: ParityPolicy::Strict,
         },
         27 => SimOp::ExecSql {
             sql: format!(
-                "SELECT id, COUNT(*) OVER w2, TOTAL(code) OVER (w2 GROUPS BETWEEN 0 PRECEDING AND 0 FOLLOWING EXCLUDE TIES) FROM {} WINDOW w1 AS (PARTITION BY label), w2 AS (w1 ORDER BY code ASC, id ASC) ORDER BY id ASC LIMIT 12;",
+                "SELECT id, COUNT(*) OVER w2, TOTAL(code) OVER (w2 GROUPS BETWEEN 0 PRECEDING AND 0 FOLLOWING EXCLUDE TIES) FROM {} WINDOW w1 AS (PARTITION BY label), w2 AS (w1 ORDER BY code ASC, id ASC) ORDER BY {order_pk} LIMIT 12;",
                 tbl.name
             ),
             policy: ParityPolicy::Strict,
         },
-        28 => SimOp::ExecSql {
+        28 if swarm.is_none_or(|s| s.features.window) => SimOp::ExecSql {
             sql: format!(
                 "SELECT label, SUM(code), RANK() OVER (ORDER BY SUM(code) DESC NULLS LAST, label ASC) FROM {} GROUP BY label ORDER BY 3 ASC, label ASC LIMIT 10;",
                 tbl.name
@@ -780,6 +959,52 @@ fn gen_select(rng: &mut SimRng, state: &ShadowState) -> SimOp {
             policy: ParityPolicy::Strict,
         },
         _ => {
+            let allow_rv = swarm.is_none_or(|s| s.features.row_values);
+            let allow_dt = swarm.is_none_or(|s| s.features.datetime_scalars);
+            if allow_rv && rng.chance_pct(35) {
+                let sql = match rng.gen_usize(4) {
+                    0 => format!(
+                        "SELECT {col_list} FROM {} WHERE (id, {c1}) < (25, 100) ORDER BY {order_pk} LIMIT 10;",
+                        tbl.name
+                    ),
+                    1 => format!(
+                        "SELECT {col_list} FROM {} WHERE (id, {c1}) BETWEEN (1, -100) AND (50, 500) ORDER BY {order_pk} LIMIT 10;",
+                        tbl.name
+                    ),
+                    2 => format!(
+                        "SELECT {col_list} FROM {} WHERE (id, {c1}) IN ((1, 0), (2, 42), (3, -7)) ORDER BY {order_pk};",
+                        tbl.name
+                    ),
+                    _ => format!(
+                        "SELECT {col_list} FROM {} WHERE (id, {c1}) IS NOT (NULL, NULL) ORDER BY {order_pk} LIMIT 8;",
+                        tbl.name
+                    ),
+                };
+                return SimOp::ExecSql {
+                    sql,
+                    policy: ParityPolicy::Strict,
+                };
+            }
+            if allow_dt && rng.chance_pct(40) {
+                let sql = match rng.gen_usize(3) {
+                    0 => format!(
+                        "SELECT id, printf('%s:%d', COALESCE({c1}, 0) || '_x', iif({c1} IS NULL, -1, sign({c1}))), concat(id, '-', {c1}), concat_ws(':', 'k', {c1}, NULL) FROM {} ORDER BY {order_pk} LIMIT 8;",
+                        tbl.name
+                    ),
+                    1 => format!(
+                        "SELECT id, date('2024-01-31', '+1 month'), datetime('2024-06-15 12:30:45', '+2 hours'), strftime('%Y-%m-%d', '2024-06-15'), unixepoch('2024-01-01 00:00:00') FROM {} ORDER BY {order_pk} LIMIT 6;",
+                        tbl.name
+                    ),
+                    _ => format!(
+                        "SELECT id, hex(CAST(id AS TEXT)), unicode('A'), octet_length(COALESCE(CAST({c1} AS TEXT), '')) FROM {} ORDER BY {order_pk} LIMIT 8;",
+                        tbl.name
+                    ),
+                };
+                return SimOp::ExecSql {
+                    sql,
+                    policy: ParityPolicy::Strict,
+                };
+            }
             let gen_col = if tbl.has_generated {
                 ", code_dbl"
             } else {
@@ -787,7 +1012,7 @@ fn gen_select(rng: &mut SimRng, state: &ShadowState) -> SimOp {
             };
             SimOp::ExecSql {
                 sql: format!(
-                    "SELECT id, LOWER(label), code{gen_col} FROM {} WHERE LOWER(label) = 'init' ORDER BY LOWER(label) ASC NULLS LAST, id ASC LIMIT 10;",
+                    "SELECT id, LOWER(label), code{gen_col} FROM {} WHERE LOWER(label) = 'init' ORDER BY LOWER(label) ASC NULLS LAST, {order_pk} LIMIT 10;",
                     tbl.name
                 ),
                 policy: ParityPolicy::Strict,
@@ -797,13 +1022,17 @@ fn gen_select(rng: &mut SimRng, state: &ShadowState) -> SimOp {
 }
 
 #[allow(clippy::too_many_lines)]
-fn gen_ddl_create_drop(rng: &mut SimRng, state: &mut ShadowState) -> SimOp {
-    match rng.gen_usize(10) {
-        0 if state.tables.len() < 5 => gen_create_table(rng, state),
-        1 => {
+fn gen_ddl_create_drop(
+    rng: &mut SimRng,
+    state: &mut ShadowState,
+    swarm: Option<&SwarmConfig>,
+) -> SimOp {
+    match rng.gen_usize(11) {
+        0 if state.tables.len() < 5 => gen_create_table(rng, state, swarm),
+        1 if swarm.is_none_or(|s| s.features.index) => {
             let tbl = pick_table(rng, state);
             if tbl.columns.len() < 2 {
-                return gen_create_table(rng, state);
+                return gen_create_table(rng, state, swarm);
             }
             let col = &tbl.columns[1 + rng.gen_usize(tbl.columns.len() - 1)];
             let idx_id = state.alloc_id();
@@ -870,7 +1099,7 @@ fn gen_ddl_create_drop(rng: &mut SimRng, state: &mut ShadowState) -> SimOp {
                 policy: ParityPolicy::Strict,
             }
         }
-        3 if state.tables.len() > 1 => {
+        3 if state.tables.len() > 1 && swarm.is_none_or(|s| s.features.drop_table) => {
             let tbl = pick_table(rng, state);
             let if_exists = if rng.chance_pct(50) { "IF EXISTS " } else { "" };
             state.drop_table(&tbl.name);
@@ -879,10 +1108,10 @@ fn gen_ddl_create_drop(rng: &mut SimRng, state: &mut ShadowState) -> SimOp {
                 policy: ParityPolicy::Strict,
             }
         }
-        4 if state.views.len() < 4 => {
+        4 if state.views.len() < 4 && swarm.is_none_or(|s| s.features.view_and_instead_of) => {
             let tbl = pick_table(rng, state);
             if tbl.columns.len() < 3 {
-                return gen_select(rng, state);
+                return gen_select(rng, state, swarm);
             }
             let c1 = &tbl.columns[1].name;
             let c2 = &tbl.columns[2].name;
@@ -897,6 +1126,7 @@ fn gen_ddl_create_drop(rng: &mut SimRng, state: &mut ShadowState) -> SimOp {
                 name: vname.clone(),
                 source_table: tbl.name.clone(),
                 columns: vec!["id".to_owned(), c1.clone(), c2.clone()],
+                has_instead_of_trigger: false,
             });
             SimOp::ExecSql {
                 sql: format!(
@@ -916,7 +1146,7 @@ fn gen_ddl_create_drop(rng: &mut SimRng, state: &mut ShadowState) -> SimOp {
                 policy: ParityPolicy::Strict,
             }
         }
-        6 => {
+        6 if swarm.is_none_or(|s| s.features.expr_index) => {
             // Expression index (LOWER(label) or code + 1).
             let tbl = pick_table(rng, state);
             let idx_id = state.alloc_id();
@@ -938,16 +1168,16 @@ fn gen_ddl_create_drop(rng: &mut SimRng, state: &mut ShadowState) -> SimOp {
                 policy: ParityPolicy::Strict,
             }
         }
-        7 if state.triggers.len() < 6 => {
+        7 if state.triggers.len() < 6 && swarm.is_none_or(|s| s.features.trigger) => {
             // Deterministic triggers (RAISE(IGNORE) / RAISE(ABORT) on sentinel values).
             let tbl = pick_table(rng, state);
             let Some(col) = tbl.columns.get(1) else {
-                return gen_select(rng, state);
+                return gen_select(rng, state, swarm);
             };
             if !col.col_type.eq_ignore_ascii_case("INT")
                 && !col.col_type.eq_ignore_ascii_case("INTEGER")
             {
-                return gen_select(rng, state);
+                return gen_select(rng, state, swarm);
             }
             let cname = &col.name;
             let tid = state.alloc_id();
@@ -979,6 +1209,51 @@ fn gen_ddl_create_drop(rng: &mut SimRng, state: &mut ShadowState) -> SimOp {
             state.drop_trigger(&tname);
             SimOp::ExecSql {
                 sql: format!("DROP TRIGGER {if_exists}{tname};"),
+                policy: ParityPolicy::Strict,
+            }
+        }
+        9 if !state.views.is_empty()
+            && state.triggers.len() < 8
+            && swarm.is_none_or(|s| s.features.view_and_instead_of) =>
+        {
+            let keys: Vec<String> = state.views.keys().cloned().collect();
+            let vkey = keys[rng.gen_usize(keys.len())].clone();
+            let Some(view_snapshot) = state.views.get(&vkey).cloned() else {
+                return gen_select(rng, state, swarm);
+            };
+            let Some(src_tbl) = state
+                .tables
+                .get(&view_snapshot.source_table.to_ascii_lowercase())
+                .cloned()
+            else {
+                return gen_select(rng, state, swarm);
+            };
+            if view_snapshot.columns.len() < 3 || src_tbl.columns.len() < 3 {
+                return gen_select(rng, state, swarm);
+            }
+            let tid = state.alloc_id();
+            let tname = format!("tr_io_{tid}");
+            let vname = view_snapshot.name.clone();
+            let sname = src_tbl.name;
+            let c1 = view_snapshot.columns[1].clone();
+            let c2 = view_snapshot.columns[2].clone();
+            let sql = match rng.gen_usize(3) {
+                0 => format!(
+                    "CREATE TRIGGER {tname} INSTEAD OF INSERT ON {vname} BEGIN INSERT OR IGNORE INTO {sname} (id, {c1}, {c2}) VALUES (NEW.id, COALESCE(NEW.{c1}, 0), COALESCE(NEW.{c2}, 'v')); END;"
+                ),
+                1 => format!(
+                    "CREATE TRIGGER {tname} INSTEAD OF UPDATE ON {vname} BEGIN UPDATE {sname} SET {c1} = NEW.{c1} WHERE id = OLD.id; END;"
+                ),
+                _ => format!(
+                    "CREATE TRIGGER {tname} INSTEAD OF DELETE ON {vname} BEGIN DELETE FROM {sname} WHERE id = OLD.id; END;"
+                ),
+            };
+            if let Some(view) = state.views.get_mut(&vkey) {
+                view.has_instead_of_trigger = true;
+            }
+            state.create_trigger(&tname, vname);
+            SimOp::ExecSql {
+                sql,
                 policy: ParityPolicy::Strict,
             }
         }
@@ -994,9 +1269,13 @@ fn gen_ddl_create_drop(rng: &mut SimRng, state: &mut ShadowState) -> SimOp {
 }
 
 #[allow(clippy::too_many_lines)]
-fn gen_alter_table(rng: &mut SimRng, state: &mut ShadowState) -> SimOp {
+fn gen_alter_table(
+    rng: &mut SimRng,
+    state: &mut ShadowState,
+    swarm: Option<&SwarmConfig>,
+) -> SimOp {
     let tbl = pick_table(rng, state);
-    match rng.gen_usize(3) {
+    match rng.gen_usize(4) {
         0 => {
             let new_id = state.alloc_id();
             let new_name = format!("t_{new_id}");
@@ -1007,7 +1286,7 @@ fn gen_alter_table(rng: &mut SimRng, state: &mut ShadowState) -> SimOp {
                 policy: ParityPolicy::Strict,
             }
         }
-        1 if tbl.columns.len() >= 2 => {
+        1 if tbl.columns.len() >= 2 && swarm.is_none_or(|s| s.features.alter_rename) => {
             let idx = 1 + rng.gen_usize(tbl.columns.len() - 1);
             let old_col = tbl.columns[idx].name.clone();
             let col_id = state.alloc_id();
@@ -1022,10 +1301,10 @@ fn gen_alter_table(rng: &mut SimRng, state: &mut ShadowState) -> SimOp {
                 policy: ParityPolicy::Strict,
             }
         }
-        4 if state.views.len() < 4 => {
+        4 if state.views.len() < 4 && swarm.is_none_or(|s| s.features.view_and_instead_of) => {
             let tbl = pick_table(rng, state);
             if tbl.columns.len() < 3 {
-                return gen_select(rng, state);
+                return gen_select(rng, state, swarm);
             }
             let c1 = &tbl.columns[1].name;
             let c2 = &tbl.columns[2].name;
@@ -1040,6 +1319,7 @@ fn gen_alter_table(rng: &mut SimRng, state: &mut ShadowState) -> SimOp {
                 name: vname.clone(),
                 source_table: tbl.name.clone(),
                 columns: vec!["id".to_owned(), c1.clone(), c2.clone()],
+                has_instead_of_trigger: false,
             });
             SimOp::ExecSql {
                 sql: format!(
@@ -1059,7 +1339,7 @@ fn gen_alter_table(rng: &mut SimRng, state: &mut ShadowState) -> SimOp {
                 policy: ParityPolicy::Strict,
             }
         }
-        6 => {
+        6 if swarm.is_none_or(|s| s.features.expr_index) => {
             // Expression index (LOWER(label) or code + 1).
             let tbl = pick_table(rng, state);
             let idx_id = state.alloc_id();
@@ -1081,16 +1361,16 @@ fn gen_alter_table(rng: &mut SimRng, state: &mut ShadowState) -> SimOp {
                 policy: ParityPolicy::Strict,
             }
         }
-        7 if state.triggers.len() < 6 => {
+        7 if state.triggers.len() < 6 && swarm.is_none_or(|s| s.features.trigger) => {
             // Deterministic triggers (RAISE(IGNORE) / RAISE(ABORT) on sentinel values).
             let tbl = pick_table(rng, state);
             let Some(col) = tbl.columns.get(1) else {
-                return gen_select(rng, state);
+                return gen_select(rng, state, swarm);
             };
             if !col.col_type.eq_ignore_ascii_case("INT")
                 && !col.col_type.eq_ignore_ascii_case("INTEGER")
             {
-                return gen_select(rng, state);
+                return gen_select(rng, state, swarm);
             }
             let cname = &col.name;
             let tid = state.alloc_id();
@@ -1123,6 +1403,37 @@ fn gen_alter_table(rng: &mut SimRng, state: &mut ShadowState) -> SimOp {
             SimOp::ExecSql {
                 sql: format!("DROP TRIGGER {if_exists}{tname};"),
                 policy: ParityPolicy::Strict,
+            }
+        }
+        2 if tbl.columns.len() >= 4 && swarm.is_none_or(|s| s.features.alter_drop) => {
+            let candidate = tbl.columns.iter().rev().find(|c| {
+                !c.is_pk
+                    && c.name.starts_with("c_")
+                    && !state.indexes.values().any(|idx| {
+                        idx.table.eq_ignore_ascii_case(&tbl.name)
+                            && idx.column.eq_ignore_ascii_case(&c.name)
+                    })
+                    && !state.views.values().any(|v| {
+                        v.source_table.eq_ignore_ascii_case(&tbl.name)
+                            && v.columns.iter().any(|vc| vc.eq_ignore_ascii_case(&c.name))
+                    })
+                    && !state
+                        .triggers
+                        .values()
+                        .any(|t| t.eq_ignore_ascii_case(&tbl.name))
+            });
+            if let Some(col) = candidate {
+                let cname = col.name.clone();
+                state.drop_column(&tbl.name, &cname);
+                SimOp::ExecSql {
+                    sql: format!("ALTER TABLE {} DROP COLUMN {cname};", tbl.name),
+                    policy: ParityPolicy::Strict,
+                }
+            } else {
+                SimOp::ExecSql {
+                    sql: format!("ALTER TABLE {} DROP COLUMN id;", tbl.name),
+                    policy: ParityPolicy::Strict,
+                }
             }
         }
         _ => {
@@ -1245,7 +1556,7 @@ fn gen_bind_and_exec(rng: &mut SimRng, state: &mut ShadowState) -> SimOp {
     let prep = state.prepared[&slot].clone();
 
     if prep.sql.starts_with("INSERT") && state.tables.values().any(|t| t.near_max_rowid) {
-        return gen_insert(rng, state);
+        return gen_insert(rng, state, None);
     }
 
     let mut bindings = Vec::new();
@@ -1301,9 +1612,14 @@ fn gen_bind_and_exec(rng: &mut SimRng, state: &mut ShadowState) -> SimOp {
 }
 
 #[allow(clippy::too_many_lines)]
-fn gen_pragma(rng: &mut SimRng, state: &mut ShadowState, mode: StoreMode) -> SimOp {
+fn gen_pragma(
+    rng: &mut SimRng,
+    state: &mut ShadowState,
+    mode: StoreMode,
+    swarm: Option<&SwarmConfig>,
+) -> SimOp {
     let tbl = pick_table(rng, state);
-    match rng.gen_usize(15) {
+    match rng.gen_usize(18) {
         0 => SimOp::ExecSql {
             sql: format!("PRAGMA table_info({});", tbl.name),
             policy: ParityPolicy::Strict,
@@ -1405,6 +1721,20 @@ fn gen_pragma(rng: &mut SimRng, state: &mut ShadowState, mode: StoreMode) -> Sim
             let val = if rng.chance_pct(50) { "ON" } else { "OFF" };
             SimOp::ExecSql {
                 sql: format!("PRAGMA recursive_triggers = {val};"),
+                policy: ParityPolicy::Strict,
+            }
+        }
+        15 => SimOp::ExecSql {
+            sql: "PRAGMA auto_vacuum;".to_owned(),
+            policy: ParityPolicy::Strict,
+        },
+        16 => SimOp::ExecSql {
+            sql: "PRAGMA temp_store;".to_owned(),
+            policy: ParityPolicy::OkOnly,
+        },
+        17 if mode == StoreMode::Disk && swarm.is_none_or(|s| s.features.incremental_vacuum) => {
+            SimOp::ExecSql {
+                sql: "PRAGMA incremental_vacuum(4);".to_owned(),
                 policy: ParityPolicy::Strict,
             }
         }
@@ -1521,10 +1851,10 @@ fn gen_tx_control(rng: &mut SimRng, state: &mut ShadowState) -> SimOp {
         let mut inner = Vec::with_capacity(batch_len);
         for _ in 0..batch_len {
             let op = match rng.gen_usize(4) {
-                0 => gen_insert(rng, state),
-                1 => gen_update(rng, state),
+                0 => gen_insert(rng, state, None),
+                1 => gen_update(rng, state, None),
                 2 if !state.prepared.is_empty() => gen_bind_and_exec(rng, state),
-                _ => gen_select(rng, state),
+                _ => gen_select(rng, state, None),
             };
             inner.push(op);
         }

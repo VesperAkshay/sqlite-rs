@@ -7,6 +7,12 @@ use super::{
 };
 
 impl<S: PageStore> Pager<S> {
+    /// Returns `true` if a statement-level undo log is currently active.
+    #[must_use]
+    pub const fn is_statement_undo_active(&self) -> bool {
+        self.statement_undo.is_some()
+    }
+
     /// Starts accumulating `BatchUndoOp` records across multiple `execute_mutations` calls
     /// until [`Self::commit_statement_undo`] or [`Self::rollback_statement_undo`] is called.
     ///
@@ -529,7 +535,11 @@ impl<S: WritablePageStore> BtreeWorkspace for PagerBatchWorkspace<'_, S> {
                 return Ok(false);
             };
             let mut noop = NoopPatchRecorder;
-            return f(slice, &mut noop);
+            let ok = f(slice, &mut noop)?;
+            if ok && self.auto_vacuum_enabled && !self.modified_pages.contains(&page_num) {
+                self.modified_pages.push(page_num);
+            }
+            return Ok(ok);
         }
 
         let clean_key = self.clean_key(page_id);
@@ -733,6 +743,9 @@ impl<S: WritablePageStore> BtreeWorkspace for PagerBatchWorkspace<'_, S> {
         let Ok(page_id) = PageId::new(page_num) else {
             return Err(BtreeError::InvalidPageReference(page_num));
         };
+        if self.auto_vacuum_enabled && !self.modified_pages.contains(&page_num) {
+            self.modified_pages.push(page_num);
+        }
         match self.cache.dirty_frame_mut_slice(page_id) {
             Ok(slice) => Ok(slice),
             Err(err) => Err(map_ws_err(&mut self.deferred_error, page_num, err)),

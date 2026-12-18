@@ -1443,21 +1443,24 @@ impl Catalog {
                     values: updated_row,
                 });
             } else if obj_type.eq_ignore_ascii_case("trigger")
-                && tbl_name.eq_ignore_ascii_case(&old_table.name)
+                && let Some(Value::Text(tr_sql)) = cell.values.get(4)
             {
-                let mut updated_row = cell.values.clone();
-                updated_row[2] = Value::Text(new_name.clone());
-                if let Value::Text(tr_sql) = &cell.values[4] {
-                    let rewritten =
-                        rewrite_rename_table_in_trigger_sql(tr_sql, &old_table.name, &new_name);
+                let on_renamed_table = tbl_name.eq_ignore_ascii_case(&old_table.name);
+                let rewritten =
+                    rewrite_rename_table_in_trigger_sql(tr_sql, &old_table.name, &new_name);
+                if on_renamed_table || rewritten != *tr_sql {
+                    let mut updated_row = cell.values.clone();
+                    if on_renamed_table {
+                        updated_row[2] = Value::Text(new_name.clone());
+                    }
                     updated_row[4] = Value::Text(rewritten);
+                    ops.push(BtreeMutation::TableUpdate {
+                        root_page: schema_root,
+                        old_rowid: cell.rowid,
+                        new_rowid: cell.rowid,
+                        values: updated_row,
+                    });
                 }
-                ops.push(BtreeMutation::TableUpdate {
-                    root_page: schema_root,
-                    old_rowid: cell.rowid,
-                    new_rowid: cell.rowid,
-                    values: updated_row,
-                });
             } else if obj_type.eq_ignore_ascii_case("view")
                 && let Value::Text(view_sql) = &cell.values[4]
                 && let Some(rewritten_view_sql) =
@@ -1532,29 +1535,32 @@ impl Catalog {
             candidate.views[*pos] = ViewSchema::from_sql(view_sql)?;
         }
         for tr in &mut candidate.triggers {
-            if tr.def.table.eq_ignore_ascii_case(&old_table.name) {
-                let rewritten = rewrite_rename_table_in_trigger_sql(
-                    &tr.def.raw_sql,
-                    &old_table.name,
-                    &new_name,
-                );
+            let rewritten =
+                rewrite_rename_table_in_trigger_sql(&tr.def.raw_sql, &old_table.name, &new_name);
+            let on_renamed_table = tr.def.table.eq_ignore_ascii_case(&old_table.name);
+            if on_renamed_table || rewritten != tr.def.raw_sql {
                 if let Ok(reparsed_tr) = TriggerSchema::from_sql(&rewritten) {
                     *tr = reparsed_tr;
                 } else {
-                    tr.def.table.clone_from(&new_name);
+                    if on_renamed_table {
+                        tr.def.table.clone_from(&new_name);
+                    }
                     tr.def.raw_sql = rewritten;
                 }
             }
         }
         for view in &candidate.views {
-            crate::planner::PlanBuilder::build(
+            let built = crate::planner::PlanBuilder::build(
                 crate::sql::Statement::Select(Box::new(view.query.clone())),
                 &candidate,
             )
             .map_err(|err| {
                 SchemaError::InvalidAlterTable(format!("error in view {}: {err}", view.name))
             })?;
+            let view_cols = extract_view_cols(&built);
+            validate_view_triggers_columns(&candidate.triggers, &view.name, &view_cols)?;
         }
+        validate_table_triggers_columns(&candidate.triggers, &candidate.tables)?;
 
         tx.execute_mutations(&ops)?;
         tx.mark_schema_modified();
@@ -1665,14 +1671,17 @@ impl Catalog {
             candidate.views[pos] = ViewSchema::from_sql(&view_sql)?;
         }
         for view in &candidate.views {
-            crate::planner::PlanBuilder::build(
+            let built = crate::planner::PlanBuilder::build(
                 crate::sql::Statement::Select(Box::new(view.query.clone())),
                 &candidate,
             )
             .map_err(|err| {
                 SchemaError::InvalidAlterTable(format!("error in view {}: {err}", view.name))
             })?;
+            let view_cols = extract_view_cols(&built);
+            validate_view_triggers_columns(&candidate.triggers, &view.name, &view_cols)?;
         }
+        validate_table_triggers_columns(&candidate.triggers, &candidate.tables)?;
 
         tx.execute_mutations(&ops)?;
         tx.mark_schema_modified();
@@ -1868,12 +1877,14 @@ impl Catalog {
         self.tables[tbl_pos].columns.push(col_schema);
         self.tables[tbl_pos].checks = parsed_updated.checks;
         self.tables[tbl_pos].foreign_keys = parsed_updated.foreign_keys;
+        self.tables[tbl_pos].without_rowid_layout = parsed_updated.without_rowid_layout;
         self.tables[tbl_pos].gen_eval_order = parsed_updated.gen_eval_order;
         self.tables[tbl_pos].raw_sql = new_table_sql;
         self.version = self.version.wrapping_add(1);
         Ok(())
     }
 
+    #[allow(clippy::too_many_lines)]
     fn alter_drop_column<S: LockableStore + WritablePageStore, J: JournalStore>(
         &mut self,
         tx: &mut WriteTransaction<'_, S, J>,
@@ -1948,11 +1959,54 @@ impl Catalog {
             }
         }
 
+        let mut candidate = self.clone();
+        let dropped_col_idx = table.column_index(column_name);
+        let updated_table = TableSchema::from_sql(table.root_page, &plan.rewritten_sql)?;
+        candidate.tables[tbl_pos] = updated_table;
+        if let Some(dropped_idx) = dropped_col_idx {
+            for idx in &mut candidate.indexes {
+                if !idx
+                    .table_name
+                    .eq_ignore_ascii_case(&candidate.tables[tbl_pos].name)
+                {
+                    continue;
+                }
+                if !idx.raw_sql.is_empty()
+                    && let Ok(rebuilt) = IndexSchema::from_sql(
+                        idx.root_page,
+                        &candidate.tables[tbl_pos],
+                        &idx.raw_sql,
+                    )
+                {
+                    *idx = rebuilt;
+                } else {
+                    for col in &mut idx.columns {
+                        if let Some(c_idx) = col.column_index
+                            && c_idx > dropped_idx
+                        {
+                            col.column_index = Some(c_idx - 1);
+                        }
+                    }
+                }
+            }
+        }
+        for view in &candidate.views {
+            let built = crate::planner::PlanBuilder::build(
+                crate::sql::Statement::Select(Box::new(view.query.clone())),
+                &candidate,
+            )
+            .map_err(|err| {
+                SchemaError::InvalidAlterTable(format!("error in view {}: {err}", view.name))
+            })?;
+            let view_cols = extract_view_cols(&built);
+            validate_view_triggers_columns(&candidate.triggers, &view.name, &view_cols)?;
+        }
+        validate_table_triggers_columns(&candidate.triggers, &candidate.tables)?;
+
         tx.execute_mutations(&ops)?;
         tx.mark_schema_modified();
 
-        let updated_table = TableSchema::from_sql(table.root_page, &plan.rewritten_sql)?;
-        self.tables[tbl_pos] = updated_table;
+        *self = candidate;
         self.version = self.version.wrapping_add(1);
         Ok(())
     }
@@ -2314,18 +2368,318 @@ fn rename_autoindex_name(current_name: &str, old_table: &str, new_table: &str) -
     }
 }
 
+fn extract_view_cols(plan: &crate::planner::LogicalPlan) -> Vec<String> {
+    match plan {
+        crate::planner::LogicalPlan::Select(sel) => {
+            sel.projections.iter().map(|p| p.name.clone()).collect()
+        }
+        crate::planner::LogicalPlan::ConstantSelect(cs) => {
+            cs.projections.iter().map(|p| p.name.clone()).collect()
+        }
+        crate::planner::LogicalPlan::CompoundSelect(comp) => extract_view_cols(&comp.left),
+        crate::planner::LogicalPlan::WithQuery(wq) => extract_view_cols(&wq.body),
+        _ => Vec::new(),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn validate_trigger_columns(
+    tr: &TriggerSchema,
+    has_col: &dyn Fn(&str) -> bool,
+) -> Result<(), SchemaError> {
+    fn check_expr(
+        expr: &crate::sql::Expr,
+        tr_name: &str,
+        has_col: &dyn Fn(&str) -> bool,
+    ) -> Result<(), SchemaError> {
+        crate::sql::try_visit_expr(expr, &mut |e| {
+            match e {
+                crate::sql::Expr::Column {
+                    table: Some(qual),
+                    name,
+                } if (qual.eq_ignore_ascii_case("new") || qual.eq_ignore_ascii_case("old"))
+                    && !is_implicit_rowid_name(name)
+                    && !has_col(name) =>
+                {
+                    return Err(SchemaError::InvalidAlterTable(format!(
+                        "error in trigger {tr_name} after rename: no such column: {qual}.{name}"
+                    )));
+                }
+                crate::sql::Expr::Exists { query, .. }
+                | crate::sql::Expr::ScalarSubquery(query)
+                | crate::sql::Expr::InSubquery { query, .. } => {
+                    check_query_expr(query, tr_name, has_col)?;
+                }
+                _ => {}
+            }
+            Ok(true)
+        })
+    }
+
+    fn check_select_items(
+        items: &[crate::sql::SelectItem],
+        tr_name: &str,
+        has_col: &dyn Fn(&str) -> bool,
+    ) -> Result<(), SchemaError> {
+        for item in items {
+            if let crate::sql::SelectItem::Expr { expr, .. } = item {
+                check_expr(expr, tr_name, has_col)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn check_table_ref(
+        tbl: &crate::sql::TableRef,
+        tr_name: &str,
+        has_col: &dyn Fn(&str) -> bool,
+    ) -> Result<(), SchemaError> {
+        if let crate::sql::TableRef::Subquery { query, .. } = tbl {
+            check_query_expr(query, tr_name, has_col)?;
+        }
+        Ok(())
+    }
+
+    fn check_with_clause(
+        with: &crate::sql::WithClause,
+        tr_name: &str,
+        has_col: &dyn Fn(&str) -> bool,
+    ) -> Result<(), SchemaError> {
+        for cte in &with.ctes {
+            check_query_expr(&cte.query, tr_name, has_col)?;
+        }
+        Ok(())
+    }
+
+    fn check_select_stmt(
+        sel: &crate::sql::SelectStatement,
+        tr_name: &str,
+        has_col: &dyn Fn(&str) -> bool,
+    ) -> Result<(), SchemaError> {
+        check_select_items(&sel.columns, tr_name, has_col)?;
+        if let Some(ref from) = sel.from {
+            check_table_ref(from, tr_name, has_col)?;
+        }
+        for join in &sel.joins {
+            check_table_ref(&join.table, tr_name, has_col)?;
+            if let Some(ref on) = join.on {
+                check_expr(on, tr_name, has_col)?;
+            }
+        }
+        if let Some(ref filter) = sel.filter {
+            check_expr(filter, tr_name, has_col)?;
+        }
+        for expr in &sel.group_by {
+            check_expr(expr, tr_name, has_col)?;
+        }
+        if let Some(ref having) = sel.having {
+            check_expr(having, tr_name, has_col)?;
+        }
+        for item in &sel.order_by {
+            check_expr(&item.expr, tr_name, has_col)?;
+        }
+        if let Some(ref limit) = sel.limit {
+            check_expr(limit, tr_name, has_col)?;
+        }
+        if let Some(ref offset) = sel.offset {
+            check_expr(offset, tr_name, has_col)?;
+        }
+        Ok(())
+    }
+
+    fn check_query_body(
+        body: &crate::sql::QueryBody,
+        tr_name: &str,
+        has_col: &dyn Fn(&str) -> bool,
+    ) -> Result<(), SchemaError> {
+        match body {
+            crate::sql::QueryBody::Select(sel) => check_select_stmt(sel, tr_name, has_col),
+            crate::sql::QueryBody::Compound { left, right, .. } => {
+                check_query_body(left, tr_name, has_col)?;
+                check_select_stmt(right, tr_name, has_col)
+            }
+        }
+    }
+
+    fn check_query_expr(
+        query: &crate::sql::QueryExpr,
+        tr_name: &str,
+        has_col: &dyn Fn(&str) -> bool,
+    ) -> Result<(), SchemaError> {
+        if let Some(ref with) = query.with {
+            check_with_clause(with, tr_name, has_col)?;
+        }
+        check_query_body(&query.body, tr_name, has_col)?;
+        for item in &query.order_by {
+            check_expr(&item.expr, tr_name, has_col)?;
+        }
+        if let Some(ref limit) = query.limit {
+            check_expr(limit, tr_name, has_col)?;
+        }
+        if let Some(ref offset) = query.offset {
+            check_expr(offset, tr_name, has_col)?;
+        }
+        Ok(())
+    }
+
+    if let Some(ref when_expr) = tr.def.when {
+        check_expr(when_expr, &tr.def.name, has_col)?;
+    }
+    for stmt in &tr.def.body {
+        match stmt {
+            crate::sql::Statement::Insert {
+                with,
+                source,
+                on_conflict,
+                returning,
+                ..
+            } => {
+                if let Some(w) = with {
+                    check_with_clause(w, &tr.def.name, has_col)?;
+                }
+                match source {
+                    crate::sql::InsertSource::Values(rows) => {
+                        for row in rows {
+                            for e in row {
+                                check_expr(e, &tr.def.name, has_col)?;
+                            }
+                        }
+                    }
+                    crate::sql::InsertSource::Select(query) => {
+                        check_query_expr(query, &tr.def.name, has_col)?;
+                    }
+                    crate::sql::InsertSource::DefaultValues => {}
+                }
+                for uc in on_conflict {
+                    if let Some(ref target) = uc.target
+                        && let Some(ref wc) = target.where_clause
+                    {
+                        check_expr(wc, &tr.def.name, has_col)?;
+                    }
+                    if let crate::sql::UpsertAction::DoUpdate {
+                        assignments,
+                        where_clause,
+                    } = &uc.action
+                    {
+                        for (_, e) in assignments {
+                            check_expr(e, &tr.def.name, has_col)?;
+                        }
+                        if let Some(wc) = where_clause {
+                            check_expr(wc, &tr.def.name, has_col)?;
+                        }
+                    }
+                }
+                check_select_items(returning, &tr.def.name, has_col)?;
+            }
+            crate::sql::Statement::Update {
+                with,
+                assignments,
+                from,
+                joins,
+                filter,
+                returning,
+                ..
+            } => {
+                if let Some(w) = with {
+                    check_with_clause(w, &tr.def.name, has_col)?;
+                }
+                for (_, e) in assignments {
+                    check_expr(e, &tr.def.name, has_col)?;
+                }
+                if let Some(tbl) = from {
+                    check_table_ref(tbl, &tr.def.name, has_col)?;
+                }
+                for join in joins {
+                    check_table_ref(&join.table, &tr.def.name, has_col)?;
+                    if let Some(ref on) = join.on {
+                        check_expr(on, &tr.def.name, has_col)?;
+                    }
+                }
+                if let Some(e) = filter {
+                    check_expr(e, &tr.def.name, has_col)?;
+                }
+                check_select_items(returning, &tr.def.name, has_col)?;
+            }
+            crate::sql::Statement::Delete {
+                with,
+                filter,
+                returning,
+                ..
+            } => {
+                if let Some(w) = with {
+                    check_with_clause(w, &tr.def.name, has_col)?;
+                }
+                if let Some(e) = filter {
+                    check_expr(e, &tr.def.name, has_col)?;
+                }
+                check_select_items(returning, &tr.def.name, has_col)?;
+            }
+            crate::sql::Statement::Select(query) => {
+                check_query_expr(query, &tr.def.name, has_col)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn validate_view_triggers_columns(
+    triggers: &[TriggerSchema],
+    view_name: &str,
+    view_cols: &[String],
+) -> Result<(), SchemaError> {
+    for tr in triggers {
+        if tr.def.timing != crate::sql::TriggerTiming::InsteadOf
+            || !tr.def.table.eq_ignore_ascii_case(view_name)
+        {
+            continue;
+        }
+        validate_trigger_columns(tr, &|name| {
+            view_cols.iter().any(|c| c.eq_ignore_ascii_case(name))
+        })?;
+    }
+    Ok(())
+}
+
+fn validate_table_triggers_columns(
+    triggers: &[TriggerSchema],
+    tables: &[TableSchema],
+) -> Result<(), SchemaError> {
+    for tr in triggers {
+        if tr.def.timing == crate::sql::TriggerTiming::InsteadOf {
+            continue;
+        }
+        let Some(table) = tables
+            .iter()
+            .find(|t| t.name.eq_ignore_ascii_case(&tr.def.table))
+        else {
+            continue;
+        };
+        validate_trigger_columns(tr, &|name| table.column_index(name).is_some())?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
 fn rewrite_rename_table_in_trigger_sql(sql: &str, old_table: &str, new_table: &str) -> String {
-    // Replace the table identifier immediately following the top-level `ON` keyword in
-    // `CREATE TRIGGER ... ON <old_table> ...`.
+    // Token-aware identifier rewrite for `CREATE TRIGGER ... ON <old_table>` and
+    // table references (`INTO`, `UPDATE`, `FROM`, `JOIN`, `<old_table>.col`) inside
+    // `WHEN` / `BEGIN ... END` trigger bodies.
     let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len() + new_table.len());
     let mut i = 0;
     let mut in_single = false;
     let mut in_double = false;
+    let mut in_body = false;
+    let mut prev_word = String::new();
+    let mut after_dot = false;
     while i < bytes.len() {
         let b = bytes[i];
         if in_single {
+            out.push(b as char);
             if b == b'\'' {
                 if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    out.push('\'');
                     i += 2;
                     continue;
                 }
@@ -2335,19 +2689,51 @@ fn rewrite_rename_table_in_trigger_sql(sql: &str, old_table: &str, new_table: &s
             continue;
         }
         if in_double {
-            if b == b'"' {
-                in_double = false;
+            let start = i + 1;
+            let mut end = start;
+            while end < bytes.len() && bytes[end] != b'"' {
+                end += 1;
             }
-            i += 1;
+            let ident = &sql[start..end];
+            let is_target_pos = !after_dot
+                && (prev_word.eq_ignore_ascii_case("on")
+                    || (in_body
+                        && (prev_word.eq_ignore_ascii_case("into")
+                            || prev_word.eq_ignore_ascii_case("update")
+                            || prev_word.eq_ignore_ascii_case("from")
+                            || prev_word.eq_ignore_ascii_case("join")
+                            || bytes.get(end + 1) == Some(&b'.'))));
+            out.push('"');
+            if is_target_pos && ident.eq_ignore_ascii_case(old_table) {
+                out.push_str(new_table);
+            } else {
+                out.push_str(ident);
+            }
+            if end < bytes.len() {
+                out.push('"');
+                i = end + 1;
+            } else {
+                i = end;
+            }
+            in_double = false;
+            prev_word.clear();
+            after_dot = false;
             continue;
         }
         if b == b'\'' {
             in_single = true;
+            out.push('\'');
             i += 1;
+            after_dot = false;
             continue;
         }
         if b == b'"' {
             in_double = true;
+            continue;
+        }
+        if b == b'.' {
+            out.push('.');
+            after_dot = true;
             i += 1;
             continue;
         }
@@ -2356,41 +2742,41 @@ fn rewrite_rename_table_in_trigger_sql(sql: &str, old_table: &str, new_table: &s
             while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                 i += 1;
             }
-            if sql[start..i].eq_ignore_ascii_case("on") {
-                let mut j = i;
-                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                    j += 1;
-                }
-                let quote = if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'`') {
-                    Some(bytes[j])
-                } else {
-                    None
-                };
-                let name_start = if quote.is_some() { j + 1 } else { j };
-                let mut k = name_start;
-                if let Some(q) = quote {
-                    while k < bytes.len() && bytes[k] != q {
-                        k += 1;
-                    }
-                } else {
-                    while k < bytes.len() && (bytes[k].is_ascii_alphanumeric() || bytes[k] == b'_')
-                    {
-                        k += 1;
-                    }
-                }
-                if sql[name_start..k].eq_ignore_ascii_case(old_table) {
-                    let mut out = String::with_capacity(sql.len() + new_table.len());
-                    out.push_str(&sql[..name_start]);
-                    out.push_str(new_table);
-                    out.push_str(&sql[k..]);
-                    return out;
-                }
+            let word = &sql[start..i];
+            let mut next_ws = i;
+            while next_ws < bytes.len() && bytes[next_ws].is_ascii_whitespace() {
+                next_ws += 1;
             }
+            let next_non_ws = bytes.get(next_ws).copied();
+            let is_func = next_non_ws == Some(b'(');
+            let is_qual_dot = bytes.get(i).copied() == Some(b'.');
+            let is_table_kw = prev_word.eq_ignore_ascii_case("on")
+                || (in_body
+                    && (prev_word.eq_ignore_ascii_case("into")
+                        || prev_word.eq_ignore_ascii_case("update")
+                        || prev_word.eq_ignore_ascii_case("from")
+                        || prev_word.eq_ignore_ascii_case("join")));
+            let is_target_pos = !after_dot && (is_table_kw || (in_body && is_qual_dot && !is_func));
+            if is_target_pos && word.eq_ignore_ascii_case(old_table) {
+                out.push_str(new_table);
+            } else {
+                out.push_str(word);
+            }
+            if word.eq_ignore_ascii_case("when") || word.eq_ignore_ascii_case("begin") {
+                in_body = true;
+            }
+            word.clone_into(&mut prev_word);
+            after_dot = false;
             continue;
+        }
+        out.push(b as char);
+        if !b.is_ascii_whitespace() {
+            prev_word.clear();
+            after_dot = false;
         }
         i += 1;
     }
-    sql.to_owned()
+    out
 }
 
 fn rewrite_rename_column_in_trigger_sql(sql: &str, old_col: &str, new_col: &str) -> String {

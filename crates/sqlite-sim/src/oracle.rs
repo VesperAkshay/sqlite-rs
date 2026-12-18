@@ -154,6 +154,7 @@ pub struct SqliteOracle {
     db_target: Option<PathBuf>,
     script_dir: PathBuf,
     journal_mode: SimJournalMode,
+    auto_vacuum: sqlite_types::AutoVacuumMode,
     epoch_counter: usize,
     templates: BTreeMap<usize, (String, Vec<String>)>,
     bound_slots: BTreeMap<usize, Vec<Value>>,
@@ -178,10 +179,18 @@ impl SqliteOracle {
             db_target,
             script_dir,
             journal_mode,
+            auto_vacuum: sqlite_types::AutoVacuumMode::None,
             epoch_counter: 0,
             templates: BTreeMap::new(),
             bound_slots: BTreeMap::new(),
         }
+    }
+
+    /// Sets the initial `PRAGMA auto_vacuum` mode applied before `PRAGMA journal_mode` on epoch 0.
+    #[must_use]
+    pub const fn with_auto_vacuum(mut self, auto_vacuum: sqlite_types::AutoVacuumMode) -> Self {
+        self.auto_vacuum = auto_vacuum;
+        self
     }
 
     /// Lowers a prepared slot action into runnable SQL while mirroring slot state.
@@ -227,13 +236,19 @@ impl SqliteOracle {
         }
         std::fs::create_dir_all(&self.script_dir)
             .map_err(|e| format!("failed to create oracle script dir: {e}"))?;
+        let is_initial_epoch = self.epoch_counter == 0;
         let script_path = self
             .script_dir
             .join(format!("epoch_{}.sql", self.epoch_counter));
         self.epoch_counter += 1;
 
-        let (script, line_map) =
-            build_epoch_script(steps, self.db_target.is_some(), self.journal_mode);
+        let (script, line_map) = build_epoch_script(
+            steps,
+            self.db_target.is_some(),
+            is_initial_epoch,
+            self.journal_mode,
+            self.auto_vacuum,
+        );
         std::fs::write(&script_path, script)
             .map_err(|e| format!("failed to write oracle script: {e}"))?;
 
@@ -281,19 +296,35 @@ fn prepend_msys_path(cmd: &mut Command) {
 fn build_epoch_script(
     steps: &[OracleStep],
     is_disk: bool,
+    is_initial_epoch: bool,
     journal_mode: SimJournalMode,
+    auto_vacuum: sqlite_types::AutoVacuumMode,
 ) -> (String, BTreeMap<usize, usize>) {
     let mut script = String::new();
     let mut line_num = 1_usize;
     let mut line_to_step = BTreeMap::new();
 
     if is_disk {
-        match journal_mode {
-            SimJournalMode::Delete => script.push_str("PRAGMA journal_mode = DELETE;\n"),
-            SimJournalMode::Wal => script.push_str("PRAGMA journal_mode = WAL;\n"),
+        if is_initial_epoch {
+            match auto_vacuum {
+                sqlite_types::AutoVacuumMode::None => {}
+                sqlite_types::AutoVacuumMode::Full => {
+                    script.push_str("PRAGMA auto_vacuum = FULL;\n");
+                    line_num += 1;
+                }
+                sqlite_types::AutoVacuumMode::Incremental => {
+                    script.push_str("PRAGMA auto_vacuum = INCREMENTAL;\n");
+                    line_num += 1;
+                }
+            }
+            match journal_mode {
+                SimJournalMode::Delete => script.push_str("PRAGMA journal_mode = DELETE;\n"),
+                SimJournalMode::Wal => script.push_str("PRAGMA journal_mode = WAL;\n"),
+            }
+            line_num += 1;
         }
         script.push_str("PRAGMA synchronous = FULL;\n");
-        line_num += 2;
+        line_num += 1;
     }
     script.push_str(".bail off\n.headers off\n.mode quote\n");
     line_num += 3;

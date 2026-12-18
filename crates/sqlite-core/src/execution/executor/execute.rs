@@ -1239,7 +1239,10 @@ fn attach_with_to_expr(expr: &mut Expr, outer_with: &crate::sql::WithClause) {
     }
 }
 
-fn eval_insert_values_subqueries<S: LockableStore + WritablePageStore, J: JournalStore>(
+pub(super) fn eval_insert_values_subqueries<
+    S: LockableStore + WritablePageStore,
+    J: JournalStore,
+>(
     tx: &mut WriteTransaction<'_, S, J>,
     schema: &SchemaState,
     stmt: Statement,
@@ -1353,7 +1356,7 @@ fn eval_view_select<S: LockableStore + WritablePageStore, J: JournalStore>(
 }
 
 #[allow(clippy::too_many_lines)]
-fn try_execute_view_dml<S: LockableStore + WritablePageStore, J: JournalStore>(
+pub(super) fn try_execute_view_dml<S: LockableStore + WritablePageStore, J: JournalStore>(
     active: &mut Option<ActiveDeferredTx<'_, S, J>>,
     schema: &mut SchemaState,
     foreign_keys_enabled: bool,
@@ -1403,7 +1406,7 @@ fn try_execute_view_dml<S: LockableStore + WritablePageStore, J: JournalStore>(
 }
 
 #[allow(clippy::too_many_lines)]
-fn try_execute_view_dml_on_tx<S: LockableStore + WritablePageStore, J: JournalStore>(
+pub(super) fn try_execute_view_dml_on_tx<S: LockableStore + WritablePageStore, J: JournalStore>(
     tx: &mut WriteTransaction<'_, S, J>,
     schema: &SchemaState,
     foreign_keys_enabled: bool,
@@ -1474,7 +1477,10 @@ fn try_execute_view_dml_on_tx<S: LockableStore + WritablePageStore, J: JournalSt
         let view_cols = eval_view_select(tx, schema, probe_query)?.columns;
 
         let mut affected = 0_usize;
-        tx.begin_statement_undo()?;
+        let owns_stmt_undo = !tx.is_statement_undo_active();
+        if owns_stmt_undo {
+            tx.begin_statement_undo()?;
+        }
         let body_res = (|| -> Result<(), EngineError> {
             match stmt {
                 Statement::Insert {
@@ -1694,16 +1700,21 @@ fn try_execute_view_dml_on_tx<S: LockableStore + WritablePageStore, J: JournalSt
 
         match body_res {
             Ok(()) => {
-                tx.commit_statement_undo();
+                if owns_stmt_undo {
+                    tx.commit_statement_undo();
+                }
                 counters.1 = affected;
                 Ok(ExecutionResult::RowsAffected(affected))
             }
             Err(err) => {
-                if let Some(crate::sql::RaiseAction::Fail(_)) = super::trigger::take_pending_raise()
-                {
-                    tx.commit_statement_undo();
-                } else {
-                    tx.rollback_statement_undo();
+                if owns_stmt_undo {
+                    if let Some(crate::sql::RaiseAction::Fail(_)) =
+                        super::trigger::take_pending_raise()
+                    {
+                        tx.commit_statement_undo();
+                    } else {
+                        tx.rollback_statement_undo();
+                    }
                 }
                 Err(err)
             }

@@ -13,7 +13,6 @@ use sqlite_core::{
 use sqlite_storage::{LockableStore, PageSize, WritablePageStore};
 
 use crate::backend::{DiskBackend, InMemoryBackend, SimBackend};
-use crate::generator::generate_trace;
 use crate::op::{ParityPolicy, PreparedBinding, SimJournalMode, SimOp, SimProfile, StoreMode};
 use crate::oracle::{OracleOutcome, OracleStep, SqliteOracle, check_external_sqlite_integrity};
 use crate::snapshot::{rows_equal, sorted_rows};
@@ -111,6 +110,7 @@ impl SimReport {
 
 /// Configuration for a simulation run.
 #[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct SimConfig {
     /// Seeds to run. Each produces a deterministic trace.
     pub seeds: Vec<u64>,
@@ -130,6 +130,12 @@ pub struct SimConfig {
     pub page_size: PageSize,
     /// Directory for dumping `.simtrace` / `.sql` failure artifacts.
     pub output_dir: PathBuf,
+    /// Enable per-seed `--swarm` feature masking, weight scaling, and budget randomization.
+    pub swarm: bool,
+    /// Re-run each seed from scratch and assert step-by-step & final-state determinism.
+    pub doublecheck: bool,
+    /// Run embedded spill-equivalence and optimizer-equivalence properties.
+    pub check_properties: bool,
 }
 
 impl SimConfig {
@@ -149,6 +155,9 @@ impl SimConfig {
             shrink_on_fail: false,
             page_size: PageSize::new(4096).expect("4096 is valid page size"),
             output_dir: PathBuf::from("target/sim-failures"),
+            swarm: false,
+            doublecheck: false,
+            check_properties: false,
         }
     }
 }
@@ -193,17 +202,25 @@ struct ReplayContext {
     oracle: SqliteOracle,
     oracle_steps: Vec<OracleStep>,
     recorded: Vec<RecordedStep>,
+    verified_offset: usize,
 }
 
 impl ReplayContext {
-    fn new(oracle_db: Option<PathBuf>, script_dir: PathBuf, journal_mode: SimJournalMode) -> Self {
+    fn new(
+        oracle_db: Option<PathBuf>,
+        script_dir: PathBuf,
+        journal_mode: SimJournalMode,
+        auto_vacuum: sqlite_types::AutoVacuumMode,
+    ) -> Self {
         Self {
             step_idx: 0,
             next_oracle_id: 1,
             commits: 0,
-            oracle: SqliteOracle::new_with_journal_mode(oracle_db, script_dir, journal_mode),
+            oracle: SqliteOracle::new_with_journal_mode(oracle_db, script_dir, journal_mode)
+                .with_auto_vacuum(auto_vacuum),
             oracle_steps: Vec::new(),
             recorded: Vec::new(),
+            verified_offset: 0,
         }
     }
 
@@ -287,10 +304,47 @@ pub fn run_simulation(config: &SimConfig) -> SimReport {
     let mut report = SimReport::default();
     for &seed in &config.seeds {
         report.seeds_run += 1;
-        let trace = generate_trace(seed, config.profile, config.mode, config.steps);
-        let result = run_single_trace(&trace, config, seed);
+        let swarm_cfg = config
+            .swarm
+            .then(|| crate::swarm::SwarmConfig::from_seed(seed));
+        let trace = crate::generator::generate_trace_with_swarm(
+            seed,
+            config.profile,
+            config.mode,
+            config.steps,
+            swarm_cfg.as_ref(),
+        );
+        let result =
+            run_single_trace_summary(&trace, config, seed).and_then(|(steps_a, dump_a)| {
+                if config.doublecheck {
+                    let (steps_b, dump_b) = run_single_trace_summary(&trace, config, seed)?;
+                    crate::properties::verify_doublecheck_determinism(
+                        seed, &steps_a, &steps_b, &dump_a, &dump_b,
+                    )
+                    .map_err(|msg| {
+                        boxed_fail(
+                            seed,
+                            config.profile,
+                            0,
+                            FailureKind::IntegrityFailed(format!("doublecheck failed: {msg}")),
+                            &trace,
+                        )
+                    })?;
+                }
+                Ok(())
+            });
         if let Err(failure) = result {
-            let failure = *failure;
+            let mut failure = *failure;
+            if let Some(ref sc) = swarm_cfg {
+                failure.kind = match failure.kind {
+                    FailureKind::IntegrityFailed(m) => {
+                        FailureKind::IntegrityFailed(format!("{m} [{sc}]"))
+                    }
+                    FailureKind::PanicCaught(m) => FailureKind::PanicCaught(format!("{m} [{sc}]")),
+                    FailureKind::OracleError(m) => FailureKind::OracleError(format!("{m} [{sc}]")),
+                    other @ FailureKind::ResultMismatch { .. } => other,
+                };
+            }
             if config.shrink_on_fail {
                 let shrunk = crate::shrink::shrink_failing_trace(&trace, config, &failure.kind);
                 report.failures.push(SimFailure {
@@ -317,7 +371,11 @@ pub fn replay_trace<B: SimBackend>(
     replay_trace_with_seed(ops, config, backend, 0)
 }
 
-fn run_single_trace(ops: &[SimOp], config: &SimConfig, seed: u64) -> SimResult {
+fn run_single_trace_summary(
+    ops: &[SimOp],
+    config: &SimConfig,
+    seed: u64,
+) -> SimResult<(Vec<crate::properties::DoublecheckStepTrace>, Vec<String>)> {
     let ws = TempWorkspace::new(&format!("run-{seed:016x}"));
     match config.mode {
         StoreMode::Memory => {
@@ -338,7 +396,7 @@ fn replay_trace_with_seed<B: SimBackend>(
     seed: u64,
 ) -> SimResult {
     let ws = TempWorkspace::new(&format!("replay-{seed:016x}"));
-    replay_trace_with_seed_in(ops, config, backend, seed, &ws)
+    replay_trace_with_seed_in(ops, config, backend, seed, &ws).map(|_| ())
 }
 
 fn replay_trace_with_seed_in<B: SimBackend>(
@@ -347,7 +405,7 @@ fn replay_trace_with_seed_in<B: SimBackend>(
     backend: &mut B,
     seed: u64,
     ws: &TempWorkspace,
-) -> SimResult {
+) -> SimResult<(Vec<crate::properties::DoublecheckStepTrace>, Vec<String>)> {
     let oracle_db = if backend.is_in_memory() {
         None
     } else {
@@ -391,6 +449,7 @@ fn replay_trace_with_seed_in<B: SimBackend>(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn replay_trace_inner<B: SimBackend>(
     ops: &[SimOp],
     config: &SimConfig,
@@ -399,7 +458,7 @@ fn replay_trace_inner<B: SimBackend>(
     oracle_db: Option<PathBuf>,
     script_dir: PathBuf,
     panic_step: &AtomicUsize,
-) -> SimResult {
+) -> SimResult<(Vec<crate::properties::DoublecheckStepTrace>, Vec<String>)> {
     let mut db = backend.open_initial(config.page_size).map_err(|e| {
         boxed_fail(
             seed,
@@ -409,6 +468,35 @@ fn replay_trace_inner<B: SimBackend>(
             ops,
         )
     })?;
+
+    let swarm_cfg = config
+        .swarm
+        .then(|| crate::swarm::SwarmConfig::from_seed(seed));
+    let auto_vacuum = if !backend.is_in_memory()
+        && let Some(ref cfg) = swarm_cfg
+    {
+        cfg.budgets.auto_vacuum
+    } else {
+        sqlite_types::AutoVacuumMode::None
+    };
+    if !backend.is_in_memory() {
+        let av_sql = match auto_vacuum {
+            sqlite_types::AutoVacuumMode::None => None,
+            sqlite_types::AutoVacuumMode::Full => Some("PRAGMA auto_vacuum = FULL;"),
+            sqlite_types::AutoVacuumMode::Incremental => Some("PRAGMA auto_vacuum = INCREMENTAL;"),
+        };
+        if let Some(sql) = av_sql {
+            db.execute(sql).map_err(|e| {
+                boxed_fail(
+                    seed,
+                    config.profile,
+                    0,
+                    FailureKind::OracleError(format!("{sql} failed: {e}")),
+                    ops,
+                )
+            })?;
+        }
+    }
 
     if !backend.is_in_memory() && config.journal_mode == SimJournalMode::Wal {
         db.execute("PRAGMA journal_mode = WAL;").map_err(|e| {
@@ -422,8 +510,14 @@ fn replay_trace_inner<B: SimBackend>(
         })?;
     }
 
+    if let Some(ref cfg) = swarm_cfg {
+        db.set_max_operator_memory(cfg.budgets.max_operator_memory);
+        db.set_max_dirty_pages(cfg.budgets.max_dirty_pages);
+        db.set_temp_store(cfg.budgets.temp_store);
+    }
+
     let mut slots: PreparedSlots = BTreeMap::new();
-    let mut ctx = ReplayContext::new(oracle_db, script_dir, config.journal_mode);
+    let mut ctx = ReplayContext::new(oracle_db, script_dir, config.journal_mode, auto_vacuum);
 
     let mut i = 0_usize;
     while i < ops.len() {
@@ -434,11 +528,68 @@ fn replay_trace_inner<B: SimBackend>(
         )?;
     }
 
+    let mut final_dump = Vec::new();
+    let mut prop_queries: Vec<(String, bool)> = Vec::new();
+    if (config.doublecheck || config.check_properties)
+        && let Ok(res) = db.execute(
+            "SELECT type, name, tbl_name, sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name;",
+        )
+        && let Some(ExecutionResult::Query(q)) = res.into_iter().next()
+    {
+        for r in &q.rows {
+            final_dump.push(format!("{r:?}"));
+            if config.check_properties
+                && let Some(Value::Text(t)) = r.first()
+                && t == "table"
+                && let Some(Value::Text(tname)) = r.get(1)
+            {
+                prop_queries.push((format!("SELECT * FROM {tname} ORDER BY 1;"), true));
+            }
+        }
+    }
+
     drop(slots);
     drop(db);
 
     verify_recorded_outcomes(config, &mut ctx, seed, ops)?;
-    verify_external_disk_integrity(backend, config.profile, &ctx, seed, ops)
+    if config.differential {
+        verify_external_disk_integrity(backend, config.profile, &ctx, seed, ops)?;
+    }
+
+    if config.check_properties
+        && !backend.is_in_memory()
+        && !prop_queries.is_empty()
+        && let Some(disk_path) = backend.disk_path()
+    {
+        let query_refs: Vec<(&str, bool)> = prop_queries
+            .iter()
+            .take(3)
+            .map(|(s, o)| (s.as_str(), *o))
+            .collect();
+        crate::properties::verify_spill_equivalence(disk_path, config.journal_mode, &query_refs)
+            .map_err(|msg| {
+                boxed_fail(
+                    seed,
+                    config.profile,
+                    ctx.step_idx,
+                    FailureKind::IntegrityFailed(format!("spill property failed: {msg}")),
+                    ops,
+                )
+            })?;
+    }
+
+    let step_traces = ctx
+        .recorded
+        .into_iter()
+        .map(|rec| crate::properties::DoublecheckStepTrace {
+            step: rec.step_idx,
+            outcome: match rec.rs_outcome {
+                RsOutcome::Ok(rows) => format!("Ok({})", rows.len()),
+                RsOutcome::Err(e) => format!("Err({e})"),
+            },
+        })
+        .collect();
+    Ok((step_traces, final_dump))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -491,6 +642,9 @@ fn dispatch_top_op<B: SimBackend>(
             Ok(idx + 1)
         }
         SimOp::ReopenMainHandle => {
+            if config.differential && !backend.is_in_memory() {
+                verify_recorded_outcomes(config, ctx, seed, ops)?;
+            }
             let reopened = backend.reopen().map_err(|e| {
                 boxed_fail(
                     seed,
@@ -562,7 +716,7 @@ fn verify_recorded_outcomes(
     ops: &[SimOp],
 ) -> SimResult {
     if !config.differential {
-        for rec in &ctx.recorded {
+        for rec in &ctx.recorded[ctx.verified_offset..] {
             validate_rs_only(
                 &rec.rs_outcome,
                 rec.policy,
@@ -573,6 +727,7 @@ fn verify_recorded_outcomes(
                 ops,
             )?;
         }
+        ctx.verified_offset = ctx.recorded.len();
         return Ok(());
     }
 
@@ -581,7 +736,7 @@ fn verify_recorded_outcomes(
         .run_epoch(&ctx.oracle_steps)
         .map_err(|e| boxed_fail(seed, config.profile, 0, FailureKind::OracleError(e), ops))?;
 
-    for rec in &ctx.recorded {
+    for rec in &ctx.recorded[ctx.verified_offset..] {
         if let Some(oracle_id) = rec.oracle_step_id {
             let Some(oracle_outcome) = outcomes.get(&oracle_id) else {
                 return Err(boxed_fail(
@@ -617,6 +772,8 @@ fn verify_recorded_outcomes(
             )?;
         }
     }
+    ctx.oracle_steps.clear();
+    ctx.verified_offset = ctx.recorded.len();
     Ok(())
 }
 

@@ -36,6 +36,9 @@ fn print_usage() {
          \x20 --mode <name>                   memory|disk (default: disk)\n\
          \x20 --differential                  Require SQLite 3.55.0 differential oracle\n\
          \x20 --no-differential               Disable differential oracle\n\
+         \x20 --swarm                         Enable per-seed feature masking & budget randomization\n\
+         \x20 --doublecheck                   Re-run each seed and assert determinism\n\
+         \x20 --check-properties              Run embedded spill & optimizer equivalence checks\n\
          \x20 --shrink                        Minimize failing traces via delta-debugging\n\
          \x20 --replay <path>                 Replay a serialized .simtrace file\n\
          \x20 --output-dir <dir>              Directory for failure artifacts (default: target/sim-failures)\n\
@@ -81,6 +84,7 @@ enum TornSubsetOpt {
     Auto,
 }
 
+#[allow(clippy::struct_excessive_bools)]
 struct CliArgs {
     start_seed: u64,
     num_seeds: u64,
@@ -89,6 +93,9 @@ struct CliArgs {
     mode: StoreMode,
     journal_mode: SimJournalMode,
     differential: Option<bool>,
+    swarm: bool,
+    doublecheck: bool,
+    check_properties: bool,
     shrink: bool,
     replay_path: Option<PathBuf>,
     output_dir: PathBuf,
@@ -116,6 +123,9 @@ impl Default for CliArgs {
             mode: StoreMode::Disk,
             journal_mode: SimJournalMode::Delete,
             differential: None,
+            swarm: false,
+            doublecheck: false,
+            check_properties: false,
             shrink: false,
             replay_path: None,
             output_dir: PathBuf::from("target/sim-failures"),
@@ -158,6 +168,9 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
             }
             "--differential" => parsed.differential = Some(true),
             "--no-differential" => parsed.differential = Some(false),
+            "--swarm" => parsed.swarm = true,
+            "--doublecheck" => parsed.doublecheck = true,
+            "--check-properties" => parsed.check_properties = true,
             "--shrink" => parsed.shrink = true,
             "--replay" => {
                 parsed.replay_path = Some(PathBuf::from(next_arg(&mut args, "--replay")?));
@@ -378,6 +391,9 @@ fn run_replay_mode(args: &CliArgs, differential: bool) -> ExitCode {
         shrink_on_fail: args.shrink,
         page_size: ps,
         output_dir: args.output_dir.clone(),
+        swarm: args.swarm,
+        doublecheck: args.doublecheck,
+        check_properties: args.check_properties,
     };
     let res = match config.mode {
         StoreMode::Memory => replay_trace(&ops, &config, &mut InMemoryBackend::new()),
@@ -584,6 +600,9 @@ fn main() -> ExitCode {
         shrink_on_fail: args.shrink,
         page_size: ps,
         output_dir: args.output_dir.clone(),
+        swarm: args.swarm,
+        doublecheck: args.doublecheck,
+        check_properties: args.check_properties,
     };
 
     let report = run_simulation(&config);

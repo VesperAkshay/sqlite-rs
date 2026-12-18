@@ -329,7 +329,10 @@ pub(super) fn enforce_drop_table_fk<S: LockableStore + WritablePageStore, J: Jou
     let deleted_count = deleted_rows.len();
     let mut deferred = Vec::new();
     let mut visited_deletes = HashSet::new();
-    tx.begin_statement_undo()?;
+    let owns_stmt_undo = !tx.is_statement_undo_active();
+    if owns_stmt_undo {
+        tx.begin_statement_undo()?;
+    }
     let res = (|| -> Result<(), EngineError> {
         enforce_parent_deletes(
             tx,
@@ -346,11 +349,15 @@ pub(super) fn enforce_drop_table_fk<S: LockableStore + WritablePageStore, J: Jou
     })();
     match res {
         Ok(()) => {
-            tx.commit_statement_undo();
+            if owns_stmt_undo {
+                tx.commit_statement_undo();
+            }
             Ok(deleted_count)
         }
         Err(err) => {
-            tx.rollback_statement_undo();
+            if owns_stmt_undo {
+                tx.rollback_statement_undo();
+            }
             Err(err)
         }
     }

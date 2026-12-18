@@ -62,6 +62,17 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> WriteTransaction<'_,
                 })?;
         }
 
+        if !self.is_wal_mode {
+            let final_pages = self.manager.pager.page_count();
+            if final_pages < self.initial_db_pages {
+                let page_size_usize = self.manager.pager.page_size().as_usize();
+                for pg in (final_pages + 1)..=self.initial_db_pages {
+                    let pid = PageId::new(pg).map_err(PagerError::from)?;
+                    self.snapshot_pre_image(pid, page_size_usize)?;
+                }
+            }
+        }
+
         if self.is_wal_mode {
             #[cfg(feature = "write-profile")]
             let commit_t0 = Instant::now();

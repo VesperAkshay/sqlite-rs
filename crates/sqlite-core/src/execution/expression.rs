@@ -2260,7 +2260,7 @@ fn parse_prefix_i64(s: &str) -> i64 {
     )
 }
 
-fn parse_prefix_f64(s: &str) -> Option<(f64, usize)> {
+pub(crate) fn parse_prefix_f64(s: &str) -> Option<(f64, usize)> {
     let bytes = s.as_bytes();
     let mut i = 0;
     if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {

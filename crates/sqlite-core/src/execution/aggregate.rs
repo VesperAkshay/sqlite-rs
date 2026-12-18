@@ -398,16 +398,23 @@ impl Accumulator {
                 *has_value = true;
                 *count = count.saturating_add(1);
                 let agg_num = match val {
-                    ValueRef::Text(s) => match value_ref_to_numeric(val) {
-                        Numeric::Int(i) if s.trim().parse::<i64>().is_ok() => Numeric::Int(i),
-                        Numeric::Int(_) => Numeric::Float(0.0),
-                        Numeric::Float(f) => Numeric::Float(f),
-                    },
+                    ValueRef::Text(s) => {
+                        let trimmed = s.trim();
+                        if let Ok(i) = trimmed.parse::<i64>() {
+                            Numeric::Int(i)
+                        } else if let Some((f, _)) =
+                            super::expression::parse_prefix_f64(s.trim_start())
+                        {
+                            Numeric::Float(f)
+                        } else {
+                            Numeric::Float(0.0)
+                        }
+                    }
                     ValueRef::Blob(b) => {
                         let f = std::str::from_utf8(b)
                             .ok()
-                            .and_then(|s| s.trim().parse::<f64>().ok())
-                            .unwrap_or(0.0);
+                            .and_then(|s| super::expression::parse_prefix_f64(s.trim_start()))
+                            .map_or(0.0, |(f, _)| f);
                         Numeric::Float(f)
                     }
                     _ => value_ref_to_numeric(val),

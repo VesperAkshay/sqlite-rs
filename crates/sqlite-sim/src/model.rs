@@ -7,6 +7,7 @@ use crate::op::ColumnSpec;
 
 /// Shadow metadata for a live table.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct ShadowTable {
     /// Current table name.
     pub name: String,
@@ -21,6 +22,8 @@ pub struct ShadowTable {
     pub near_max_rowid: bool,
     /// Whether this table was created with `STRICT`.
     pub strict: bool,
+    /// Whether this table was created with `WITHOUT ROWID`.
+    pub without_rowid: bool,
     /// Optional generated column name (excluded from direct INSERT/UPDATE target lists).
     pub has_generated: bool,
 }
@@ -49,6 +52,8 @@ pub struct ShadowView {
     pub source_table: String,
     /// Exposed column names.
     pub columns: Vec<String>,
+    /// Whether this view has at least one `INSTEAD OF` trigger attached.
+    pub has_instead_of_trigger: bool,
 }
 
 /// Shadow metadata for a prepared statement slot.
@@ -258,9 +263,19 @@ impl ShadowState {
         self.views.insert(view.name.to_ascii_lowercase(), view);
     }
 
-    /// Drops a view from shadow state.
+    /// Drops a view and any `INSTEAD OF` triggers attached to it from shadow state.
     pub fn drop_view(&mut self, name: &str) {
         self.views.remove(&name.to_ascii_lowercase());
+        self.triggers
+            .retain(|_, tbl| !tbl.eq_ignore_ascii_case(name));
+    }
+
+    /// Drops a column from `table_name` in shadow state.
+    pub fn drop_column(&mut self, table_name: &str, col_name: &str) {
+        if let Some(tbl) = self.tables.get_mut(&table_name.to_ascii_lowercase()) {
+            tbl.columns
+                .retain(|c| !c.name.eq_ignore_ascii_case(col_name));
+        }
     }
 
     /// Inserts a newly created table into shadow state.

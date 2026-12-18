@@ -332,6 +332,30 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> DeferredSession<'_, 
                 continue;
             }
 
+            let stmt = super::execute::rewrite_dml_with_ctes(stmt)?;
+            let stmt = if matches!(
+                stmt,
+                Statement::Insert {
+                    source: InsertSource::Values(_),
+                    ..
+                }
+            ) {
+                let tx = upgrade_deferred_to_write(&mut self.tx, self.schema)?;
+                super::execute::eval_insert_values_subqueries(tx, self.schema, stmt)?
+            } else {
+                stmt
+            };
+            if let Some(view_res) = super::execute::try_execute_view_dml(
+                &mut self.tx,
+                self.schema,
+                self.foreign_keys_enabled,
+                &stmt,
+                self.session_counters,
+            ) {
+                results.push(view_res?);
+                continue;
+            }
+
             let logical = PlanBuilder::build(stmt, &self.schema.catalog)?;
             let physical = PhysicalPlanner::plan_with_stats(logical, &self.schema.stats);
             let outcome = match physical {
@@ -883,6 +907,26 @@ impl<'db, S: LockableStore + WritablePageStore, J: JournalStore> TransactionSess
                         return Err(err);
                     }
                 }
+                continue;
+            }
+
+            let stmt = super::execute::rewrite_dml_with_ctes(stmt)?;
+            let stmt = {
+                let tx = self.tx.as_mut().ok_or_else(|| {
+                    EngineError::Execution("transaction already closed".to_owned())
+                })?;
+                super::execute::eval_insert_values_subqueries(tx, self.schema, stmt)?
+            };
+            if let Some(tx) = self.tx.as_mut()
+                && let Some(view_res) = super::execute::try_execute_view_dml_on_tx(
+                    tx,
+                    self.schema,
+                    self.foreign_keys_enabled,
+                    &stmt,
+                    self.session_counters,
+                )
+            {
+                results.push(view_res?);
                 continue;
             }
 

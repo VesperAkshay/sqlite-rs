@@ -67,6 +67,9 @@ fn shrinker_reduces_synthetic_failing_trace() {
         shrink_on_fail: false,
         page_size: default_ps(),
         output_dir: PathBuf::from("target/sim-failures"),
+        swarm: false,
+        doublecheck: false,
+        check_properties: false,
     };
     let target = FailureKind::ResultMismatch {
         step: 0,
@@ -96,6 +99,9 @@ fn ci_memory_simulation_all_profiles() {
             shrink_on_fail: true,
             page_size: default_ps(),
             output_dir: PathBuf::from("target/sim-failures"),
+            swarm: false,
+            doublecheck: false,
+            check_properties: false,
         };
         let report = run_simulation(&config);
         assert!(
@@ -121,6 +127,9 @@ fn ci_disk_simulation_with_optional_differential() {
             shrink_on_fail: true,
             page_size: default_ps(),
             output_dir: PathBuf::from("target/sim-failures"),
+            swarm: false,
+            doublecheck: false,
+            check_properties: false,
         };
         let report = run_simulation(&config);
         assert!(
@@ -638,6 +647,9 @@ fn ci_disk_wal_simulation_with_optional_differential() {
             shrink_on_fail: true,
             page_size: default_ps(),
             output_dir: PathBuf::from("target/sim-failures"),
+            swarm: false,
+            doublecheck: false,
+            check_properties: false,
         };
         let report = run_simulation(&config);
         assert!(
@@ -887,6 +899,84 @@ fn large_transaction_over_cache_capacity_commit_rollback_and_crash_recovery() {
             rb_rep.failures.is_empty(),
             "large-tx (>64 dirty pages) rollback sweep failed ({mode_prefix:?}): {:?}",
             rb_rep.failures
+        );
+    }
+}
+
+#[test]
+fn ci_swarm_multi_seed_delete_and_wal() {
+    for journal_mode in [SimJournalMode::Delete, SimJournalMode::Wal] {
+        let config = SimConfig {
+            seeds: vec![0x101, 0x102, 0x103, 0x104],
+            steps: 75,
+            profile: SimProfile::FullMix,
+            mode: StoreMode::Disk,
+            journal_mode,
+            differential: false,
+            shrink_on_fail: false,
+            page_size: default_ps(),
+            output_dir: PathBuf::from("target/sim-failures"),
+            swarm: true,
+            doublecheck: false,
+            check_properties: false,
+        };
+        let report = run_simulation(&config);
+        assert!(
+            report.is_clean(),
+            "swarm multi-seed failed ({journal_mode:?}): {:?}",
+            report.failures
+        );
+    }
+}
+
+#[test]
+fn ci_doublecheck_determinism_with_swarm() {
+    for journal_mode in [SimJournalMode::Delete, SimJournalMode::Wal] {
+        let config = SimConfig {
+            seeds: vec![0x42, 0x43],
+            steps: 60,
+            profile: SimProfile::FullMix,
+            mode: StoreMode::Disk,
+            journal_mode,
+            differential: false,
+            shrink_on_fail: false,
+            page_size: default_ps(),
+            output_dir: PathBuf::from("target/sim-failures"),
+            swarm: true,
+            doublecheck: true,
+            check_properties: false,
+        };
+        let report = run_simulation(&config);
+        assert!(
+            report.is_clean(),
+            "doublecheck determinism failed ({journal_mode:?}): {:?}",
+            report.failures
+        );
+    }
+}
+
+#[test]
+fn ci_embedded_properties_spill_and_optimizer_equivalence() {
+    for journal_mode in [SimJournalMode::Delete, SimJournalMode::Wal] {
+        let config = SimConfig {
+            seeds: vec![0x201],
+            steps: 50,
+            profile: SimProfile::FullMix,
+            mode: StoreMode::Disk,
+            journal_mode,
+            differential: false,
+            shrink_on_fail: false,
+            page_size: default_ps(),
+            output_dir: PathBuf::from("target/sim-failures"),
+            swarm: false,
+            doublecheck: false,
+            check_properties: true,
+        };
+        let report = run_simulation(&config);
+        assert!(
+            report.is_clean(),
+            "embedded properties failed ({journal_mode:?}): {:?}",
+            report.failures
         );
     }
 }

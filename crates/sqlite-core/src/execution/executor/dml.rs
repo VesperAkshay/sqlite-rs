@@ -110,6 +110,16 @@ pub(super) fn finalize_generated_for_row(
     Ok(())
 }
 
+pub(super) fn validate_insert_row_constraints(
+    schema: &TableSchema,
+    rowid_alias_idx: Option<usize>,
+    rowid: i64,
+    coerced: &[Value],
+) -> Result<(), EngineError> {
+    validate_not_null(schema, rowid_alias_idx, coerced)?;
+    validate_check_constraints(schema, rowid_alias_idx, rowid, coerced)
+}
+
 pub(super) fn finalize_and_validate_insert_row(
     schema: &TableSchema,
     rowid_alias_idx: Option<usize>,
@@ -117,8 +127,7 @@ pub(super) fn finalize_and_validate_insert_row(
     coerced: &mut [Value],
 ) -> Result<(), EngineError> {
     finalize_generated_for_row(schema, rowid_alias_idx, rowid, coerced)?;
-    validate_not_null(schema, rowid_alias_idx, coerced)?;
-    validate_check_constraints(schema, rowid_alias_idx, rowid, coerced)
+    validate_insert_row_constraints(schema, rowid_alias_idx, rowid, coerced)
 }
 
 fn coerce_values_row(
@@ -161,7 +170,10 @@ fn execute_insert_select_streaming<S: LockableStore + WritablePageStore, J: Jour
     ops: &mut Vec<BtreeMutation>,
     params: &[Value],
 ) -> Result<(usize, Option<i64>), EngineError> {
-    tx.begin_statement_undo()?;
+    let owns_stmt_undo = !tx.is_statement_undo_active();
+    if owns_stmt_undo {
+        tx.begin_statement_undo()?;
+    }
     let res = (|| -> Result<(usize, Option<i64>), EngineError> {
         ops.clear();
         let highest_existing = if target.schema.without_rowid {
@@ -256,12 +268,16 @@ fn execute_insert_select_streaming<S: LockableStore + WritablePageStore, J: Jour
     })();
     match res {
         Ok(out) => {
-            tx.commit_statement_undo();
+            if owns_stmt_undo {
+                tx.commit_statement_undo();
+            }
             Ok(out)
         }
         Err(err) => {
             ops.clear();
-            tx.rollback_statement_undo();
+            if owns_stmt_undo {
+                tx.rollback_statement_undo();
+            }
             Err(err)
         }
     }
@@ -396,12 +412,36 @@ fn push_replace_conflict_deletes<S: LockableStore + WritablePageStore, J: Journa
     candidate_rowid: i64,
     row: &[Value],
     skip_rowid: Option<i64>,
+    skip_wr_old_row: Option<&[Value]>,
     ops: &mut Vec<BtreeMutation>,
 ) -> Result<Vec<(i64, Vec<Value>)>, EngineError> {
     if let Some(layout) = schema.without_rowid_layout() {
         let mut conflict_entries: Vec<Vec<Value>> = Vec::new();
         let mut deleted_rows: Vec<(i64, Vec<Value>)> = Vec::new();
-        if let Some(existing_entry) = without_rowid_row_exists(tx, schema, row)? {
+        let skip_pk: Option<Vec<Value>> = skip_wr_old_row.map(|old_r| {
+            layout
+                .pk_col_indices
+                .iter()
+                .map(|&idx| old_r.get(idx).cloned().unwrap_or(Value::Null))
+                .collect()
+        });
+        let same_wr_pk = |entry: &[Value]| -> bool {
+            let Some(ref spk) = skip_pk else {
+                return false;
+            };
+            layout
+                .pk_col_indices
+                .iter()
+                .enumerate()
+                .all(|(i, &col_idx)| {
+                    layout.table_to_record_slot[col_idx]
+                        .and_then(|slot| entry.get(slot))
+                        .is_some_and(|v| values_structurally_equal(v, &spk[i]))
+                })
+        };
+        if let Some(existing_entry) = without_rowid_row_exists(tx, schema, row)?
+            && !same_wr_pk(&existing_entry)
+        {
             conflict_entries.push(existing_entry);
         }
         for (idx_i, index) in indexes.iter().enumerate() {
@@ -429,7 +469,7 @@ fn push_replace_conflict_deletes<S: LockableStore + WritablePageStore, J: Journa
                 for row_entry in
                     tx.seek_index_range(schema.root_page, &specs, &pk, None, None, false)?
                 {
-                    if !conflict_entries.contains(&row_entry) {
+                    if !same_wr_pk(&row_entry) && !conflict_entries.contains(&row_entry) {
                         conflict_entries.push(row_entry);
                     }
                 }
@@ -750,7 +790,7 @@ fn execute_insert_rows_with_policy<S: LockableStore + WritablePageStore, J: Jour
                 ranges.push((rowid, op_start, ops.len()));
             }
         }
-        let use_stmt_undo = check_fk || use_per_row_abort;
+        let use_stmt_undo = (check_fk || use_per_row_abort) && !tx.is_statement_undo_active();
         if use_stmt_undo {
             tx.begin_statement_undo()?;
         }
@@ -759,7 +799,9 @@ fn execute_insert_rows_with_policy<S: LockableStore + WritablePageStore, J: Jour
                 for &(rowid, start, end) in ranges {
                     tx.execute_mutations(&ops[start..end])
                         .map_err(|err| map_unique_btree_err(err.into()))?;
-                    *last_rowid_out = Some(rowid);
+                    if !schema.without_rowid {
+                        *last_rowid_out = Some(rowid);
+                    }
                 }
             } else {
                 tx.execute_mutations(ops)
@@ -792,7 +834,8 @@ fn execute_insert_rows_with_policy<S: LockableStore + WritablePageStore, J: Jour
     }
 
     // Per-row path for Ignore / Replace / Fail.
-    let use_stmt_undo = plan.conflict_action != ConflictAction::Fail;
+    let use_stmt_undo =
+        plan.conflict_action != ConflictAction::Fail && !tx.is_statement_undo_active();
     if use_stmt_undo {
         tx.begin_statement_undo()?;
     }
@@ -831,6 +874,16 @@ fn execute_insert_rows_with_policy<S: LockableStore + WritablePageStore, J: Jour
                 substitute_not_null_defaults(schema, target.rowid_alias_idx, &mut coerced);
             }
             let rowid = if schema.without_rowid {
+                if let Err(err) =
+                    finalize_generated_for_row(schema, target.rowid_alias_idx, 0, &mut coerced)
+                {
+                    if plan.conflict_action == ConflictAction::Ignore
+                        && is_ignorable_constraint_err(&err)
+                    {
+                        continue;
+                    }
+                    return Err(err);
+                }
                 if plan.conflict_action == ConflictAction::Ignore
                     && without_rowid_row_exists(tx, schema, &coerced)?.is_some()
                 {
@@ -861,6 +914,17 @@ fn execute_insert_rows_with_policy<S: LockableStore + WritablePageStore, J: Jour
                     Err(err) => return Err(err),
                 };
 
+                if let Err(err) =
+                    finalize_generated_for_row(schema, target.rowid_alias_idx, rowid, &mut coerced)
+                {
+                    if plan.conflict_action == ConflictAction::Ignore
+                        && is_ignorable_constraint_err(&err)
+                    {
+                        continue;
+                    }
+                    return Err(err);
+                }
+
                 if plan.conflict_action != ConflictAction::Replace
                     && highest_existing.is_some_and(|m| rowid <= m)
                     && tx.lookup_table_row(schema.root_page, rowid)?.is_some()
@@ -878,12 +942,9 @@ fn execute_insert_rows_with_policy<S: LockableStore + WritablePageStore, J: Jour
                 rowid
             };
 
-            if let Err(err) = finalize_and_validate_insert_row(
-                schema,
-                target.rowid_alias_idx,
-                rowid,
-                &mut coerced,
-            ) {
+            if let Err(err) =
+                validate_insert_row_constraints(schema, target.rowid_alias_idx, rowid, &coerced)
+            {
                 if plan.conflict_action == ConflictAction::Ignore
                     && is_ignorable_constraint_err(&err)
                 {
@@ -915,6 +976,7 @@ fn execute_insert_rows_with_policy<S: LockableStore + WritablePageStore, J: Jour
                     target.rowid_alias_idx,
                     rowid,
                     &coerced,
+                    None,
                     None,
                     ops,
                 )?
@@ -997,8 +1059,10 @@ fn execute_insert_rows_with_policy<S: LockableStore + WritablePageStore, J: Jour
                         )?;
                     }
                     changed += 1;
-                    last_inserted_rowid = Some(rowid);
-                    *last_rowid_out = Some(rowid);
+                    if !schema.without_rowid {
+                        last_inserted_rowid = Some(rowid);
+                        *last_rowid_out = Some(rowid);
+                    }
                     if let (Some(rr), Some(row)) = (&mut ret_rows, ret_row) {
                         rr.push(row);
                     }
@@ -1172,9 +1236,6 @@ where
             &mut coerced,
         )?;
         if !target.schema.without_rowid {
-            if let Some(ref mut out) = last_rowid_out {
-                **out = Some(rowid);
-            }
             last_inserted_rowid = Some(rowid);
         }
         let op_start = ops.len();
@@ -1191,12 +1252,16 @@ where
             p.row_prep_ns += prep_ns;
         });
     }
-    if let Some(ref ranges) = row_op_ranges {
+    if let Some(ref ranges) = row_op_ranges
+        && !tx.is_statement_undo_active()
+    {
         tx.begin_statement_undo()?;
         let res = (|| -> Result<(), EngineError> {
             for &(rowid, start, end) in ranges {
                 tx.execute_mutations(&ops[start..end])?;
-                if let Some(ref mut out) = last_rowid_out {
+                if !target.schema.without_rowid
+                    && let Some(ref mut out) = last_rowid_out
+                {
                     **out = Some(rowid);
                 }
             }
@@ -1213,6 +1278,12 @@ where
     } else {
         tx.execute_mutations(ops)?;
         ops.clear();
+        if !target.schema.without_rowid
+            && let Some(rowid) = last_inserted_rowid
+            && let Some(ref mut out) = last_rowid_out
+        {
+            **out = Some(rowid);
+        }
     }
     Ok((row_count, last_inserted_rowid))
 }
@@ -1515,6 +1586,10 @@ pub(super) fn execute_update<S: LockableStore + WritablePageStore, J: JournalSto
             plan.conflict_action,
             ConflictAction::Abort | ConflictAction::Rollback
         )
+        && (target_rows.len() <= 1
+            || (!plan.schema.without_rowid
+                && !touches_rowid_alias
+                && !plan.indexes.iter().any(|idx| idx.unique)))
     {
         let mut staged = Vec::with_capacity(target_rows.len());
         let mut ret_rows =
@@ -1643,7 +1718,7 @@ pub(super) fn execute_update<S: LockableStore + WritablePageStore, J: JournalSto
         } else {
             Vec::new()
         };
-        let ops = build_update_ops(plan, &staged, touches_rowid_alias)?;
+        let ops = build_update_ops(tx, plan, &staged, touches_rowid_alias)?;
         #[cfg(feature = "write-profile")]
         {
             let prep_ns = prep_started.elapsed().as_nanos();
@@ -1651,7 +1726,8 @@ pub(super) fn execute_update<S: LockableStore + WritablePageStore, J: JournalSto
                 p.row_prep_ns += prep_ns;
             });
         }
-        if foreign_keys_enabled {
+        let owns_upd_fk_undo = foreign_keys_enabled && !tx.is_statement_undo_active();
+        if owns_upd_fk_undo {
             tx.begin_statement_undo()?;
         }
         let upd_res = (|| -> Result<(), EngineError> {
@@ -1685,7 +1761,7 @@ pub(super) fn execute_update<S: LockableStore + WritablePageStore, J: JournalSto
             }
             Ok(())
         })();
-        if foreign_keys_enabled {
+        if owns_upd_fk_undo {
             match upd_res {
                 Ok(()) => tx.commit_statement_undo(),
                 Err(err) => {
@@ -1706,7 +1782,8 @@ pub(super) fn execute_update<S: LockableStore + WritablePageStore, J: JournalSto
     // Per-row path for Ignore / Replace / Fail.
     let specs_by_index: Vec<Vec<IndexColumnSpec>> =
         plan.indexes.iter().map(IndexSchema::specs).collect();
-    let use_stmt_undo = plan.conflict_action != ConflictAction::Fail;
+    let use_stmt_undo =
+        plan.conflict_action != ConflictAction::Fail && !tx.is_statement_undo_active();
     if use_stmt_undo {
         tx.begin_statement_undo()?;
     }
@@ -1916,6 +1993,7 @@ pub(super) fn execute_update<S: LockableStore + WritablePageStore, J: JournalSto
                     new_rowid,
                     &new_full_row,
                     Some(old_rowid),
+                    Some(&old_row),
                     &mut row_ops,
                 )?
             } else {
@@ -1938,6 +2016,7 @@ pub(super) fn execute_update<S: LockableStore + WritablePageStore, J: JournalSto
             let after_old_opt = has_triggers.then(|| (old_rowid, old_row.clone()));
             let after_new_opt = has_triggers.then(|| (new_rowid, new_full_row.clone()));
             row_ops.extend(build_update_ops(
+                tx,
                 plan,
                 &[PendingUpdate {
                     old_rowid,
@@ -2042,7 +2121,8 @@ pub(super) fn values_structurally_equal(a: &Value, b: &Value) -> bool {
 }
 
 #[allow(clippy::too_many_lines)]
-pub(super) fn build_update_ops(
+pub(super) fn build_update_ops<S: LockableStore + WritablePageStore, J: JournalStore>(
+    tx: &WriteTransaction<'_, S, J>,
     plan: &UpdatePlan,
     staged: &[PendingUpdate],
     touches_rowid_alias: bool,
@@ -2148,13 +2228,20 @@ pub(super) fn build_update_ops(
     if let Some(layout) = plan.schema.without_rowid_layout() {
         let wr_specs = layout.index_specs();
         for item in staged {
+            let old_entry = if let Some(raw) =
+                without_rowid_row_exists(tx, &plan.schema, &item.old_full_row)?
+            {
+                raw
+            } else {
+                crate::schema::without_rowid::encode_without_rowid_record(
+                    &plan.schema,
+                    &item.old_full_row,
+                )?
+            };
             ops.push(BtreeMutation::IndexDelete {
                 root_page: plan.schema.root_page,
                 specs: wr_specs.clone(),
-                entry: crate::schema::without_rowid::encode_without_rowid_record(
-                    &plan.schema,
-                    &item.old_full_row,
-                )?,
+                entry: old_entry,
             });
         }
         for item in staged {
@@ -2275,7 +2362,7 @@ pub(super) fn execute_delete<S: LockableStore + WritablePageStore, J: JournalSto
     let rowid_alias_idx = plan.schema.rowid_alias_index();
     let specs_by_index: Vec<Vec<IndexColumnSpec>> =
         plan.indexes.iter().map(IndexSchema::specs).collect();
-    if has_triggers {
+    if has_triggers && !tx.is_statement_undo_active() {
         tx.begin_statement_undo()?;
         let res = (|| -> Result<(usize, Option<QueryResult>), EngineError> {
             let mut deleted_count = 0usize;
@@ -2325,13 +2412,19 @@ pub(super) fn execute_delete<S: LockableStore + WritablePageStore, J: JournalSto
                 };
                 let mut row_ops = Vec::with_capacity(1 + plan.indexes.len());
                 if let Some(layout) = plan.schema.without_rowid_layout() {
+                    let old_entry =
+                        if let Some(raw) = without_rowid_row_exists(tx, &plan.schema, &row)? {
+                            raw
+                        } else {
+                            crate::schema::without_rowid::encode_without_rowid_record(
+                                &plan.schema,
+                                &row,
+                            )?
+                        };
                     row_ops.push(BtreeMutation::IndexDelete {
                         root_page: plan.schema.root_page,
                         specs: layout.index_specs(),
-                        entry: crate::schema::without_rowid::encode_without_rowid_record(
-                            &plan.schema,
-                            &row,
-                        )?,
+                        entry: old_entry,
                     });
                 } else {
                     row_ops.push(BtreeMutation::TableDelete {
@@ -2428,13 +2521,15 @@ pub(super) fn execute_delete<S: LockableStore + WritablePageStore, J: JournalSto
             )?);
         }
         if let Some(layout) = plan.schema.without_rowid_layout() {
+            let old_entry = if let Some(raw) = without_rowid_row_exists(tx, &plan.schema, &row)? {
+                raw
+            } else {
+                crate::schema::without_rowid::encode_without_rowid_record(&plan.schema, &row)?
+            };
             ops.push(BtreeMutation::IndexDelete {
                 root_page: plan.schema.root_page,
                 specs: layout.index_specs(),
-                entry: crate::schema::without_rowid::encode_without_rowid_record(
-                    &plan.schema,
-                    &row,
-                )?,
+                entry: old_entry,
             });
         } else {
             ops.push(BtreeMutation::TableDelete {
@@ -2470,7 +2565,8 @@ pub(super) fn execute_delete<S: LockableStore + WritablePageStore, J: JournalSto
             p.row_prep_ns += prep_ns;
         });
     }
-    if foreign_keys_enabled {
+    let owns_del_fk_undo = foreign_keys_enabled && !tx.is_statement_undo_active();
+    if owns_del_fk_undo {
         tx.begin_statement_undo()?;
     }
     let del_res = (|| -> Result<(), EngineError> {
@@ -2490,7 +2586,7 @@ pub(super) fn execute_delete<S: LockableStore + WritablePageStore, J: JournalSto
         }
         Ok(())
     })();
-    if foreign_keys_enabled {
+    if owns_del_fk_undo {
         match del_res {
             Ok(()) => tx.commit_statement_undo(),
             Err(err) => {

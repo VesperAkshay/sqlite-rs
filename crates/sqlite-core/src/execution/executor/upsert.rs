@@ -26,7 +26,10 @@ pub(super) fn execute_upsert_rows<S: LockableStore + WritablePageStore, J: Journ
     upsert_cols.extend(BoundColumn::from_table("excluded", schema));
     let target_only_cols = BoundColumn::from_table(target_qual, schema);
 
-    tx.begin_statement_undo()?;
+    let owns_stmt_undo = !tx.is_statement_undo_active();
+    if owns_stmt_undo {
+        tx.begin_statement_undo()?;
+    }
     let res = (|| -> Result<(usize, Option<i64>, Option<QueryResult>), EngineError> {
         let mut changed = 0usize;
         let mut last_inserted_rowid = None;
@@ -166,7 +169,9 @@ pub(super) fn execute_upsert_rows<S: LockableStore + WritablePageStore, J: Journ
                     super::fk::check_child_fks_for_row(tx, catalog, schema, rowid, r, false)?;
                 }
                 changed += 1;
-                last_inserted_rowid = Some(rowid);
+                if !schema.without_rowid {
+                    last_inserted_rowid = Some(rowid);
+                }
             } else {
                 let matched = plan.on_conflict.iter().find_map(|c| {
                     conflicts
@@ -348,6 +353,7 @@ pub(super) fn execute_upsert_rows<S: LockableStore + WritablePageStore, J: Journ
                             has_triggers.then(|| (existing_rid, existing_row.clone()));
                         let after_new_opt = has_triggers.then(|| (new_rowid, new_full_row.clone()));
                         let update_ops = build_update_ops(
+                            tx,
                             &dummy_update_plan,
                             &[PendingUpdate {
                                 old_rowid: existing_rid,
@@ -405,11 +411,15 @@ pub(super) fn execute_upsert_rows<S: LockableStore + WritablePageStore, J: Journ
 
     match res {
         Ok(outcome) => {
-            tx.commit_statement_undo();
+            if owns_stmt_undo {
+                tx.commit_statement_undo();
+            }
             Ok(outcome)
         }
         Err(err) => {
-            tx.rollback_statement_undo();
+            if owns_stmt_undo {
+                tx.rollback_statement_undo();
+            }
             Err(err)
         }
     }

@@ -691,6 +691,12 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> WriteTransaction<'_,
         self.is_autocommit = autocommit;
     }
 
+    /// Returns `true` if a statement-level Layer A undo savepoint is currently active.
+    #[must_use]
+    pub fn is_statement_undo_active(&self) -> bool {
+        self.manager.pager.is_statement_undo_active()
+    }
+
     /// Starts a statement-level Layer A undo savepoint for multi-batch DML (e.g. `UPSERT`).
     ///
     /// # Errors
