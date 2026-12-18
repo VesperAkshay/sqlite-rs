@@ -218,7 +218,7 @@ fn probe_pending_absent(pen_path: &Path) -> Result<(), StorageError> {
     Ok(())
 }
 
-fn release_sidecar_lock(holder: File, path: Option<PathBuf>) {
+fn release_sidecar_lock(holder: File, path: Option<&Path>) {
     #[cfg(unix)]
     {
         if let Some(p) = path {
@@ -289,14 +289,14 @@ fn reconcile_os_lock(
                 LockKey::File(db_path) => Some(pending_lock_path_for(db_path)),
                 LockKey::Memory(_) => None,
             };
-            release_sidecar_lock(pen, path);
+            release_sidecar_lock(pen, path.as_deref());
         }
         if let Some(res) = state.res_holder.take() {
             let path = match key {
                 LockKey::File(db_path) => Some(reserved_lock_path_for(db_path)),
                 LockKey::Memory(_) => None,
             };
-            release_sidecar_lock(res, path);
+            release_sidecar_lock(res, path.as_deref());
         }
         return Ok(());
     }
@@ -355,7 +355,7 @@ fn reconcile_os_lock(
                 }
                 Err(err) => {
                     if acquired_res && let Some(res) = state.res_holder.take() {
-                        release_sidecar_lock(res, Some(reserved_lock_path_for(db_path)));
+                        release_sidecar_lock(res, Some(&reserved_lock_path_for(db_path)));
                     }
                     if acquired_shared && let Some(holder) = state.os_holder.take() {
                         let _ = holder.unlock();
@@ -395,7 +395,7 @@ fn reconcile_os_lock(
                                         }
                                         LockKey::Memory(_) => None,
                                     };
-                                    release_sidecar_lock(pen, path);
+                                    release_sidecar_lock(pen, path.as_deref());
                                 }
                                 if let Some(res) = state.res_holder.take() {
                                     let path = match key {
@@ -404,7 +404,7 @@ fn reconcile_os_lock(
                                         }
                                         LockKey::Memory(_) => None,
                                     };
-                                    release_sidecar_lock(res, path);
+                                    release_sidecar_lock(res, path.as_deref());
                                 }
                             }
                             Err(err)
@@ -426,14 +426,14 @@ fn reconcile_os_lock(
                         LockKey::File(db_path) => Some(pending_lock_path_for(db_path)),
                         LockKey::Memory(_) => None,
                     };
-                    release_sidecar_lock(pen, path);
+                    release_sidecar_lock(pen, path.as_deref());
                 }
                 if acquired_res && let Some(res) = state.res_holder.take() {
                     let path = match key {
                         LockKey::File(db_path) => Some(reserved_lock_path_for(db_path)),
                         LockKey::Memory(_) => None,
                     };
-                    release_sidecar_lock(res, path);
+                    release_sidecar_lock(res, path.as_deref());
                 }
                 if acquired_shared && let Some(holder) = state.os_holder.take() {
                     let _ = holder.unlock();
@@ -479,14 +479,14 @@ fn reconcile_os_lock(
             LockKey::File(db_path) => Some(pending_lock_path_for(db_path)),
             LockKey::Memory(_) => None,
         };
-        release_sidecar_lock(pen, path);
+        release_sidecar_lock(pen, path.as_deref());
     }
     if !want_res && let Some(res) = state.res_holder.take() {
         let path = match key {
             LockKey::File(db_path) => Some(reserved_lock_path_for(db_path)),
             LockKey::Memory(_) => None,
         };
-        release_sidecar_lock(res, path);
+        release_sidecar_lock(res, path.as_deref());
     }
     Ok(())
 }
