@@ -95,10 +95,14 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 let attempt = (|| -> Result<RecoveryReport, TransactionError> {
                     store.acquire_lock_with_timeout(LockLevel::Shared, remaining)?;
-                    store.acquire_lock_with_timeout(
-                        LockLevel::Pending,
-                        deadline.saturating_duration_since(Instant::now()),
-                    )?;
+                    // A commit may have removed the journal while we waited for SHARED.
+                    // In that case the next writer's RESERVED lock is no obstacle to open.
+                    if !journal.exists()? {
+                        return Ok(last_recovery);
+                    }
+                    // Never wait for a competing writer while holding SHARED: it needs
+                    // EXCLUSIVE to finish. On Busy the outer loop unlocks before retrying.
+                    store.acquire_lock(LockLevel::Pending)?;
                     store.acquire_lock_with_timeout(
                         LockLevel::Exclusive,
                         deadline.saturating_duration_since(Instant::now()),
@@ -106,12 +110,7 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
                     if journal.exists()? {
                         Ok(recover_hot_journal(&mut store, &mut journal)?)
                     } else {
-                        Ok(RecoveryReport {
-                            journal_present: false,
-                            headers_replayed: 0,
-                            pages_restored: 0,
-                            database_truncated: false,
-                        })
+                        Ok(last_recovery)
                     }
                 })();
                 let _ = store.release_lock();

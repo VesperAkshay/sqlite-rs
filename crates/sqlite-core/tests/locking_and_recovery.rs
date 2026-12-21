@@ -65,10 +65,18 @@ fn run_sqlite(db_path: &Path, sql: &str) -> String {
 #[derive(Debug, Clone, Default)]
 struct SharedMemoryJournal {
     inner: Arc<Mutex<MemoryJournalStore>>,
+    // Simulate a commit removing the journal between the unlocked probe and SHARED.
+    stale_probe: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl JournalStore for SharedMemoryJournal {
     fn exists(&self) -> Result<bool, JournalError> {
+        if self
+            .stale_probe
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            return Ok(true);
+        }
         self.inner.lock().unwrap().exists()
     }
     fn read_all(&self) -> Result<Option<Vec<u8>>, JournalError> {
@@ -89,6 +97,29 @@ impl JournalStore for SharedMemoryJournal {
     fn remove(&mut self) -> Result<(), JournalError> {
         self.inner.lock().unwrap().remove()
     }
+}
+
+#[test]
+fn open_rechecks_stale_journal_before_contending_with_next_writer() {
+    let mut writer =
+        MemoryPageStore::from_bytes(std::fs::read(oracle_path("record-oracle.db")).unwrap())
+            .unwrap();
+    let reader = writer.open_shared_handle();
+    writer.acquire_lock(LockLevel::Shared).unwrap();
+    writer.acquire_lock(LockLevel::Reserved).unwrap();
+
+    // The previous commit has finished and the next writer already owns RESERVED.
+    // Opening a reader must work even with a zero busy timeout.
+    let journal = SharedMemoryJournal::default();
+    journal
+        .stale_probe
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let mut tm = TransactionManager::open(reader, journal, 8).unwrap();
+    assert!(!tm.last_recovery().journal_present);
+    assert_eq!(tm.read_table(PageId::new(2).unwrap()).unwrap().len(), 1);
+    writer.acquire_lock(LockLevel::Pending).unwrap();
+    writer.acquire_lock(LockLevel::Exclusive).unwrap();
+    writer.release_lock().unwrap();
 }
 
 #[test]
