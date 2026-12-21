@@ -197,6 +197,14 @@ fn find_sqlite_cli_in_paths(dirs: &[PathBuf], exe_name: &str) -> Option<PathBuf>
     None
 }
 
+fn oracle_required() -> bool {
+    let is_ci =
+        std::env::var("CI").is_ok_and(|v| v.eq_ignore_ascii_case("true") || v.trim() == "1");
+    let explicit = std::env::var("SQLITE_RS_REQUIRE_ORACLE")
+        .is_ok_and(|v| v.eq_ignore_ascii_case("true") || v.trim() == "1");
+    is_ci || explicit
+}
+
 fn should_skip_oracle_mismatch(
     oracle_ver: Option<(u32, u32, u32)>,
     test_name: &str,
@@ -1215,11 +1223,25 @@ fn run_sqltest_file(
                             Some(Err(e)) => format!("ERROR: {e}"),
                             None => String::new(),
                         };
-                        eprintln!(
-                            "[sqltest_runner] oracle-version-skip {file}::{name} ({mode:?}, {reason}): sqlite-rs matched expect, legacy oracle returned `{oracle_note}`",
-                            file = file.display(),
-                            name = case.name,
-                        );
+                        if oracle_required() {
+                            failures.push(format_diagnostic(
+                                file,
+                                &case.name,
+                                mode,
+                                &case.sql,
+                                &format!(
+                                    "no oracle-version-skip allowed in CI/strict mode ({reason})"
+                                ),
+                                "matched expect",
+                                Some(&oracle_note),
+                            ));
+                        } else {
+                            eprintln!(
+                                "[sqltest_runner] oracle-version-skip {file}::{name} ({mode:?}, {reason}): sqlite-rs matched expect, legacy oracle returned `{oracle_note}`",
+                                file = file.display(),
+                                name = case.name,
+                            );
+                        }
                         continue;
                     }
                     let expected_str = if expected_lines.is_empty() {
@@ -1267,11 +1289,25 @@ fn run_sqltest_file(
                             Some(Err(e)) => format!("ERROR: {e}"),
                             None => String::new(),
                         };
-                        eprintln!(
-                            "[sqltest_runner] oracle-version-skip {file}::{name} ({mode:?}, {reason}): sqlite-rs errored as expected, legacy oracle returned `{oracle_note}`",
-                            file = file.display(),
-                            name = case.name,
-                        );
+                        if oracle_required() {
+                            failures.push(format_diagnostic(
+                                file,
+                                &case.name,
+                                mode,
+                                &case.sql,
+                                &format!(
+                                    "no oracle-version-skip allowed in CI/strict mode ({reason})"
+                                ),
+                                "errored as expected",
+                                Some(&oracle_note),
+                            ));
+                        } else {
+                            eprintln!(
+                                "[sqltest_runner] oracle-version-skip {file}::{name} ({mode:?}, {reason}): sqlite-rs errored as expected, legacy oracle returned `{oracle_note}`",
+                                file = file.display(),
+                                name = case.name,
+                            );
+                        }
                         continue;
                     }
                     let rust_str = match &rust_res {
@@ -1331,9 +1367,21 @@ fn run_sqltest_file(
 #[test]
 fn run_all_sqltest_files() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/sqltest");
+    assert!(dir.is_dir(), "sqltest directory missing: {}", dir.display());
     let files = discover_sqltest_files(&dir).expect("discover .sqltest files");
+    assert!(
+        !files.is_empty(),
+        "no .sqltest files found in {}",
+        dir.display()
+    );
     let oracle = resolve_oracle();
     eprintln!("[sqltest_runner] oracle: {}", oracle.describe());
+    if oracle_required() {
+        assert!(
+            !matches!(oracle, Oracle::None),
+            "SQLite oracle is required when CI=true or SQLITE_RS_REQUIRE_ORACLE=1"
+        );
+    }
     eprintln!(
         "[sqltest_runner] discovered {} .sqltest file(s) in {}",
         files.len(),

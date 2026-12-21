@@ -213,6 +213,9 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
             other => return Err(format!("unknown option '{other}'")),
         }
     }
+    if parsed.replay_path.is_none() && parsed.num_seeds == 0 {
+        return Err("--seeds must be >= 1".to_owned());
+    }
     Ok(Some(parsed))
 }
 

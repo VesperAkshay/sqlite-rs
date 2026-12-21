@@ -1,1 +1,6 @@
-UNPINNED — upstream clone pending network/toolchain access.
+# Pinned SQLite Oracle (used in CI via .github/actions/setup-sqlite)
+sqlite-3.54.1
+archive: https://www.sqlite.org/2026/sqlite-autoconf-3540100.tar.gz
+sha256: 926ef8d3eab93fbf6e06011901273eec076b25594a4e1cdadd50c987f4f6d64e
+# Local reference checkout (if populated in upstream/sqlite):
+# cc269bf3632306b82fab68e34aa5320d9bb9aeb9 (VERSION 3.55.0)

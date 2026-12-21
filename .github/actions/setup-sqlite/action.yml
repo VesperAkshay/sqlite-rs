@@ -1,0 +1,115 @@
+name: Setup pinned SQLite 3.54.1 oracle
+description: Downloads, SHA-256 verifies, builds, and caches official SQLite 3.54.1 CLI across Ubuntu, macOS, and Windows.
+
+inputs:
+  version:
+    description: SQLite version string expected in `sqlite3 --version`
+    required: false
+    default: "3.54.1"
+  archive-url:
+    description: Official SQLite autoconf tarball URL
+    required: false
+    default: "https://www.sqlite.org/2026/sqlite-autoconf-3540100.tar.gz"
+  sha256:
+    description: Expected SHA-256 digest of the tarball
+    required: false
+    default: "926ef8d3eab93fbf6e06011901273eec076b25594a4e1cdadd50c987f4f6d64e"
+
+runs:
+  using: composite
+  steps:
+    - name: Cache SQLite ${{ inputs.version }} binary
+      id: cache-sqlite
+      uses: actions/cache@v4
+      with:
+        path: .sqlite-oracle/${{ inputs.version }}
+        key: sqlite-oracle-${{ runner.os }}-${{ runner.arch }}-${{ inputs.version }}-${{ inputs.sha256 }}
+
+    - name: Build SQLite ${{ inputs.version }} (Unix)
+      if: runner.os != 'Windows' && steps.cache-sqlite.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        OUT_DIR="${GITHUB_WORKSPACE}/.sqlite-oracle/${{ inputs.version }}"
+        WORK_DIR="$(mktemp -d)"
+        trap 'rm -rf "$WORK_DIR"' EXIT
+        mkdir -p "$OUT_DIR"
+        curl -fsSL "${{ inputs.archive-url }}" -o "$WORK_DIR/sqlite.tar.gz"
+        if command -v sha256sum >/dev/null 2>&1; then
+          echo "${{ inputs.sha256 }}  $WORK_DIR/sqlite.tar.gz" | sha256sum -c -
+        else
+          echo "${{ inputs.sha256 }}  $WORK_DIR/sqlite.tar.gz" | shasum -a 256 -c -
+        fi
+        tar -xzf "$WORK_DIR/sqlite.tar.gz" -C "$WORK_DIR" --strip-components=1
+        cc -O2 \
+          -DSQLITE_THREADSAFE=0 \
+          -DSQLITE_ENABLE_FTS5 \
+          -DSQLITE_ENABLE_MATH_FUNCTIONS \
+          -DSQLITE_ENABLE_RTREE \
+          "$WORK_DIR/shell.c" "$WORK_DIR/sqlite3.c" -lm -o "$OUT_DIR/sqlite3"
+        chmod +x "$OUT_DIR/sqlite3"
+
+    - name: Setup MSVC developer environment (Windows cache miss)
+      if: runner.os == 'Windows' && steps.cache-sqlite.outputs.cache-hit != 'true'
+      uses: ilammy/msvc-dev-cmd@v1
+
+    - name: Build SQLite ${{ inputs.version }} (Windows)
+      if: runner.os == 'Windows' && steps.cache-sqlite.outputs.cache-hit != 'true'
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $OutDir = Join-Path $env:GITHUB_WORKSPACE ".sqlite-oracle\${{ inputs.version }}"
+        $WorkDir = Join-Path $env:RUNNER_TEMP "sqlite-build-${{ inputs.version }}"
+        New-Item -ItemType Directory -Force -Path $OutDir, $WorkDir | Out-Null
+        $TarPath = Join-Path $WorkDir "sqlite.tar.gz"
+        Invoke-WebRequest -Uri "${{ inputs.archive-url }}" -OutFile $TarPath
+        $ActualHash = (Get-FileHash -Path $TarPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        $ExpectedHash = "${{ inputs.sha256 }}".ToLowerInvariant()
+        if ($ActualHash -ne $ExpectedHash) {
+          throw "SHA-256 mismatch for sqlite.tar.gz: expected $ExpectedHash, got $ActualHash"
+        }
+        tar -xzf $TarPath -C $WorkDir --strip-components=1
+        if ($LASTEXITCODE -ne 0) { throw "tar extraction failed (exit $LASTEXITCODE)" }
+        $OutExe = Join-Path $OutDir "sqlite3.exe"
+        $ShellC = Join-Path $WorkDir "shell.c"
+        $SqliteC = Join-Path $WorkDir "sqlite3.c"
+        & cl.exe /nologo /O2 `
+          /DSQLITE_THREADSAFE=0 `
+          /DSQLITE_ENABLE_FTS5 `
+          /DSQLITE_ENABLE_MATH_FUNCTIONS `
+          /DSQLITE_ENABLE_RTREE `
+          $ShellC $SqliteC "/Fe:$OutExe" "/Fo:$WorkDir/"
+        if ($LASTEXITCODE -ne 0) { throw "cl.exe failed (exit $LASTEXITCODE)" }
+        Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $WorkDir
+
+    - name: Export SQLITE3_BIN and verify version (Unix)
+      if: runner.os != 'Windows'
+      shell: bash
+      run: |
+        set -euo pipefail
+        OUT_DIR="${GITHUB_WORKSPACE}/.sqlite-oracle/${{ inputs.version }}"
+        BIN="${OUT_DIR}/sqlite3"
+        echo "$OUT_DIR" >> "$GITHUB_PATH"
+        echo "SQLITE3_BIN=$BIN" >> "$GITHUB_ENV"
+        VER="$("$BIN" --version)"
+        echo "Verified pinned oracle: $VER"
+        case "$VER" in
+          "${{ inputs.version }}"*) ;;
+          *) echo "ERROR: expected SQLite ${{ inputs.version }}, got: $VER" >&2; exit 1 ;;
+        esac
+
+    - name: Export SQLITE3_BIN and verify version (Windows)
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $OutDir = Join-Path $env:GITHUB_WORKSPACE ".sqlite-oracle\${{ inputs.version }}"
+        $Bin = Join-Path $OutDir "sqlite3.exe"
+        "$OutDir" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+        "SQLITE3_BIN=$Bin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+        $Ver = & $Bin --version
+        if ($LASTEXITCODE -ne 0) { throw "sqlite3.exe --version failed (exit $LASTEXITCODE)" }
+        Write-Host "Verified pinned oracle: $Ver"
+        if (-not ($Ver -like "${{ inputs.version }}*")) {
+          throw "ERROR: expected SQLite ${{ inputs.version }}, got: $Ver"
+        }

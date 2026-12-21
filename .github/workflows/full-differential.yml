@@ -1,0 +1,52 @@
+name: Full Differential & Fault Sweep
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Weekly Sunday 04:00 UTC
+    - cron: "0 4 * * 0"
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  full-150k-and-fault-sweep:
+    name: 150k differential + 4-profile CLI fault sweep (SQLite 3.54.1)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Setup pinned SQLite 3.54.1 oracle
+        uses: ./.github/actions/setup-sqlite
+      - name: Build sqlite-sim (release)
+        run: cargo build --locked --release -p sqlite-sim --bin sqlite-sim
+      - name: Full 150,000-step differential sweep (DELETE & WAL)
+        shell: bash
+        run: |
+          set -euo pipefail
+          SIM="./target/release/sqlite-sim"
+          for jmode in delete wal; do
+            for profile in dml-heavy ddl-churn prepared-and-schema full-mix; do
+              echo "=== Full differential: journal=${jmode} profile=${profile} (75x250) ==="
+              "$SIM" --mode disk --journal-mode "$jmode" --profile "$profile" \
+                --seed 1 --seeds 75 --steps 250 --differential --shrink
+            done
+            echo "=== Full swarm: journal=${jmode} profile=full-mix (20x250) ==="
+            "$SIM" --mode disk --journal-mode "$jmode" --profile full-mix \
+              --seed 1001 --seeds 20 --steps 250 --differential \
+              --swarm --doublecheck --check-properties --shrink
+          done
+      - name: Full 4-profile CLI fault sweep (DELETE & WAL)
+        shell: bash
+        run: |
+          set -euo pipefail
+          SIM="./target/release/sqlite-sim"
+          for jmode in delete wal; do
+            for profile in dml-heavy ddl-churn prepared-and-schema full-mix; do
+              echo "=== CLI fault-sweep: journal=${jmode} profile=${profile} ==="
+              "$SIM" --mode disk --journal-mode "$jmode" --profile "$profile" \
+                --seed 1 --seeds 1 --steps 120 --fault-sweep --fault-sweep-io \
+                --differential --shrink
+            done
+          done

@@ -153,8 +153,9 @@ Correctness is verified continuously through workspace unit/integration tests, s
 
 <br />
 
-- **Differential simulation (`v0.8.0`):** `150,000 / 150,000` steps passed across `600/600` seeds (`50,000` `DELETE` disk + `50,000` `WAL` disk + `20,000` `DELETE` memory + `30,000` `--swarm` / `--doublecheck` / `--check-properties`) with `0` failures vs. SQLite `3.54.1`.
-- **Fault injection:** `4,648` CLI `--fault-sweep --fault-sweep-io` boundary cases (`DELETE` + `WAL`), `19/19` `sim_ci` tests, and `7/7` `fault_exhaustive` tests (`live_unusable = 0`).
+- **Continuous CI (every push & PR):** Pinned SQLite **`3.54.1`** oracle built from the SHA-256-verified official autoconf archive (`926ef8d3...4e`) and cached across Ubuntu, macOS, and Windows; MSRV `1.89` check; `cargo fmt`, `clippy -D warnings`, workspace tests including `sqltest_runner` (**0 skips enforced** via `CI=true` / `SQLITE_RS_REQUIRE_ORACLE=1`) and `sim_ci` (`19/19`); plus a dedicated `differential-and-fault` job running `fault_exhaustive` (`7/7`, `live_unusable = 0`), `20,000` differential + `--swarm` + `--doublecheck` + `--check-properties` steps (`DELETE` + `WAL`), and CLI `--fault-sweep --fault-sweep-io --differential --shrink` (`DELETE` + `WAL`).
+- **On-demand / weekly (`full-differential.yml`):** Full **`150,000`-step** differential sweep (`75` seeds × `250` steps × `4` profiles × `2` journal modes) + `full-mix` swarm (`20×250×2`) + 4-profile CLI `--fault-sweep --fault-sweep-io` against pinned SQLite `3.54.1`.
+- **Differential simulation (`v0.8.0` baseline):** `150,000 / 150,000` steps passed across `600/600` seeds with `0` failures vs. SQLite `3.54.1`; `4,648` CLI `--fault-sweep --fault-sweep-io` boundary cases (`DELETE` + `WAL`).
 - **TPC-H (`SF=0.01`, `WAL`, verified against SQLite `3.54.1`):** `10/10` queries verified in both unlimited RAM (`Q1 = 63.84 ms` / `0.40x`, `Q4 = 16.18 ms` / `0.99x`, `Q14 = 9.66 ms` / `0.61x`, `Q19 = 77.60 ms` / `3.37x`) and `64 KiB` `--work-mem` external-spill mode (see [`benchmarks/baseline-v0.8.0.md`](benchmarks/baseline-v0.8.0.md)).
 
 ```sh

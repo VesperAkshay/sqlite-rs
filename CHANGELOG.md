@@ -5,6 +5,13 @@ All notable changes to `sqlite-rs` are documented in this file.
 ## [Unreleased]
 
 ### Added
+- **Pinned SQLite `3.54.1` Oracle & Continuous Differential/Fault CI (Phase 1.5):**
+  - Added composite action `.github/actions/setup-sqlite/action.yml` downloading the official `sqlite-autoconf-3540100.tar.gz` (`3.54.1`), verifying its pinned SHA-256 (`926ef8d3eab93fbf6e06011901273eec076b25594a4e1cdadd50c987f4f6d64e`), compiling `sqlite3` natively with caching across Ubuntu, macOS, and Windows, exporting `SQLITE3_BIN`, and asserting `sqlite3 --version` starts with `3.54.1`.
+  - Updated `upstream/UPSTREAM_REVISION` from `UNPINNED` to record the pinned CI oracle (`sqlite-3.54.1` + SHA-256) and local checkout reference.
+  - Added `differential-and-fault` job to `.github/workflows/ci.yml` running `fault_exhaustive` (`7/7`), `20,000` differential + `--swarm` + `--doublecheck` + `--check-properties` steps (`DELETE` & `WAL`), and CLI `--fault-sweep --fault-sweep-io --differential --shrink` (`DELETE` & `WAL`) on every push/PR against pinned `3.54.1`.
+  - Added `.github/workflows/full-differential.yml` (`workflow_dispatch` + weekly Sunday 04:00 UTC schedule) for the full `150,000`-step differential sweep + 4-profile CLI fault sweep.
+  - Hardened `sqltest_runner` to fail on missing/empty `tests/sqltest`, missing oracle, or any `oracle-version-skip` when `CI=true` or `SQLITE_RS_REQUIRE_ORACLE=1`.
+  - Hardened `sqlite-sim` CLI to reject `--seeds 0` with a clear non-zero exit error (outside `--replay`).
 - **`PRAGMA synchronous = OFF | NORMAL | FULL | EXTRA` Enforcement (Phase 1.3):**
   - Added `WalSyncMode::Extra` (`3`) and helper methods (`sync_files`, `sync_dir_on_create`, `sync_dir_after_journal_delete`).
   - Updated `PRAGMA synchronous` to accept `0 | 1 | 2 | 3` and case-insensitive `OFF | NORMAL | FULL | EXTRA` and round-trip the exact numeric level (`0`–`3`).
