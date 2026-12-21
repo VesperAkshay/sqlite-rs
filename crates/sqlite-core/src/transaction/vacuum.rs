@@ -282,9 +282,13 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
                 .map(|(page_id, orig)| (*page_id, orig.as_slice())),
             nonce,
         )?;
-        self.journal.sync()?;
-        self.io_stats.journal_syncs += 1;
-        if !self.pager.is_in_memory() {
+        let sync_mode = self.sync_mode;
+        let sync_files = sync_mode.sync_files();
+        if sync_files {
+            self.journal.sync()?;
+            self.io_stats.journal_syncs += 1;
+        }
+        if !self.pager.is_in_memory() && sync_mode.sync_dir_on_create() {
             self.journal.sync_dir()?;
             self.io_stats.dir_syncs += 1;
         }
@@ -299,18 +303,30 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
         self.journal.write_at_start(&final_header)?;
         self.io_stats.journal_writes += 1;
         self.io_stats.journal_bytes += u64::try_from(final_header.len()).unwrap_or(0);
-        self.journal.sync()?;
-        self.io_stats.journal_syncs += 1;
+        if sync_files {
+            self.journal.sync()?;
+            self.io_stats.journal_syncs += 1;
+        }
 
         // Journal is now hot; if overwriting/truncating fails, keep journal intact and invalidate pager.
-        if let Err(err) =
-            self.write_and_sync_vacuum_pages(compacted_pages, old_page_count, new_page_count)
-        {
+        if let Err(err) = self.write_and_sync_vacuum_pages(
+            compacted_pages,
+            old_page_count,
+            new_page_count,
+            sync_files,
+        ) {
             self.pager.mark_unvalidated();
             return Err(err);
         }
 
         self.journal.remove()?;
+        if !self.pager.is_in_memory() && sync_mode.sync_dir_after_journal_delete() {
+            if self.journal.sync_dir().is_ok() {
+                self.io_stats.dir_syncs += 1;
+            } else {
+                self.pager.mark_unvalidated();
+            }
+        }
         if self
             .pager
             .clear_cache_for_committed_count(new_page_count)
@@ -327,6 +343,7 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
         compacted_pages: &[Vec<u8>],
         old_page_count: u32,
         new_page_count: u32,
+        sync_files: bool,
     ) -> Result<(), TransactionError> {
         let store = self.pager.store_mut();
         if new_page_count > old_page_count {
@@ -339,17 +356,21 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
             written += 1;
         }
         if new_page_count < old_page_count {
-            store.sync()?;
-            self.io_stats.db_syncs += 1;
+            if sync_files {
+                store.sync()?;
+                self.io_stats.db_syncs += 1;
+            }
             store.truncate_pages(new_page_count, Some(&compacted_pages[0]))?;
             written += 1;
         } else {
             store.write_page(PageId::new(1)?, &compacted_pages[0])?;
             written += 1;
         }
-        store.sync()?;
+        if sync_files {
+            store.sync()?;
+            self.io_stats.db_syncs += 1;
+        }
         self.io_stats.db_pages_written += written;
-        self.io_stats.db_syncs += 1;
         self.io_stats.commits += 1;
         Ok(())
     }

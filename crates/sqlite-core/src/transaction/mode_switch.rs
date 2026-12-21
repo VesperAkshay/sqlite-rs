@@ -107,8 +107,12 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
             })?;
             self.journal.create_with_header(&init_hdr)?;
             self.append_pre_images_chunked([(p1, orig_p1.as_slice())], nonce)?;
-            self.journal.sync()?;
-            if !self.pager.is_in_memory() {
+            let sync_mode = self.sync_mode;
+            let sync_files = sync_mode.sync_files();
+            if sync_files {
+                self.journal.sync()?;
+            }
+            if !self.pager.is_in_memory() && sync_mode.sync_dir_on_create() {
                 self.journal.sync_dir()?;
                 self.io_stats.dir_syncs += 1;
             }
@@ -121,7 +125,9 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
                 page_size: page_size_u32,
             })?;
             self.journal.write_at_start(&final_hdr)?;
-            self.journal.sync()?;
+            if sync_files {
+                self.journal.sync()?;
+            }
 
             let mut updated_p1 = orig_p1;
             updated_p1[18] = 2;
@@ -129,7 +135,9 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
             bump_page_one_change_counter(&mut updated_p1);
             if let Err(err) = (|| -> Result<(), TransactionError> {
                 self.pager.store_mut().write_page(p1, &updated_p1)?;
-                self.pager.store_mut().sync()?;
+                if sync_files {
+                    self.pager.store_mut().sync()?;
+                }
                 Ok(())
             })() {
                 let _ = recover_hot_journal(self.pager.store_mut(), &mut self.journal);
@@ -137,6 +145,13 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
                 return Err(err);
             }
             self.journal.remove()?;
+            if !self.pager.is_in_memory() && sync_mode.sync_dir_after_journal_delete() {
+                if self.journal.sync_dir().is_ok() {
+                    self.io_stats.dir_syncs += 1;
+                } else {
+                    self.pager.mark_unvalidated();
+                }
+            }
 
             {
                 let page_size = self.pager.page_size();
@@ -257,8 +272,9 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
             let page_size = self.pager.page_size();
             let page_size_usize = page_size.as_usize();
 
+            let sync_files = self.sync_mode.sync_files();
             if mx_frame > 0 && committed_db_pages > 0 {
-                {
+                if sync_files {
                     let mut wal = self
                         .wal
                         .lock()
@@ -337,10 +353,14 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
                     self.pager
                         .store_mut()
                         .truncate_pages(committed_db_pages, Some(&p1_buf))?;
-                    self.pager.store_mut().sync()?;
+                    if sync_files {
+                        self.pager.store_mut().sync()?;
+                    }
                 } else {
                     self.pager.store_mut().write_page(p1, &p1_buf)?;
-                    self.pager.store_mut().sync()?;
+                    if sync_files {
+                        self.pager.store_mut().sync()?;
+                    }
                 }
 
                 // Flip Page 1 [18, 19] -> [1, 1] atomically after all data pages are synced.
@@ -348,7 +368,9 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
                 p1_buf[19] = 1;
                 bump_page_one_change_counter(&mut p1_buf);
                 self.pager.store_mut().write_page(p1, &p1_buf)?;
-                self.pager.store_mut().sync()?;
+                if sync_files {
+                    self.pager.store_mut().sync()?;
+                }
             } else {
                 let mut p1_buf = vec![0_u8; page_size_usize];
                 self.pager.store().read_page(p1, &mut p1_buf)?;
@@ -356,7 +378,9 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
                 p1_buf[19] = 1;
                 bump_page_one_change_counter(&mut p1_buf);
                 self.pager.store_mut().write_page(p1, &p1_buf)?;
-                self.pager.store_mut().sync()?;
+                if sync_files {
+                    self.pager.store_mut().sync()?;
+                }
             }
 
             {

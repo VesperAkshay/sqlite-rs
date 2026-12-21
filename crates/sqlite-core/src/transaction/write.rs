@@ -681,9 +681,15 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> WriteTransaction<'_,
                 }
                 self.pre_images.clear();
             }
-            self.manager.journal.sync()?;
-            self.manager.io_stats.journal_syncs += 1;
-            if !self.hot_journal_active && !self.manager.pager.is_in_memory() {
+            let sync_mode = self.manager.sync_mode;
+            if sync_mode.sync_files() {
+                self.manager.journal.sync()?;
+                self.manager.io_stats.journal_syncs += 1;
+            }
+            if !self.hot_journal_active
+                && !self.manager.pager.is_in_memory()
+                && sync_mode.sync_dir_on_create()
+            {
                 self.manager.journal.sync_dir()?;
                 self.manager.io_stats.dir_syncs += 1;
             }
@@ -700,8 +706,10 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> WriteTransaction<'_,
             self.manager.journal.write_at_start(&final_header)?;
             self.manager.io_stats.journal_writes += 1;
             self.manager.io_stats.journal_bytes += u64::try_from(final_header.len()).unwrap_or(0);
-            self.manager.journal.sync()?;
-            self.manager.io_stats.journal_syncs += 1;
+            if sync_mode.sync_files() {
+                self.manager.journal.sync()?;
+                self.manager.io_stats.journal_syncs += 1;
+            }
             self.hot_journal_active = true;
         }
 

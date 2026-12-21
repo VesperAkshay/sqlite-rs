@@ -584,6 +584,7 @@ pub(crate) fn parse_synchronous_mode_arg(arg: &PragmaArg) -> Result<WalSyncMode,
         PragmaArg::Integer(0) => Ok(WalSyncMode::Off),
         PragmaArg::Integer(1) => Ok(WalSyncMode::Normal),
         PragmaArg::Integer(2) => Ok(WalSyncMode::Full),
+        PragmaArg::Integer(3) => Ok(WalSyncMode::Extra),
         PragmaArg::Ident(s) | PragmaArg::String(s) => {
             if s.eq_ignore_ascii_case("off") {
                 Ok(WalSyncMode::Off)
@@ -591,14 +592,16 @@ pub(crate) fn parse_synchronous_mode_arg(arg: &PragmaArg) -> Result<WalSyncMode,
                 Ok(WalSyncMode::Normal)
             } else if s.eq_ignore_ascii_case("full") {
                 Ok(WalSyncMode::Full)
+            } else if s.eq_ignore_ascii_case("extra") {
+                Ok(WalSyncMode::Extra)
             } else {
                 Err(EngineError::Execution(format!(
-                    "unsupported synchronous mode '{s}'; expected OFF, NORMAL, or FULL"
+                    "unsupported synchronous mode '{s}'; expected OFF, NORMAL, FULL, or EXTRA"
                 )))
             }
         }
         PragmaArg::Integer(other) => Err(EngineError::Execution(format!(
-            "unsupported synchronous mode {other}; expected 0 (OFF), 1 (NORMAL), or 2 (FULL)"
+            "unsupported synchronous mode {other}; expected 0 (OFF), 1 (NORMAL), 2 (FULL), or 3 (EXTRA)"
         ))),
     }
 }

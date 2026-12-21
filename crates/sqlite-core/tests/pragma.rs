@@ -485,8 +485,25 @@ fn journal_mode_synchronous_unknown_readonly_and_prepared() {
             db.execute("PRAGMA synchronous = 2;").unwrap(),
             vec![ExecutionResult::Ok]
         );
-        assert!(db.execute("PRAGMA synchronous = 3;").is_err());
-        assert!(db.execute("PRAGMA synchronous = EXTRA;").is_err());
+        assert_eq!(
+            db.execute("PRAGMA synchronous = EXTRA;").unwrap(),
+            vec![ExecutionResult::Ok]
+        );
+        assert_eq!(
+            db.query("PRAGMA synchronous;").unwrap().rows[0][0],
+            Value::Integer(3)
+        );
+        assert_eq!(
+            db.execute("PRAGMA synchronous = 3;").unwrap(),
+            vec![ExecutionResult::Ok]
+        );
+        assert_eq!(
+            db.query("PRAGMA synchronous;").unwrap().rows[0][0],
+            Value::Integer(3)
+        );
+        assert!(db.execute("PRAGMA synchronous = 4;").is_err());
+        assert!(db.execute("PRAGMA synchronous = -1;").is_err());
+        assert!(db.execute("PRAGMA synchronous = BOGUS;").is_err());
 
         // Unknown PRAGMA returns empty QueryResult; invalid schema returns error.
         let unknown = db.query("PRAGMA nonexistent_pragma;").unwrap();

@@ -14,7 +14,7 @@ impl<S: WritablePageStore> Pager<S> {
     /// Returns [`PagerError::PageBusy`] if a dirty page is still write-locked,
     /// or [`PagerError::Storage`] if a write or sync operation fails.
     pub fn flush(&mut self) -> Result<usize, PagerError> {
-        self.flush_inner(false, false)
+        self.flush_inner(false, false, true)
     }
 
     /// Ensures Page 1's header (`change_counter`, `page_count`, `version_valid_for`,
@@ -25,7 +25,22 @@ impl<S: WritablePageStore> Pager<S> {
     /// Returns [`PagerError::PageBusy`] if a dirty page is still write-locked,
     /// or [`PagerError::Storage`] if reading, writing, or syncing fails.
     pub fn flush_for_commit(&mut self, bump_schema_cookie: bool) -> Result<usize, PagerError> {
-        self.flush_inner(true, bump_schema_cookie)
+        self.flush_inner(true, bump_schema_cookie, true)
+    }
+
+    /// Like [`Self::flush_for_commit`], but lets the caller skip `store.sync()` under
+    /// `PRAGMA synchronous = OFF`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PagerError::PageBusy`] if a dirty page is still write-locked,
+    /// or [`PagerError::Storage`] if reading, writing, or syncing fails.
+    pub fn flush_for_commit_with_sync(
+        &mut self,
+        bump_schema_cookie: bool,
+        sync_db: bool,
+    ) -> Result<usize, PagerError> {
+        self.flush_inner(true, bump_schema_cookie, sync_db)
     }
 
     /// Updates the cached [`DatabaseVersionSnapshot`] from storage after a commit
@@ -113,6 +128,7 @@ impl<S: WritablePageStore> Pager<S> {
         &mut self,
         update_header_on_commit: bool,
         bump_schema_cookie: bool,
+        sync_db: bool,
     ) -> Result<usize, PagerError> {
         let (mut dirty, logical_count) = {
             let guard = self
@@ -195,12 +211,16 @@ impl<S: WritablePageStore> Pager<S> {
 
         #[cfg(feature = "write-profile")]
         let db_sync_t0 = std::time::Instant::now();
-        self.store.sync()?;
+        if sync_db {
+            self.store.sync()?;
+        }
         #[cfg(feature = "write-profile")]
-        crate::write_profile::with_write_profile_mut(|p| {
-            p.db_sync_ns += db_sync_t0.elapsed().as_nanos();
-            p.db_sync_calls += 1;
-        });
+        if sync_db {
+            crate::write_profile::with_write_profile_mut(|p| {
+                p.db_sync_ns += db_sync_t0.elapsed().as_nanos();
+                p.db_sync_calls += 1;
+            });
+        }
 
         let mut guard = self
             .cache

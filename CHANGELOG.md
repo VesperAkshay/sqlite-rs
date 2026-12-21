@@ -5,6 +5,11 @@ All notable changes to `sqlite-rs` are documented in this file.
 ## [Unreleased]
 
 ### Added
+- **`PRAGMA synchronous = OFF | NORMAL | FULL | EXTRA` Enforcement (Phase 1.3):**
+  - Added `WalSyncMode::Extra` (`3`) and helper methods (`sync_files`, `sync_dir_on_create`, `sync_dir_after_journal_delete`).
+  - Updated `PRAGMA synchronous` to accept `0 | 1 | 2 | 3` and case-insensitive `OFF | NORMAL | FULL | EXTRA` and round-trip the exact numeric level (`0`–`3`).
+  - Enforced all four modes consistently across `DELETE` (`commit.rs`, dirty-page spill in `write.rs`, `vacuum.rs`, `mode_switch.rs`, `flush.rs`) and `WAL` (`wal_commit.rs`, `checkpoint.rs`, `vacuum.rs`, `mode_switch.rs`): `OFF` skips file/dir syncs; `NORMAL` skips parent-dir `fsync` in `DELETE` and per-commit WAL syncs in `WAL` (still syncing on checkpoints); `FULL` adds creation dir syncs and per-commit WAL syncs; `EXTRA` adds post-unlink parent-dir `fsync` in `DELETE` (non-fatal after the commit point, marking cache unvalidated on error) and matches `FULL` in `WAL`.
+  - Added `synchronous_modes.rs` (sync/dir-sync count matrix, strict ordering, dirty-page spill, and post-unlink fault test) and `synchronous_modes.sqltest`.
 - **Parent-Directory `fsync` on Creation Boundaries (Phase 1.1):**
   - Added pure-safe `sqlite_storage::sync_parent_dir(path)` (`File::open(dir)?.sync_all()?` on Unix, mapping `None`/`""` parent to `.`; intentional no-op on non-Unix/Windows matching SQLite's Windows VFS).
   - Wired parent-directory syncs on disk-backed databases (skipped for `:memory:`) at creation boundaries only: brand-new `.db` creation (`DatabaseFile::create`), new `-journal` creation (after initial file sync and strictly before any `.db` page writes, including dirty-page spill, `VACUUM`, and mode switch), and brand-new `-wal` creation (once per new `-wal` before commit frames, skipped under `synchronous = OFF`).
@@ -12,8 +17,12 @@ All notable changes to `sqlite-rs` are documented in this file.
   - Under `DELETE` + `FULL`, post-unlink directory sync after removing `-journal` is intentionally skipped (reserved for `PRAGMA synchronous = EXTRA`).
 
 ### Fixed
+- **Column-Level `INTEGER PRIMARY KEY DESC` Semantics (Phase 1.2):**
+  - Matched upstream SQLite `build.c`/`parse.y`: column-level `INTEGER PRIMARY KEY DESC` is no longer a rowid alias (stores `id` in the table record with `INTEGER` affinity, creates descending `sqlite_autoindex_*`, allows `NULL`s/non-integer text on non-`STRICT`, enforces implicit `NOT NULL` on `STRICT`, rejects `AUTOINCREMENT`), while table-level `PRIMARY KEY(id DESC)` remains a rowid alias.
+  - Guarded `Catalog::load_from_cells` to reject legacy `sqlite-rs <= 0.8.0` databases missing the backing descending autoindex with an actionable error instead of silently returning `NULL` IDs (regression fixture `legacy_v080_pk_desc.db`).
+  - Deduplicated autoindexes ignoring sort direction (`PRIMARY KEY DESC UNIQUE`, `UNIQUE(id ASC/DESC)`) to match SQLite `3.54.1`.
 - **Post-Commit Non-Fatal Bookkeeping Rule:**
-  - Once the commit point has been crossed (`-journal` unlinked or WAL commit frame durably synced), post-commit snapshot/cache refresh failures in `commit_inner`, `commit_vacuum_copy_back`, `commit_vacuum_wal`, and `switch_to_wal_mode` now invalidate the cache instead of returning `Err` to the caller.
+  - Once the commit point has been crossed (`-journal` unlinked or WAL commit frame durably synced), post-commit snapshot/cache refresh failures in `commit_inner`, `commit_vacuum_copy_back`, `commit_vacuum_wal`, and `switch_to_wal_mode` (including `DELETE` + `EXTRA` post-unlink `sync_dir`) now invalidate the cache instead of returning `Err` to the caller.
 - **Durability Docs Accuracy:**
   - Corrected earlier `README.md` and `CHANGELOG.md` notes that overstated directory-sync durability in `v0.8.0`.
 

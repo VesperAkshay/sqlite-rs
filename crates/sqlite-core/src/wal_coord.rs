@@ -332,6 +332,7 @@ pub(crate) const fn sync_mode_display(mode: WalSyncMode) -> &'static str {
         WalSyncMode::Off => "off",
         WalSyncMode::Normal => "normal",
         WalSyncMode::Full => "full",
+        WalSyncMode::Extra => "extra",
     }
 }
 

@@ -289,13 +289,24 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> WriteTransaction<'_,
         #[cfg(feature = "write-profile")]
         let jwrite1_ns = jwrite1_started.elapsed().as_nanos();
 
+        let sync_mode = self.manager.sync_mode;
+        let sync_files = sync_mode.sync_files();
+        #[cfg(feature = "write-profile")]
+        let mut journal_sync_calls = 0_u64;
         #[cfg(feature = "write-profile")]
         let jsync1_started = Instant::now();
-        if !self.hot_journal_active || !self.pre_images.is_empty() {
+        if sync_files && (!self.hot_journal_active || !self.pre_images.is_empty()) {
             self.manager.journal.sync()?;
             self.manager.io_stats.journal_syncs += 1;
+            #[cfg(feature = "write-profile")]
+            {
+                journal_sync_calls += 1;
+            }
         }
-        if !self.hot_journal_active && !self.manager.pager.is_in_memory() {
+        if !self.hot_journal_active
+            && !self.manager.pager.is_in_memory()
+            && sync_mode.sync_dir_on_create()
+        {
             self.manager.journal.sync_dir()?;
             self.manager.io_stats.dir_syncs += 1;
         }
@@ -327,17 +338,26 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> WriteTransaction<'_,
 
         #[cfg(feature = "write-profile")]
         let jsync2_started = Instant::now();
-        self.manager.journal.sync()?;
-        self.manager.io_stats.journal_syncs += 1;
+        if sync_files {
+            self.manager.journal.sync()?;
+            self.manager.io_stats.journal_syncs += 1;
+            #[cfg(feature = "write-profile")]
+            {
+                journal_sync_calls += 1;
+            }
+        }
         #[cfg(feature = "write-profile")]
         let jsync2_ns = jsync2_started.elapsed().as_nanos();
         self.hot_journal_active = true;
         self.commit_phase = CommitPhase::JournalDurable;
 
-        // Phase 3: Write and sync all dirty database pages (plus updated Page 1 header).
-        let flushed = self.manager.pager.flush_for_commit(self.schema_modified)?;
+        // Phase 3: Write and (unless synchronous=OFF) sync all dirty database pages.
+        let flushed = self
+            .manager
+            .pager
+            .flush_for_commit_with_sync(self.schema_modified, sync_files)?;
         self.manager.io_stats.db_pages_written += u64::try_from(flushed).unwrap_or(0);
-        if flushed > 0 || grew {
+        if sync_files && (flushed > 0 || grew) {
             self.manager.io_stats.db_syncs += 1;
         }
         self.manager.io_stats.commits += 1;
@@ -350,7 +370,22 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> WriteTransaction<'_,
         self.hot_journal_active = false;
         self.commit_phase = CommitPhase::Committed;
         self.state = TransactionState::Committed;
-        let snapshot_res = self.manager.pager.record_committed_snapshot();
+        let mut post_commit_ok = true;
+        if !self.manager.pager.is_in_memory() && sync_mode.sync_dir_after_journal_delete() {
+            if self.manager.journal.sync_dir().is_ok() {
+                self.manager.io_stats.dir_syncs += 1;
+            } else {
+                // Post-unlink dir sync failed after the commit point: never return Err
+                // from an already-committed transaction; force cache revalidation.
+                post_commit_ok = false;
+                self.manager.pager.mark_unvalidated();
+            }
+        }
+        let snapshot_res = if post_commit_ok {
+            self.manager.pager.record_committed_snapshot()
+        } else {
+            Ok(())
+        };
         let _ = self.manager.pager.store_mut().release_lock();
         if snapshot_res.is_err() {
             self.manager.pager.invalidate_clean_pages();
@@ -366,7 +401,7 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> WriteTransaction<'_,
                 p.journal_sync1_ns += jsync1_ns;
                 p.journal_sync2_ns += jsync2_ns;
                 p.journal_bytes_written += profiled_journal_bytes;
-                p.journal_sync_calls += 2;
+                p.journal_sync_calls += journal_sync_calls;
                 p.journal_append_calls += append_calls;
                 p.journal_remove_unlock_ns += remove_ns;
             });

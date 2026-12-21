@@ -83,20 +83,47 @@ pub enum BtreeMutation {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(u8)]
 pub enum WalSyncMode {
-    /// `PRAGMA synchronous = OFF (0)`: skip per-commit WAL sync barriers.
+    /// `PRAGMA synchronous = OFF (0)`: skip file sync and directory sync barriers.
     Off = 0,
-    /// `PRAGMA synchronous = NORMAL (1)`: skip per-commit WAL sync barriers; sync on checkpoints/mode switches.
+    /// `PRAGMA synchronous = NORMAL (1)`: in `DELETE` mode, sync journal and `.db`
+    /// without parent-directory `fsync`; in `WAL` mode, skip per-commit WAL syncs and
+    /// sync on checkpoints/mode switches.
     Normal = 1,
-    /// `PRAGMA synchronous = FULL (2)`: `fsync` the WAL after every commit.
+    /// `PRAGMA synchronous = FULL (2)`: in `DELETE` mode, sync journal, parent directory
+    /// on journal creation, and `.db`; in `WAL` mode, sync `-wal` on every commit (and
+    /// parent directory on initial `-wal` creation) plus checkpoints.
     #[default]
     Full = 2,
+    /// `PRAGMA synchronous = EXTRA (3)`: everything in `FULL`, plus in `DELETE` mode sync
+    /// the parent directory immediately after deleting `-journal` on commit. In `WAL` mode,
+    /// behaves identically to `FULL`.
+    Extra = 3,
 }
 
 impl WalSyncMode {
     /// Returns `true` if WAL transaction commits must call [`WalStore::sync`].
     #[must_use]
     pub const fn sync_wal_on_commit(self) -> bool {
-        matches!(self, Self::Full)
+        matches!(self, Self::Full | Self::Extra)
+    }
+
+    /// Returns `true` if file syncs (journal, `.db`, and WAL checkpoints) must run.
+    #[must_use]
+    pub const fn sync_files(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    /// Returns `true` if parent-directory `fsync` must run on `-journal`/`-wal` creation.
+    #[must_use]
+    pub const fn sync_dir_on_create(self) -> bool {
+        matches!(self, Self::Full | Self::Extra)
+    }
+
+    /// Returns `true` if parent-directory `fsync` must run immediately after deleting
+    /// `-journal` on `DELETE`-mode commit (`PRAGMA synchronous = EXTRA`).
+    #[must_use]
+    pub const fn sync_dir_after_journal_delete(self) -> bool {
+        matches!(self, Self::Extra)
     }
 
     /// Returns the integer code reported by `PRAGMA synchronous`.

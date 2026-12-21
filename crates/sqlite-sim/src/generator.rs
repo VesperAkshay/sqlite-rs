@@ -1681,7 +1681,7 @@ fn gen_pragma(
                 policy: ParityPolicy::RsOnlyErr,
             },
             1 => SimOp::ExecSql {
-                sql: "PRAGMA synchronous = EXTRA;".to_owned(),
+                sql: "PRAGMA synchronous = BOGUS;".to_owned(),
                 policy: ParityPolicy::RsOnlyErr,
             },
             2 => SimOp::ExecSql {

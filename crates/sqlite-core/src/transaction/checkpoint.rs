@@ -199,7 +199,9 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     wal.truncate(0)?;
-                    wal.sync()?;
+                    if self.sync_mode.sync_files() {
+                        wal.sync()?;
+                    }
                 }
                 let _ = self.pager.store_mut().bump_wal_checkpoint_epoch()?;
                 self.reset_wal_after_truncate();
@@ -316,7 +318,9 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     if wal.exists()? && wal.file_len()? > 0 {
                         wal.truncate(0)?;
-                        wal.sync()?;
+                        if self.sync_mode.sync_files() {
+                            wal.sync()?;
+                        }
                     }
                 }
                 let _ = self.pager.store_mut().bump_wal_checkpoint_epoch()?;
@@ -374,7 +378,8 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
         let p1 = PageId::new(1)?;
 
         // Ensure WAL frames are durable before copying into the base database file.
-        {
+        let sync_files = self.sync_mode.sync_files();
+        if sync_files {
             let mut wal = self
                 .wal
                 .lock()
@@ -489,10 +494,12 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
                 .truncate_pages(target_db_pages, p1_buf.as_deref())?;
         }
 
-        self.pager.store_mut().sync()?;
+        if sync_files {
+            self.pager.store_mut().sync()?;
+            self.io_stats.db_syncs += 1;
+        }
         self.pager.invalidate_base_clean_pages();
         self.io_stats.db_pages_written += written_pages;
-        self.io_stats.db_syncs += 1;
         Ok(())
     }
 }
