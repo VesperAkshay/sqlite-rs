@@ -177,6 +177,44 @@ impl Catalog {
             });
         }
 
+        // Guard against legacy sqlite-rs <= 0.8.0 databases where column-level
+        // `INTEGER PRIMARY KEY DESC` was treated as a rowid alias (storing NULL
+        // in the record slot and omitting its backing `sqlite_autoindex_*`).
+        for table in &tables {
+            if table.without_rowid {
+                continue;
+            }
+            let pk_desc_cols = table.column_level_integer_pk_desc_indices()?;
+            if pk_desc_cols.is_empty() {
+                continue;
+            }
+            let expected_defs = table.autoindex_definitions()?;
+            let actual_auto_count = indexes
+                .iter()
+                .filter(|idx| idx.is_autoindex && idx.table_name.eq_ignore_ascii_case(&table.name))
+                .count();
+            let missing_desc_autoindex = pk_desc_cols.iter().any(|&col_idx| {
+                !indexes.iter().any(|idx| {
+                    idx.is_autoindex
+                        && idx.table_name.eq_ignore_ascii_case(&table.name)
+                        && idx.columns.len() == 1
+                        && idx.columns[0].column_index == Some(col_idx)
+                        && idx.columns[0].descending
+                })
+            });
+            if actual_auto_count < expected_defs.len() || missing_desc_autoindex {
+                let col_name = &table.columns[pk_desc_cols[0]].name;
+                return Err(SchemaError::InvalidCatalogRow(format!(
+                    "legacy sqlite-rs <= 0.8.0 format mismatch on table '{}': column '{}' uses \
+                     column-level INTEGER PRIMARY KEY DESC without its backing sqlite_autoindex \
+                     entry (legacy engine stored NULL in the '{}' record slot and put the key in \
+                     rowid). Refusing to open to avoid silent NULL readback; export via a SQL \
+                     dump selecting rowid AS {} and reload into a new database.",
+                    table.name, col_name, col_name, col_name
+                )));
+            }
+        }
+
         let next_schema_rowid = max_rowid.checked_add(1).ok_or_else(|| {
             SchemaError::InvalidCatalogRow("sqlite_schema rowid overflow".to_owned())
         })?;

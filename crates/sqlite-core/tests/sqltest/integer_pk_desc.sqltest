@@ -1,0 +1,178 @@
+# Column-level INTEGER PRIMARY KEY DESC vs table-level PRIMARY KEY(id DESC) (Phase 1.2)
+
+setup pk_desc_base {
+    CREATE TABLE t1(id INTEGER PRIMARY KEY DESC, v TEXT);
+    INSERT INTO t1 VALUES (10, 'a'), (20, 'b'), (NULL, 'c'), ('hello', 'd'), ('42', 'e');
+
+    CREATE TABLE t2(id INTEGER PRIMARY KEY ASC, v TEXT);
+    INSERT INTO t2 VALUES (10, 'a'), (20, 'b'), (NULL, 'c');
+
+    CREATE TABLE t3(id INTEGER, v TEXT, PRIMARY KEY(id DESC));
+    INSERT INTO t3 VALUES (10, 'a'), (20, 'b'), (NULL, 'c');
+
+    CREATE TABLE t5(id INTEGER PRIMARY KEY DESC, v TEXT) WITHOUT ROWID;
+    INSERT INTO t5 VALUES (10, 'a'), (20, 'b');
+}
+
+test rule1-column-desc-stores-id-and-allows-null-and-text {
+    SELECT id, typeof(id), v FROM t1 ORDER BY v;
+} expect {
+    10|integer|a
+    20|integer|b
+    NULL|null|c
+    hello|text|d
+    42|integer|e
+}
+
+test rule1-column-desc-allows-multiple-nulls {
+    INSERT INTO t1 VALUES (NULL, 'c2');
+    SELECT count(*) FROM t1 WHERE id IS NULL;
+} expect {
+    2
+}
+
+test rule1-column-desc-enforces-uniqueness {
+    INSERT INTO t1 VALUES (10, 'dup');
+} expect error
+
+test rule1-column-desc-affinity-duplicate-error {
+    INSERT INTO t1 VALUES ('42', 'dup42');
+} expect error
+
+test rule1-column-desc-creates-desc-autoindex {
+    SELECT type, name, tbl_name, sql IS NULL FROM sqlite_schema WHERE tbl_name = 't1' ORDER BY type DESC, name;
+} expect {
+    table|t1|t1|0
+    index|sqlite_autoindex_t1_1|t1|1
+}
+
+test rule1-column-desc-table-info {
+    PRAGMA table_info(t1);
+} expect {
+    0|id|INTEGER|0|NULL|1
+    1|v|TEXT|0|NULL|0
+}
+
+test rule1-column-desc-index-list {
+    PRAGMA index_list(t1);
+} expect {
+    0|sqlite_autoindex_t1_1|1|pk|0
+}
+
+test rule1-column-desc-index-xinfo {
+    PRAGMA index_xinfo(sqlite_autoindex_t1_1);
+} expect {
+    0|0|id|1|BINARY|1
+    1|-1|NULL|0|BINARY|0
+}
+
+test rule1-strict-rejects-null-on-column-desc {
+    CREATE TABLE t1s(id INTEGER PRIMARY KEY DESC, v TEXT) STRICT;
+    INSERT INTO t1s VALUES (10, 'ok');
+    INSERT INTO t1s VALUES (NULL, 'bad');
+} expect error
+
+test rule1-strict-table-info-marks-notnull {
+    CREATE TABLE t1s2(id INTEGER PRIMARY KEY DESC, v TEXT) STRICT;
+    PRAGMA table_info(t1s2);
+} expect {
+    0|id|INTEGER|1|NULL|1
+    1|v|TEXT|0|NULL|0
+}
+
+test rule2-column-asc-remains-rowid-alias {
+    SELECT id, typeof(id), v FROM t2 ORDER BY id;
+} expect {
+    10|integer|a
+    20|integer|b
+    21|integer|c
+}
+
+test rule2-column-asc-no-autoindex {
+    SELECT type, name FROM sqlite_schema WHERE tbl_name = 't2';
+} expect {
+    table|t2
+}
+
+test rule3-table-level-desc-remains-rowid-alias {
+    SELECT id, typeof(id), v FROM t3 ORDER BY id;
+} expect {
+    10|integer|a
+    20|integer|b
+    21|integer|c
+}
+
+test rule3-table-level-desc-no-autoindex {
+    SELECT type, name FROM sqlite_schema WHERE tbl_name = 't3';
+} expect {
+    table|t3
+}
+
+test rule3-table-level-desc-rejects-non-integer {
+    INSERT INTO t3 VALUES ('not-an-int', 'bad');
+} expect error
+
+test rule4-column-desc-autoincrement-rejected {
+    CREATE TABLE t4(id INTEGER PRIMARY KEY DESC AUTOINCREMENT);
+} expect error
+
+test rule5-without-rowid-desc-pk {
+    SELECT id, typeof(id), v FROM t5 ORDER BY id DESC;
+} expect {
+    20|integer|b
+    10|integer|a
+}
+
+test rule5-without-rowid-desc-table-info {
+    PRAGMA table_info(t5);
+} expect {
+    0|id|INTEGER|1|NULL|1
+    1|v|TEXT|0|NULL|0
+}
+
+test rule5-without-rowid-desc-index-list {
+    PRAGMA index_list(t5);
+} expect {
+    0|sqlite_autoindex_t5_1|1|pk|0
+}
+
+test autoindex-dedup-matches-sqlite {
+    CREATE TABLE tu1(id INTEGER PRIMARY KEY DESC UNIQUE, v TEXT);
+    CREATE TABLE tu2(id INTEGER PRIMARY KEY DESC, v TEXT, UNIQUE(id ASC));
+    CREATE TABLE tu3(id INTEGER PRIMARY KEY DESC, v TEXT UNIQUE);
+    SELECT tbl_name, count(*) FROM sqlite_schema WHERE type = 'index' AND tbl_name IN ('tu1', 'tu2', 'tu3') GROUP BY tbl_name ORDER BY tbl_name;
+} expect {
+    tu1|1
+    tu2|1
+    tu3|2
+}
+
+test upsert-reindex-vacuum-alter-fk-column-desc {
+    CREATE TABLE p_desc(id INTEGER PRIMARY KEY DESC, v TEXT);
+    INSERT INTO p_desc VALUES (10, 'old10'), (20, 'old20');
+    INSERT INTO p_desc VALUES (10, 'new10') ON CONFLICT(id) DO UPDATE SET v = excluded.v;
+    INSERT INTO p_desc VALUES (30, 'thirty') ON CONFLICT(id) DO UPDATE SET v = excluded.v;
+
+    CREATE TABLE c_desc(cid INTEGER PRIMARY KEY, pid INTEGER REFERENCES p_desc(id));
+    INSERT INTO c_desc VALUES (1, 10), (2, 30);
+
+    ALTER TABLE p_desc ADD COLUMN tag TEXT DEFAULT 'ok';
+    ALTER TABLE p_desc RENAME COLUMN v TO val;
+    ALTER TABLE p_desc RENAME TO p_desc_r;
+    REINDEX p_desc_r;
+    VACUUM;
+
+    SELECT id, val, tag FROM p_desc_r ORDER BY id DESC;
+} expect {
+    30|thirty|ok
+    20|old20|ok
+    10|new10|ok
+}
+
+test fk-violation-against-column-desc {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE p_fk(id INTEGER PRIMARY KEY DESC, v TEXT);
+    CREATE TABLE c_fk(cid INTEGER PRIMARY KEY, pid INTEGER REFERENCES p_fk(id));
+    INSERT INTO p_fk VALUES (10, 'ok');
+    INSERT INTO c_fk VALUES (1, 99);
+} expect error

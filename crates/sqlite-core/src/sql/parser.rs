@@ -770,6 +770,7 @@ impl Parser<'_> {
         let col_name = self.expect_identifier()?;
         let mut type_parts = Vec::new();
         let mut primary_key = false;
+        let mut pk_desc = false;
         let mut autoincrement = false;
         let mut not_null = false;
         let mut unique = false;
@@ -790,8 +791,12 @@ impl Parser<'_> {
                 TokenKind::Keyword(Keyword::Primary) => {
                     self.advance();
                     self.expect_keyword(Keyword::Key)?;
-                    let _ =
-                        self.consume_keyword(Keyword::Asc) || self.consume_keyword(Keyword::Desc);
+                    if self.consume_keyword(Keyword::Desc) {
+                        pk_desc = true;
+                    } else {
+                        let _ = self.consume_keyword(Keyword::Asc);
+                        pk_desc = false;
+                    }
                     if self.consume_ident_eq("AUTOINCREMENT") {
                         autoincrement = true;
                     }
@@ -911,6 +916,7 @@ impl Parser<'_> {
                 name: col_name,
                 data_type: type_parts.join(" "),
                 primary_key,
+                pk_desc,
                 autoincrement,
                 pk_ordinal: u16::from(primary_key),
                 not_null,

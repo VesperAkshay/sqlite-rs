@@ -330,6 +330,8 @@ pub struct ColumnDef {
     pub data_type: String,
     /// Whether `PRIMARY KEY` was specified on this column.
     pub primary_key: bool,
+    /// Whether `DESC` was specified on a column-level `PRIMARY KEY`.
+    pub pk_desc: bool,
     /// Whether `AUTOINCREMENT` was specified on this `PRIMARY KEY` column.
     pub autoincrement: bool,
     /// 1-based ordinal within the table's `PRIMARY KEY` (`0` if not in PK).

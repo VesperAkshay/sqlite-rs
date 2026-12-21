@@ -69,7 +69,11 @@ impl ColumnSchema {
         } else {
             u16::from(def.primary_key)
         };
-        let is_rowid_alias = def.primary_key && def.data_type.eq_ignore_ascii_case("INTEGER");
+        // SQLite treats column-level `INTEGER PRIMARY KEY DESC` as a non-rowid-alias PK
+        // backed by a descending `sqlite_autoindex_*`, while table-level `PRIMARY KEY(id DESC)`
+        // leaves `def.pk_desc == false` and remains a rowid alias (upstream build.c / parse.y).
+        let is_rowid_alias =
+            def.primary_key && !def.pk_desc && def.data_type.eq_ignore_ascii_case("INTEGER");
         let raw_default = match def.default_value {
             None | Some(Literal::Null) => Value::Null,
             Some(Literal::Integer(i)) => Value::Integer(i),
@@ -719,6 +723,14 @@ impl TableSchema {
                 col.is_rowid_alias = false;
             }
         }
+        // In STRICT tables, non-rowid-alias PRIMARY KEY columns are implicitly NOT NULL.
+        if strict {
+            for col in &mut resolved {
+                if (col.primary_key || col.pk_ordinal > 0) && !col.is_rowid_alias {
+                    col.not_null = true;
+                }
+            }
+        }
         if !autoinc_indices.is_empty() {
             if without_rowid {
                 return Err(SchemaError::InvalidTableDefinition(
@@ -828,7 +840,7 @@ impl TableSchema {
                         column_index: Some(col_idx),
                         expr: None,
                         collation: col.collation,
-                        descending: false,
+                        descending: def.pk_desc,
                     }],
                 );
             }
@@ -898,6 +910,33 @@ impl TableSchema {
             });
         }
         Ok(resolved)
+    }
+
+    /// Returns column indices declared with column-level `INTEGER PRIMARY KEY DESC`.
+    ///
+    /// Table-level `PRIMARY KEY(id DESC)` is excluded because SQLite treats it as a
+    /// rowid alias (`parse.y` passes `sortOrder = 0`).
+    ///
+    /// # Errors
+    /// Returns [`SchemaError`] if `self.raw_sql` cannot be parsed.
+    pub(crate) fn column_level_integer_pk_desc_indices(&self) -> Result<Vec<usize>, SchemaError> {
+        let Statement::CreateTable { columns, .. } = parse_statement(&self.raw_sql)? else {
+            return Err(SchemaError::InvalidCatalogRow(format!(
+                "expected CREATE TABLE SQL for '{}'",
+                self.name
+            )));
+        };
+        let mut out = Vec::new();
+        for def in &columns {
+            if def.primary_key
+                && def.pk_desc
+                && def.data_type.eq_ignore_ascii_case("INTEGER")
+                && let Some(idx) = self.column_index(&def.name)
+            {
+                out.push(idx);
+            }
+        }
+        Ok(out)
     }
 
     /// Returns the index of the `INTEGER PRIMARY KEY` rowid-alias column, if any.
@@ -1794,10 +1833,7 @@ fn push_unique_autoindex(
     let exists = defs.iter().any(|existing| {
         existing.len() == candidate.len()
             && existing.iter().zip(&candidate).all(|(a, b)| {
-                a.column_index == b.column_index
-                    && a.expr == b.expr
-                    && a.collation == b.collation
-                    && a.descending == b.descending
+                a.column_index == b.column_index && a.expr == b.expr && a.collation == b.collation
             })
     });
     if !exists {
