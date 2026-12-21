@@ -1,5 +1,17 @@
 //! SQL Abstract Syntax Tree types.
 
+/// Lock acquisition policy for an explicit SQL transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TransactionMode {
+    /// Wait until the first database access.
+    #[default]
+    Deferred,
+    /// Reserve the writer slot immediately.
+    Immediate,
+    /// Also exclude readers in rollback journal mode.
+    Exclusive,
+}
+
 /// A parsed top-level SQL statement.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Statement {
@@ -146,7 +158,7 @@ pub enum Statement {
     /// `[WITH ...] SELECT ...` (including compound `UNION`/`INTERSECT`/`EXCEPT` queries).
     Select(Box<QueryExpr>),
     /// `BEGIN [TRANSACTION]`
-    Begin,
+    Begin(TransactionMode),
     /// `COMMIT [TRANSACTION]`
     Commit,
     /// `ROLLBACK [TRANSACTION]`
@@ -344,6 +356,8 @@ pub struct ColumnDef {
     pub default_value: Option<Literal>,
     /// Uncoerced SQL representation of the `DEFAULT` value for `PRAGMA table_info.dflt_value`.
     pub default_sql: Option<String>,
+    /// Non-literal default evaluated for each inserted row.
+    pub default_expr: Option<Box<Expr>>,
     /// Optional column collation (`BINARY`, `NOCASE`, `RTRIM`).
     pub collation: Option<String>,
     /// Column-level `CHECK (<expr>)` constraints.
@@ -962,6 +976,9 @@ pub enum Literal {
 pub enum UnaryOp {
     /// Arithmetic negation (`-x`).
     Negate,
+    /// SQL bitwise complement.
+    BitNot,
+
     /// Logical negation (`NOT x`).
     Not,
     /// `x IS NULL`
@@ -1001,6 +1018,17 @@ pub enum BinaryOp {
     Mul,
     /// `/`
     Div,
+    /// SQL remainder.
+    Rem,
+    /// SQL bitwise AND.
+    BitAnd,
+    /// SQL bitwise OR.
+    BitOr,
+    /// SQL left shift.
+    ShiftLeft,
+    /// SQL right shift.
+    ShiftRight,
+
     /// `||` (string concatenation)
     Concat,
 }

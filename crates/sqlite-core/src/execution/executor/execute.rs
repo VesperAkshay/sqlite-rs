@@ -309,13 +309,18 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
 
         while let Some(stmt) = iter.next() {
             match stmt {
-                Statement::Begin => {
+                Statement::Begin(mode) => {
                     results.push(ExecutionResult::Ok);
-                    self.execute_explicit_block(None, &mut iter, &mut results)?;
+                    self.execute_explicit_block(mode, None, &mut iter, &mut results)?;
                 }
                 Statement::Savepoint { name } => {
                     results.push(ExecutionResult::Ok);
-                    self.execute_explicit_block(Some(name), &mut iter, &mut results)?;
+                    self.execute_explicit_block(
+                        crate::TransactionMode::Deferred,
+                        Some(name),
+                        &mut iter,
+                        &mut results,
+                    )?;
                 }
                 Statement::Release { name } | Statement::RollbackTo { name } => {
                     return Err(EngineError::Execution(format!("no such savepoint: {name}")));
@@ -846,6 +851,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
     #[allow(clippy::too_many_lines)]
     fn execute_explicit_block<I>(
         &mut self,
+        mode: crate::TransactionMode,
         initial_savepoint: Option<String>,
         iter: &mut I,
         results: &mut Vec<ExecutionResult>,
@@ -864,10 +870,11 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
         let mut counters = self.session_counters;
         let spill_config = self.spill_config();
         let outcome = {
-            let rtx = self.tx_manager.begin_read()?;
-            let cookie = rtx.current_schema_cookie();
-            self.schema.refresh_from_pager(rtx.pager(), cookie)?;
-            let mut active = Some(ActiveDeferredTx::Read(rtx));
+            let mut active = Some(ActiveDeferredTx::start(
+                &mut self.tx_manager,
+                &mut self.schema,
+                mode,
+            )?);
             let mut end = BlockEnd::Unterminated;
             let mut insert_cache = InsertPlanCache::new();
             let mut insert_ops = Vec::new();
@@ -885,6 +892,12 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
             }
 
             for inner_stmt in iter {
+                if let Err(err) =
+                    ActiveDeferredTx::access(&mut active, &mut self.schema, &inner_stmt)
+                {
+                    end = BlockEnd::Failed(err);
+                    break;
+                }
                 if let Statement::Pragma {
                     ref schema,
                     ref name,

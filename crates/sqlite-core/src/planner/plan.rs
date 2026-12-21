@@ -798,7 +798,7 @@ impl PlanBuilder {
                 let mut used_outer = false;
                 Self::plan_query_expr(*query, catalog, &[], &[], &mut used_outer)
             }
-            Statement::Begin => Ok(LogicalPlan::Begin),
+            Statement::Begin(_) => Ok(LogicalPlan::Begin),
             Statement::Commit => Ok(LogicalPlan::Commit),
             Statement::Rollback => Ok(LogicalPlan::Rollback),
             Statement::Savepoint { name } => Ok(LogicalPlan::Savepoint(name)),
@@ -2111,6 +2111,7 @@ fn infer_projected_column_schema(
         unique: false,
         is_rowid_alias: false,
         default_value: sqlite_types::Value::Null,
+        default_expr: None,
         default_sql: None,
         collation,
         generated: None,
@@ -2515,6 +2516,7 @@ fn sqlite_schema_virtual_table() -> TableSchema {
         unique: false,
         is_rowid_alias: false,
         default_value: crate::Value::Null,
+        default_expr: None,
         default_sql: None,
         collation: sqlite_types::Collation::Binary,
         generated: None,
@@ -4476,6 +4478,7 @@ fn resolve_returning_items(
                 not_null: false,
                 unique: false,
                 default_value: crate::Value::Null,
+                default_expr: None,
                 default_sql: None,
                 generated: None,
             });

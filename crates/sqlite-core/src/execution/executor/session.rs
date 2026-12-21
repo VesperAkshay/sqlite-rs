@@ -95,9 +95,54 @@ pub(super) fn rollback_to_savepoint_on_tx<S: LockableStore + WritablePageStore, 
     Ok(())
 }
 
-impl<S: LockableStore + WritablePageStore, J: JournalStore> ActiveDeferredTx<'_, S, J> {
+impl<'tx, S: LockableStore + WritablePageStore, J: JournalStore> ActiveDeferredTx<'tx, S, J> {
+    pub(super) fn start(
+        manager: &'tx mut super::TransactionManager<S, J>,
+        schema: &mut SchemaState,
+        mode: crate::TransactionMode,
+    ) -> Result<Self, EngineError> {
+        if mode == crate::TransactionMode::Deferred {
+            return Ok(Self::Pending(manager));
+        }
+        let tx = manager.begin_write(mode == crate::TransactionMode::Exclusive)?;
+        schema.refresh_in_tx(&tx)?;
+        Ok(Self::Write(tx))
+    }
+
+    pub(super) fn access(
+        active: &mut Option<Self>,
+        schema: &mut SchemaState,
+        stmt: &Statement,
+    ) -> Result<(), EngineError> {
+        if !matches!(active, Some(Self::Pending(_)))
+            || matches!(
+                stmt,
+                Statement::Begin(_) | Statement::Commit | Statement::Rollback
+            )
+        {
+            return Ok(());
+        }
+        let Some(Self::Pending(manager)) = active.take() else {
+            unreachable!()
+        };
+        *active = Some(
+            if matches!(
+                stmt,
+                Statement::Select(_) | Statement::ExplainQueryPlan(_) | Statement::Pragma { .. }
+            ) {
+                let tx = manager.begin_read()?;
+                schema.refresh_from_pager(tx.pager(), tx.current_schema_cookie())?;
+                Self::Read(tx)
+            } else {
+                Self::start(manager, schema, crate::TransactionMode::Immediate)?
+            },
+        );
+        Ok(())
+    }
+
     pub(super) fn commit(self) -> Result<(), EngineError> {
         match self {
+            Self::Pending(_) => Ok(()),
             Self::Read(rtx) => {
                 rtx.commit()?;
                 Ok(())
@@ -111,6 +156,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> ActiveDeferredTx<'_,
 
     pub(super) fn rollback(self) -> Result<(), EngineError> {
         match self {
+            Self::Pending(_) => Ok(()),
             Self::Read(rtx) => {
                 rtx.rollback()?;
                 Ok(())
@@ -136,6 +182,13 @@ pub(super) fn upgrade_deferred_to_write<
         .take()
         .ok_or_else(|| EngineError::Execution("transaction already closed".to_owned()))?;
     match current {
+        ActiveDeferredTx::Pending(manager) => {
+            *active = Some(ActiveDeferredTx::start(
+                manager,
+                schema,
+                crate::TransactionMode::Immediate,
+            )?);
+        }
         ActiveDeferredTx::Write(wtx) => {
             *active = Some(ActiveDeferredTx::Write(wtx));
         }
@@ -254,6 +307,22 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> DeferredSession<'_, 
         self.tx.is_some()
     }
 
+    /// Number of open SQL savepoints.
+    #[must_use]
+    pub const fn savepoint_depth(&self) -> usize {
+        self.savepoints.len()
+    }
+    /// Optimizer statistics visible to the session.
+    #[must_use]
+    pub fn stats(&self) -> &DatabaseStats {
+        &self.schema.stats
+    }
+    /// Metrics for the last execution.
+    #[must_use]
+    pub fn last_execution_stats(&self) -> &ExecutionStats {
+        self.last_execution_stats
+    }
+
     /// Returns `(generation, read_mark, committed_db_pages)` while pinned as a WAL read snapshot.
     #[must_use]
     pub fn snapshot_info(&self) -> Option<(u64, u32, u32)> {
@@ -341,6 +410,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> DeferredSession<'_, 
                     "attempt to write a readonly database".to_owned(),
                 ));
             }
+            ActiveDeferredTx::access(&mut self.tx, self.schema, &stmt)?;
             if let Statement::Insert {
                 with: None,
                 conflict_action: ConflictAction::Abort,

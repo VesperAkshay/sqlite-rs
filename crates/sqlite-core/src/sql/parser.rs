@@ -259,8 +259,16 @@ impl Parser<'_> {
         } else if self.consume_keyword(Keyword::Select) {
             Ok(Statement::Select(Box::new(self.parse_query_expr(None)?)))
         } else if self.consume_keyword(Keyword::Begin) {
-            let _ = self.consume_keyword(Keyword::Transaction);
-            Ok(Statement::Begin)
+            let mode = if self.consume_keyword(Keyword::Immediate) {
+                crate::TransactionMode::Immediate
+            } else if self.consume_keyword(Keyword::Exclusive) {
+                crate::TransactionMode::Exclusive
+            } else {
+                self.consume_keyword(Keyword::Deferred);
+                crate::TransactionMode::Deferred
+            };
+            self.consume_keyword(Keyword::Transaction);
+            Ok(Statement::Begin(mode))
         } else if self.consume_keyword(Keyword::Commit) {
             let _ = self.consume_keyword(Keyword::Transaction);
             Ok(Statement::Commit)
@@ -775,6 +783,7 @@ impl Parser<'_> {
         let mut not_null = false;
         let mut unique = false;
         let mut default_value = None;
+        let mut default_expr = None;
         let mut default_sql = None;
         let mut collation = None;
         let mut checks = Vec::new();
@@ -823,8 +832,11 @@ impl Parser<'_> {
                 }
                 TokenKind::Keyword(Keyword::Default) => {
                     self.advance();
-                    let (lit, raw_dflt) = self.parse_default_literal()?;
-                    default_value = Some(lit);
+                    let (expr, raw_dflt) = self.parse_default(&col_name)?;
+                    (default_value, default_expr) = match expr {
+                        Expr::Literal(lit) => (Some(lit), None),
+                        other => (None, Some(Box::new(other))),
+                    };
                     default_sql = Some(raw_dflt);
                 }
                 TokenKind::Keyword(Keyword::References) => {
@@ -923,6 +935,7 @@ impl Parser<'_> {
                 unique,
                 default_value,
                 default_sql,
+                default_expr,
                 collation,
                 checks,
                 foreign_keys,
@@ -1064,60 +1077,94 @@ impl Parser<'_> {
         }
     }
 
-    fn parse_default_literal(&mut self) -> Result<(Literal, String), SqlError> {
+    fn parse_default(&mut self, column: &str) -> Result<(Expr, String), SqlError> {
         let wrapped = self.consume_kind(&TokenKind::LParen);
-        let inner_start = self.current_offset();
-        let offset = inner_start;
-        let lit = match self.advance().map(|t| t.kind.clone()) {
-            Some(TokenKind::Keyword(Keyword::Null)) => Literal::Null,
-            Some(TokenKind::Keyword(Keyword::True)) => Literal::Integer(1),
-            Some(TokenKind::Keyword(Keyword::False)) => Literal::Integer(0),
-            Some(TokenKind::Integer(n)) => Literal::Integer(n),
-            Some(TokenKind::Real(f)) => Literal::Real(f),
-            Some(TokenKind::String(s)) => Literal::Text(s),
-            Some(TokenKind::Blob(b)) => Literal::Blob(b),
-            Some(TokenKind::Plus) => match self.advance().map(|t| t.kind.clone()) {
-                Some(TokenKind::Integer(n)) => Literal::Integer(n),
-                Some(TokenKind::Real(f)) => Literal::Real(f),
-                _ => {
+        let start = if wrapped {
+            self.tokens[self.pos - 1].end
+        } else {
+            self.current_offset()
+        };
+        let expr = if wrapped {
+            let expr = self.parse_expr()?;
+            crate::sql::try_visit_expr(&expr, &mut |node| {
+                if matches!(
+                    node,
+                    Expr::Column { .. }
+                        | Expr::Parameter { .. }
+                        | Expr::ScalarSubquery(_)
+                        | Expr::Exists { .. }
+                        | Expr::InSubquery { .. }
+                        | Expr::Window(_)
+                        | Expr::Raise(_)
+                ) {
                     return Err(SqlError::new(
-                        offset,
-                        "Cannot add a column with non-constant default",
+                        start,
+                        format!("default value of column [{column}] is not constant"),
                     ));
                 }
-            },
-            Some(TokenKind::Minus) => match self.advance().map(|t| t.kind.clone()) {
-                Some(TokenKind::Integer(n)) => {
-                    let negated = n.checked_neg().ok_or_else(|| {
-                        SqlError::new(offset, "integer default literal out of i64 range")
-                    })?;
-                    Literal::Integer(negated)
+                Ok(true)
+            })?;
+            expr
+        } else {
+            match self.peek().map(|t| &t.kind) {
+                Some(
+                    TokenKind::Keyword(
+                        Keyword::CurrentTime
+                        | Keyword::CurrentTimestamp
+                        | Keyword::CurrentDate
+                        | Keyword::Null
+                        | Keyword::True
+                        | Keyword::False,
+                    )
+                    | TokenKind::String(_)
+                    | TokenKind::Blob(_)
+                    | TokenKind::Integer(_)
+                    | TokenKind::Real(_),
+                ) => self.parse_primary()?,
+                Some(TokenKind::Plus | TokenKind::Minus)
+                    if matches!(
+                        self.tokens.get(self.pos + 1).map(|t| &t.kind),
+                        Some(TokenKind::Integer(_) | TokenKind::Real(_))
+                    ) =>
+                {
+                    self.parse_prefix()?
                 }
-                Some(TokenKind::Real(f)) => Literal::Real(-f),
+                Some(TokenKind::Identifier(_)) => {
+                    Expr::Literal(Literal::Text(self.expect_identifier()?))
+                }
                 _ => {
-                    return Err(SqlError::new(
-                        offset,
-                        "Cannot add a column with non-constant default",
-                    ));
+                    return Err(
+                        self.error_here("expected DEFAULT literal or parenthesized expression")
+                    );
                 }
-            },
-            _ => {
-                return Err(SqlError::new(
-                    offset,
-                    "Cannot add a column with non-constant default",
-                ));
             }
         };
-        let inner_end = self
-            .pos
-            .checked_sub(1)
-            .and_then(|idx| self.tokens.get(idx))
-            .map_or(self.sql.len(), |t| t.end);
-        let raw_dflt = self.sql[inner_start..inner_end].trim().to_owned();
+        let end = if wrapped {
+            self.current_offset()
+        } else {
+            self.tokens[self.pos - 1].end
+        };
         if wrapped {
             self.expect_kind(&TokenKind::RParen)?;
         }
-        Ok((lit, raw_dflt))
+        // Keep signed literals available for reading old records after ADD COLUMN.
+        let expr = match expr {
+            Expr::Unary {
+                op: UnaryOp::Negate,
+                expr: inner,
+            } => match *inner {
+                Expr::Literal(Literal::Integer(i)) if i != i64::MIN => {
+                    Expr::Literal(Literal::Integer(-i))
+                }
+                Expr::Literal(Literal::Real(f)) => Expr::Literal(Literal::Real(-f)),
+                other => Expr::Unary {
+                    op: UnaryOp::Negate,
+                    expr: Box::new(other),
+                },
+            },
+            other => other,
+        };
+        Ok((expr, self.sql[start..end].trim().to_owned()))
     }
 
     fn expect_pragma_ident(&mut self) -> Result<String, SqlError> {
@@ -1889,11 +1936,11 @@ impl Parser<'_> {
 
     #[allow(clippy::too_many_lines)]
     fn parse_comparison(&mut self) -> Result<Expr, SqlError> {
-        let mut expr = self.parse_additive()?;
+        let mut expr = self.parse_bitwise()?;
 
         if self.consume_keyword(Keyword::Is) {
             let negated = self.consume_keyword(Keyword::Not);
-            let right = self.parse_additive()?;
+            let right = self.parse_bitwise()?;
             return Ok(if matches!(right, Expr::Literal(Literal::Null)) {
                 Expr::Unary {
                     op: if negated {
@@ -1918,9 +1965,9 @@ impl Parser<'_> {
 
         let negated = self.consume_keyword(Keyword::Not);
         if self.consume_keyword(Keyword::Between) {
-            let low = self.parse_additive()?;
+            let low = self.parse_bitwise()?;
             self.expect_keyword(Keyword::And)?;
-            let high = self.parse_additive()?;
+            let high = self.parse_bitwise()?;
             return Ok(Expr::Between {
                 expr: Box::new(expr),
                 low: Box::new(low),
@@ -1956,9 +2003,9 @@ impl Parser<'_> {
                 };
             }
         } else if self.consume_keyword(Keyword::Like) {
-            let pattern = self.parse_additive()?;
+            let pattern = self.parse_bitwise()?;
             let escape = if self.consume_keyword(Keyword::Escape) {
-                Some(Box::new(self.parse_additive()?))
+                Some(Box::new(self.parse_bitwise()?))
             } else {
                 None
             };
@@ -1970,7 +2017,7 @@ impl Parser<'_> {
                 is_glob: false,
             };
         } else if self.consume_keyword(Keyword::Glob) {
-            let pattern = self.parse_additive()?;
+            let pattern = self.parse_bitwise()?;
             expr = Expr::Like {
                 expr: Box::new(expr),
                 pattern: Box::new(pattern),
@@ -1994,7 +2041,7 @@ impl Parser<'_> {
 
         if let Some(op) = op {
             self.advance();
-            let right = self.parse_additive()?;
+            let right = self.parse_bitwise()?;
             expr = Expr::Binary {
                 left: Box::new(expr),
                 op,
@@ -2002,6 +2049,26 @@ impl Parser<'_> {
             };
         }
 
+        Ok(expr)
+    }
+
+    fn parse_bitwise(&mut self) -> Result<Expr, SqlError> {
+        let mut expr = self.parse_additive()?;
+        loop {
+            let op = match self.peek().map(|t| &t.kind) {
+                Some(TokenKind::ShiftLeft) => BinaryOp::ShiftLeft,
+                Some(TokenKind::ShiftRight) => BinaryOp::ShiftRight,
+                Some(TokenKind::BitAnd) => BinaryOp::BitAnd,
+                Some(TokenKind::BitOr) => BinaryOp::BitOr,
+                _ => break,
+            };
+            self.advance();
+            expr = Expr::Binary {
+                left: Box::new(expr),
+                op,
+                right: Box::new(self.parse_additive()?),
+            };
+        }
         Ok(expr)
     }
 
@@ -2030,6 +2097,7 @@ impl Parser<'_> {
             let op = match self.peek().map(|t| &t.kind) {
                 Some(TokenKind::Star) => BinaryOp::Mul,
                 Some(TokenKind::Slash) => BinaryOp::Div,
+                Some(TokenKind::Rem) => BinaryOp::Rem,
                 _ => break,
             };
             self.advance();
@@ -2057,15 +2125,7 @@ impl Parser<'_> {
     }
 
     fn parse_unary(&mut self) -> Result<Expr, SqlError> {
-        let mut expr = if self.consume_kind(&TokenKind::Minus) {
-            let inner = self.parse_unary()?;
-            Expr::Unary {
-                op: UnaryOp::Negate,
-                expr: Box::new(inner),
-            }
-        } else {
-            self.parse_primary()?
-        };
+        let mut expr = self.parse_prefix()?;
         while self.consume_keyword(Keyword::Collate) {
             let collation = self.expect_identifier()?;
             expr = Expr::Collate {
@@ -2073,6 +2133,33 @@ impl Parser<'_> {
                 collation,
             };
         }
+        Ok(expr)
+    }
+
+    fn parse_prefix(&mut self) -> Result<Expr, SqlError> {
+        let expr = if self.consume_kind(&TokenKind::BitNot) {
+            Expr::Unary {
+                op: UnaryOp::BitNot,
+                expr: Box::new(self.parse_prefix()?),
+            }
+        } else if self.consume_kind(&TokenKind::Plus) {
+            self.parse_prefix()?
+        } else if self.consume_kind(&TokenKind::Minus) {
+            if self
+                .peek()
+                .is_some_and(|t| &self.sql[t.start..t.end] == "9223372036854775808")
+            {
+                self.advance();
+                return Ok(Expr::Literal(Literal::Integer(i64::MIN)));
+            }
+            let inner = self.parse_prefix()?;
+            Expr::Unary {
+                op: UnaryOp::Negate,
+                expr: Box::new(inner),
+            }
+        } else {
+            self.parse_primary()?
+        };
         Ok(expr)
     }
 

@@ -638,6 +638,14 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
     /// read-only or [`StorageError::Busy`] if another writer is active.
     #[allow(clippy::too_many_lines)]
     pub fn begin(&mut self) -> Result<WriteTransaction<'_, S, J>, TransactionError> {
+        self.begin_write(false)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn begin_write(
+        &mut self,
+        exclusive: bool,
+    ) -> Result<WriteTransaction<'_, S, J>, TransactionError> {
         if !self.pager.store().is_writable() {
             return Err(TransactionError::Storage(StorageError::ReadOnly));
         }
@@ -686,6 +694,14 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
                 // Never sleep holding `Shared` while waiting for `Reserved`, or an
                 // active writer trying to escalate to `Exclusive` will deadlock.
                 self.pager.store_mut().acquire_lock(LockLevel::Reserved)?;
+                if exclusive && !self.is_wal_mode() {
+                    for level in [LockLevel::Pending, LockLevel::Exclusive] {
+                        self.pager.store_mut().acquire_lock_with_timeout(
+                            level,
+                            deadline.saturating_duration_since(Instant::now()),
+                        )?;
+                    }
+                }
                 Ok(())
             })();
 

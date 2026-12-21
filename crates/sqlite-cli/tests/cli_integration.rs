@@ -778,3 +778,23 @@ CREATE UNIQUE INDEX idx_items_active_name ON items(name) WHERE active = 1;
         "missing partial WHERE clause in:\n{out}"
     );
 }
+
+#[test]
+fn multiline_comments_and_quoted_semicolons_in_transactions() {
+    let (out, err) = run_in_process(
+        &[":memory:", "--mode", "list", "-noheader"],
+        "BEGIN DEFERRED;
+CREATE TABLE [t;] (
+`a;``b` INTEGER /*;
+comment */);
+INSERT INTO [t;] VALUES (5);
+COMMIT;
+BEGIN IMMEDIATE; SELECT `a;``b`&3 FROM [t;]; COMMIT;
+BEGIN EXCLUSIVE; ROLLBACK;
+",
+        false,
+    )
+    .unwrap();
+    assert!(err.is_empty(), "{err}");
+    assert_eq!(out.trim(), "1");
+}

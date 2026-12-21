@@ -515,14 +515,20 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
     /// # Errors
     /// Returns [`EngineError`] if acquiring a `Shared` lock or refreshing schema fails.
     pub fn begin_deferred(&mut self) -> Result<DeferredSession<'_, S, J>, EngineError> {
-        let rtx = self.tx_manager.begin_read()?;
-        let cookie = rtx.current_schema_cookie();
-        if let Err(err) = self.schema.refresh_from_pager(rtx.pager(), cookie) {
-            let _ = rtx.rollback();
-            return Err(err);
-        }
+        self.begin_transaction(crate::TransactionMode::Deferred)
+    }
+
+    /// Opens an interactive transaction using the requested SQL BEGIN mode.
+    ///
+    /// # Errors
+    /// Returns an error if the requested writer lock or schema cannot be acquired.
+    pub fn begin_transaction(
+        &mut self,
+        mode: crate::TransactionMode,
+    ) -> Result<DeferredSession<'_, S, J>, EngineError> {
+        let tx = ActiveDeferredTx::start(&mut self.tx_manager, &mut self.schema, mode)?;
         Ok(DeferredSession {
-            tx: Some(ActiveDeferredTx::Read(rtx)),
+            tx: Some(tx),
             schema: &mut self.schema,
             last_execution_stats: &mut self.last_execution_stats,
             session_counters: &mut self.session_counters,
@@ -965,6 +971,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
 }
 
 pub(super) enum ActiveDeferredTx<'tx, S: LockableStore + WritablePageStore, J: JournalStore> {
+    Pending(&'tx mut TransactionManager<S, J>),
     Read(ReadTransaction<'tx, S, J>),
     Write(WriteTransaction<'tx, S, J>),
 }

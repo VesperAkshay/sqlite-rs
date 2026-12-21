@@ -559,7 +559,9 @@ fn alter_error_guards_and_blob_validation() {
             .is_err()
     );
     assert!(db.execute("ALTER TABLE t ADD COLUMN rowid INT").is_err());
-    // Unconditional NOT NULL without non-NULL DEFAULT (even on empty table `other`).
+    // SQLite allows these defaults only while the table is empty.
+    db.execute("INSERT INTO other VALUES (1); INSERT INTO t(a) VALUES ('existing');")
+        .unwrap();
     assert!(
         db.execute("ALTER TABLE other ADD COLUMN req INT NOT NULL")
             .is_err()

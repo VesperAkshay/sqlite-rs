@@ -5,6 +5,10 @@ All notable changes to `sqlite-rs` are documented in this file.
 ## [Unreleased]
 
 ### Added
+- Phase 2.1 adds SQL transaction modes to the engine and CLI. Deferred transactions now wait for the first database access. Immediate transactions reserve a writer, and exclusive transactions also exclude readers in DELETE mode.
+- Inserts evaluate parenthesized expressions and UTC date/time defaults for omitted columns. ALTER TABLE checks for existing rows before accepting a non-constant default.
+- SQL now accepts block comments and bracketed identifiers alongside escaped backticks. The CLI preserves semicolons inside these identifiers.
+- Added remainder, bitwise AND, OR, complement, and signed shifts with SQLite precedence and type conversion.
 - **Pinned SQLite `3.54.1` Oracle & Continuous Differential/Fault CI (Phase 1.5):**
   - Added composite action `.github/actions/setup-sqlite/action.yml` downloading the official `sqlite-autoconf-3540100.tar.gz` (`3.54.1`), verifying its pinned SHA-256 (`926ef8d3eab93fbf6e06011901273eec076b25594a4e1cdadd50c987f4f6d64e`), compiling `sqlite3` natively with caching across Ubuntu, macOS, and Windows, exporting `SQLITE3_BIN`, and asserting `sqlite3 --version` starts with `3.54.1`.
   - Updated `upstream/UPSTREAM_REVISION` from `UNPINNED` to record the pinned CI oracle (`sqlite-3.54.1` + SHA-256) and local checkout reference.

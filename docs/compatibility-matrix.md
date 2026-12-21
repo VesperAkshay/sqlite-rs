@@ -1,11 +1,15 @@
 # SQLite Compatibility Matrix
 
-This matrix reflects capabilities verified in `sqlite-rs` `v0.8.0`. `sqlite-rs` is a Rust-native, SQLite-compatible embedded relational database engine—compatible with SQLite Format 3 files, `DELETE` rollback journals, and `WAL` mode—not a drop-in replacement for upstream `libsqlite3`'s complete SQL dialect or C API. Items below are categorized strictly by what is implemented and tested today against SQLite `3.54.1`.
+This matrix reflects capabilities verified in the `sqlite-rs` development tree. `sqlite-rs` is a Rust-native, SQLite-compatible embedded relational database engine—compatible with SQLite Format 3 files, `DELETE` rollback journals, and `WAL` mode—not a drop-in replacement for upstream `libsqlite3`'s complete SQL dialect or C API. Items below are categorized strictly by what is implemented and tested today against SQLite `3.54.1`.
 
 ## SQL, DDL & Maintenance
 
 | Feature | Status | Notes & Test Coverage |
 |---|---|---|
+| `BEGIN [DEFERRED / IMMEDIATE / EXCLUSIVE] [TRANSACTION]` | Implemented | Deferred snapshots start on first access. Immediate reserves a writer. Exclusive additionally blocks readers in DELETE mode. Use `Database::begin_transaction` across calls or complete a SQL block in one `execute` call. See `wal_concurrency`. |
+| `DEFAULT (expr)`, `CURRENT_DATE`, `CURRENT_TIME`, `CURRENT_TIMESTAMP` | Implemented | Evaluated on insert. Schema metadata retains the expression text. ADD COLUMN permits non-constant defaults on empty tables. References to columns, parameters and subqueries are rejected. |
+| Block comments and quoted identifiers | Implemented | Non-nested comments, doubled backticks and bracket names ending at the first closing bracket. See `cli_integration` and `phase21_syntax_ops.sqltest`. |
+| Remainder and bitwise operations | Implemented | `%` shares precedence with multiplication. AND, OR and shifts associate left below addition. Unary `~` complements a signed 64-bit integer. See `phase21_syntax_ops.sqltest`. |
 | `CREATE TABLE [IF NOT EXISTS]` (`INTEGER PRIMARY KEY [AUTOINCREMENT]`, `STRICT`, `WITHOUT ROWID`, `GENERATED ALWAYS AS` `VIRTUAL`/`STORED`, `CHECK`, `FOREIGN KEY`, `DEFAULT`, `PRIMARY KEY` / `UNIQUE`) | Implemented | Supports `sqlite_sequence` persistence, `rowid`/`_rowid_`/`oid` aliases, numeric/string/`NULL`/`X'...'` `DEFAULT`s, `STRICT` 6-type enforcement, DAG generated columns, clustered `WITHOUT ROWID` B-trees, and `sqlite_autoindex_*` constraints (`n71_*`, `n83_*`, `sqltest_runner`). |
 | `CREATE [UNIQUE] INDEX [IF NOT EXISTS]` (composite, partial `WHERE`, expression indexes, `ASC`/`DESC`, `BINARY`/`NOCASE`/`RTRIM`) & `REINDEX` | Implemented | Populates existing rows atomically; supports structural expression-index and partial-index planner matching, and `REINDEX` rebuilds (`n63a_*`, `n71_*`). |
 | `DROP TABLE [IF EXISTS]`, `DROP INDEX [IF EXISTS]`, `DROP VIEW [IF EXISTS]`, `DROP TRIGGER [IF EXISTS]` | Implemented | Removes schema/stats entries cleanly, cascades view/table triggers, and reclaims table, index, and overflow pages into Format 3 multi-trunk freelist chains (`drop_and_freelist`, `n72_triggers`, `sqltest_runner`). |

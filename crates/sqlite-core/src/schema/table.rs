@@ -36,6 +36,8 @@ pub struct ColumnSchema {
     pub default_value: Value,
     /// Uncoerced SQL representation of the `DEFAULT` value for `PRAGMA table_info`.
     pub default_sql: Option<String>,
+    /// Non-literal default evaluated for each inserted row.
+    pub default_expr: Option<Box<Expr>>,
     /// Declared column collation (`BINARY` default, `NOCASE`, or `RTRIM`).
     pub collation: Collation,
     /// Optional `GENERATED ALWAYS AS (...) [VIRTUAL | STORED]` definition.
@@ -95,6 +97,7 @@ impl ColumnSchema {
             is_rowid_alias,
             default_value,
             default_sql: def.default_sql,
+            default_expr: def.default_expr,
             collation,
             generated: def.generated,
         }

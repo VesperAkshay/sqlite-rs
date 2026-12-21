@@ -245,6 +245,7 @@ pub(super) fn fire_instead_of_triggers<S: LockableStore + WritablePageStore, J: 
                 not_null: false,
                 unique: false,
                 default_value: Value::Null,
+                default_expr: None,
                 default_sql: None,
                 collation: sqlite_types::Collation::Binary,
                 is_rowid_alias: false,

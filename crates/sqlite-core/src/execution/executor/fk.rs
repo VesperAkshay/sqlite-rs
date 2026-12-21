@@ -496,12 +496,12 @@ pub(super) fn enforce_parent_deletes<S: LockableStore + WritablePageStore, J: Jo
                             .iter()
                             .map(|&idx| {
                                 if fk.on_delete == ForeignKeyAction::SetNull {
-                                    Value::Null
+                                    Ok(Value::Null)
                                 } else {
-                                    child.columns[idx].default_value.clone()
+                                    super::dml::insert_default(&child.columns[idx])
                                 }
                             })
-                            .collect();
+                            .collect::<Result<_, _>>()?;
                         apply_child_fk_column_updates(
                             tx,
                             catalog,
@@ -599,12 +599,12 @@ pub(super) fn enforce_parent_updates<S: LockableStore + WritablePageStore, J: Jo
                             .iter()
                             .map(|&idx| {
                                 if fk.on_update == ForeignKeyAction::SetNull {
-                                    Value::Null
+                                    Ok(Value::Null)
                                 } else {
-                                    child.columns[idx].default_value.clone()
+                                    super::dml::insert_default(&child.columns[idx])
                                 }
                             })
-                            .collect();
+                            .collect::<Result<_, _>>()?;
                         apply_child_fk_column_updates_with_visited(
                             tx,
                             catalog,

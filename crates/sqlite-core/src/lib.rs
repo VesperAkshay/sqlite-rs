@@ -64,6 +64,7 @@ pub use execution::{
 };
 pub use planner::PlanError;
 pub use schema::{DatabaseStats, IndexStats, SchemaError, TableStats};
+pub use sql::ast::TransactionMode;
 pub use sqlite_journal::{
     FileJournalStore, JournalError, JournalStore, MemoryJournalStore, WalError, WalStore,
 };

@@ -97,6 +97,7 @@ pub enum Keyword {
     Ignore,
     /// `IMMEDIATE`
     Immediate,
+    Exclusive,
     /// `IN`
     In,
     /// `INDEX`
@@ -220,6 +221,7 @@ impl Keyword {
                 | Self::If
                 | Self::Ignore
                 | Self::Immediate
+                | Self::Exclusive
                 | Self::Initially
                 | Self::Key
                 | Self::Like
@@ -298,6 +300,19 @@ pub enum TokenKind {
     Star,
     /// `/`
     Slash,
+    /// SQL remainder.
+    Rem,
+    /// SQL bitwise AND.
+    BitAnd,
+    /// SQL bitwise OR.
+    BitOr,
+    /// SQL bitwise complement.
+    BitNot,
+    /// SQL left shift.
+    ShiftLeft,
+    /// SQL right shift.
+    ShiftRight,
+
     /// `||`
     Concat,
 }
@@ -331,6 +346,13 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>, SqlError> {
             continue;
         }
 
+        // SQLite treats a bare trailing /* as two operators.
+        if bytes[pos..].starts_with(b"/*") && pos + 2 < bytes.len() {
+            pos = input[pos + 2..]
+                .find("*/")
+                .map_or(bytes.len(), |end| pos + end + 4);
+            continue;
+        }
         // Skip `--` single-line SQL comments.
         if b == b'-' && bytes.get(pos + 1) == Some(&b'-') {
             pos += 2;
@@ -355,6 +377,15 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>, SqlError> {
                     let (ident, next_pos) = scan_quoted(input, pos, b)?;
                     pos = next_pos;
                     TokenKind::Identifier(ident)
+                }
+                b'[' => {
+                    let start = pos + 1;
+                    let end = input[start..]
+                        .find(']')
+                        .ok_or_else(|| SqlError::new(pos, "unterminated bracket identifier"))?
+                        + start;
+                    pos = end + 1;
+                    TokenKind::Identifier(input[start..end].to_owned())
                 }
                 b'?' | b':' | b'@' | b'$' => {
                     let (param, next_pos) = scan_parameter(input, pos)?;
@@ -412,6 +443,11 @@ fn scan_punctuation(bytes: &[u8], pos: usize) -> Option<(TokenKind, usize)> {
         b'-' => TokenKind::Minus,
         b'*' => TokenKind::Star,
         b'/' => TokenKind::Slash,
+        b'%' => TokenKind::Rem,
+        b'&' => TokenKind::BitAnd,
+        b'~' => TokenKind::BitNot,
+        b'<' if bytes.get(pos + 1) == Some(&b'<') => return Some((TokenKind::ShiftLeft, pos + 2)),
+        b'>' if bytes.get(pos + 1) == Some(&b'>') => return Some((TokenKind::ShiftRight, pos + 2)),
         b'=' => TokenKind::Eq,
         b'!' if bytes.get(pos + 1) == Some(&b'=') => return Some((TokenKind::Neq, pos + 2)),
         b'<' => match bytes.get(pos + 1) {
@@ -422,6 +458,7 @@ fn scan_punctuation(bytes: &[u8], pos: usize) -> Option<(TokenKind, usize)> {
         b'>' if bytes.get(pos + 1) == Some(&b'=') => return Some((TokenKind::Gte, pos + 2)),
         b'>' => TokenKind::Gt,
         b'|' if bytes.get(pos + 1) == Some(&b'|') => return Some((TokenKind::Concat, pos + 2)),
+        b'|' => TokenKind::BitOr,
         _ => return None,
     };
     Some((single, pos + 1))
@@ -538,17 +575,14 @@ fn scan_number(input: &str, start: usize) -> Result<(TokenKind, usize), SqlError
     }
 
     let slice = &input[start..pos];
-    if is_real {
-        let val = slice
-            .parse::<f64>()
-            .map_err(|_| SqlError::new(start, format!("invalid float literal '{slice}'")))?;
-        Ok((TokenKind::Real(val), pos))
-    } else {
-        let val = slice
-            .parse::<i64>()
-            .map_err(|_| SqlError::new(start, format!("invalid integer literal '{slice}'")))?;
-        Ok((TokenKind::Integer(val), pos))
+    if !is_real && let Ok(value) = slice.parse::<i64>() {
+        return Ok((TokenKind::Integer(value), pos));
     }
+    // SQLite promotes out-of-range decimal integer literals to REAL.
+    let value = slice
+        .parse::<f64>()
+        .map_err(|_| SqlError::new(start, format!("invalid float literal '{slice}'")))?;
+    Ok((TokenKind::Real(value), pos))
 }
 
 const fn is_ident_start(b: u8) -> bool {
@@ -643,6 +677,7 @@ fn keyword_from_str(word: &str) -> Option<Keyword> {
         "HAVING" => Some(Keyword::Having),
         "IF" => Some(Keyword::If),
         "IGNORE" => Some(Keyword::Ignore),
+        "EXCLUSIVE" => Some(Keyword::Exclusive),
         "IMMEDIATE" => Some(Keyword::Immediate),
         "IN" => Some(Keyword::In),
         "INDEX" => Some(Keyword::Index),

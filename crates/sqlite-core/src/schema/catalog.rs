@@ -1887,13 +1887,25 @@ impl Catalog {
                 &col_schema.data_type,
             )?;
         }
-        if col_schema.not_null
+        let null_default = col_schema.not_null
             && !col_schema.is_generated()
-            && matches!(col_schema.default_value, Value::Null)
-        {
-            return Err(SchemaError::InvalidAlterTable(
-                "Cannot add a NOT NULL column with default value NULL".to_owned(),
-            ));
+            && col_schema.default_expr.is_none()
+            && matches!(col_schema.default_value, Value::Null);
+        if null_default || col_schema.default_expr.is_some() {
+            let table = &self.tables[tbl_pos];
+            let populated = if table.without_rowid {
+                !tx.read_index(table.root_page)?.is_empty()
+            } else {
+                tx.max_table_rowid(table.root_page)?.is_some()
+            };
+            if populated {
+                let message = if null_default {
+                    "Cannot add a NOT NULL column with default value NULL"
+                } else {
+                    "Cannot add a column with non-constant default"
+                };
+                return Err(SchemaError::InvalidAlterTable(message.to_owned()));
+            }
         }
 
         let new_table_sql = rewrite_add_column_sql(&self.tables[tbl_pos].raw_sql, raw_col_def)?;

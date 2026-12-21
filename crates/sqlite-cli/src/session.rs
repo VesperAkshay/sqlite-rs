@@ -7,9 +7,9 @@ use std::path::Path;
 
 use sqlite_core::__internal::{Catalog, Statement, parse_statements};
 use sqlite_core::{
-    Database, DatabaseFile, DatabaseStats, EngineError, ExecutionResult, ExecutionStats,
-    FileJournalStore, JournalStore, LockableStore, MemoryJournalStore, MemoryPageStore, PageSize,
-    TransactionSession, WritablePageStore,
+    Database, DatabaseFile, DatabaseStats, DeferredSession, EngineError, ExecutionResult,
+    ExecutionStats, FileJournalStore, JournalStore, LockableStore, MemoryJournalStore,
+    MemoryPageStore, PageSize, TransactionMode, WritablePageStore,
 };
 
 use crate::dot::{
@@ -197,7 +197,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> CommandTarget for Da
 }
 
 impl<S: LockableStore + WritablePageStore, J: JournalStore> CommandTarget
-    for TransactionSession<'_, S, J>
+    for DeferredSession<'_, S, J>
 {
     fn catalog_ref(&self) -> &Catalog {
         self.catalog()
@@ -216,7 +216,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> CommandTarget
 enum StepFlow {
     Continue,
     Quit,
-    EnterTransaction(VecDeque<String>),
+    EnterTransaction(VecDeque<String>, Option<TransactionMode>),
 }
 
 fn exec_non_tx_sql<S: LockableStore + WritablePageStore, J: JournalStore, W: Write>(
@@ -326,7 +326,7 @@ fn run_db_stream_with_history<
             match run_dot_command(db, &line, out, err, config, interactive, history)? {
                 StepFlow::Continue => continue,
                 StepFlow::Quit => break,
-                StepFlow::EnterTransaction(_) => unreachable!("dot command cannot begin tx"),
+                StepFlow::EnterTransaction(..) => unreachable!("dot command cannot begin tx"),
             }
         }
 
@@ -341,10 +341,11 @@ fn run_db_stream_with_history<
             match run_statements_outer(db, queue, out, err, config, interactive, history)? {
                 StepFlow::Continue => break,
                 StepFlow::Quit => return Ok(()),
-                StepFlow::EnterTransaction(mut remaining) => {
+                StepFlow::EnterTransaction(mut remaining, mode) => {
                     let quit = run_tx_loop(
                         db,
                         &mut remaining,
+                        mode,
                         &mut sql_buf,
                         reader,
                         out,
@@ -392,11 +393,13 @@ fn run_statements_outer<
             }
         };
         match parsed.first() {
-            Some(Statement::Begin) => return Ok(StepFlow::EnterTransaction(stmts)),
+            Some(Statement::Begin(mode)) => {
+                return Ok(StepFlow::EnterTransaction(stmts, Some(*mode)));
+            }
             Some(Statement::Savepoint { .. }) => {
                 history.pop();
                 stmts.push_front(stmt_sql);
-                return Ok(StepFlow::EnterTransaction(stmts));
+                return Ok(StepFlow::EnterTransaction(stmts, None));
             }
             _ => {}
         }
@@ -426,6 +429,7 @@ fn run_tx_loop<
 >(
     db: &mut Database<S, J>,
     pending: &mut VecDeque<String>,
+    mode: Option<TransactionMode>,
     sql_buf: &mut String,
     reader: &mut R,
     out: &mut W,
@@ -434,91 +438,88 @@ fn run_tx_loop<
     interactive: bool,
     history: &mut Vec<String>,
 ) -> Result<bool, CliError> {
-    let started_with_savepoint = pending.front().is_some_and(|s| {
-        parse_statements(s)
-            .is_ok_and(|stmts| matches!(stmts.first(), Some(Statement::Savepoint { .. })))
-    });
+    let started_with_savepoint = mode.is_none();
     let mut quit_requested = false;
-    let outcome = db.with_transaction(|tx_sess| {
-        let mut line = String::new();
-        loop {
-            while let Some(stmt_sql) = pending.pop_front() {
-                history.push(stmt_sql.clone());
-                if let Err(e) = exec_in_session(tx_sess, &stmt_sql, config, out) {
-                    let diag = format_sql_diagnostic(&stmt_sql, &e);
+    let mut session = db.begin_transaction(mode.unwrap_or_default())?;
+    let tx_sess = &mut session;
+    let mut line = String::new();
+    loop {
+        while let Some(stmt_sql) = pending.pop_front() {
+            history.push(stmt_sql.clone());
+            if let Err(e) = exec_in_session(tx_sess, &stmt_sql, config, out) {
+                let diag = format_sql_diagnostic(&stmt_sql, &e);
+                if interactive {
+                    writeln!(err, "Error: {diag}")
+                        .map_err(|io| EngineError::Execution(io.to_string()))?;
+                } else {
+                    return Err(CliError::SqlDiagnostic(diag));
+                }
+            }
+            if !tx_sess.is_active() {
+                return Ok(false);
+            }
+            if started_with_savepoint && tx_sess.savepoint_depth() == 0 {
+                session.commit()?;
+                return Ok(false);
+            }
+        }
+
+        if interactive {
+            let prompt = if sql_buf.trim().is_empty() {
+                "sqlite-rs*> "
+            } else {
+                "   ...> "
+            };
+            write!(out, "{prompt}").map_err(|io| EngineError::Execution(io.to_string()))?;
+            out.flush()
+                .map_err(|io| EngineError::Execution(io.to_string()))?;
+        }
+
+        line.clear();
+        let bytes = reader
+            .read_line(&mut line)
+            .map_err(|io| EngineError::Execution(io.to_string()))?;
+        if bytes == 0 {
+            if !sql_buf.trim().is_empty() {
+                let trailing = std::mem::take(sql_buf);
+                history.push(trailing.clone());
+                if let Err(e) = exec_in_session(tx_sess, &trailing, config, out) {
+                    let diag = format_sql_diagnostic(&trailing, &e);
                     if interactive {
                         writeln!(err, "Error: {diag}")
                             .map_err(|io| EngineError::Execution(io.to_string()))?;
                     } else {
-                        return Err(EngineError::Execution(diag));
+                        return Err(CliError::SqlDiagnostic(diag));
                     }
                 }
-                if !tx_sess.is_active()
-                    || (started_with_savepoint && tx_sess.savepoint_depth() == 0)
-                {
-                    return Ok(());
-                }
             }
-
-            if interactive {
-                let prompt = if sql_buf.trim().is_empty() {
-                    "sqlite-rs*> "
-                } else {
-                    "   ...> "
-                };
-                write!(out, "{prompt}").map_err(|io| EngineError::Execution(io.to_string()))?;
-                out.flush()
-                    .map_err(|io| EngineError::Execution(io.to_string()))?;
+            if tx_sess.is_active() {
+                let _ = tx_sess.execute("ROLLBACK;");
             }
-
-            line.clear();
-            let bytes = reader
-                .read_line(&mut line)
-                .map_err(|io| EngineError::Execution(io.to_string()))?;
-            if bytes == 0 {
-                if !sql_buf.trim().is_empty() {
-                    let trailing = std::mem::take(sql_buf);
-                    history.push(trailing.clone());
-                    if let Err(e) = exec_in_session(tx_sess, &trailing, config, out) {
-                        let diag = format_sql_diagnostic(&trailing, &e);
-                        if interactive {
-                            writeln!(err, "Error: {diag}")
-                                .map_err(|io| EngineError::Execution(io.to_string()))?;
-                        } else {
-                            return Err(EngineError::Execution(diag));
-                        }
-                    }
-                }
-                if tx_sess.is_active() {
-                    let _ = tx_sess.execute("ROLLBACK;");
-                }
-                break;
-            }
-
-            if sql_buf.trim().is_empty() && line.trim_start().starts_with('.') {
-                let trimmed_dot = line.trim();
-                if !trimmed_dot.eq_ignore_ascii_case(".history") {
-                    history.push(trimmed_dot.to_owned());
-                }
-                match run_dot_in_tx(tx_sess, &line, out, err, config, interactive, history)
-                    .map_err(|ce| EngineError::Execution(ce.to_string()))?
-                {
-                    StepFlow::Quit => {
-                        quit_requested = true;
-                        let _ = tx_sess.execute("ROLLBACK;");
-                        break;
-                    }
-                    StepFlow::Continue | StepFlow::EnterTransaction(_) => continue,
-                }
-            }
-
-            sql_buf.push_str(&line);
-            pending.extend(drain_complete_statements(sql_buf));
+            break;
         }
-        Ok(())
-    });
 
-    outcome?;
+        if sql_buf.trim().is_empty() && line.trim_start().starts_with('.') {
+            let trimmed_dot = line.trim();
+            if !trimmed_dot.eq_ignore_ascii_case(".history") {
+                history.push(trimmed_dot.to_owned());
+            }
+            match run_dot_in_tx(tx_sess, &line, out, err, config, interactive, history)
+                .map_err(|ce| EngineError::Execution(ce.to_string()))?
+            {
+                StepFlow::Quit => {
+                    quit_requested = true;
+                    let _ = tx_sess.execute("ROLLBACK;");
+                    break;
+                }
+                StepFlow::Continue | StepFlow::EnterTransaction(..) => continue,
+            }
+        }
+
+        sql_buf.push_str(&line);
+        pending.extend(drain_complete_statements(sql_buf));
+    }
+
     Ok(quit_requested)
 }
 
@@ -710,8 +711,7 @@ pub fn drain_complete_statements(buf: &mut String) -> Vec<String> {
     let mut statements = Vec::new();
     let mut stmt_start = 0usize;
     let mut i = 0usize;
-    let mut in_single = false;
-    let mut in_double = false;
+    let mut quote = None;
     let mut in_line_comment = false;
     let mut in_block_comment = false;
     let mut trigger = TriggerBodyTracker::default();
@@ -734,38 +734,19 @@ pub fn drain_complete_statements(buf: &mut String) -> Vec<String> {
             }
             continue;
         }
-        if in_single {
-            if b == b'\'' {
-                if bytes.get(i + 1) == Some(&b'\'') {
+        if let Some(end) = quote {
+            if b == end {
+                if end != b']' && bytes.get(i + 1) == Some(&end) {
                     i += 2;
-                } else {
-                    in_single = false;
-                    i += 1;
+                    continue;
                 }
-            } else {
-                i += 1;
+                quote = None;
             }
-            continue;
-        }
-        if in_double {
-            if b == b'"' {
-                if bytes.get(i + 1) == Some(&b'"') {
-                    i += 2;
-                } else {
-                    in_double = false;
-                    i += 1;
-                }
-            } else {
-                i += 1;
-            }
-            continue;
-        }
-
-        if b == b'\'' {
-            in_single = true;
             i += 1;
-        } else if b == b'"' {
-            in_double = true;
+            continue;
+        }
+        if matches!(b, b'\'' | b'"' | b'`' | b'[') {
+            quote = Some(if b == b'[' { b']' } else { b });
             i += 1;
         } else if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
             in_line_comment = true;

@@ -638,7 +638,7 @@ impl<'a> Row<'a> {
 
 pub(crate) fn validate_preparable_statement(stmt: &Statement) -> Result<(), EngineError> {
     match stmt {
-        Statement::Begin
+        Statement::Begin(_)
         | Statement::Commit
         | Statement::Rollback
         | Statement::Savepoint { .. }
@@ -711,7 +711,7 @@ fn statement_contains_parameter(stmt: &Statement) -> bool {
         | Statement::DropView { .. }
         | Statement::DropTrigger { .. }
         | Statement::AlterTable { .. }
-        | Statement::Begin
+        | Statement::Begin(_)
         | Statement::Commit
         | Statement::Rollback
         | Statement::Savepoint { .. }

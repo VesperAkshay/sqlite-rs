@@ -891,6 +891,10 @@ fn eval_unary<'a, R: BorrowedRowAccess<'a>>(
             None => ValueRef::Null,
             Some(flag) => ValueRef::Integer(i64::from(!flag)),
         },
+        UnaryOp::BitNot => match val.as_ref() {
+            ValueRef::Null => ValueRef::Null,
+            v => ValueRef::Integer(!cast_to_i64(v)),
+        },
         UnaryOp::Negate => return Ok(negate_value_ref(val.as_ref())),
     }))
 }
@@ -1970,7 +1974,56 @@ fn parse_leading_f64(s: &str) -> Option<f64> {
     s.trim().parse::<f64>().ok()
 }
 
+// OP_Remainder uses integer prefixes for operands but numeric types for its result.
+fn uses_real_math(value: ValueRef<'_>) -> bool {
+    let text = match value {
+        ValueRef::Real(_) => return true,
+        ValueRef::Text(s) => s,
+        ValueRef::Blob(b) => std::str::from_utf8(b)
+            .unwrap_or_else(|e| std::str::from_utf8(&b[..e.valid_up_to()]).unwrap_or("")),
+        _ => return false,
+    }
+    .trim_start();
+    parse_prefix_f64(text).is_some_and(|(_, len)| text[..len].parse::<i64>().is_err())
+}
+
 fn eval_arithmetic_ref(lhs: ValueRef<'_>, op: BinaryOp, rhs: ValueRef<'_>) -> ValueRef<'static> {
+    if matches!(
+        op,
+        BinaryOp::Rem
+            | BinaryOp::BitAnd
+            | BinaryOp::BitOr
+            | BinaryOp::ShiftLeft
+            | BinaryOp::ShiftRight
+    ) {
+        let (x, y) = (cast_to_i64(lhs), cast_to_i64(rhs));
+        return ValueRef::Integer(match op {
+            BinaryOp::BitAnd => x & y,
+            BinaryOp::BitOr => x | y,
+            BinaryOp::Rem => {
+                if y == 0 {
+                    return ValueRef::Null;
+                }
+                let rem = x.wrapping_rem(y);
+                if uses_real_math(lhs) || uses_real_math(rhs) {
+                    #[allow(clippy::cast_precision_loss)]
+                    return ValueRef::Real(rem as f64);
+                }
+                rem
+            }
+            _ => {
+                let left = (op == BinaryOp::ShiftLeft) != (y < 0);
+                let count = y.unsigned_abs();
+                if count >= 64 {
+                    if !left && x < 0 { -1 } else { 0 }
+                } else if left {
+                    x << count
+                } else {
+                    x >> count
+                }
+            }
+        });
+    }
     let a = parse_numeric_ref(lhs).unwrap_or(Numeric::Int(0));
     let b = parse_numeric_ref(rhs).unwrap_or(Numeric::Int(0));
 
@@ -2049,6 +2102,7 @@ mod tests {
                 unique: false,
                 is_rowid_alias: false,
                 default_value: Value::Null,
+                default_expr: None,
                 default_sql: None,
                 collation: sqlite_types::Collation::Binary,
                 generated: None,
@@ -2063,6 +2117,7 @@ mod tests {
                 unique: false,
                 is_rowid_alias: false,
                 default_value: Value::Null,
+                default_expr: None,
                 default_sql: None,
                 collation: sqlite_types::Collation::Binary,
                 generated: None,

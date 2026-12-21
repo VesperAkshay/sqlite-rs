@@ -340,6 +340,7 @@ fn append_pseudo_rowid_bound_cols(
                     not_null: false,
                     unique: false,
                     default_value: Value::Null,
+                    default_expr: None,
                     default_sql: None,
                     generated: None,
                 },
@@ -475,6 +476,31 @@ pub(super) fn finalize_and_validate_insert_row(
     validate_insert_row_constraints(schema, rowid_alias_idx, rowid, coerced)
 }
 
+pub(super) fn insert_default(col: &ColumnSchema) -> Result<Value, EngineError> {
+    if let Some(expr) = &col.default_expr {
+        let value = eval_expr_with_params(expr, &[], &[], &[], &[])?;
+        Ok(apply_value_affinity(col.affinity, value))
+    } else {
+        Ok(col.default_value.clone())
+    }
+}
+
+fn insert_defaults(target: &ResolvedInsertTarget) -> Result<Vec<Value>, EngineError> {
+    target
+        .schema
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(idx, col)| {
+            if col.default_expr.is_some() && target.column_mapping.contains(&idx) {
+                Ok(Value::Null)
+            } else {
+                insert_default(col)
+            }
+        })
+        .collect()
+}
+
 fn coerce_values_row(
     schema: &TableSchema,
     row_exprs: &[Option<Expr>],
@@ -484,7 +510,7 @@ fn coerce_values_row(
     for (col_idx, (col, maybe_expr)) in schema.columns.iter().zip(row_exprs).enumerate() {
         let raw_val = match maybe_expr {
             Some(expr) => eval_expr_with_params(expr, &schema.columns, &[], &[], params)?,
-            None => col.default_value.clone(),
+            None => insert_default(col)?,
         };
         coerced.push(coerce_column_value(schema, col_idx, raw_val)?);
     }
@@ -500,11 +526,7 @@ fn coerce_select_row(
     src_row: Vec<Value>,
 ) -> Result<Vec<Value>, EngineError> {
     let schema = &target.schema;
-    let mut coerced: Vec<Value> = schema
-        .columns
-        .iter()
-        .map(|col| col.default_value.clone())
-        .collect();
+    let mut coerced = insert_defaults(target)?;
     let mut explicit_rowid: Option<Value> = None;
     for (&col_idx, raw_val) in target.column_mapping.iter().zip(src_row) {
         if col_idx == usize::MAX {
@@ -693,16 +715,17 @@ fn substitute_not_null_defaults(
     schema: &TableSchema,
     rowid_alias_idx: Option<usize>,
     row: &mut [Value],
-) {
+) -> Result<(), EngineError> {
     for (idx, col) in schema.columns.iter().enumerate() {
         if Some(idx) != rowid_alias_idx
             && col.not_null
             && matches!(row[idx], Value::Null)
-            && !matches!(col.default_value, Value::Null)
+            && col.default_sql.is_some()
         {
-            row[idx] = col.default_value.clone();
+            row[idx] = insert_default(col)?;
         }
     }
+    Ok(())
 }
 
 pub(super) fn eval_returning_row(
@@ -734,6 +757,7 @@ pub(super) fn eval_returning_row(
                 not_null: false,
                 unique: false,
                 default_value: Value::Null,
+                default_expr: None,
                 default_sql: None,
                 generated: None,
             });
@@ -1279,7 +1303,7 @@ fn execute_insert_rows_with_policy<S: LockableStore + WritablePageStore, J: Jour
                 }
             }
             if plan.conflict_action == ConflictAction::Replace {
-                substitute_not_null_defaults(schema, target.rowid_alias_idx, &mut coerced);
+                substitute_not_null_defaults(schema, target.rowid_alias_idx, &mut coerced)?;
             }
             let rowid = if schema.without_rowid {
                 if let Err(err) =
@@ -1537,11 +1561,7 @@ pub(super) fn execute_insert_direct<S: LockableStore + WritablePageStore, J: Jou
     let schema = &target.schema;
     execute_insert_rows(tx, target, rows.len(), ops, last_rowid_out, |row_idx| {
         let row_exprs = &rows[row_idx];
-        let mut coerced: Vec<Value> = schema
-            .columns
-            .iter()
-            .map(|col| col.default_value.clone())
-            .collect();
+        let mut coerced = insert_defaults(target)?;
         let mut explicit_rowid: Option<Value> = None;
         for (&col_idx, expr) in target.column_mapping.iter().zip(row_exprs) {
             let raw_val = eval_expr_with_params(expr, &schema.columns, &[], &[], &[])?;
@@ -2434,7 +2454,7 @@ pub(super) fn execute_update<S: LockableStore + WritablePageStore, J: JournalSto
                 }
             }
             if plan.conflict_action == ConflictAction::Replace {
-                substitute_not_null_defaults(&plan.schema, rowid_alias_idx, &mut updated);
+                substitute_not_null_defaults(&plan.schema, rowid_alias_idx, &mut updated)?;
             }
             let new_rowid = if let Some(alias_idx) = rowid_alias_idx {
                 match updated[alias_idx] {

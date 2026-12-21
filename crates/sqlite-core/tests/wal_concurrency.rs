@@ -330,3 +330,111 @@ fn wal_vacuum_acquires_l1_and_releases_on_completion_and_contention() {
     drop(db_a);
     cleanup(&db_path);
 }
+
+#[test]
+fn begin_modes_control_snapshot_and_writer_locks() {
+    use sqlite_core::{StorageError, TransactionMode};
+    let busy = |error: EngineError| {
+        assert!(
+            matches!(
+                error,
+                EngineError::Transaction(TransactionError::Storage(StorageError::Busy))
+            ),
+            "{error:?}"
+        );
+    };
+    for journal in ["DELETE", "WAL"] {
+        let path = temp_db_path(journal);
+        {
+            let mut a = Database::create(&path, PageSize::new(4096).unwrap()).unwrap();
+            a.execute(&format!(
+                "PRAGMA journal_mode={journal}; CREATE TABLE t(v INTEGER);"
+            ))
+            .unwrap();
+            let mut b = Database::open(&path).unwrap();
+            b.execute("PRAGMA busy_timeout=0;").unwrap();
+            let mut lazy = a.begin_deferred().unwrap();
+            assert!(lazy.snapshot_info().is_none());
+            b.execute("INSERT INTO t VALUES (1);").unwrap();
+            assert_eq!(
+                lazy.query("SELECT v FROM t").unwrap().rows,
+                vec![vec![Value::Integer(1)]]
+            );
+            if journal == "WAL" {
+                b.execute("INSERT INTO t VALUES (2);").unwrap();
+                assert_eq!(lazy.query("SELECT v FROM t").unwrap().rows.len(), 1);
+            }
+            lazy.rollback().unwrap();
+            let mut writer = a.begin_deferred().unwrap();
+            writer.execute("INSERT INTO t VALUES (3)").unwrap();
+            busy(b.execute("BEGIN IMMEDIATE; COMMIT;").unwrap_err());
+            b.execute("PRAGMA busy_timeout=40;").unwrap();
+            let start = std::time::Instant::now();
+            busy(b.execute("BEGIN IMMEDIATE; COMMIT;").unwrap_err());
+            assert!(start.elapsed() >= Duration::from_millis(35));
+            b.execute("PRAGMA busy_timeout=0;").unwrap();
+            writer.rollback().unwrap();
+            for mode in [TransactionMode::Immediate, TransactionMode::Exclusive] {
+                let tx = a.begin_transaction(mode).unwrap();
+                b.execute("BEGIN DEFERRED; COMMIT;").unwrap();
+                busy(b.execute("BEGIN IMMEDIATE; COMMIT;").unwrap_err());
+                busy(b.execute("BEGIN EXCLUSIVE; ROLLBACK;").unwrap_err());
+                if mode == TransactionMode::Exclusive && journal == "DELETE" {
+                    busy(b.query("SELECT * FROM t").unwrap_err());
+                } else {
+                    assert_eq!(
+                        b.query("SELECT * FROM t").unwrap().rows.len(),
+                        if journal == "WAL" { 2 } else { 1 }
+                    );
+                }
+                tx.rollback().unwrap();
+                b.execute("BEGIN IMMEDIATE; COMMIT;").unwrap();
+            }
+        }
+        cleanup(&path);
+    }
+}
+
+#[test]
+fn expression_defaults_and_quoted_schema_survive_reopen() {
+    let path = temp_db_path("default_reopen");
+    {
+        let mut db = Database::create(&path, PageSize::new(4096).unwrap()).unwrap();
+        db.execute(
+            "CREATE TABLE [t space] ([key] INTEGER, `v``x` INTEGER DEFAULT (7 /* mask */ & 3));
+                    ALTER TABLE [t space] ADD COLUMN [ts] TEXT DEFAULT CURRENT_TIMESTAMP;
+                    ALTER TABLE [t space] RENAME COLUMN [key] TO [new key];",
+        )
+        .unwrap();
+    }
+    {
+        let mut db = Database::open(&path).unwrap();
+        db.execute(
+            "INSERT INTO [t space] ([new key]) SELECT 1;
+                    INSERT INTO [t space] ([new key]) VALUES(2);
+                    INSERT INTO [t space] DEFAULT VALUES;",
+        )
+        .unwrap();
+        assert_eq!(
+            db.query("SELECT `v``x`, length([ts]) FROM [t space]")
+                .unwrap()
+                .rows,
+            vec![vec![Value::Integer(3), Value::Integer(19)]; 3]
+        );
+        let err = db
+            .execute("ALTER TABLE [t space] ADD COLUMN bad DEFAULT (1+2)")
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Cannot add a column with non-constant default")
+        );
+        assert_eq!(
+            db.query("SELECT 42 /* unfinished").unwrap().rows[0][0],
+            Value::Integer(42)
+        );
+        for sql in ["SELECT 42 /*", "SELECT `unfinished", "SELECT [unfinished"] {
+            assert!(db.query(sql).is_err());
+        }
+    }
+    cleanup(&path);
+}
