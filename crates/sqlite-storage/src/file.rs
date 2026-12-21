@@ -291,6 +291,60 @@ pub trait WritablePageStore: PageStore {
     /// Returns [`StorageError::ReadOnly`] if opened read-only or
     /// [`StorageError::Io`] on sync failure.
     fn sync(&mut self) -> Result<(), StorageError>;
+
+    /// Synchronizes the parent directory containing the database file so newly
+    /// created directory entries become durable on Unix.
+    ///
+    /// Defaults to a no-op for in-memory or custom stores without a directory.
+    /// On non-Unix platforms (e.g. Windows), this is an intentional no-op
+    /// matching SQLite's Windows VFS.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Io`] if opening or syncing the parent directory
+    /// fails on Unix.
+    fn sync_parent_dir(&mut self) -> Result<(), StorageError> {
+        Ok(())
+    }
+}
+
+/// Synchronizes the parent directory containing `path` to durable storage.
+///
+/// On Unix, maps `None` or empty `path.parent()` to `.`, opens the directory
+/// with [`File::open`], and calls [`File::sync_all`].
+///
+/// On non-Unix platforms (Windows), this is an intentional no-op because
+/// Windows does not support `FlushFileBuffers` on directory handles and
+/// `File::open(dir)` returns `ERROR_ACCESS_DENIED`, matching SQLite's Windows
+/// VFS (`os_win.c`).
+///
+/// # Errors
+///
+/// Returns [`StorageError::Io`] if opening or syncing the directory fails on Unix.
+#[cfg(unix)]
+pub fn sync_parent_dir(path: &Path) -> Result<(), StorageError> {
+    let dir = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let dir_file = File::open(dir)?;
+    dir_file.sync_all()?;
+    Ok(())
+}
+
+/// Synchronizes the parent directory containing `path` to durable storage.
+///
+/// Intentional no-op on non-Unix platforms (Windows): Windows does not support
+/// `FlushFileBuffers` on directory handles and `File::open(dir)` returns
+/// `ERROR_ACCESS_DENIED`, matching SQLite's Windows VFS (`os_win.c`).
+///
+/// # Errors
+///
+/// Never returns an error on non-Unix platforms.
+#[cfg(not(unix))]
+#[allow(clippy::unnecessary_wraps)]
+pub fn sync_parent_dir(_path: &Path) -> Result<(), StorageError> {
+    Ok(())
 }
 
 /// Handle to a SQLite database file on disk.
@@ -334,6 +388,7 @@ impl DatabaseFile {
             file.write_all(&page1)?;
             file.sync_all()?;
         }
+        sync_parent_dir(path.as_ref())?;
         Self::open_read_write(path)
     }
 
@@ -1011,6 +1066,16 @@ impl WritablePageStore for DatabaseFile {
         file.sync_all()?;
         Ok(())
     }
+
+    fn sync_parent_dir(&mut self) -> Result<(), StorageError> {
+        if !self.writable {
+            return Err(StorageError::ReadOnly);
+        }
+        match &self.lock_key {
+            LockKey::File(path) => sync_parent_dir(path),
+            LockKey::Memory(_) => Ok(()),
+        }
+    }
 }
 
 fn patch_header_page_count(header: &mut [u8], new_page_count: u32) {
@@ -1497,6 +1562,27 @@ impl WritablePageStore for MemoryPageStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sync_parent_dir_handles_relative_and_nested_paths() {
+        // Relative filename where `Path::parent()` returns `Some("")`.
+        sync_parent_dir(Path::new("test.db"))
+            .expect("sync_parent_dir should map empty parent to '.'");
+
+        // Nested directory path.
+        let dir = std::env::temp_dir().join(format!(
+            "sqlite_rs_dir_sync_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let nested = dir.join("nested.db");
+        let db = DatabaseFile::create(&nested, PageSize::new(4096).unwrap()).unwrap();
+        drop(db);
+        sync_parent_dir(&nested).expect("sync_parent_dir should succeed on nested path");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn opens_record_oracle_and_reads_exact_pages() {

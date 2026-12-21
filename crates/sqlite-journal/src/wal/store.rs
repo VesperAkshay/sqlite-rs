@@ -135,6 +135,26 @@ pub trait WalStore {
     /// Returns [`WalError`] on sync failure.
     fn sync(&mut self) -> Result<(), WalError>;
 
+    /// Returns `true` if this WAL file was newly created and its parent directory
+    /// has not yet been synced.
+    fn needs_dir_sync(&self) -> bool {
+        false
+    }
+
+    /// Synchronizes the parent directory containing the WAL file so a newly
+    /// created `-wal` entry is durable on Unix, clearing [`Self::needs_dir_sync`].
+    ///
+    /// Defaults to a no-op for in-memory or custom stores. On non-Unix
+    /// platforms (Windows), this is an intentional no-op matching SQLite's
+    /// Windows VFS.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WalError`] if opening or syncing the parent directory fails on Unix.
+    fn sync_dir(&mut self) -> Result<(), WalError> {
+        Ok(())
+    }
+
     /// Truncates the WAL file to `new_len` bytes when longer.
     ///
     /// # Errors
@@ -254,6 +274,7 @@ struct CachedWalFile {
     file: File,
     writable: bool,
     cached_len: Option<u64>,
+    needs_dir_sync: bool,
     #[cfg(unix)]
     dev: u64,
     #[cfg(unix)]
@@ -277,12 +298,12 @@ impl CachedWalFile {
     fn open_for_read(path: &Path) -> Result<Option<Self>, WalError> {
         wp_wal_open();
         match OpenOptions::new().read(true).write(true).open(path) {
-            Ok(file) => Self::wrap(file, true).map(Some),
+            Ok(file) => Self::wrap(file, true, false).map(Some),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
                 wp_wal_open();
                 match File::open(path) {
-                    Ok(file) => Self::wrap(file, false).map(Some),
+                    Ok(file) => Self::wrap(file, false, false).map(Some),
                     Err(e2) if e2.kind() == std::io::ErrorKind::NotFound => Ok(None),
                     Err(e2) => Err(map_wal_io_err(path, e2)),
                 }
@@ -293,17 +314,37 @@ impl CachedWalFile {
 
     fn open_for_write(path: &Path, create: bool) -> Result<Self, WalError> {
         wp_wal_open();
-        let file = OpenOptions::new()
-            .create(create)
-            .read(true)
-            .write(true)
-            .open(path)
-            .map_err(|err| map_wal_io_err(path, err))?;
-        Self::wrap(file, true)
+        let (file, created) = if create {
+            match OpenOptions::new()
+                .create_new(true)
+                .read(true)
+                .write(true)
+                .open(path)
+            {
+                Ok(file) => (file, true),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let file = OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open(path)
+                        .map_err(|e| map_wal_io_err(path, e))?;
+                    (file, false)
+                }
+                Err(err) => return Err(map_wal_io_err(path, err)),
+            }
+        } else {
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path)
+                .map_err(|err| map_wal_io_err(path, err))?;
+            (file, false)
+        };
+        Self::wrap(file, true, created)
     }
 
     #[cfg(unix)]
-    fn wrap(file: File, writable: bool) -> Result<Self, WalError> {
+    fn wrap(file: File, writable: bool, needs_dir_sync: bool) -> Result<Self, WalError> {
         use std::os::unix::fs::MetadataExt;
         wp_wal_stat();
         let meta = file.metadata()?;
@@ -311,6 +352,7 @@ impl CachedWalFile {
             file,
             writable,
             cached_len: Some(meta.len()),
+            needs_dir_sync,
             dev: meta.dev(),
             ino: meta.ino(),
         })
@@ -318,11 +360,12 @@ impl CachedWalFile {
 
     #[cfg(not(unix))]
     #[allow(clippy::unnecessary_wraps)]
-    fn wrap(file: File, writable: bool) -> Result<Self, WalError> {
+    fn wrap(file: File, writable: bool, needs_dir_sync: bool) -> Result<Self, WalError> {
         Ok(Self {
             file,
             writable,
             cached_len: None,
+            needs_dir_sync,
         })
     }
 }
@@ -714,6 +757,30 @@ impl WalStore for FileWalStore {
         let cached = Self::ensure_writable_locked(&self.path, &mut guard, false)?;
         wp_wal_sync();
         cached.file.sync_all()?;
+        Ok(())
+    }
+
+    fn needs_dir_sync(&self) -> bool {
+        self.file
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|cached| cached.needs_dir_sync)
+    }
+
+    fn sync_dir(&mut self) -> Result<(), WalError> {
+        let mut guard = self
+            .file
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(cached) = guard.as_mut() else {
+            return Ok(());
+        };
+        if !cached.needs_dir_sync {
+            return Ok(());
+        }
+        sqlite_storage::sync_parent_dir(&self.path)?;
+        cached.needs_dir_sync = false;
         Ok(())
     }
 

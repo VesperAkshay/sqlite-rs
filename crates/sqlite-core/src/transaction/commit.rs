@@ -174,6 +174,9 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> WriteTransaction<'_,
                 if outcome.frames_written > 0 && self.manager.sync_mode.sync_wal_on_commit() {
                     self.manager.io_stats.db_syncs += 1;
                 }
+                if outcome.synced_dir {
+                    self.manager.io_stats.dir_syncs += 1;
+                }
                 self.manager.io_stats.commits += 1;
                 (
                     coord.generation_seq,
@@ -292,6 +295,10 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> WriteTransaction<'_,
             self.manager.journal.sync()?;
             self.manager.io_stats.journal_syncs += 1;
         }
+        if !self.hot_journal_active && !self.manager.pager.is_in_memory() {
+            self.manager.journal.sync_dir()?;
+            self.manager.io_stats.dir_syncs += 1;
+        }
         #[cfg(feature = "write-profile")]
         let jsync1_ns = jsync1_started.elapsed().as_nanos();
 
@@ -348,7 +355,6 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> WriteTransaction<'_,
         if snapshot_res.is_err() {
             self.manager.pager.invalidate_clean_pages();
         }
-        snapshot_res?;
         #[cfg(feature = "write-profile")]
         {
             let remove_ns = remove_started.elapsed().as_nanos();

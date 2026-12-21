@@ -99,4 +99,6 @@ pub struct TransactionIoStats {
     pub db_pages_written: u64,
     /// Number of database file `sync` barriers executed during commits.
     pub db_syncs: u64,
+    /// Number of parent-directory `sync_dir` calls issued on `-journal`/`-wal` creation.
+    pub dir_syncs: u64,
 }

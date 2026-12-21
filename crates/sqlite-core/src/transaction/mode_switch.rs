@@ -108,6 +108,10 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
             self.journal.create_with_header(&init_hdr)?;
             self.append_pre_images_chunked([(p1, orig_p1.as_slice())], nonce)?;
             self.journal.sync()?;
+            if !self.pager.is_in_memory() {
+                self.journal.sync_dir()?;
+                self.io_stats.dir_syncs += 1;
+            }
 
             let final_hdr = encode_journal_header(&JournalHeader {
                 record_count: 1,
@@ -142,7 +146,9 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
                     .clear_for_delete_mode(page_size);
             }
             self.pager.invalidate_base_clean_pages();
-            self.sync_and_refresh_wal()?;
+            if self.sync_and_refresh_wal().is_err() {
+                self.pager.mark_unvalidated();
+            }
             Ok(())
         })();
 

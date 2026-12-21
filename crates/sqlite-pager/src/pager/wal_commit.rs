@@ -193,6 +193,7 @@ impl<S: WritablePageStore> Pager<S> {
                 wal_header: None,
                 last_cksum: wal_index.last_commit_cksum(),
                 wrote_header: false,
+                synced_dir: false,
             });
         }
 
@@ -264,6 +265,9 @@ impl<S: WritablePageStore> Pager<S> {
             };
         #[cfg(feature = "write-profile")]
         let resolve_ns = resolve_t0.elapsed().as_nanos();
+
+        let synced_dir =
+            sync_new_wal_dir_if_needed(self.store.is_in_memory(), sync_mode, wal_store)?;
 
         let frame_stride = WAL_FRAME_HEADER_SIZE + page_size.as_usize();
         self.wal_frame_buf.clear();
@@ -346,6 +350,7 @@ impl<S: WritablePageStore> Pager<S> {
             wal_header: Some(header),
             last_cksum: Some(running_cksum),
             wrote_header,
+            synced_dir,
         })
     }
 
@@ -357,6 +362,7 @@ impl<S: WritablePageStore> Pager<S> {
     ///
     /// Returns [`PagerError`] if `pages` is empty, has wrong page byte sizes, any cache
     /// frame is busy, or writing/syncing to `wal_store` fails.
+    #[allow(clippy::too_many_lines)]
     pub fn flush_raw_pages_to_wal(
         &mut self,
         pages: &[Vec<u8>],
@@ -406,6 +412,9 @@ impl<S: WritablePageStore> Pager<S> {
                 wal_index,
                 prev_generation,
             )?;
+
+        let synced_dir =
+            sync_new_wal_dir_if_needed(self.store.is_in_memory(), sync_mode, wal_store)?;
 
         let frame_stride = WAL_FRAME_HEADER_SIZE + page_size.as_usize();
         self.wal_frame_buf.clear();
@@ -473,6 +482,7 @@ impl<S: WritablePageStore> Pager<S> {
             wal_header: Some(header),
             last_cksum: Some(running_cksum),
             wrote_header,
+            synced_dir,
         })
     }
 
@@ -494,6 +504,22 @@ impl<S: WritablePageStore> Pager<S> {
             }
         }
         Ok(buf)
+    }
+}
+
+/// For a newly created `-wal`, durably syncs the header and its parent directory
+/// before writing commit frames (skipped under `synchronous = OFF` and `:memory:`).
+fn sync_new_wal_dir_if_needed(
+    is_in_memory: bool,
+    sync_mode: WalSyncMode,
+    wal_store: &mut dyn WalStore,
+) -> Result<bool, PagerError> {
+    if !is_in_memory && sync_mode.sync_wal_on_commit() && wal_store.needs_dir_sync() {
+        wal_store.sync()?;
+        wal_store.sync_dir()?;
+        Ok(true)
+    } else {
+        Ok(false)
     }
 }
 

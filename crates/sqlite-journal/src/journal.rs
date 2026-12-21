@@ -79,6 +79,20 @@ pub trait JournalStore {
     /// Returns [`JournalError`] on sync failure.
     fn sync(&mut self) -> Result<(), JournalError>;
 
+    /// Synchronizes the parent directory containing the rollback journal file so
+    /// a newly created `-journal` entry is durable on Unix.
+    ///
+    /// Defaults to a no-op for in-memory or custom stores. On non-Unix
+    /// platforms (Windows), this is an intentional no-op matching SQLite's
+    /// Windows VFS.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JournalError`] if opening or syncing the parent directory fails on Unix.
+    fn sync_dir(&mut self) -> Result<(), JournalError> {
+        Ok(())
+    }
+
     /// Deletes or invalidates the journal upon commit/rollback completion.
     ///
     /// # Errors
@@ -92,6 +106,7 @@ pub trait JournalStore {
 pub struct FileJournalStore {
     path: PathBuf,
     file: Option<File>,
+    needs_dir_sync: bool,
 }
 
 impl FileJournalStore {
@@ -101,6 +116,7 @@ impl FileJournalStore {
         Self {
             path: journal_path_for(db_path),
             file: None,
+            needs_dir_sync: false,
         }
     }
 
@@ -110,6 +126,7 @@ impl FileJournalStore {
         Self {
             path: journal_path.as_ref().to_path_buf(),
             file: None,
+            needs_dir_sync: false,
         }
     }
 
@@ -147,14 +164,26 @@ impl JournalStore for FileJournalStore {
     }
 
     fn create_with_header(&mut self, header: &[u8]) -> Result<(), JournalError> {
-        let mut f = OpenOptions::new()
-            .create(true)
+        let (mut f, created) = match OpenOptions::new()
+            .create_new(true)
             .read(true)
             .write(true)
-            .truncate(true)
-            .open(&self.path)?;
+            .open(&self.path)
+        {
+            Ok(file) => (file, true),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                let file = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .truncate(true)
+                    .open(&self.path)?;
+                (file, false)
+            }
+            Err(err) => return Err(JournalError::Io(err)),
+        };
         f.write_all(header)?;
         self.file = Some(f);
+        self.needs_dir_sync = created;
         Ok(())
     }
 
@@ -178,8 +207,18 @@ impl JournalStore for FileJournalStore {
         Ok(())
     }
 
+    fn sync_dir(&mut self) -> Result<(), JournalError> {
+        if !self.needs_dir_sync {
+            return Ok(());
+        }
+        sqlite_storage::sync_parent_dir(&self.path)?;
+        self.needs_dir_sync = false;
+        Ok(())
+    }
+
     fn remove(&mut self) -> Result<(), JournalError> {
         self.file = None;
+        self.needs_dir_sync = false;
         if self.path.exists() {
             std::fs::remove_file(&self.path)?;
         }

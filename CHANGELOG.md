@@ -2,6 +2,21 @@
 
 All notable changes to `sqlite-rs` are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Parent-Directory `fsync` on Creation Boundaries (Phase 1.1):**
+  - Added pure-safe `sqlite_storage::sync_parent_dir(path)` (`File::open(dir)?.sync_all()?` on Unix, mapping `None`/`""` parent to `.`; intentional no-op on non-Unix/Windows matching SQLite's Windows VFS).
+  - Wired parent-directory syncs on disk-backed databases (skipped for `:memory:`) at creation boundaries only: brand-new `.db` creation (`DatabaseFile::create`), new `-journal` creation (after initial file sync and strictly before any `.db` page writes, including dirty-page spill, `VACUUM`, and mode switch), and brand-new `-wal` creation (once per new `-wal` before commit frames, skipped under `synchronous = OFF`).
+  - Added `WritablePageStore::sync_parent_dir`, `JournalStore::sync_dir`, `WalStore::{needs_dir_sync, sync_dir}`, `TransactionIoStats::dir_syncs`, `WalCommitOutcome::synced_dir`, and `FaultOp::{StoreDirSync, JournalDirSync, WalDirSync}` invocation/ordering hooks.
+  - Under `DELETE` + `FULL`, post-unlink directory sync after removing `-journal` is intentionally skipped (reserved for `PRAGMA synchronous = EXTRA`).
+
+### Fixed
+- **Post-Commit Non-Fatal Bookkeeping Rule:**
+  - Once the commit point has been crossed (`-journal` unlinked or WAL commit frame durably synced), post-commit snapshot/cache refresh failures in `commit_inner`, `commit_vacuum_copy_back`, `commit_vacuum_wal`, and `switch_to_wal_mode` now invalidate the cache instead of returning `Err` to the caller.
+- **Durability Docs Accuracy:**
+  - Corrected earlier `README.md` and `CHANGELOG.md` notes that overstated directory-sync durability in `v0.8.0`.
+
 ## [0.8.0] - 2026-12-18
 
 ### Added
@@ -23,7 +38,7 @@ All notable changes to `sqlite-rs` are documented in this file.
 ### Fixed
 - **N8.4 Differential & Fault-Injection Hardening:**
   - Fixed `auto_vacuum` pointer-map `modified_pages` tracking on newly allocated split/overflow pages in `UndoState` (`allocated_mut` / `try_mutate_leaf_in_place`), pre-image snapshotting on non-WAL `auto_vacuum` page truncation, `DeferredSession` premature WAL write-lock escalation on non-`VALUES` statements, `WITHOUT ROWID` `last_insert_rowid()` preservation, multi-row `UPDATE` row-by-row `UNIQUE` checks, `STRICT` + `GENERATED` `i64` overflow under `INSERT OR IGNORE`, `BEFORE` trigger firing inside explicit `BEGIN`, `ALTER TABLE` trigger `NEW.*`/`OLD.*` and view revalidation, and `SUM`/`TOTAL`/`AVG` numeric-prefix `TEXT`/`BLOB` coercion.
-  - **Post-N8.4 Correctness & Parity Hardening:** Added `DELETE`-mode sidecar locking and directory `fsync` durability, strict UTF-8-only header validation (`PRAGMA encoding`), `VACUUM` `:memory:` exit-0 parity, `AUTOINCREMENT`/`sqlite_sequence` persistence, `rowid`/`_rowid_`/`oid` alias parity, `REINDEX`, `CREATE TABLE/INDEX IF NOT EXISTS`, `PRAGMA query_only` and `PRAGMA database_list`, explicit `BEGIN` transaction semantics, and honest `Drop`-rollback handling.
+  - **Post-N8.4 Correctness & Parity Hardening:** Added `DELETE`-mode sidecar locking, strict UTF-8-only header validation (`PRAGMA encoding`), `VACUUM` `:memory:` exit-0 parity, `AUTOINCREMENT`/`sqlite_sequence` persistence, `rowid`/`_rowid_`/`oid` alias parity, `REINDEX`, `CREATE TABLE/INDEX IF NOT EXISTS`, `PRAGMA query_only` and `PRAGMA database_list`, explicit `BEGIN` transaction semantics, and honest `Drop`-rollback handling. *(Note: parent-directory `fsync` on creation boundaries landed after `v0.8.0`; see `[Unreleased]`.)*
   - Certified with `150,000 / 150,000` differential steps (`600/600` seeds, `0` failures vs. SQLite `3.54.1`), `4,648` CLI `--fault-sweep --fault-sweep-io` cases, `sim_ci` (`19/19`), `fault_exhaustive` (`7/7`, `live_unusable = 0`), and archived [`benchmarks/baseline-v0.8.0.md`](benchmarks/baseline-v0.8.0.md).
 
 ## [0.7.0] - 2026-12-14

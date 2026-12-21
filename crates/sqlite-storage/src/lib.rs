@@ -12,7 +12,7 @@ mod page;
 pub use error::StorageError;
 pub use file::{
     DatabaseFile, LockableStore, MemoryPageStore, PageStore, WritablePageStore,
-    init_empty_database_page_one,
+    init_empty_database_page_one, sync_parent_dir,
 };
 pub use lock::LockLevel;
 pub use page::{PageId, PageSize};

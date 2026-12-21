@@ -187,6 +187,7 @@ fn measure_batch_inserts(
             journal_syncs: after.journal_syncs - before.journal_syncs,
             db_pages_written: after.db_pages_written - before.db_pages_written,
             db_syncs: after.db_syncs - before.db_syncs,
+            dir_syncs: after.dir_syncs - before.dir_syncs,
         };
         drop(db);
         let _ = fs::remove_file(&p);
@@ -317,6 +318,7 @@ fn measure_prepared_batch_inserts(
             journal_syncs: after.journal_syncs - before.journal_syncs,
             db_pages_written: after.db_pages_written - before.db_pages_written,
             db_syncs: after.db_syncs - before.db_syncs,
+            dir_syncs: after.dir_syncs - before.dir_syncs,
         };
         drop(db);
         let _ = fs::remove_file(&p);

@@ -683,6 +683,10 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> WriteTransaction<'_,
             }
             self.manager.journal.sync()?;
             self.manager.io_stats.journal_syncs += 1;
+            if !self.hot_journal_active && !self.manager.pager.is_in_memory() {
+                self.manager.journal.sync_dir()?;
+                self.manager.io_stats.dir_syncs += 1;
+            }
 
             let total_recs = u32::try_from(self.journaled_pages.len())
                 .map_err(|_| super::JournalError::InvalidHeader)?;

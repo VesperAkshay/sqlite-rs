@@ -53,6 +53,9 @@ pub enum FaultOp {
     StoreTruncatePages,
     /// `WritablePageStore::sync`
     StoreSync,
+    /// `WritablePageStore::sync_parent_dir` (tracks call invocation/ordering; does not
+    /// simulate dropped kernel directory entries in `FileBufferModel`).
+    StoreDirSync,
     /// `JournalStore::create_with_header`
     JournalCreate,
     /// `JournalStore::append`
@@ -61,6 +64,9 @@ pub enum FaultOp {
     JournalWriteAtStart,
     /// `JournalStore::sync`
     JournalSync,
+    /// `JournalStore::sync_dir` (tracks call invocation/ordering; does not simulate
+    /// dropped kernel directory entries in `FileBufferModel`).
+    JournalDirSync,
     /// `JournalStore::remove`
     JournalRemove,
     /// `JournalStore::read_all`
@@ -71,6 +77,9 @@ pub enum FaultOp {
     WalWriteFrames,
     /// `WalStore::sync`
     WalSync,
+    /// `WalStore::sync_dir` (tracks call invocation/ordering; does not simulate
+    /// dropped kernel directory entries in `FileBufferModel`).
+    WalDirSync,
     /// `WalStore::truncate`
     WalTruncate,
     /// `WalStore::remove`
@@ -86,7 +95,7 @@ pub enum FaultOp {
 impl FaultOp {
     /// Returns all injectable boundary variants in canonical order.
     #[must_use]
-    pub const fn all() -> [Self; 20] {
+    pub const fn all() -> [Self; 23] {
         [
             Self::StoreReadPage,
             Self::StoreWritePage,
@@ -94,15 +103,18 @@ impl FaultOp {
             Self::StoreAllocatePages,
             Self::StoreTruncatePages,
             Self::StoreSync,
+            Self::StoreDirSync,
             Self::JournalCreate,
             Self::JournalAppend,
             Self::JournalWriteAtStart,
             Self::JournalSync,
+            Self::JournalDirSync,
             Self::JournalRemove,
             Self::JournalReadAll,
             Self::WalWriteHeader,
             Self::WalWriteFrames,
             Self::WalSync,
+            Self::WalDirSync,
             Self::WalTruncate,
             Self::WalRemove,
             Self::WalReadHeader,
@@ -121,15 +133,18 @@ impl FaultOp {
             Self::StoreAllocatePages => "store-alloc",
             Self::StoreTruncatePages => "store-truncate",
             Self::StoreSync => "store-sync",
+            Self::StoreDirSync => "store-dir-sync",
             Self::JournalCreate => "journal-create",
             Self::JournalAppend => "journal-append",
             Self::JournalWriteAtStart => "journal-write-start",
             Self::JournalSync => "journal-sync",
+            Self::JournalDirSync => "journal-dir-sync",
             Self::JournalRemove => "journal-remove",
             Self::JournalReadAll => "journal-read",
             Self::WalWriteHeader => "wal-write-header",
             Self::WalWriteFrames => "wal-write-frames",
             Self::WalSync => "wal-sync",
+            Self::WalDirSync => "wal-dir-sync",
             Self::WalTruncate => "wal-truncate",
             Self::WalRemove => "wal-remove",
             Self::WalReadHeader => "wal-read-header",
@@ -158,17 +173,20 @@ impl FromStr for FaultOp {
             "store-alloc" | "store_alloc" | "allocate-pages" => Ok(Self::StoreAllocatePages),
             "store-truncate" | "store_truncate" | "truncate-pages" => Ok(Self::StoreTruncatePages),
             "store-sync" | "store_sync" => Ok(Self::StoreSync),
+            "store-dir-sync" | "store_dir_sync" => Ok(Self::StoreDirSync),
             "journal-create" | "journal_create" | "create" => Ok(Self::JournalCreate),
             "journal-append" | "journal_append" | "append" => Ok(Self::JournalAppend),
             "journal-write-start" | "journal_write_at_start" | "write-at-start" => {
                 Ok(Self::JournalWriteAtStart)
             }
             "journal-sync" | "journal_sync" => Ok(Self::JournalSync),
+            "journal-dir-sync" | "journal_dir_sync" => Ok(Self::JournalDirSync),
             "journal-remove" | "journal_remove" | "remove" => Ok(Self::JournalRemove),
             "journal-read" | "journal_read" | "read-all" => Ok(Self::JournalReadAll),
             "wal-write-header" | "wal_write_header" => Ok(Self::WalWriteHeader),
             "wal-write-frames" | "wal_write_frames" => Ok(Self::WalWriteFrames),
             "wal-sync" | "wal_sync" => Ok(Self::WalSync),
+            "wal-dir-sync" | "wal_dir_sync" => Ok(Self::WalDirSync),
             "wal-truncate" | "wal_truncate" => Ok(Self::WalTruncate),
             "wal-remove" | "wal_remove" => Ok(Self::WalRemove),
             "wal-read-header" | "wal_read_header" => Ok(Self::WalReadHeader),
@@ -1422,6 +1440,20 @@ impl<S: WritablePageStore> WritablePageStore for FaultInjectingStore<S> {
         }
         res
     }
+
+    fn sync_parent_dir(&mut self) -> Result<(), StorageError> {
+        let occ = self
+            .lock_ctrl()
+            .before_op(FaultOp::StoreDirSync)
+            .map_err(StorageError::Io)?;
+        let res = self.inner.sync_parent_dir();
+        if res.is_ok() {
+            self.lock_ctrl()
+                .finish_after_op(FaultOp::StoreDirSync, occ, |_| {})
+                .map_err(StorageError::Io)?;
+        }
+        res
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1539,6 +1571,20 @@ impl<J: JournalStore> JournalStore for FaultInjectingJournal<J> {
         if res.is_ok() {
             self.lock_ctrl()
                 .finish_after_op(FaultOp::JournalSync, occ, FileBufferModel::sync_journal)
+                .map_err(JournalError::Io)?;
+        }
+        res
+    }
+
+    fn sync_dir(&mut self) -> Result<(), JournalError> {
+        let occ = self
+            .lock_ctrl()
+            .before_op(FaultOp::JournalDirSync)
+            .map_err(JournalError::Io)?;
+        let res = self.inner.sync_dir();
+        if res.is_ok() {
+            self.lock_ctrl()
+                .finish_after_op(FaultOp::JournalDirSync, occ, |_| {})
                 .map_err(JournalError::Io)?;
         }
         res
@@ -1800,6 +1846,24 @@ impl<W: WalStore> WalStore for FaultInjectingWal<W> {
         if res.is_ok() {
             self.lock_ctrl()
                 .finish_after_op(FaultOp::WalSync, occ, FileBufferModel::sync_wal)
+                .map_err(WalError::Io)?;
+        }
+        res
+    }
+
+    fn needs_dir_sync(&self) -> bool {
+        self.inner.needs_dir_sync()
+    }
+
+    fn sync_dir(&mut self) -> Result<(), WalError> {
+        let occ = self
+            .lock_ctrl()
+            .before_op(FaultOp::WalDirSync)
+            .map_err(WalError::Io)?;
+        let res = self.inner.sync_dir();
+        if res.is_ok() {
+            self.lock_ctrl()
+                .finish_after_op(FaultOp::WalDirSync, occ, |_| {})
                 .map_err(WalError::Io)?;
         }
         res

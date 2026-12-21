@@ -479,8 +479,8 @@ fn post_commit_snapshot_bookkeeping_error_never_rolls_back_durable_commit() {
         shared.lock().unwrap().crash_at = CrashAt::AfterJournalDeleteBeforeSnapshot;
         let commit_res = tx.commit();
         assert!(
-            commit_res.is_err(),
-            "post-commit snapshot bookkeeping fault should surface"
+            matches!(commit_res, Ok(TransactionState::Committed)),
+            "post-commit snapshot bookkeeping fault must not turn a durable commit into Err"
         );
         // `tx` was dropped here; `Drop` must NOT roll back the already-durable commit!
     }

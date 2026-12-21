@@ -123,6 +123,8 @@ pub struct WalCommitOutcome {
     pub last_cksum: Option<WalChecksum>,
     /// `true` if this commit wrote a fresh 32-byte WAL header before appending frame 1.
     pub wrote_header: bool,
+    /// `true` if this commit synced the parent directory for a newly created `-wal` file.
+    pub synced_dir: bool,
 }
 
 #[derive(Clone)]

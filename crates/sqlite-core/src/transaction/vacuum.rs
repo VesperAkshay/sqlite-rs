@@ -210,6 +210,9 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
             if self.sync_mode.sync_wal_on_commit() {
                 self.io_stats.db_syncs += 1;
             }
+            if outcome.synced_dir {
+                self.io_stats.dir_syncs += 1;
+            }
             self.io_stats.commits += 1;
             (
                 coord.generation_seq,
@@ -219,7 +222,9 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
         };
         self.pager
             .set_wal_overlay(wal_gen, end_frame, idx_arc, Arc::clone(&self.wal));
-        self.pager.validate_wal_snapshot_cache()?;
+        if self.pager.validate_wal_snapshot_cache().is_err() {
+            self.pager.mark_unvalidated();
+        }
         let _ = self.pager.store_mut().release_lock();
         let _ = self.pager.store_mut().release_wal_writer_lock();
         self.checkpoint_passive_if_needed(self.wal_autocheckpoint);
@@ -279,6 +284,10 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
         )?;
         self.journal.sync()?;
         self.io_stats.journal_syncs += 1;
+        if !self.pager.is_in_memory() {
+            self.journal.sync_dir()?;
+            self.io_stats.dir_syncs += 1;
+        }
 
         let final_header = encode_journal_header(&JournalHeader {
             record_count: old_page_count,
@@ -302,9 +311,14 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
         }
 
         self.journal.remove()?;
-        let cache_res = self.pager.clear_cache_for_committed_count(new_page_count);
+        if self
+            .pager
+            .clear_cache_for_committed_count(new_page_count)
+            .is_err()
+        {
+            self.pager.mark_unvalidated();
+        }
         let _ = self.pager.store_mut().release_lock();
-        cache_res?;
         Ok(())
     }
 

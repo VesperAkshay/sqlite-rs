@@ -527,6 +527,7 @@ fn run_fresh_db_sample(kind: WorkloadKind, iter: usize, adhoc_sql: &str) -> RunS
         journal_syncs: io_after.journal_syncs - io_before.journal_syncs,
         db_pages_written: io_after.db_pages_written - io_before.db_pages_written,
         db_syncs: io_after.db_syncs - io_before.db_syncs,
+        dir_syncs: io_after.dir_syncs - io_before.dir_syncs,
     };
 
     RunSample {
@@ -693,6 +694,7 @@ fn run_read_workload(db: &mut BenchDb, kind: WorkloadKind) -> Vec<RunSample> {
                     journal_syncs: io_after.journal_syncs - io_before.journal_syncs,
                     db_pages_written: io_after.db_pages_written - io_before.db_pages_written,
                     db_syncs: io_after.db_syncs - io_before.db_syncs,
+                    dir_syncs: io_after.dir_syncs - io_before.dir_syncs,
                 },
                 #[cfg(feature = "write-profile")]
                 profile,

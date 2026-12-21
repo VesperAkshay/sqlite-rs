@@ -47,6 +47,16 @@ Freed table B-tree, index B-tree, and overflow pages (from `DELETE`, `DROP TABLE
 - **WAL frames**: 24-byte frame header (page number, commit-size `db_pages`, salt-1/salt-2, cumulative frame checksum) followed by `page_size` bytes.
 - Supports MVCC snapshot reads via `WalIndex`, `PRAGMA wal_checkpoint(PASSIVE | FULL | RESTART | TRUNCATE)`, and `PRAGMA wal_autocheckpoint`.
 
+## Durability & Parent-Directory Sync
+
+- **Unix creation boundaries:** `sqlite_storage::sync_parent_dir` opens the parent directory (mapping `None` or empty `""` to `.`) and calls `sync_all()` on disk-backed databases (never on `:memory:`) when creating:
+  1. A brand-new `.db` file (`DatabaseFile::create`, after writing and syncing Page 1).
+  2. A newly created `-journal` file (after the initial file `sync()` and strictly before writing any dirty pages to `.db`, including dirty-page spill, `VACUUM`, and `WAL` mode switch).
+  3. A newly created `-wal` file (once per new `-wal`, after syncing the header and strictly before writing commit frames; skipped under `synchronous = OFF`, and omitted on subsequent commits to an already-existing `-wal`).
+- **`DELETE` + `FULL` post-unlink behavior:** Removing `-journal` at the commit point does **not** invoke a post-unlink parent-directory sync under `synchronous = FULL`. Consequently, a power loss immediately after commit can leave the old `-journal` entry visible and roll back the last committed transaction (leaving the database consistent). Post-unlink directory sync is reserved for `PRAGMA synchronous = EXTRA`.
+- **Windows:** `sync_parent_dir` is an intentional no-op because Windows does not support `FlushFileBuffers` on directory handles and `File::open(dir)` returns `ERROR_ACCESS_DENIED`, matching SQLite's Windows VFS (`os_win.c`).
+- **Post-commit error rule:** Once the commit point has been crossed (`-journal` unlinked or WAL commit frame durably synced), post-commit cache/snapshot refresh failures invalidate cached state without returning `Err` to the caller.
+
 ## System Tables
 
 - `sqlite_schema`: Stores `CREATE TABLE`, `CREATE INDEX`, `CREATE VIEW`, `CREATE TRIGGER`, and `sql IS NULL` `sqlite_autoindex_*` definitions at root page 1.
