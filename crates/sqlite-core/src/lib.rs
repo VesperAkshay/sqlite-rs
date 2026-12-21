@@ -75,7 +75,7 @@ pub use sqlite_storage::{
 };
 #[cfg(feature = "write-profile")]
 pub use sqlite_types::write_profile;
-pub use sqlite_types::{ErrorCode, Value};
+pub use sqlite_types::{ErrorCode, Value, format_sqlite_real};
 pub use transaction::{TransactionError, TransactionIoStats};
 pub use wal_coord::{CheckpointMode, CheckpointOutcome};
 

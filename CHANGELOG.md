@@ -17,6 +17,11 @@ All notable changes to `sqlite-rs` are documented in this file.
   - Under `DELETE` + `FULL`, post-unlink directory sync after removing `-journal` is intentionally skipped (reserved for `PRAGMA synchronous = EXTRA`).
 
 ### Fixed
+- **SQLite `3.54.1` Float-to-Text (`%!.17g` / `%!.15g`) Parity & Phase 1.2 Follow-Ups (Phase 1.4):**
+  - Added canonical pure-safe `sqlite_types::format_sqlite_real` / `format_sqlite_real_generic` (ported from `upstream/sqlite/src/util.c` and `printf.c`, matching SQLite `3.54.1`'s default `db->nFpDigit = 17` `%!.17g` output digit-for-digit, including `1.0/3.0`, `0.1+0.2`, `1e15`/`1e16`/`1e17`/`1e20`, `1e-4`/`1e-5`, `-0.0 -> 0.0`, `5e-324`, `Inf`/`-Inf`). Re-exported `sqlite_core::format_sqlite_real` and unified `CAST(x AS TEXT)`, `||`, scalar string functions, `GROUP_CONCAT`, `TEXT` column affinity (`table.rs` & `expression.rs`), `printf('%s' / '%!g')`, `sqlite-cli`, and `sqltest_runner`.
+  - Fixed `NaN` results from floating-point arithmetic (`1e999 - 1e999`) to return `NULL` matching SQLite.
+  - Fixed `rowid` / `_rowid_` / `oid` resolution across `SELECT`, `WHERE`, `ORDER BY`, `GROUP BY`, `HAVING`, `JOIN ON`, `UPDATE`, and `DELETE` on non-`WITHOUT ROWID` tables (rewriting to `is_rowid_alias` column names in `planner/plan.rs` and supporting pseudo-rowid in `fast_paths_agg::eval_streaming_sort`).
+  - Fixed `PRAGMA index_xinfo` and `PRAGMA index_info` on `WITHOUT ROWID` synthetic PK autoindexes (`sqlite_autoindex_<tbl>_<n>`) in `pragma.rs` to report PK columns (`key = 1`, `desc`, `coll`) followed by non-PK stored columns (`key = 0`, skipping `VIRTUAL` generated columns).
 - **Column-Level `INTEGER PRIMARY KEY DESC` Semantics (Phase 1.2):**
   - Matched upstream SQLite `build.c`/`parse.y`: column-level `INTEGER PRIMARY KEY DESC` is no longer a rowid alias (stores `id` in the table record with `INTEGER` affinity, creates descending `sqlite_autoindex_*`, allows `NULL`s/non-integer text on non-`STRICT`, enforces implicit `NOT NULL` on `STRICT`, rejects `AUTOINCREMENT`), while table-level `PRIMARY KEY(id DESC)` remains a rowid alias.
   - Guarded `Catalog::load_from_cells` to reject legacy `sqlite-rs <= 0.8.0` databases missing the backing descending autoindex with an actionable error instead of silently returning `NULL` IDs (regression fixture `legacy_v080_pk_desc.db`).

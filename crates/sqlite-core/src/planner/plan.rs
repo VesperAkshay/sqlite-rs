@@ -1621,6 +1621,118 @@ impl PlanBuilder {
             ensure_no_column_refs(off)?;
         }
 
+        let mut filter = stmt.filter;
+        let mut order_by = stmt.order_by;
+        let mut having = stmt.having;
+        let mut rowid_alias_map: Vec<(String, String, [bool; 3])> = Vec::new();
+        let pseudo_shadows = |schema: &TableSchema| {
+            [
+                schema.column_index("rowid").is_some(),
+                schema.column_index("_rowid_").is_some(),
+                schema.column_index("oid").is_some(),
+            ]
+        };
+        if matches!(from_source, TableSource::BaseTable)
+            && !from_schema.without_rowid
+            && let Some(pk_idx) = from_schema.rowid_alias_index()
+        {
+            rowid_alias_map.push((
+                from_qualifier.clone(),
+                from_schema.columns[pk_idx].name.clone(),
+                pseudo_shadows(&from_schema),
+            ));
+        }
+        for j in &joins {
+            if matches!(j.table.source, TableSource::BaseTable)
+                && !j.table.schema.without_rowid
+                && let Some(pk_idx) = j.table.schema.rowid_alias_index()
+            {
+                rowid_alias_map.push((
+                    j.table.qualifier.clone(),
+                    j.table.schema.columns[pk_idx].name.clone(),
+                    pseudo_shadows(&j.table.schema),
+                ));
+            }
+        }
+        let mut projections = projections;
+        let mut windows = windows;
+        let total_rowid_tables = usize::from(
+            matches!(from_source, TableSource::BaseTable) && !from_schema.without_rowid,
+        ) + joins
+            .iter()
+            .filter(|j| {
+                matches!(j.table.source, TableSource::BaseTable) && !j.table.schema.without_rowid
+            })
+            .count();
+        if !rowid_alias_map.is_empty() {
+            let proj_names: Vec<String> = projections.iter().map(|p| p.name.clone()).collect();
+            let orig_is_pseudo_rowid: Vec<bool> = projections
+                .iter()
+                .map(|p| {
+                    matches!(&p.expr, Expr::Column { name, .. } if name.eq_ignore_ascii_case(&p.name) && is_pseudo_rowid_name(name))
+                })
+                .collect();
+            let non_pseudo_aliases: Vec<String> = projections
+                .iter()
+                .zip(&orig_is_pseudo_rowid)
+                .filter(|(_, is_pseudo)| !**is_pseudo)
+                .map(|(p, _)| p.name.clone())
+                .collect();
+            let rewrite_opt = |expr: &mut Expr, aliases: &[String]| {
+                rewrite_pseudo_rowid_aliases_expr(
+                    expr,
+                    &rowid_alias_map,
+                    total_rowid_tables,
+                    &output_columns,
+                    aliases,
+                );
+            };
+            for j in &mut joins {
+                if let Some(ref mut on_expr) = j.on {
+                    rewrite_opt(on_expr, &[]);
+                }
+            }
+            for p in &mut projections {
+                rewrite_opt(&mut p.expr, &[]);
+            }
+            if let Some(ref mut pred) = filter {
+                rewrite_opt(pred, &[]);
+            }
+            for gb in &mut group_by {
+                rewrite_opt(gb, &non_pseudo_aliases);
+            }
+            if let Some(ref mut h) = having {
+                rewrite_opt(h, &non_pseudo_aliases);
+            }
+            for agg in &mut aggregates {
+                rewrite_opt(agg, &[]);
+            }
+            for win in &mut windows {
+                rewrite_opt(&mut win.expr, &[]);
+                for pb in &mut win.spec.partition_by {
+                    rewrite_opt(pb, &[]);
+                }
+                for ob in &mut win.spec.order_by {
+                    rewrite_opt(&mut ob.expr, &[]);
+                }
+            }
+            for ob in &mut order_by {
+                let is_non_pseudo_alias = matches!(
+                    &ob.expr,
+                    Expr::Column { table: None, name }
+                        if non_pseudo_aliases.iter().any(|a| a.eq_ignore_ascii_case(name))
+                );
+                let is_pseudo_alias = matches!(
+                    &ob.expr,
+                    Expr::Column { table: None, name }
+                        if proj_names.iter().any(|a| a.eq_ignore_ascii_case(name))
+                ) && !is_non_pseudo_alias;
+                if is_pseudo_alias || !is_non_pseudo_alias {
+                    rewrite_opt(&mut ob.expr, &non_pseudo_aliases);
+                }
+            }
+        }
+
         Ok(LogicalPlan::Select(Box::new(SelectPlan {
             schema: from_schema,
             indexes: from_indexes,
@@ -1630,12 +1742,12 @@ impl PlanBuilder {
             output_columns,
             distinct: stmt.distinct,
             projections,
-            filter: stmt.filter,
+            filter,
             group_by,
-            having: stmt.having,
+            having,
             aggregates,
             windows,
-            order_by: stmt.order_by,
+            order_by,
             limit: stmt.limit,
             offset: stmt.offset,
             subqueries,
@@ -3190,6 +3302,232 @@ fn is_pseudo_rowid_name(name: &str) -> bool {
     name.eq_ignore_ascii_case("rowid")
         || name.eq_ignore_ascii_case("_rowid_")
         || name.eq_ignore_ascii_case("oid")
+}
+
+/// Rewrites pseudo-rowid column references (`rowid`, `_rowid_`, `oid`) to the table's
+/// `INTEGER PRIMARY KEY` alias column name when unambiguous and not shadowed by a user
+/// column or projection alias.
+#[allow(clippy::too_many_lines)]
+fn rewrite_pseudo_rowid_aliases_expr(
+    expr: &mut Expr,
+    alias_map: &[(String, String, [bool; 3])],
+    total_rowid_tables: usize,
+    output_columns: &[BoundColumn],
+    proj_aliases: &[String],
+) {
+    match expr {
+        Expr::Column { table, name } if is_pseudo_rowid_name(name) => {
+            let slot = if name.eq_ignore_ascii_case("rowid") {
+                0
+            } else if name.eq_ignore_ascii_case("_rowid_") {
+                1
+            } else {
+                2
+            };
+            if let Some(q) = table.as_deref() {
+                if let Some((_, pk_name, shadows)) = alias_map
+                    .iter()
+                    .find(|(qual, _, _)| qual.eq_ignore_ascii_case(q))
+                    && !shadows[slot]
+                {
+                    name.clone_from(pk_name);
+                }
+            } else {
+                let shadowed_by_col = output_columns
+                    .iter()
+                    .any(|c| c.column.name.eq_ignore_ascii_case(name));
+                let shadowed_by_alias = proj_aliases.iter().any(|a| a.eq_ignore_ascii_case(name));
+                if !shadowed_by_col
+                    && !shadowed_by_alias
+                    && total_rowid_tables == 1
+                    && alias_map.len() == 1
+                {
+                    name.clone_from(&alias_map[0].1);
+                }
+            }
+        }
+        Expr::Unary { expr: inner, .. }
+        | Expr::Collate { expr: inner, .. }
+        | Expr::Cast { expr: inner, .. } => {
+            rewrite_pseudo_rowid_aliases_expr(
+                inner,
+                alias_map,
+                total_rowid_tables,
+                output_columns,
+                proj_aliases,
+            );
+        }
+        Expr::Binary { left, right, .. } => {
+            rewrite_pseudo_rowid_aliases_expr(
+                left,
+                alias_map,
+                total_rowid_tables,
+                output_columns,
+                proj_aliases,
+            );
+            rewrite_pseudo_rowid_aliases_expr(
+                right,
+                alias_map,
+                total_rowid_tables,
+                output_columns,
+                proj_aliases,
+            );
+        }
+        Expr::Between {
+            expr: e, low, high, ..
+        } => {
+            rewrite_pseudo_rowid_aliases_expr(
+                e,
+                alias_map,
+                total_rowid_tables,
+                output_columns,
+                proj_aliases,
+            );
+            rewrite_pseudo_rowid_aliases_expr(
+                low,
+                alias_map,
+                total_rowid_tables,
+                output_columns,
+                proj_aliases,
+            );
+            rewrite_pseudo_rowid_aliases_expr(
+                high,
+                alias_map,
+                total_rowid_tables,
+                output_columns,
+                proj_aliases,
+            );
+        }
+        Expr::InList { expr: e, list, .. } => {
+            rewrite_pseudo_rowid_aliases_expr(
+                e,
+                alias_map,
+                total_rowid_tables,
+                output_columns,
+                proj_aliases,
+            );
+            for item in list {
+                rewrite_pseudo_rowid_aliases_expr(
+                    item,
+                    alias_map,
+                    total_rowid_tables,
+                    output_columns,
+                    proj_aliases,
+                );
+            }
+        }
+        Expr::Function { args, filter, .. } => {
+            for arg in args {
+                rewrite_pseudo_rowid_aliases_expr(
+                    arg,
+                    alias_map,
+                    total_rowid_tables,
+                    output_columns,
+                    proj_aliases,
+                );
+            }
+            if let Some(f) = filter {
+                rewrite_pseudo_rowid_aliases_expr(
+                    f,
+                    alias_map,
+                    total_rowid_tables,
+                    output_columns,
+                    proj_aliases,
+                );
+            }
+        }
+        Expr::Case {
+            operand,
+            when_clauses,
+            else_clause,
+        } => {
+            if let Some(op) = operand {
+                rewrite_pseudo_rowid_aliases_expr(
+                    op,
+                    alias_map,
+                    total_rowid_tables,
+                    output_columns,
+                    proj_aliases,
+                );
+            }
+            for (w, t) in when_clauses {
+                rewrite_pseudo_rowid_aliases_expr(
+                    w,
+                    alias_map,
+                    total_rowid_tables,
+                    output_columns,
+                    proj_aliases,
+                );
+                rewrite_pseudo_rowid_aliases_expr(
+                    t,
+                    alias_map,
+                    total_rowid_tables,
+                    output_columns,
+                    proj_aliases,
+                );
+            }
+            if let Some(el) = else_clause {
+                rewrite_pseudo_rowid_aliases_expr(
+                    el,
+                    alias_map,
+                    total_rowid_tables,
+                    output_columns,
+                    proj_aliases,
+                );
+            }
+        }
+        Expr::Like {
+            expr: e,
+            pattern,
+            escape,
+            ..
+        } => {
+            rewrite_pseudo_rowid_aliases_expr(
+                e,
+                alias_map,
+                total_rowid_tables,
+                output_columns,
+                proj_aliases,
+            );
+            rewrite_pseudo_rowid_aliases_expr(
+                pattern,
+                alias_map,
+                total_rowid_tables,
+                output_columns,
+                proj_aliases,
+            );
+            if let Some(esc) = escape {
+                rewrite_pseudo_rowid_aliases_expr(
+                    esc,
+                    alias_map,
+                    total_rowid_tables,
+                    output_columns,
+                    proj_aliases,
+                );
+            }
+        }
+        Expr::RowValue(items) => {
+            for item in items {
+                rewrite_pseudo_rowid_aliases_expr(
+                    item,
+                    alias_map,
+                    total_rowid_tables,
+                    output_columns,
+                    proj_aliases,
+                );
+            }
+        }
+        Expr::InSubquery { expr: e, .. } => {
+            rewrite_pseudo_rowid_aliases_expr(
+                e,
+                alias_map,
+                total_rowid_tables,
+                output_columns,
+                proj_aliases,
+            );
+        }
+        _ => {}
+    }
 }
 
 fn validate_column_ref(

@@ -200,7 +200,7 @@ pub fn apply_value_affinity(affinity: Affinity, value: Value) -> Value {
             .parse::<f64>()
             .map_or(Value::Text(text), Value::Real),
         (Affinity::Text, Value::Integer(int)) => Value::Text(int.to_string()),
-        (Affinity::Text, Value::Real(num)) => Value::Text(num.to_string()),
+        (Affinity::Text, Value::Real(num)) => Value::Text(sqlite_types::format_sqlite_real(num)),
         (_, other) => other,
     }
 }

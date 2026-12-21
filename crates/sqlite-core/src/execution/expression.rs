@@ -1832,7 +1832,9 @@ fn apply_value_affinity_ref(affinity: Affinity, value: EvalVal<'_>) -> EvalVal<'
             (Affinity::Text, ValueRef::Integer(int)) => {
                 EvalVal::Owned(Value::Text(int.to_string()))
             }
-            (Affinity::Text, ValueRef::Real(num)) => EvalVal::Owned(Value::Text(num.to_string())),
+            (Affinity::Text, ValueRef::Real(num)) => {
+                EvalVal::Owned(Value::Text(sqlite_types::format_sqlite_real(num)))
+            }
             (_, other) => EvalVal::Borrowed(other),
         },
     }
@@ -2012,13 +2014,18 @@ fn numeric_to_f64(num: Numeric) -> f64 {
 }
 
 fn float_arith_ref(op: BinaryOp, x: f64, y: f64) -> ValueRef<'static> {
-    match op {
-        BinaryOp::Div if y == 0.0 => ValueRef::Null,
-        BinaryOp::Add => ValueRef::Real(x + y),
-        BinaryOp::Sub => ValueRef::Real(x - y),
-        BinaryOp::Mul => ValueRef::Real(x * y),
-        BinaryOp::Div => ValueRef::Real(x / y),
+    let val = match op {
+        BinaryOp::Div if y == 0.0 => return ValueRef::Null,
+        BinaryOp::Add => x + y,
+        BinaryOp::Sub => x - y,
+        BinaryOp::Mul => x * y,
+        BinaryOp::Div => x / y,
         _ => unreachable!("non-arithmetic op"),
+    };
+    if val.is_nan() {
+        ValueRef::Null
+    } else {
+        ValueRef::Real(val)
     }
 }
 
@@ -2263,21 +2270,9 @@ pub(crate) fn value_to_text_cow(val: ValueRef<'_>) -> Cow<'_, str> {
     match val {
         ValueRef::Null => Cow::Borrowed(""),
         ValueRef::Integer(i) => Cow::Owned(i.to_string()),
-        ValueRef::Real(f) => Cow::Owned(format_sqlite_real(f)),
+        ValueRef::Real(f) => Cow::Owned(sqlite_types::format_sqlite_real(f)),
         ValueRef::Text(s) => Cow::Borrowed(s),
         ValueRef::Blob(b) => Cow::Owned(String::from_utf8_lossy(b).into_owned()),
-    }
-}
-
-fn format_sqlite_real(f: f64) -> String {
-    if f.is_nan() {
-        return "NaN".to_owned();
-    }
-    let s = format!("{f}");
-    if !s.contains('.') && !s.contains('e') && !s.contains('E') {
-        format!("{s}.0")
-    } else {
-        s
     }
 }
 

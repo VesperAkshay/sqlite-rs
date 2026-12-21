@@ -581,13 +581,7 @@ fn format_value(value: &Value) -> String {
     match value {
         Value::Null => "NULL".to_string(),
         Value::Integer(i) => i.to_string(),
-        Value::Real(r) => {
-            let mut s = format!("{r}");
-            if r.is_finite() && !s.contains('.') && !s.contains('e') && !s.contains('E') {
-                s.push_str(".0");
-            }
-            s
-        }
+        Value::Real(r) => sqlite_core::format_sqlite_real(*r),
         Value::Text(s) => s.clone(),
         Value::Blob(bytes) => {
             let mut out = String::with_capacity(bytes.len() * 2 + 3);

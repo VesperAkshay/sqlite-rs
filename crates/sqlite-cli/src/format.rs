@@ -202,18 +202,10 @@ fn display_cell(val: &Value, default_null: &str, opts: &RenderOptions) -> String
     match val {
         Value::Null => null_repr.to_owned(),
         Value::Integer(i) => i.to_string(),
-        Value::Real(f) => format_real(*f),
+        Value::Real(f) => sqlite_core::format_sqlite_real(*f),
         Value::Text(s) => s.clone(),
         Value::Blob(bytes) => format_blob(bytes, opts.blob_mode),
     }
-}
-
-fn format_real(val: f64) -> String {
-    let mut s = val.to_string();
-    if val.is_finite() && !s.contains('.') && !s.contains('e') && !s.contains('E') {
-        s.push_str(".0");
-    }
-    s
 }
 
 fn encode_hex(bytes: &[u8]) -> String {
@@ -421,7 +413,7 @@ fn format_json(result: &QueryResult, opts: &RenderOptions) -> String {
 fn json_value(val: &Value, blob_mode: BlobMode) -> String {
     match val {
         Value::Integer(i) => i.to_string(),
-        Value::Real(f) if f.is_finite() => format_real(*f),
+        Value::Real(f) if f.is_finite() => sqlite_core::format_sqlite_real(*f),
         Value::Null | Value::Real(_) => "null".to_owned(),
         Value::Text(s) => json_string(s),
         Value::Blob(bytes) => json_string(&format_blob(bytes, blob_mode)),

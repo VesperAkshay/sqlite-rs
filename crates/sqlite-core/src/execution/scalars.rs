@@ -297,39 +297,9 @@ fn value_to_text(val: &Value) -> Cow<'_, str> {
     match val {
         Value::Null => Cow::Borrowed(""),
         Value::Integer(i) => Cow::Owned(i.to_string()),
-        Value::Real(f) => Cow::Owned(format_sqlite_real(*f)),
+        Value::Real(f) => Cow::Owned(sqlite_types::format_sqlite_real(*f)),
         Value::Text(s) => Cow::Borrowed(s.as_str()),
         Value::Blob(b) => Cow::Owned(String::from_utf8_lossy(b).into_owned()),
-    }
-}
-
-fn format_sqlite_real(f: f64) -> String {
-    if f.is_nan() {
-        return "NaN".to_owned();
-    }
-    if f.is_infinite() {
-        return if f.is_sign_negative() {
-            "-Inf".to_owned()
-        } else {
-            "Inf".to_owned()
-        };
-    }
-    let abs = f.abs();
-    if abs != 0.0 && !(1e-4..1e15).contains(&abs) {
-        let mut s = format_general_float(f, 15, false, false);
-        if !s.contains('.')
-            && let Some(pos) = s.find('e')
-        {
-            s.insert_str(pos, ".0");
-        }
-        s
-    } else {
-        let s = format!("{f}");
-        if !s.contains('.') && !s.contains('e') && !s.contains('E') {
-            format!("{s}.0")
-        } else {
-            s
-        }
     }
 }
 
@@ -437,6 +407,7 @@ struct PrintfSpec {
     space_sign: bool,
     zero_pad: bool,
     alt_form: bool,
+    alt_form2: bool,
     thousands: bool,
     width: usize,
     prec: Option<usize>,
@@ -474,7 +445,7 @@ fn eval_sqlite_printf(fmt: &str, args: &[Value]) -> String {
                 b'0' => spec.zero_pad = true,
                 b'#' => spec.alt_form = true,
                 b',' => spec.thousands = true,
-                b'!' => {}
+                b'!' => spec.alt_form2 = true,
                 _ => break,
             }
             i += 1;
@@ -732,7 +703,13 @@ fn format_float_parts(f: f64, conv: u8, spec: &PrintfSpec) -> (&'static str, Str
             s
         }
         b'e' | b'E' => format_scientific_float(abs, prec, conv == b'E', spec.alt_form),
-        b'g' | b'G' => format_general_float(abs, prec, conv == b'G', spec.alt_form),
+        b'g' | b'G' => {
+            if spec.alt_form2 {
+                sqlite_types::format_sqlite_real_generic(abs, prec, conv == b'G', true)
+            } else {
+                format_general_float(abs, prec, conv == b'G', spec.alt_form)
+            }
+        }
         _ => format!("{abs}"),
     };
     (prefix, body)

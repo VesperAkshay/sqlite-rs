@@ -1,0 +1,110 @@
+# rowid/_rowid_/oid resolution and WITHOUT ROWID PRAGMA index_xinfo (Phase 1.4)
+
+setup rowid_base {
+    CREATE TABLE rp(a INT, b TEXT);
+    INSERT INTO rp VALUES (100, 'first'), (200, 'second'), (300, 'third');
+
+    CREATE TABLE rpk(id INTEGER PRIMARY KEY, v TEXT);
+    INSERT INTO rpk VALUES (10, 'ten'), (20, 'twenty'), (30, 'thirty');
+
+    CREATE TABLE rpkd(id INTEGER, v TEXT, PRIMARY KEY(id DESC));
+    INSERT INTO rpkd VALUES (5, 'five'), (15, 'fifteen');
+
+    CREATE TABLE rcd(id INTEGER PRIMARY KEY DESC, v TEXT);
+    INSERT INTO rcd VALUES (100, 'a'), (200, 'b'), (NULL, 'c');
+
+    CREATE TABLE rsh(id INT, oid TEXT);
+    INSERT INTO rsh VALUES (7, 'user_oid');
+
+    CREATE TABLE wr1(k INT PRIMARY KEY, v TEXT) WITHOUT ROWID;
+    CREATE TABLE wr2(a INT, b TEXT COLLATE NOCASE, c INT, PRIMARY KEY(c DESC, b)) WITHOUT ROWID;
+    CREATE TABLE wr3(
+        k TEXT PRIMARY KEY,
+        a INT,
+        v_gen INT GENERATED ALWAYS AS (a * 2) VIRTUAL,
+        s_gen INT GENERATED ALWAYS AS (a + 1) STORED,
+        note TEXT COLLATE NOCASE
+    ) WITHOUT ROWID;
+}
+
+test rowid-plain-table-select-where-order {
+    SELECT rowid, _rowid_, oid, a, b FROM rp WHERE rowid >= 2 ORDER BY rowid DESC;
+} expect {
+    3|3|3|300|third
+    2|2|2|200|second
+}
+
+test rowid-integer-pk-select-where-order {
+    SELECT rowid, _rowid_, oid, id, v FROM rpk WHERE rowid >= 20 ORDER BY rowid;
+} expect {
+    20|20|20|20|twenty
+    30|30|30|30|thirty
+}
+
+test rowid-table-level-desc-pk-alias {
+    SELECT rowid, _rowid_, oid, id, v FROM rpkd WHERE oid = 15 ORDER BY _rowid_;
+} expect {
+    15|15|15|15|fifteen
+}
+
+test rowid-column-level-desc-pk-independent {
+    SELECT rowid, id, typeof(id), v FROM rcd ORDER BY rowid;
+} expect {
+    1|100|integer|a
+    2|200|integer|b
+    3|NULL|null|c
+}
+
+test rowid-group-having-join-update-delete {
+    CREATE TABLE rjoin(pid INT, tag TEXT);
+    INSERT INTO rjoin VALUES (10, 'x'), (30, 'y');
+    UPDATE rpk SET v = 'updated' WHERE rowid = 20;
+    DELETE FROM rpk WHERE oid = 10;
+    SELECT rpk.rowid, rpk.v, rjoin.tag FROM rpk JOIN rjoin ON rpk.rowid = rjoin.pid ORDER BY rpk.rowid;
+} expect {
+    30|thirty|y
+}
+
+test rowid-group-by-having {
+    SELECT rowid, count(*) FROM rpk GROUP BY rowid HAVING rowid >= 20 ORDER BY rowid;
+} expect {
+    20|1
+    30|1
+}
+
+test rowid-user-column-shadows-oid {
+    SELECT rowid, oid, id FROM rsh;
+} expect {
+    1|user_oid|7
+}
+
+test without-rowid-index-xinfo-single {
+    PRAGMA index_xinfo(sqlite_autoindex_wr1_1);
+} expect {
+    0|0|k|0|BINARY|1
+    1|1|v|0|BINARY|0
+}
+
+test without-rowid-index-xinfo-composite-desc-nocase {
+    PRAGMA index_xinfo(sqlite_autoindex_wr2_1);
+} expect {
+    0|2|c|1|BINARY|1
+    1|1|b|0|NOCASE|1
+    2|0|a|0|BINARY|0
+}
+
+test without-rowid-index-xinfo-generated-and-nocase {
+    PRAGMA index_xinfo(sqlite_autoindex_wr3_1);
+} expect {
+    0|0|k|0|BINARY|1
+    1|1|a|0|BINARY|0
+    2|3|s_gen|0|BINARY|0
+    3|4|note|0|NOCASE|0
+}
+
+test without-rowid-index-info-pk-only {
+    PRAGMA index_info(sqlite_autoindex_wr2_1);
+} expect {
+    0|2|c
+    1|1|b
+}

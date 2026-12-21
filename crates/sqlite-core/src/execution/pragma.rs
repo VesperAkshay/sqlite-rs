@@ -1017,7 +1017,7 @@ fn handle_index_info_pragma<R: PragmaStoreReader>(
 
     let schema_rows = read_schema_index_rows(reader)?;
     if let Some(auto) = schema_rows
-        .into_iter()
+        .iter()
         .find(|r| r.is_autoindex && r.name.eq_ignore_ascii_case(&index_name))
         && let Some(table) = catalog.get_table(&auto.tbl_name)
     {
@@ -1034,6 +1034,79 @@ fn handle_index_info_pragma<R: PragmaStoreReader>(
                 ]
             })
             .collect();
+        return Ok(ExecutionResult::Query(QueryResult { columns, rows }));
+    }
+
+    // Synthetic primary-key autoindex on WITHOUT ROWID tables (`sqlite_autoindex_<tbl>_<n>`).
+    for table in catalog.tables() {
+        let Some(layout) = table.without_rowid_layout() else {
+            continue;
+        };
+        let existing_autos = schema_rows
+            .iter()
+            .filter(|r| r.is_autoindex && r.tbl_name.eq_ignore_ascii_case(&table.name))
+            .count();
+        let pk_name = format!("sqlite_autoindex_{}_{}", table.name, existing_autos + 1);
+        if !pk_name.eq_ignore_ascii_case(&index_name) {
+            continue;
+        }
+        let mut rows = Vec::new();
+        let mut seqno = 0_i64;
+        for (pos, &pk_col_idx) in layout.pk_col_indices.iter().enumerate() {
+            let col = &table.columns[pk_col_idx];
+            if xinfo {
+                let desc = i64::from(u8::from(
+                    layout.pk_sort_orders.get(pos).copied()
+                        == Some(crate::sql::SortDirection::Desc),
+                ));
+                let coll_name = match layout
+                    .pk_collations
+                    .get(pos)
+                    .copied()
+                    .unwrap_or(col.collation)
+                {
+                    sqlite_types::Collation::Binary => "BINARY",
+                    sqlite_types::Collation::NoCase => "NOCASE",
+                    sqlite_types::Collation::Rtrim => "RTRIM",
+                };
+                rows.push(vec![
+                    Value::Integer(seqno),
+                    Value::Integer(i64::try_from(pk_col_idx).unwrap_or(i64::MAX)),
+                    Value::Text(col.name.clone()),
+                    Value::Integer(desc),
+                    Value::Text(coll_name.to_owned()),
+                    Value::Integer(1),
+                ]);
+            } else {
+                rows.push(vec![
+                    Value::Integer(seqno),
+                    Value::Integer(i64::try_from(pk_col_idx).unwrap_or(i64::MAX)),
+                    Value::Text(col.name.clone()),
+                ]);
+            }
+            seqno += 1;
+        }
+        if xinfo {
+            for (col_idx, col) in table.columns.iter().enumerate() {
+                if layout.pk_col_indices.contains(&col_idx) || col.is_virtual_generated() {
+                    continue;
+                }
+                let coll_name = match col.collation {
+                    sqlite_types::Collation::Binary => "BINARY",
+                    sqlite_types::Collation::NoCase => "NOCASE",
+                    sqlite_types::Collation::Rtrim => "RTRIM",
+                };
+                rows.push(vec![
+                    Value::Integer(seqno),
+                    Value::Integer(i64::try_from(col_idx).unwrap_or(i64::MAX)),
+                    Value::Text(col.name.clone()),
+                    Value::Integer(0),
+                    Value::Text(coll_name.to_owned()),
+                    Value::Integer(0),
+                ]);
+                seqno += 1;
+            }
+        }
         return Ok(ExecutionResult::Query(QueryResult { columns, rows }));
     }
 

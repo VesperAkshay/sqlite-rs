@@ -3,6 +3,7 @@
 
 mod btree;
 mod database;
+mod float_fmt;
 mod record;
 mod value;
 #[cfg(feature = "write-profile")]
@@ -32,6 +33,7 @@ pub use database::{
     DatabaseError, DatabaseHeader, decode_database_header, decode_database_header_with_file_len,
     read_table, read_table_leaf_page,
 };
+pub use float_fmt::{format_sqlite_real, format_sqlite_real_generic};
 pub use record::{
     BorrowedRecord, IndexSeekComparator, IndexSeekPos, RecordError, RecordScratch,
     append_record_into, append_record_refs_into, compare_index_records,
