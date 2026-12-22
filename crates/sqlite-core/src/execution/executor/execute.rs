@@ -1815,6 +1815,8 @@ pub(super) fn try_execute_view_dml_on_tx<S: LockableStore + WritablePageStore, J
                     let mut all_joins = joins.clone();
                     if let Some(from_ref) = from.clone() {
                         let mut j = vec![crate::sql::ast::JoinClause {
+                            columns: None,
+                            cross: false,
                             join_type: JoinType::Inner,
                             table: from_ref,
                             on: None,

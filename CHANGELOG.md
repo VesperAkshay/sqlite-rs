@@ -5,6 +5,8 @@ All notable changes to `sqlite-rs` are documented in this file.
 ## [Unreleased]
 
 ### Added
+- Phase 2.2 adds `JOIN ... USING`, `NATURAL JOIN`, `RIGHT [OUTER] JOIN` and `FULL [OUTER] JOIN`. Qualified references keep the original keys. Unqualified keys come from the left for INNER and LEFT, the right for RIGHT, and the first non-NULL side for FULL.
+- Nested loops, in-memory hash joins and partitioned disk joins preserve unmatched right rows after evaluating the entire ON predicate. The planner keeps WHERE filters above RIGHT and FULL joins.
 - Phase 2.1 adds SQL transaction modes to the engine and CLI. Deferred transactions now wait for the first database access. Immediate transactions reserve a writer, and exclusive transactions also exclude readers in DELETE mode.
 - Inserts evaluate parenthesized expressions and UTC date/time defaults for omitted columns. ALTER TABLE checks for existing rows before accepting a non-constant default.
 - SQL now accepts block comments and bracketed identifiers alongside escaped backticks. The CLI preserves semicolons inside these identifiers.

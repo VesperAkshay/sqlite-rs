@@ -127,8 +127,8 @@ pub(in crate::execution) use query_eval::{
 };
 #[allow(unused_imports)]
 use query_eval::{
-    apply_limit, eval_index_nested_loop_join, eval_index_range_scan, eval_nested_loop_join,
-    eval_projection_with_ctx, eval_row_stream, eval_row_stream_with_ctx, eval_sort_with_ctx,
+    apply_limit, eval_index_nested_loop_join, eval_index_range_scan, eval_projection_with_ctx,
+    eval_row_stream, eval_row_stream_with_ctx, eval_sort_with_ctx,
     for_each_index_nested_loop_match,
 };
 pub(in crate::execution) use reader::{ExecutorSubqueryContext, IndexSeekRequest, QueryReader};

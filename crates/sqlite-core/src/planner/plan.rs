@@ -525,7 +525,9 @@ pub struct TableBinding {
 /// Resolved join clause inside a [`SelectPlan`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct LogicalJoin {
-    /// Join flavor (`Inner` or `Left`).
+    /// Keep this join in syntactic order.
+    pub ordered: bool,
+    /// Join flavor.
     pub join_type: JoinType,
     /// Joined inner/right table binding.
     pub table: TableBinding,
@@ -880,10 +882,10 @@ impl PlanBuilder {
         conflict_action: ConflictAction,
         table: &str,
         alias: Option<String>,
-        assignments: Vec<(String, Expr)>,
+        mut assignments: Vec<(String, Expr)>,
         from: Option<crate::sql::TableRef>,
         joins: Vec<crate::sql::ast::JoinClause>,
-        filter: Option<Expr>,
+        mut filter: Option<Expr>,
         returning: Vec<SelectItem>,
         catalog: &Catalog,
     ) -> Result<UpdatePlan, PlanError> {
@@ -922,6 +924,13 @@ impl PlanBuilder {
             seen_qualifiers.push(from_qualifier.clone());
             let mut from_columns = BoundColumn::from_table(&from_qualifier, &from_schema);
 
+            let mut scope = joins
+                .iter()
+                .any(|j| j.columns.is_some())
+                .then(super::join_columns::JoinScope::default);
+            if let Some(scope) = &mut scope {
+                scope.extend(&from_columns);
+            }
             for (join_idx, join) in joins.iter().enumerate() {
                 let (join_schema, _, qualifier, _) =
                     resolve_table_ref(join.table.clone(), join_idx + 1, catalog, &cte_scope)?;
@@ -932,14 +941,37 @@ impl PlanBuilder {
                     return Err(PlanError::DuplicateTableAlias(qualifier));
                 }
                 seen_qualifiers.push(qualifier.clone());
-                from_columns.extend(BoundColumn::from_table(&qualifier, &join_schema));
+                let right = BoundColumn::from_table(&qualifier, &join_schema);
+                if let Some(scope) = &mut scope {
+                    if let Some(columns) = &join.columns {
+                        scope.join(join.join_type, columns, &right)?;
+                    } else {
+                        scope.extend(&right);
+                    }
+                }
+                from_columns.extend(right);
             }
 
+            if let Some(mut scope) = scope {
+                scope.extend(&combined_columns);
+                for (_, expr) in &mut assignments {
+                    scope.bind(expr);
+                }
+                if let Some(expr) = &mut filter {
+                    scope.bind(expr);
+                }
+            }
             combined_columns.extend(from_columns.iter().cloned());
 
             let from_select = SelectStatement {
                 distinct: false,
-                columns: vec![SelectItem::Wildcard { table: None }],
+                // UPDATE evaluates expressions against both raw inputs, including
+                // the duplicate key columns suppressed by an unqualified star.
+                columns: seen_qualifiers
+                    .into_iter()
+                    .skip(1)
+                    .map(|q| SelectItem::Wildcard { table: Some(q) })
+                    .collect(),
                 from: Some(from_ref),
                 joins,
                 filter: None,
@@ -1402,14 +1434,14 @@ impl PlanBuilder {
 
     #[allow(clippy::too_many_lines)]
     fn plan_select_arm(
-        stmt: SelectStatement,
+        mut stmt: SelectStatement,
         catalog: &Catalog,
         cte_scope: &[CteScopeEntry],
         outer_scopes: &[&[BoundColumn]],
         used_outer: &mut bool,
     ) -> Result<LogicalPlan, PlanError> {
         let mut subqueries = Vec::new();
-        let Some(from_ref) = stmt.from else {
+        let Some(from_ref) = stmt.from.take() else {
             return Self::plan_constant_select(
                 stmt.distinct,
                 stmt.columns,
@@ -1441,7 +1473,15 @@ impl PlanBuilder {
         let mut joins = Vec::with_capacity(stmt.joins.len());
         let mut dummy_aggs = Vec::new();
 
-        for (join_idx, join) in stmt.joins.into_iter().enumerate() {
+        let mut scope = stmt
+            .joins
+            .iter()
+            .any(|j| j.columns.is_some())
+            .then(super::join_columns::JoinScope::default);
+        if let Some(scope) = &mut scope {
+            scope.extend(&output_columns);
+        }
+        for (join_idx, mut join) in std::mem::take(&mut stmt.joins).into_iter().enumerate() {
             let (join_schema, join_indexes, qualifier, join_source) =
                 resolve_table_ref(join.table, join_idx + 1, catalog, cte_scope)?;
             if seen_qualifiers
@@ -1454,7 +1494,18 @@ impl PlanBuilder {
             if matches!(join_source, TableSource::BaseTable) && !join_schema.without_rowid {
                 rowid_qualifiers.push(qualifier.clone());
             }
-            output_columns.extend(BoundColumn::from_table(&qualifier, &join_schema));
+            let right = BoundColumn::from_table(&qualifier, &join_schema);
+            if let Some(scope) = &mut scope {
+                if let Some(columns) = &join.columns {
+                    join.on = scope.join(join.join_type, columns, &right)?;
+                } else {
+                    scope.extend(&right);
+                    if let Some(on) = &mut join.on {
+                        scope.bind(on);
+                    }
+                }
+            }
+            output_columns.extend(right);
 
             if let Some(ref on_expr) = join.on {
                 let mut sq_ctx = SubqueryPlanCtx {
@@ -1476,6 +1527,7 @@ impl PlanBuilder {
             }
 
             joins.push(LogicalJoin {
+                ordered: join.cross || join.columns.is_some(),
                 join_type: join.join_type,
                 table: TableBinding {
                     indexes: join_indexes,
@@ -1489,6 +1541,9 @@ impl PlanBuilder {
 
         let mut aggregates = Vec::new();
         let mut window_exprs = Vec::new();
+        if let Some(scope) = scope {
+            scope.bind_select(&mut stmt);
+        }
         let projections = {
             let mut sq_ctx = SubqueryPlanCtx {
                 catalog,

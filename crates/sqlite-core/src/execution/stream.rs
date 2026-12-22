@@ -235,6 +235,7 @@ macro_rules! build_stream_body {
                     left: left_stream,
                     right_stream: Some(right_stream),
                     right_rows: Vec::new(),
+                    right_matches: RightMatches::default(),
                     join_type: *join_type,
                     right_col_count: right_columns.len(),
                     joined_cols,
@@ -313,6 +314,7 @@ macro_rules! build_stream_body {
                     residual_on: residual_on.as_ref().map(|e| wrap_cow!($owned, e)),
                     outer: outer_slice!($owned, $outer),
                     build_rows: Vec::new(),
+                    right_matches: RightMatches::default(),
                     heads: HashMap::new(),
                     entries: Vec::new(),
                     built: false,
@@ -851,10 +853,38 @@ impl<R: QueryReader> RowStream<R> for LimitStream<'_, R> {
     }
 }
 
+// Track each physical row, including duplicate and NULL keys. Mark a row only
+// after the entire ON predicate succeeds, then drain unmatched rows once.
+#[derive(Default)]
+struct RightMatches {
+    flags: Vec<bool>,
+    cursor: usize,
+}
+impl RightMatches {
+    fn record(&mut self, index: usize) {
+        if let Some(flag) = self.flags.get_mut(index) {
+            *flag = true;
+        }
+    }
+    fn next(&mut self, rows: &mut [Vec<Value>], left_width: usize) -> Option<Vec<Value>> {
+        while self.cursor < self.flags.len() {
+            let idx = self.cursor;
+            self.cursor += 1;
+            if !self.flags[idx] {
+                let mut row = vec![Value::Null; left_width];
+                row.append(&mut rows[idx]);
+                return Some(row);
+            }
+        }
+        None
+    }
+}
+
 struct NestedLoopJoinStream<'op, R: QueryReader> {
     left: Box<dyn RowStream<R> + 'op>,
     right_stream: Option<Box<dyn RowStream<R> + 'op>>,
     right_rows: Vec<Vec<Value>>,
+    right_matches: RightMatches,
     join_type: JoinType,
     right_col_count: usize,
     joined_cols: Vec<BoundColumn>,
@@ -873,13 +903,19 @@ impl<R: QueryReader> RowStream<R> for NestedLoopJoinStream<'_, R> {
         if let Some(mut rstream) = self.right_stream.take() {
             while let Some(rrow) = rstream.next_row(ctx)? {
                 self.right_rows.push(rrow);
+                if self.join_type.preserves_right() {
+                    self.right_matches.flags.push(false);
+                }
             }
         }
 
         loop {
             if self.current_left.is_none() {
                 let Some(lrow) = self.left.next_row(ctx)? else {
-                    return Ok(None);
+                    return Ok(self.right_matches.next(
+                        &mut self.right_rows,
+                        self.joined_cols.len() - self.right_col_count,
+                    ));
                 };
                 self.current_left = Some(lrow);
                 self.right_idx = 0;
@@ -919,11 +955,12 @@ impl<R: QueryReader> RowStream<R> for NestedLoopJoinStream<'_, R> {
                     None => true,
                 };
                 if ok {
+                    self.right_matches.record(self.right_idx - 1);
                     self.matched = true;
                     return Ok(Some(combined));
                 }
             } else {
-                let emit_unmatched = self.join_type == JoinType::Left && !self.matched;
+                let emit_unmatched = self.join_type.preserves_left() && !self.matched;
                 let finished_left = self.current_left.take();
                 if emit_unmatched && let Some(mut lrow) = finished_left {
                     lrow.resize(lrow.len() + self.right_col_count, Value::Null);
@@ -1008,6 +1045,7 @@ struct HashJoinStream<'op, R: QueryReader> {
     residual_on: Option<Cow<'op, Expr>>,
     outer: &'op [OuterFrame<'op>],
     build_rows: Vec<Vec<Value>>,
+    right_matches: RightMatches,
     heads: HashMap<u64, usize>,
     entries: Vec<HashBuildEntry>,
     built: bool,
@@ -1057,13 +1095,10 @@ impl<R: QueryReader> HashJoinStream<'_, R> {
                 };
                 let raw = eval_bound_expr_with_sq(expr, build_cols, &brow, &[], &[], params, sq)?;
                 let val = apply_optional_value_affinity(aff, raw);
-                if matches!(val, Value::Null) {
-                    has_null = true;
-                    break;
-                }
+                has_null |= matches!(val, Value::Null);
                 keys.push(val);
             }
-            if has_null {
+            if has_null && !self.join_type.preserves_right() {
                 continue;
             }
             buffered_bytes = buffered_bytes
@@ -1117,13 +1152,10 @@ impl<R: QueryReader> HashJoinStream<'_, R> {
                             sq,
                         )?;
                         let val = apply_optional_value_affinity(aff, raw);
-                        if matches!(val, Value::Null) {
-                            b_has_null = true;
-                            break;
-                        }
+                        b_has_null |= matches!(val, Value::Null);
                         bkeys.push(val);
                     }
-                    if !b_has_null {
+                    if !b_has_null || self.join_type.preserves_right() {
                         spill_join.push_build_row(next_brow, bkeys)?;
                     }
                 }
@@ -1184,6 +1216,9 @@ impl<R: QueryReader> HashJoinStream<'_, R> {
             }
             let row_idx = self.build_rows.len();
             self.build_rows.push(brow);
+            if self.join_type.preserves_right() {
+                self.right_matches.flags.push(false);
+            }
             let hash = hash_join_keys(&keys, &self.hash_keys);
             let entry_idx = self.entries.len();
             let prev = self.heads.insert(hash, entry_idx);
@@ -1217,7 +1252,9 @@ impl<R: QueryReader> RowStream<R> for HashJoinStream<'_, R> {
         loop {
             if self.current_probe.is_none() {
                 let Some(prow) = self.probe_stream.next_row(ctx)? else {
-                    return Ok(None);
+                    return Ok(self
+                        .right_matches
+                        .next(&mut self.build_rows, self.left_columns.len()));
                 };
                 self.probe_keys.clear();
                 let mut has_null = false;
@@ -1247,7 +1284,7 @@ impl<R: QueryReader> RowStream<R> for HashJoinStream<'_, R> {
                 }
 
                 if has_null {
-                    if self.join_type == JoinType::Left && !self.build_on_left {
+                    if self.join_type.preserves_left() && !self.build_on_left {
                         let mut combined = prow;
                         combined.resize(combined.len() + self.right_columns.len(), Value::Null);
                         return Ok(Some(combined));
@@ -1299,13 +1336,14 @@ impl<R: QueryReader> RowStream<R> for HashJoinStream<'_, R> {
                         None => true,
                     };
                     if ok {
+                        self.right_matches.record(entry.row_idx);
                         self.matched = true;
                         return Ok(Some(combined));
                     }
                 }
             } else {
                 let emit_unmatched =
-                    self.join_type == JoinType::Left && !self.build_on_left && !self.matched;
+                    self.join_type.preserves_left() && !self.build_on_left && !self.matched;
                 let finished_probe = self.current_probe.take();
                 if emit_unmatched && let Some(mut prow) = finished_probe {
                     prow.resize(prow.len() + self.right_columns.len(), Value::Null);

@@ -1,0 +1,652 @@
+# Phase 2.2: merging affects unqualified names only. Preserve raw columns for qualified reads.
+
+setup join_inputs {
+    CREATE TABLE a(x TEXT,k INTEGER,flag INTEGER);
+    CREATE TABLE b(K INTEGER,y TEXT,enabled INTEGER);
+    CREATE TABLE c(k INTEGER,z TEXT);
+    CREATE TABLE d(q TEXT);
+    CREATE TABLE e(k INTEGER);
+    CREATE TABLE w(k INTEGER PRIMARY KEY,s TEXT) WITHOUT ROWID;
+    INSERT INTO a VALUES ('a',1,1),('b',2,0),('c',2,1),('n',NULL,1);
+    INSERT INTO b VALUES (2,'u',1),(2,'v',0),(3,'w',1),(NULL,'m',0);
+    INSERT INTO c VALUES (2,'C'),(4,'D'),(NULL,'N');
+    INSERT INTO d VALUES ('hello'),('world');
+    INSERT INTO w VALUES (1,'first'),(4,'fourth');
+    CREATE VIEW joined AS SELECT * FROM a FULL JOIN b USING(k);
+}
+
+test join {
+    SELECT * FROM a join b USING(k) ORDER BY k,x,y;
+} expect {
+    b|2|0|u|1
+    b|2|0|v|0
+    c|2|1|u|1
+    c|2|1|v|0
+}
+
+test left_join {
+    SELECT * FROM a left join b USING(k) ORDER BY k,x,y;
+} expect {
+    n|NULL|1|NULL|NULL
+    a|1|1|NULL|NULL
+    b|2|0|u|1
+    b|2|0|v|0
+    c|2|1|u|1
+    c|2|1|v|0
+}
+
+test right_outer_join {
+    SELECT * FROM a right outer join b USING(k) ORDER BY k,x,y;
+} expect {
+    NULL|NULL|NULL|m|0
+    b|2|0|u|1
+    b|2|0|v|0
+    c|2|1|u|1
+    c|2|1|v|0
+    NULL|3|NULL|w|1
+}
+
+test full_outer_join {
+    SELECT * FROM a full outer join b USING(k) ORDER BY k,x,y;
+} expect {
+    NULL|NULL|NULL|m|0
+    n|NULL|1|NULL|NULL
+    a|1|1|NULL|NULL
+    b|2|0|u|1
+    b|2|0|v|0
+    c|2|1|u|1
+    c|2|1|v|0
+    NULL|3|NULL|w|1
+}
+
+test natural_inner_join {
+    SELECT * FROM a natural inner join b  ORDER BY k,x,y;
+} expect {
+    b|2|0|u|1
+    b|2|0|v|0
+    c|2|1|u|1
+    c|2|1|v|0
+}
+
+test no_shared_inner {
+    SELECT * FROM a natural inner join d ORDER BY x,q;
+} expect {
+    a|1|1|hello
+    a|1|1|world
+    b|2|0|hello
+    b|2|0|world
+    c|2|1|hello
+    c|2|1|world
+    n|NULL|1|hello
+    n|NULL|1|world
+}
+
+test natural_left_outer_join {
+    SELECT * FROM a natural left outer join b  ORDER BY k,x,y;
+} expect {
+    n|NULL|1|NULL|NULL
+    a|1|1|NULL|NULL
+    b|2|0|u|1
+    b|2|0|v|0
+    c|2|1|u|1
+    c|2|1|v|0
+}
+
+test no_shared_left {
+    SELECT * FROM a natural left outer join d ORDER BY x,q;
+} expect {
+    a|1|1|hello
+    a|1|1|world
+    b|2|0|hello
+    b|2|0|world
+    c|2|1|hello
+    c|2|1|world
+    n|NULL|1|hello
+    n|NULL|1|world
+}
+
+test natural_right_join {
+    SELECT * FROM a natural right join b  ORDER BY k,x,y;
+} expect {
+    NULL|NULL|NULL|m|0
+    b|2|0|u|1
+    b|2|0|v|0
+    c|2|1|u|1
+    c|2|1|v|0
+    NULL|3|NULL|w|1
+}
+
+test no_shared_right {
+    SELECT * FROM a natural right join d ORDER BY x,q;
+} expect {
+    a|1|1|hello
+    a|1|1|world
+    b|2|0|hello
+    b|2|0|world
+    c|2|1|hello
+    c|2|1|world
+    n|NULL|1|hello
+    n|NULL|1|world
+}
+
+test natural_full_outer_join {
+    SELECT * FROM a natural full outer join b  ORDER BY k,x,y;
+} expect {
+    NULL|NULL|NULL|m|0
+    n|NULL|1|NULL|NULL
+    a|1|1|NULL|NULL
+    b|2|0|u|1
+    b|2|0|v|0
+    c|2|1|u|1
+    c|2|1|v|0
+    NULL|3|NULL|w|1
+}
+
+test no_shared_full {
+    SELECT * FROM a natural full outer join d ORDER BY x,q;
+} expect {
+    a|1|1|hello
+    a|1|1|world
+    b|2|0|hello
+    b|2|0|world
+    c|2|1|hello
+    c|2|1|world
+    n|NULL|1|hello
+    n|NULL|1|world
+}
+
+test natural_cross_join {
+    SELECT * FROM a natural cross join b  ORDER BY k,x,y;
+} expect {
+    b|2|0|u|1
+    b|2|0|v|0
+    c|2|1|u|1
+    c|2|1|v|0
+}
+
+test no_shared_cross {
+    SELECT * FROM a natural cross join d ORDER BY x,q;
+} expect {
+    a|1|1|hello
+    a|1|1|world
+    b|2|0|hello
+    b|2|0|world
+    c|2|1|hello
+    c|2|1|world
+    n|NULL|1|hello
+    n|NULL|1|world
+}
+
+test cross_join {
+    SELECT * FROM a cross join b USING(k) ORDER BY k,x,y;
+} expect {
+    b|2|0|u|1
+    b|2|0|v|0
+    c|2|1|u|1
+    c|2|1|v|0
+}
+
+test qualified {
+    SELECT k,a.k,b.k,a.*,b.* FROM a FULL JOIN b USING(K) ORDER BY x,y;
+} expect {
+    NULL|NULL|NULL|NULL|NULL|NULL|NULL|m|0
+    3|NULL|3|NULL|NULL|NULL|3|w|1
+    1|1|NULL|a|1|1|NULL|NULL|NULL
+    2|2|2|b|2|0|2|u|1
+    2|2|2|b|2|0|2|v|0
+    2|2|2|c|2|1|2|u|1
+    2|2|2|c|2|1|2|v|0
+    NULL|NULL|NULL|n|NULL|1|NULL|NULL|NULL
+}
+
+test multi {
+    SELECT * FROM a aa FULL JOIN a bb USING(k,flag) ORDER BY aa.x,bb.x;
+} expect {
+    NULL|NULL|1|n
+    a|1|1|a
+    b|2|0|b
+    c|2|1|c
+    n|NULL|1|NULL
+}
+
+test chain {
+    SELECT *,k,a.k,b.k,c.k FROM a FULL JOIN b USING(k) FULL JOIN c USING(k) ORDER BY x,y,z;
+} expect {
+    NULL|4|NULL|NULL|NULL|D|4|NULL|NULL|4
+    NULL|NULL|NULL|NULL|NULL|N|NULL|NULL|NULL|NULL
+    NULL|NULL|NULL|m|0|NULL|NULL|NULL|NULL|NULL
+    NULL|3|NULL|w|1|NULL|3|NULL|3|NULL
+    a|1|1|NULL|NULL|NULL|1|1|NULL|NULL
+    b|2|0|u|1|C|2|2|2|2
+    b|2|0|v|0|C|2|2|2|2
+    c|2|1|u|1|C|2|2|2|2
+    c|2|1|v|0|C|2|2|2|2
+    n|NULL|1|NULL|NULL|NULL|NULL|NULL|NULL|NULL
+}
+
+test mixed {
+    SELECT * FROM a LEFT JOIN b USING(k) RIGHT JOIN c USING(k) FULL JOIN w USING(k) ORDER BY k,x,y,z,s;
+} expect {
+    NULL|NULL|NULL|NULL|NULL|N|NULL
+    NULL|1|NULL|NULL|NULL|NULL|first
+    b|2|0|u|1|C|NULL
+    b|2|0|v|0|C|NULL
+    c|2|1|u|1|C|NULL
+    c|2|1|v|0|C|NULL
+    NULL|4|NULL|NULL|NULL|D|fourth
+}
+
+test after_full {
+    SELECT * FROM a FULL JOIN b USING(k) LEFT JOIN c USING(k) ORDER BY k,x,y,z;
+} expect {
+    NULL|NULL|NULL|m|0|NULL
+    n|NULL|1|NULL|NULL|NULL
+    a|1|1|NULL|NULL|NULL
+    b|2|0|u|1|C
+    b|2|0|v|0|C
+    c|2|1|u|1|C
+    c|2|1|v|0|C
+    NULL|3|NULL|w|1|NULL
+}
+
+test after_inner {
+    SELECT * FROM a INNER JOIN b USING(k) RIGHT JOIN c USING(k) ORDER BY k,x,y,z;
+} expect {
+    NULL|NULL|NULL|NULL|NULL|N
+    b|2|0|u|1|C
+    b|2|0|v|0|C
+    c|2|1|u|1|C
+    c|2|1|v|0|C
+    NULL|4|NULL|NULL|NULL|D
+}
+
+test anti {
+    SELECT a.x,b.y FROM a FULL JOIN b ON a.k=b.k WHERE a.x IS NULL ORDER BY b.y;
+} expect {
+    NULL|m
+    NULL|w
+}
+
+test coalesce_filter {
+    SELECT x,y FROM a FULL JOIN b ON a.k=b.k WHERE coalesce(a.flag,0)=0 ORDER BY x,y;
+} expect {
+    NULL|m
+    NULL|w
+    b|u
+    b|v
+}
+
+test on_left {
+    SELECT x,y FROM a RIGHT JOIN b ON a.k=b.k AND a.flag=1 ORDER BY x,y;
+} expect {
+    NULL|m
+    NULL|w
+    c|u
+    c|v
+}
+
+test on_right {
+    SELECT x,y FROM a RIGHT JOIN b ON a.k=b.k AND b.enabled=1 ORDER BY x,y;
+} expect {
+    NULL|m
+    NULL|v
+    NULL|w
+    b|u
+    c|u
+}
+
+test none {
+    SELECT x,y FROM a FULL JOIN b ON 0 ORDER BY x,y;
+} expect {
+    NULL|m
+    NULL|u
+    NULL|v
+    NULL|w
+    a|NULL
+    b|NULL
+    c|NULL
+    n|NULL
+}
+
+test unknown {
+    SELECT x,y FROM a RIGHT OUTER JOIN b ON NULL ORDER BY y;
+} expect {
+    NULL|m
+    NULL|u
+    NULL|v
+    NULL|w
+}
+
+test non_equi {
+    SELECT x,y FROM a FULL JOIN b ON a.k<b.k ORDER BY x,y;
+} expect {
+    NULL|m
+    a|u
+    a|v
+    a|w
+    b|w
+    c|w
+    n|NULL
+}
+
+test empty_left {
+    SELECT * FROM e FULL JOIN b USING(k) ORDER BY y;
+} expect {
+    NULL|m|0
+    2|u|1
+    2|v|0
+    3|w|1
+}
+
+test empty_right {
+    SELECT * FROM a FULL JOIN e USING(k) ORDER BY x;
+} expect {
+    a|1|1
+    b|2|0
+    c|2|1
+    n|NULL|1
+}
+
+test empty_both {
+    SELECT count(*) FROM e l FULL JOIN e r USING(k);
+} expect {
+    0
+}
+
+test empty_natural {
+    SELECT * FROM e NATURAL RIGHT JOIN d ORDER BY q;
+} expect {
+    NULL|hello
+    NULL|world
+}
+
+test grouping {
+    SELECT k,count(*) FROM a FULL JOIN b USING(k) WHERE k IS NOT NULL GROUP BY k HAVING k>1 ORDER BY k;
+} expect {
+    2|4
+    3|1
+}
+
+test win {
+    SELECT k,x,y,row_number() OVER (PARTITION BY k ORDER BY x,y) FROM a FULL JOIN b USING(k) ORDER BY k,x,y;
+} expect {
+    NULL|NULL|m|1
+    NULL|n|NULL|2
+    1|a|NULL|1
+    2|b|u|1
+    2|b|v|2
+    2|c|u|3
+    2|c|v|4
+    3|NULL|w|1
+}
+
+test cte {
+    WITH tmp AS (SELECT k,x FROM a) SELECT * FROM tmp FULL JOIN b USING(k) ORDER BY k,x,y;
+} expect {
+    NULL|NULL|m|0
+    NULL|n|NULL|NULL
+    1|a|NULL|NULL
+    2|b|u|1
+    2|b|v|0
+    2|c|u|1
+    2|c|v|0
+    3|NULL|w|1
+}
+
+test derived {
+    SELECT k,x,y FROM a RIGHT JOIN (SELECT k,y FROM b) AS bb USING(k) WHERE k>1 ORDER BY k,x,y;
+} expect {
+    2|b|u
+    2|b|v
+    2|c|u
+    2|c|v
+    3|NULL|w
+}
+
+test wr {
+    SELECT * FROM a NATURAL FULL JOIN w ORDER BY k,x;
+} expect {
+    n|NULL|1|NULL
+    a|1|1|first
+    b|2|0|NULL
+    c|2|1|NULL
+    NULL|4|NULL|fourth
+}
+
+test view_query {
+    SELECT * FROM joined ORDER BY k,x,y;
+} expect {
+    NULL|NULL|NULL|m|0
+    n|NULL|1|NULL|NULL
+    a|1|1|NULL|NULL
+    b|2|0|u|1
+    b|2|0|v|0
+    c|2|1|u|1
+    c|2|1|v|0
+    NULL|3|NULL|w|1
+}
+
+test right_type {
+    SELECT typeof(k),k,l.k,r.k FROM (SELECT 1 AS k) AS l RIGHT JOIN (SELECT 1.0 AS k) AS r USING(k);
+} expect {
+    real|1.0|1|1.0
+}
+
+test full_type {
+    SELECT typeof(k),k,l.k,r.k FROM (SELECT 1 AS k) AS l FULL JOIN (SELECT 1.0 AS k) AS r USING(k);
+} expect {
+    integer|1|1|1.0
+}
+
+test leftmost {
+    SELECT count(*) FROM a JOIN b ON 1 JOIN c USING(k);
+} expect {
+    8
+}
+
+test ambiguous {
+    SELECT * FROM a JOIN b ON 1 FULL JOIN c USING(k);
+} expect error
+
+test missing_left {
+    SELECT * FROM a JOIN b USING(y);
+} expect error
+
+test missing_right {
+    SELECT * FROM a JOIN b USING(x);
+} expect error
+
+test bad_on {
+    SELECT * FROM a NATURAL LEFT JOIN b ON a.k=b.k;
+} expect error
+
+test bad_using {
+    SELECT * FROM a NATURAL JOIN b USING(k);
+} expect error
+
+test bad_both {
+    SELECT * FROM a JOIN b ON 1 USING(k);
+} expect error
+
+test bad_reverse {
+    SELECT * FROM a JOIN b USING(k) ON 1;
+} expect error
+
+test not_merged {
+    SELECT k FROM a JOIN b ON a.k=b.k;
+} expect error
+
+test empty_right_join {
+    SELECT * FROM a RIGHT JOIN e USING(k);
+} expect {
+}
+
+test right_anti {
+    SELECT y FROM a RIGHT JOIN b USING(k) WHERE a.k IS NULL ORDER BY y;
+} expect {
+    m
+    w
+}
+
+test nested_query {
+    SELECT k,x,y FROM (SELECT * FROM a FULL JOIN b USING(k)) AS subset WHERE k>1 ORDER BY k,x,y;
+} expect {
+    2|b|u
+    2|b|v
+    2|c|u
+    2|c|v
+    3|NULL|w
+}
+
+test on_after_using {
+    SELECT k,x,y,z FROM a FULL JOIN b USING(k) LEFT JOIN (SELECT k AS id,z FROM c) AS cc ON k=cc.id ORDER BY k,x,y,z;
+} expect {
+    NULL|NULL|m|NULL
+    NULL|n|NULL|NULL
+    1|a|NULL|NULL
+    2|b|u|C
+    2|b|v|C
+    2|c|u|C
+    2|c|v|C
+    3|NULL|w|NULL
+}
+
+test left_filter {
+    SELECT x,y FROM a FULL JOIN b ON a.k=b.k AND a.flag=1 WHERE b.y IS NULL ORDER BY x;
+} expect {
+    a|NULL
+    b|NULL
+    n|NULL
+}
+
+test bare_right {
+    SELECT count(*) FROM a RIGHT JOIN b;
+} expect {
+    16
+}
+
+test qualified_right {
+    SELECT a.*,b.*,k FROM a RIGHT JOIN b USING(k) ORDER BY x,y;
+} expect {
+    NULL|NULL|NULL|NULL|m|0|NULL
+    NULL|NULL|NULL|3|w|1|3
+    b|2|0|2|u|1|2
+    b|2|0|2|v|0|2
+    c|2|1|2|u|1|2
+    c|2|1|2|v|0|2
+}
+
+test natural_no_keys_empty {
+    SELECT * FROM d NATURAL FULL JOIN e ORDER BY q;
+} expect {
+    hello|NULL
+    world|NULL
+}
+
+test on_null {
+    SELECT count(*) FROM a FULL JOIN b ON NULL;
+} expect {
+    8
+}
+
+test on_zero {
+    SELECT count(*) FROM a RIGHT JOIN b ON 0;
+} expect {
+    4
+}
+
+test grouped_left {
+    SELECT * FROM (a FULL JOIN b USING(k)) LEFT JOIN c USING(k) ORDER BY k,x,y;
+} expect {
+    NULL|NULL|NULL|m|0|NULL
+    n|NULL|1|NULL|NULL|NULL
+    a|1|1|NULL|NULL|NULL
+    b|2|0|u|1|C
+    b|2|0|v|0|C
+    c|2|1|u|1|C
+    c|2|1|v|0|C
+    NULL|3|NULL|w|1|NULL
+}
+
+test right_self {
+    SELECT l.x,r.x,k FROM a l RIGHT JOIN a r USING(k) ORDER BY l.x,r.x;
+} expect {
+    NULL|n|NULL
+    a|a|1
+    b|b|2
+    b|c|2
+    c|b|2
+    c|c|2
+}
+
+test left_then_right {
+    SELECT x,y,z FROM a LEFT JOIN b ON a.k=b.k RIGHT JOIN c ON b.K=c.k ORDER BY x,y,z;
+} expect {
+    NULL|NULL|D
+    NULL|NULL|N
+    b|u|C
+    b|v|C
+    c|u|C
+    c|v|C
+}
+
+test multi_key {
+    SELECT a.x,b.y,k FROM a FULL JOIN b USING(k) WHERE k IS NOT NULL ORDER BY k,x,y;
+} expect {
+    a|NULL|1
+    b|u|2
+    b|v|2
+    c|u|2
+    c|v|2
+    NULL|w|3
+}
+
+test named_window {
+    SELECT k,x,y,row_number() OVER win FROM a FULL JOIN b USING(k) WINDOW win AS (PARTITION BY k ORDER BY x,y) ORDER BY k,x,y;
+} expect {
+    NULL|NULL|m|1
+    NULL|n|NULL|2
+    1|a|NULL|1
+    2|b|u|1
+    2|b|v|2
+    2|c|u|3
+    2|c|v|4
+    3|NULL|w|1
+}
+
+test update_from {
+    CREATE TABLE upd(id INT,val TEXT); INSERT INTO upd VALUES(3,'original'); UPDATE upd SET val=b.y FROM a FULL JOIN b USING(k) WHERE k=upd.id; SELECT * FROM upd;
+} expect {
+    3|w
+}
+
+test right_group {
+    SELECT k,count(*) FROM a RIGHT JOIN b USING(k) GROUP BY k HAVING k>=2 ORDER BY k;
+} expect {
+    2|4
+    3|1
+}
+
+test indexed_key {
+    SELECT w.k,a.k,k FROM a FULL JOIN w USING(k) WHERE a.x IS NULL ORDER BY k;
+} expect {
+    4|NULL|4
+}
+
+test cross_on {
+    SELECT count(*) FROM a CROSS JOIN b ON a.k=b.k;
+} expect {
+    4
+}
+
+test null_side {
+    SELECT x,y FROM a FULL JOIN b ON a.k=b.k WHERE b.K IS NULL ORDER BY x,y;
+} expect {
+    NULL|m
+    a|NULL
+    n|NULL
+}
+
+test bad_empty {
+    SELECT * FROM a JOIN b USING();
+} expect error

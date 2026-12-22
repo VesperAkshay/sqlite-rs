@@ -185,60 +185,8 @@ pub(super) fn eval_row_stream_with_ctx<R: QueryReader>(
             rows.truncate(write_idx);
             Ok(rows)
         }
-        PhysicalOperator::NestedLoopJoin {
-            left,
-            right,
-            join_type,
-            left_columns,
-            right_columns,
-            on,
-        } => {
-            let left_rows = eval_row_stream_with_ctx(left, ctx, outer)?;
-            let right_rows = eval_row_stream_with_ctx(right, ctx, outer)?;
-            let mut joined_cols = left_columns.clone();
-            joined_cols.extend(right_columns.iter().cloned());
-            let params = ctx.params;
-            let mut out = Vec::new();
-            for lrow in &left_rows {
-                let mut matched = false;
-                for rrow in &right_rows {
-                    let mut combined = Vec::with_capacity(lrow.len() + rrow.len());
-                    combined.extend_from_slice(lrow);
-                    combined.extend_from_slice(rrow);
-                    let ok = match on {
-                        Some(pred) => {
-                            let sq = if ctx.has_active_scope(outer) {
-                                Some(SubqueryEnv { driver: ctx, outer })
-                            } else {
-                                None
-                            };
-                            is_truthy(&eval_bound_expr_with_sq(
-                                pred,
-                                &joined_cols,
-                                &combined,
-                                &[],
-                                &[],
-                                params,
-                                sq,
-                            )?)
-                        }
-                        None => true,
-                    };
-                    if ok {
-                        out.push(combined);
-                        matched = true;
-                    }
-                }
-                if *join_type == JoinType::Left && !matched {
-                    let mut combined = Vec::with_capacity(lrow.len() + right_columns.len());
-                    combined.extend_from_slice(lrow);
-                    combined.resize(lrow.len() + right_columns.len(), Value::Null);
-                    out.push(combined);
-                }
-            }
-            Ok(out)
-        }
-        PhysicalOperator::HashJoin { .. }
+        PhysicalOperator::NestedLoopJoin { .. }
+        | PhysicalOperator::HashJoin { .. }
         | PhysicalOperator::IndexNestedLoopJoin { .. }
         | PhysicalOperator::WithCtes { .. }
         | PhysicalOperator::Compound { .. } => {
@@ -357,24 +305,6 @@ fn eval_row_stream_with_outer<R: QueryReader>(
             reader,
             stats,
         ),
-        PhysicalOperator::NestedLoopJoin {
-            left,
-            right,
-            join_type,
-            left_columns,
-            right_columns,
-            on,
-        } => eval_nested_loop_join(
-            left,
-            right,
-            *join_type,
-            left_columns,
-            right_columns,
-            on.as_ref(),
-            params,
-            reader,
-            stats,
-        ),
         PhysicalOperator::IndexNestedLoopJoin {
             left,
             left_columns,
@@ -400,7 +330,7 @@ fn eval_row_stream_with_outer<R: QueryReader>(
             reader,
             stats,
         ),
-        PhysicalOperator::HashJoin { .. } => {
+        PhysicalOperator::NestedLoopJoin { .. } | PhysicalOperator::HashJoin { .. } => {
             let mut ctx = ExecutorSubqueryContext {
                 reader,
                 params,
@@ -409,7 +339,7 @@ fn eval_row_stream_with_outer<R: QueryReader>(
                 cache: Vec::new(),
                 ctes: Vec::new(),
             };
-            let mut stream = super::stream::build_row_stream(op, &mut ctx, &[], 64)?;
+            let mut stream = super::stream::build_row_stream(op, &mut ctx, outer, 64)?;
             let mut out = Vec::new();
             while let Some(row) = stream.next_row(&mut ctx)? {
                 out.push(row);
@@ -446,57 +376,6 @@ fn eval_row_stream_with_outer<R: QueryReader>(
             "unexpected operator in row stream: {other:?}"
         ))),
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn eval_nested_loop_join<R: QueryReader>(
-    left: &PhysicalOperator,
-    right: &PhysicalOperator,
-    join_type: JoinType,
-    left_columns: &[BoundColumn],
-    right_columns: &[BoundColumn],
-    on: Option<&Expr>,
-    params: &[Value],
-    reader: &mut R,
-    stats: &mut ExecutionStats,
-) -> Result<Vec<Vec<Value>>, EngineError> {
-    let left_rows = eval_row_stream(left, reader, params, stats)?;
-    let right_rows = eval_row_stream(right, reader, params, stats)?;
-    let mut joined_cols = left_columns.to_vec();
-    joined_cols.extend(right_columns.iter().cloned());
-
-    let mut out = Vec::new();
-    for lrow in &left_rows {
-        let mut matched = false;
-        for rrow in &right_rows {
-            let mut combined = Vec::with_capacity(lrow.len() + rrow.len());
-            combined.extend_from_slice(lrow);
-            combined.extend_from_slice(rrow);
-
-            let ok = match on {
-                Some(pred) => is_truthy(&eval_bound_expr_with_params(
-                    pred,
-                    &joined_cols,
-                    &combined,
-                    &[],
-                    &[],
-                    params,
-                )?),
-                None => true,
-            };
-            if ok {
-                out.push(combined);
-                matched = true;
-            }
-        }
-        if join_type == JoinType::Left && !matched {
-            let mut combined = Vec::with_capacity(lrow.len() + right_columns.len());
-            combined.extend_from_slice(lrow);
-            combined.resize(lrow.len() + right_columns.len(), Value::Null);
-            out.push(combined);
-        }
-    }
-    Ok(out)
 }
 
 pub(in crate::execution) struct HashBuildEntry {

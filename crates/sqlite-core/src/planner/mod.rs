@@ -3,6 +3,7 @@
 pub mod cost;
 pub(crate) mod dml_cte;
 mod join;
+mod join_columns;
 pub mod physical;
 pub mod plan;
 

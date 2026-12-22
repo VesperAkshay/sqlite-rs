@@ -639,12 +639,38 @@ pub enum JoinType {
     Inner,
     /// `LEFT [OUTER] JOIN`.
     Left,
+    /// RIGHT [OUTER] JOIN.
+    Right,
+    /// FULL [OUTER] JOIN.
+    Full,
+}
+
+impl JoinType {
+    pub(crate) const fn preserves_left(self) -> bool {
+        matches!(self, Self::Left | Self::Full)
+    }
+    pub(crate) const fn preserves_right(self) -> bool {
+        matches!(self, Self::Right | Self::Full)
+    }
+}
+
+/// Column matching requested by a join.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JoinColumns {
+    /// Match all shared column names.
+    Natural,
+    /// Explicit USING list.
+    Using(Vec<String>),
 }
 
 /// Single `JOIN` clause attached to a `SELECT` statement.
 #[derive(Debug, Clone, PartialEq)]
 pub struct JoinClause {
-    /// Join flavor (`Inner` or `Left`).
+    /// Optional merged output columns.
+    pub columns: Option<JoinColumns>,
+    /// CROSS JOIN is a join-order barrier.
+    pub cross: bool,
+    /// Join flavor.
     pub join_type: JoinType,
     /// Joined right-hand table reference.
     pub table: TableRef,

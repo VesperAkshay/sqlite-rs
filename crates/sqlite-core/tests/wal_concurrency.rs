@@ -50,12 +50,20 @@ fn concurrent_readers_writers_and_checkpoints_maintain_snapshot_invariants() {
     let done = Arc::new(AtomicBool::new(false));
     let mut handles = Vec::new();
 
-    // 2 writer threads committing batches under PRAGMA busy_timeout = 5000
+    // Schema loading also takes a read lock. Configure the same five-second
+    // budget before opening so a concurrent checkpoint cannot race startup.
+    let open_worker = |path: &Path| {
+        sqlite_core::OpenOptions::new()
+            .busy_timeout(Duration::from_secs(5))
+            .open(path)
+            .unwrap()
+    };
+
+    // 2 writer threads committing batches
     for w in 1..=2_i64 {
         let path = db_path.clone();
         handles.push(thread::spawn(move || {
-            let mut db = Database::open(&path).unwrap();
-            db.execute("PRAGMA busy_timeout = 5000;").unwrap();
+            let mut db = open_worker(&path);
             for batch in 1..=15_i64 {
                 let base_id = w * 1000 + batch * 10;
                 // Insert 2 rows per batch that always sum to 200.
@@ -74,8 +82,7 @@ fn concurrent_readers_writers_and_checkpoints_maintain_snapshot_invariants() {
         let path = db_path.clone();
         let stop = Arc::clone(&done);
         handles.push(thread::spawn(move || {
-            let mut db = Database::open(&path).unwrap();
-            db.execute("PRAGMA busy_timeout = 5000;").unwrap();
+            let mut db = open_worker(&path);
             while !stop.load(Ordering::Acquire) {
                 let mut tx = db.begin_deferred().unwrap();
                 let res = tx.query("SELECT COUNT(*), SUM(v) FROM acct;").unwrap().rows;
@@ -98,8 +105,7 @@ fn concurrent_readers_writers_and_checkpoints_maintain_snapshot_invariants() {
     let ckpt_path = db_path.clone();
     let ckpt_stop = Arc::clone(&done);
     let ckpt_handle = thread::spawn(move || {
-        let mut db = Database::open(&ckpt_path).unwrap();
-        db.execute("PRAGMA busy_timeout = 5000;").unwrap();
+        let mut db = open_worker(&ckpt_path);
         while !ckpt_stop.load(Ordering::Acquire) {
             let _ = db.query("PRAGMA wal_checkpoint(PASSIVE);").unwrap();
             thread::sleep(Duration::from_millis(2));

@@ -1096,6 +1096,8 @@ fn collect_op_lines(op: &PhysicalOperator, out: &mut Vec<String>) {
             let prefix = match join_type {
                 JoinType::Inner => "INNER JOIN",
                 JoinType::Left => "LEFT JOIN",
+                JoinType::Right => "RIGHT JOIN",
+                JoinType::Full => "FULL JOIN",
             };
             out.push(format!("{prefix} (NESTED LOOP)"));
         }
@@ -1128,6 +1130,8 @@ fn collect_op_lines(op: &PhysicalOperator, out: &mut Vec<String>) {
             let prefix = match join_type {
                 JoinType::Inner => "INNER HASH JOIN",
                 JoinType::Left => "LEFT HASH JOIN",
+                JoinType::Right => "RIGHT HASH JOIN",
+                JoinType::Full => "FULL HASH JOIN",
             };
             if let Some(tbl) = op_table_name(right) {
                 out.push(format!("{prefix} TABLE {tbl}"));
@@ -1305,6 +1309,8 @@ fn format_index_join_line(
     let kind = match join_type {
         JoinType::Inner => "INNER JOIN",
         JoinType::Left => "LEFT JOIN",
+        JoinType::Right => "RIGHT JOIN",
+        JoinType::Full => "FULL JOIN",
     };
     match right_index {
         Some(idx) => {

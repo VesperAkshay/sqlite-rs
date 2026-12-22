@@ -1,4 +1,4 @@
-//! Grace hash join (`HashJoin` for `INNER` and `LEFT` joins).
+//! Grace hash join with per-partition outer-row tracking.
 
 use std::collections::HashMap;
 
@@ -20,6 +20,7 @@ struct HashBuildEntry {
     row_idx: usize,
     keys: Vec<Value>,
     next: Option<usize>,
+    matched: bool,
 }
 
 struct InMemoryHashTable {
@@ -48,6 +49,7 @@ impl InMemoryHashTable {
                 row_idx,
                 keys,
                 next: prev,
+                matched: false,
             });
         }
 
@@ -58,9 +60,19 @@ impl InMemoryHashTable {
         }
     }
 
+    fn finish(self, left_width: Option<usize>, out: &mut Vec<Vec<Value>>) {
+        if let Some(width) = left_width {
+            for (row, entry) in self.build_rows.into_iter().zip(self.entries) {
+                if !entry.matched {
+                    out.push(null_pad_left(row, width));
+                }
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn probe_row<F>(
-        &self,
+        &mut self,
         probe_keys: &[Value],
         probe_row: &[Value],
         collations: &[Collation],
@@ -77,7 +89,7 @@ impl InMemoryHashTable {
         let mut matched = false;
 
         while let Some(entry_idx) = next_entry {
-            let entry = &self.entries[entry_idx];
+            let entry = &mut self.entries[entry_idx];
             next_entry = entry.next;
             if keys_equal_collated(probe_keys, &entry.keys, collations) {
                 let brow = &self.build_rows[entry.row_idx];
@@ -91,6 +103,7 @@ impl InMemoryHashTable {
                 combined.extend_from_slice(rrow);
                 if residual_match(&combined)? {
                     matched = true;
+                    entry.matched = true;
                     out.push(combined);
                 }
             }
@@ -115,7 +128,7 @@ enum JoinMode {
 pub(crate) struct SpillableHashJoin {
     join_type: JoinType,
     build_on_left: bool,
-    _left_col_count: usize,
+    left_col_count: usize,
     right_col_count: usize,
     collations: Vec<Collation>,
     side_affs: Vec<(Option<Affinity>, Option<Affinity>)>,
@@ -141,7 +154,7 @@ impl SpillableHashJoin {
         Self {
             join_type,
             build_on_left,
-            _left_col_count: left_col_count,
+            left_col_count,
             right_col_count,
             collations,
             side_affs,
@@ -161,7 +174,7 @@ impl SpillableHashJoin {
         row: Vec<Value>,
         mut keys: Vec<Value>,
     ) -> Result<(), EngineError> {
-        if self.normalize_keys_has_null(&mut keys, true) {
+        if self.normalize_keys_has_null(&mut keys, true) && !self.join_type.preserves_right() {
             return Ok(());
         }
 
@@ -275,7 +288,11 @@ impl SpillableHashJoin {
         F: FnMut(&[Value]) -> Result<bool, EngineError>,
     {
         let mut out = self.null_left_results;
-        let is_left_on_probe = self.join_type == JoinType::Left && !self.build_on_left;
+        let is_left_on_probe = self.join_type.preserves_left() && !self.build_on_left;
+        let pad_left = self
+            .join_type
+            .preserves_right()
+            .then_some(self.left_col_count);
 
         match self.mode {
             JoinMode::InMemory {
@@ -283,7 +300,7 @@ impl SpillableHashJoin {
                 probe_rows,
                 ..
             } => {
-                let table = InMemoryHashTable::build(build_rows, &self.collations, 0);
+                let mut table = InMemoryHashTable::build(build_rows, &self.collations, 0);
                 for (probe_keys, probe_row) in probe_rows {
                     let matched = table.probe_row(
                         &probe_keys,
@@ -298,6 +315,7 @@ impl SpillableHashJoin {
                         out.push(null_pad_right(probe_row, self.right_col_count));
                     }
                 }
+                table.finish(pad_left, &mut out);
             }
             JoinMode::Spilled {
                 build_writers,
@@ -307,6 +325,7 @@ impl SpillableHashJoin {
                 let mut probe_readers = finalize_writers(probe_writers)?;
                 let ctx = PartitionCtx {
                     is_left_on_probe,
+                    pad_left,
                     build_on_left: self.build_on_left,
                     right_col_count: self.right_col_count,
                     collations: &self.collations,
@@ -346,12 +365,13 @@ impl SpillableHashJoin {
 
     #[inline]
     const fn is_left_join_on_probe(&self) -> bool {
-        matches!(self.join_type, JoinType::Left) && !self.build_on_left
+        self.join_type.preserves_left() && !self.build_on_left
     }
 }
 
 struct PartitionCtx<'a> {
     is_left_on_probe: bool,
+    pad_left: Option<usize>,
     build_on_left: bool,
     right_col_count: usize,
     collations: &'a [Collation],
@@ -373,8 +393,12 @@ where
 {
     match (build_reader, probe_reader) {
         (None, None) => Ok(()),
-        (Some(br), None) => {
-            drop(br);
+        (Some(mut br), None) => {
+            if let Some(width) = ctx.pad_left {
+                while let Some((_, row)) = br.read_row_pair()? {
+                    out.push(null_pad_left(row, width));
+                }
+            }
             Ok(())
         }
         (None, Some(mut pr)) => {
@@ -418,7 +442,7 @@ where
 
     if !overflowed {
         drop(build_reader);
-        let table = InMemoryHashTable::build(build_rows, ctx.collations, seed);
+        let mut table = InMemoryHashTable::build(build_rows, ctx.collations, seed);
         while let Some((probe_keys, probe_row)) = probe_reader.read_row_pair()? {
             let matched = table.probe_row(
                 &probe_keys,
@@ -433,6 +457,7 @@ where
                 out.push(null_pad_right(probe_row, ctx.right_col_count));
             }
         }
+        table.finish(ctx.pad_left, out);
         drop(probe_reader);
         return Ok(());
     }
@@ -521,7 +546,7 @@ where
 
     loop {
         let is_last_chunk = next_build_row.is_none();
-        let table =
+        let mut table =
             InMemoryHashTable::build(std::mem::take(&mut current_chunk), ctx.collations, seed);
         let mut next_probe_writer = if is_last_chunk {
             None
@@ -554,6 +579,7 @@ where
             }
             probe_idx += 1;
         }
+        table.finish(ctx.pad_left, out);
         drop(probe_reader);
 
         let Some(writer) = next_probe_writer else {
@@ -617,6 +643,12 @@ fn estimate_pair_bytes(keys: &[Value], row: &[Value]) -> usize {
 }
 
 #[inline]
+fn null_pad_left(row: Vec<Value>, width: usize) -> Vec<Value> {
+    let mut result = vec![Value::Null; width];
+    result.extend(row);
+    result
+}
+
 fn null_pad_right(mut left_row: Vec<Value>, right_col_count: usize) -> Vec<Value> {
     left_row.resize(left_row.len() + right_col_count, Value::Null);
     left_row

@@ -38,11 +38,14 @@ pub(crate) fn plan_join_pipeline(
         flatten_and(filter, &mut all_where);
     }
 
-    // Count contiguous leading INNER JOINs; everything up to `inner_prefix_len` can be reordered.
+    // Only a leading group of unrestricted inner joins can be reordered.
+    // A later RIGHT/FULL can null-extend the entire prefix. Keep WHERE above
+    // that barrier, including predicates that only reference the first table.
+    let preserve_right = select.joins.iter().any(|j| j.join_type.preserves_right());
     let inner_prefix_joins = select
         .joins
         .iter()
-        .take_while(|j| j.join_type == JoinType::Inner)
+        .take_while(|j| !preserve_right && !j.ordered && j.join_type == JoinType::Inner)
         .count();
 
     let mut inner_tables = Vec::with_capacity(1 + inner_prefix_joins);
@@ -71,6 +74,10 @@ pub(crate) fn plan_join_pipeline(
 
     let full_schema_cols = &select.output_columns;
     for conj in all_where {
+        if preserve_right {
+            residual_where.push(conj);
+            continue;
+        }
         if let QualifierRefs::Resolved(refs) = referenced_qualifiers(&conj, full_schema_cols) {
             if refs.len() == 1 {
                 let only_qual = &refs[0];
@@ -118,7 +125,7 @@ pub(crate) fn plan_join_pipeline(
         )
     };
 
-    // Apply remaining LEFT (or post-LEFT) joins in exact syntactic order.
+    // Apply joins at and beyond the first barrier in syntactic order.
     for join in &select.joins[inner_prefix_joins..] {
         let mut on_conjuncts = Vec::new();
         if let Some(ref on_expr) = join.on {
@@ -145,7 +152,11 @@ pub(crate) fn plan_join_pipeline(
         };
     }
 
-    (current.op, current.columns, current.left_order_by_satisfied)
+    (
+        current.op,
+        current.columns,
+        !preserve_right && current.left_order_by_satisfied,
+    )
 }
 
 fn plan_reordered_inner_group(
@@ -419,17 +430,22 @@ fn build_join_step_from_ref(
     let mut combined_cols = left.columns.clone();
     combined_cols.extend(right_cols.iter().cloned());
 
-    let indexed = try_best_index_join(
-        left,
-        right,
-        &right_cols,
-        join_type,
-        on_conjuncts,
-        right_pushed_where,
-        select,
-        external_exprs,
-        stats,
-    );
+    // A lookup-only join cannot enumerate unmatched right rows.
+    let indexed = if join_type.preserves_right() {
+        None
+    } else {
+        try_best_index_join(
+            left,
+            right,
+            &right_cols,
+            join_type,
+            on_conjuncts,
+            right_pushed_where,
+            select,
+            external_exprs,
+            stats,
+        )
+    };
     let hashed = try_hash_join(
         left,
         right,

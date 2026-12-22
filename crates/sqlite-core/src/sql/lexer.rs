@@ -120,6 +120,11 @@ pub enum Keyword {
     Key,
     /// `LEFT`
     Left,
+    Right,
+    Full,
+    Natural,
+    Cross,
+    Using,
     /// `LIKE`
     Like,
     /// `LIMIT`
@@ -224,6 +229,11 @@ impl Keyword {
                 | Self::Exclusive
                 | Self::Initially
                 | Self::Key
+                | Self::Right
+                | Self::Full
+                | Self::Natural
+                | Self::Cross
+                | Self::Using
                 | Self::Like
                 | Self::Match
                 | Self::No
@@ -630,6 +640,7 @@ const fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
+#[allow(clippy::too_many_lines)] // One entry per SQL keyword.
 fn keyword_from_str(word: &str) -> Option<Keyword> {
     match word.to_ascii_uppercase().as_str() {
         "ABORT" => Some(Keyword::Abort),
@@ -689,6 +700,11 @@ fn keyword_from_str(word: &str) -> Option<Keyword> {
         "IS" => Some(Keyword::Is),
         "JOIN" => Some(Keyword::Join),
         "KEY" => Some(Keyword::Key),
+        "RIGHT" => Some(Keyword::Right),
+        "FULL" => Some(Keyword::Full),
+        "NATURAL" => Some(Keyword::Natural),
+        "CROSS" => Some(Keyword::Cross),
+        "USING" => Some(Keyword::Using),
         "LEFT" => Some(Keyword::Left),
         "LIKE" => Some(Keyword::Like),
         "LIMIT" => Some(Keyword::Limit),

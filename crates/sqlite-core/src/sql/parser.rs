@@ -1557,16 +1557,11 @@ impl Parser<'_> {
         let distinct = self.consume_keyword(Keyword::Distinct);
         let columns = self.parse_select_item_list()?;
 
-        let from = if self.consume_keyword(Keyword::From) {
-            Some(self.parse_table_ref()?)
+        let (from, joins) = if self.consume_keyword(Keyword::From) {
+            let (table, joins) = self.parse_from_group()?;
+            (Some(table), joins)
         } else {
-            None
-        };
-
-        let joins = if from.is_some() {
-            self.parse_joins()?
-        } else {
-            Vec::new()
+            (None, Vec::new())
         };
 
         let filter = if self.consume_keyword(Keyword::Where) {
@@ -1674,34 +1669,75 @@ impl Parser<'_> {
         Ok(order_by)
     }
 
+    // Unaliased parentheses around the left input already follow the
+    // left-associative evaluation order. Keep the original qualifiers in scope.
+    fn parse_from_group(&mut self) -> Result<(TableRef, Vec<JoinClause>), SqlError> {
+        let mut depth = 0;
+        while matches!(self.peek().map(|t| &t.kind), Some(TokenKind::LParen))
+            && !matches!(
+                self.tokens.get(self.pos + 1).map(|t| &t.kind),
+                Some(TokenKind::Keyword(Keyword::Select | Keyword::With))
+            )
+        {
+            self.advance();
+            depth += 1;
+        }
+        let table = self.parse_table_ref()?;
+        let mut joins = self.parse_joins()?;
+        for _ in 0..depth {
+            self.expect_kind(&TokenKind::RParen)?;
+            joins.extend(self.parse_joins()?);
+        }
+        Ok((table, joins))
+    }
+
     fn parse_joins(&mut self) -> Result<Vec<JoinClause>, SqlError> {
         let mut joins = Vec::new();
         loop {
-            if let Some(join_type) = self.consume_join_prefix()? {
-                let table = self.parse_table_ref()?;
-                let on = if join_type == JoinType::Left {
-                    self.expect_keyword(Keyword::On)?;
-                    Some(self.parse_expr()?)
-                } else if self.consume_keyword(Keyword::On) {
-                    Some(self.parse_expr()?)
-                } else {
-                    None
-                };
-                joins.push(JoinClause {
-                    join_type,
-                    table,
-                    on,
-                });
+            let natural = self.consume_keyword(Keyword::Natural);
+            let cross = self.consume_keyword(Keyword::Cross);
+            let join_type = if cross {
+                self.expect_keyword(Keyword::Join)?;
+                JoinType::Inner
+            } else if let Some(kind) = self.consume_join_prefix()? {
+                kind
+            } else if natural {
+                return Err(self.error_here("expected JOIN after NATURAL"));
             } else if self.consume_kind(&TokenKind::Comma) {
-                let table = self.parse_table_ref()?;
-                joins.push(JoinClause {
-                    join_type: JoinType::Inner,
-                    table,
-                    on: None,
-                });
+                JoinType::Inner
             } else {
                 break;
+            };
+            let table = self.parse_table_ref()?;
+            let columns = if natural {
+                if self.peek_keyword(Keyword::On) || self.peek_keyword(Keyword::Using) {
+                    return Err(
+                        self.error_here("a NATURAL join may not have an ON or USING clause")
+                    );
+                }
+                Some(crate::sql::ast::JoinColumns::Natural)
+            } else if self.consume_keyword(Keyword::Using) {
+                Some(crate::sql::ast::JoinColumns::Using(
+                    self.parse_parenthesized_ident_list()?,
+                ))
+            } else {
+                None
+            };
+            let on = if columns.is_none() && self.consume_keyword(Keyword::On) {
+                Some(self.parse_expr()?)
+            } else {
+                None
+            };
+            if self.peek_keyword(Keyword::On) || self.peek_keyword(Keyword::Using) {
+                return Err(self.error_here("conflicting join constraints"));
             }
+            joins.push(JoinClause {
+                columns,
+                cross,
+                join_type,
+                table,
+                on,
+            });
         }
         Ok(joins)
     }
@@ -1819,10 +1855,16 @@ impl Parser<'_> {
             self.expect_keyword(Keyword::Join)?;
             return Ok(Some(JoinType::Inner));
         }
-        if self.consume_keyword(Keyword::Left) {
-            let _ = self.consume_keyword(Keyword::Outer);
-            self.expect_keyword(Keyword::Join)?;
-            return Ok(Some(JoinType::Left));
+        for (keyword, kind) in [
+            (Keyword::Left, JoinType::Left),
+            (Keyword::Right, JoinType::Right),
+            (Keyword::Full, JoinType::Full),
+        ] {
+            if self.consume_keyword(keyword) {
+                self.consume_keyword(Keyword::Outer);
+                self.expect_keyword(Keyword::Join)?;
+                return Ok(Some(kind));
+            }
         }
         if self.consume_keyword(Keyword::Join) {
             return Ok(Some(JoinType::Inner));
