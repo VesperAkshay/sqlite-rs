@@ -301,7 +301,7 @@ mod tests {
     fn base_store() -> MemoryPageStore {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../tests/fixtures/record-oracle.db"
+            "/tests/fixtures/record-oracle.db"
         );
         MemoryPageStore::from_bytes(std::fs::read(path).unwrap()).unwrap()
     }
@@ -450,7 +450,7 @@ mod tests {
     fn hot_journal_with_zero_records_still_truncates_newly_grown_pages() {
         let mut raw = std::fs::read(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../tests/fixtures/record-oracle.db"
+            "/tests/fixtures/record-oracle.db"
         ))
         .unwrap();
         let initial_pages = 2_u32;

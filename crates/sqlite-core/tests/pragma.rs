@@ -8,10 +8,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use sqlite_core::{
-    Database, DatabaseFile, EngineError, ExecutionResult, FileJournalStore, JournalStore, PageId,
-    PageSize, QueryResult, Value,
-};
+use sqlite_core::__internal::{DatabaseFile, FileJournalStore, JournalStore, PageId};
+use sqlite_core::{Database, EngineError, ExecutionResult, PageSize, QueryResult, Value};
 use sqlite_storage::PageStore;
 
 fn temp_db_path(label: &str) -> PathBuf {

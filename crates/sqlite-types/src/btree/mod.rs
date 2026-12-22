@@ -42,6 +42,7 @@ pub use write_cursor::{CursorWriteStats, IndexWriteCursor, TableWriteCursor};
 
 /// Errors returned while decoding a B-tree page, cell, or tree structure.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum BtreeError {
     /// A record or varint could not be decoded.
     Record(RecordError),

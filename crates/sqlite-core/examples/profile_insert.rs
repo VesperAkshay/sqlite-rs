@@ -16,9 +16,8 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use sqlite_core::{
-    Database, DatabaseFile, ExecutionResult, FileJournalStore, PageSize, TransactionIoStats,
-};
+use sqlite_core::__internal::{DatabaseFile, FileJournalStore};
+use sqlite_core::{Database, ExecutionResult, PageSize, TransactionIoStats};
 
 type BenchDb = Database<DatabaseFile, FileJournalStore>;
 
@@ -32,7 +31,7 @@ struct RunSample {
     wall_ns: u128,
     io: TransactionIoStats,
     #[cfg(feature = "write-profile")]
-    profile: sqlite_core::write_profile::WriteProfileData,
+    profile: sqlite_core::__internal::write_profile::WriteProfileData,
 }
 
 #[derive(Clone, Copy)]
@@ -144,7 +143,6 @@ fn seed_2000_rows(db: &mut BenchDb) {
             stmt.bind(2, cat)?;
             stmt.bind(3, score)?;
             stmt.bind(4, name.as_str())?;
-            stmt.reset();
             let res = tx.execute_prepared(&mut stmt)?;
             assert!(matches!(res, ExecutionResult::RowsAffected(1)));
         }
@@ -191,7 +189,6 @@ fn run_prepared_insert(db: &mut BenchDb) {
             stmt.bind(2, cat)?;
             stmt.bind(3, score)?;
             stmt.bind(4, name_buf.as_str())?;
-            stmt.reset();
             let res = tx.execute_prepared(&mut stmt)?;
             assert!(matches!(res, ExecutionResult::RowsAffected(1)));
         }
@@ -206,7 +203,6 @@ fn run_prepared_update(db: &mut BenchDb) {
         .expect("prepare update");
     stmt.bind(1, 1_000_i64).expect("bind delta");
     stmt.bind(2, MUTATE_CUTOFF).expect("bind cutoff");
-    stmt.reset();
     db.with_transaction(|tx| {
         let res = tx.execute_prepared(&mut stmt)?;
         assert!(matches!(res, ExecutionResult::RowsAffected(500)));
@@ -220,7 +216,6 @@ fn run_prepared_delete(db: &mut BenchDb) {
         .prepare("DELETE FROM items WHERE id <= ?1;")
         .expect("prepare delete");
     stmt.bind(1, MUTATE_CUTOFF).expect("bind cutoff");
-    stmt.reset();
     db.with_transaction(|tx| {
         let res = tx.execute_prepared(&mut stmt)?;
         assert!(matches!(res, ExecutionResult::RowsAffected(500)));
@@ -243,7 +238,7 @@ fn run_single_sample(kind: WorkloadKind, iter: usize, adhoc_sql: &str) -> RunSam
 
     let io_before = db.io_stats();
     #[cfg(feature = "write-profile")]
-    sqlite_core::write_profile::reset_write_profile();
+    sqlite_core::__internal::write_profile::reset_write_profile();
 
     let started = Instant::now();
     match kind {
@@ -258,7 +253,7 @@ fn run_single_sample(kind: WorkloadKind, iter: usize, adhoc_sql: &str) -> RunSam
     let wall_ns = started.elapsed().as_nanos();
     let io_after = db.io_stats();
     #[cfg(feature = "write-profile")]
-    let profile = sqlite_core::write_profile::snapshot_write_profile();
+    let profile = sqlite_core::__internal::write_profile::snapshot_write_profile();
 
     let io = TransactionIoStats {
         commits: io_after.commits - io_before.commits,
@@ -295,7 +290,7 @@ fn median_sample(mut samples: Vec<RunSample>) -> (RunSample, u128, u128) {
 
 #[cfg(feature = "write-profile")]
 fn print_commit_breakdown(
-    p: &sqlite_core::write_profile::WriteProfileData,
+    p: &sqlite_core::__internal::write_profile::WriteProfileData,
     io: &TransactionIoStats,
     total_ns: u128,
 ) {
@@ -345,7 +340,10 @@ fn print_commit_breakdown(
 }
 
 #[cfg(feature = "write-profile")]
-fn print_mutation_breakdown(p: &sqlite_core::write_profile::WriteProfileData, total_ns: u128) {
+fn print_mutation_breakdown(
+    p: &sqlite_core::__internal::write_profile::WriteProfileData,
+    total_ns: u128,
+) {
     let pct = |v: u128| -> f64 {
         if total_ns == 0 {
             0.0

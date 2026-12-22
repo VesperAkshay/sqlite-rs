@@ -10,15 +10,8 @@ use std::process::Command;
 
 use sqlite_core::{Database, ExecutionResult, Value};
 
-fn workspace_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize()
-        .expect("workspace root should resolve")
-}
-
 fn legacy_fixture_path() -> PathBuf {
-    workspace_root().join("crates/sqlite-core/tests/fixtures/legacy_v080_pk_desc.db")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/legacy_v080_pk_desc.db")
 }
 
 fn run_sqlite(db_path: &Path, sql: &str) -> String {
@@ -136,9 +129,10 @@ fn legacy_v080_guard_catches_table_with_other_unique_column() {
          INSERT INTO t VALUES (1, 'a');",
     );
     {
-        let store = sqlite_core::DatabaseFile::open_read_write(&db_path).expect("open raw db");
+        let store =
+            sqlite_core::__internal::DatabaseFile::open_read_write(&db_path).expect("open raw db");
         let mut pager = sqlite_pager::Pager::open(store, 64).expect("open pager");
-        let schema_root = sqlite_core::PageId::new(1).unwrap();
+        let schema_root = sqlite_core::__internal::PageId::new(1).unwrap();
         let cells = pager.read_table(schema_root).expect("read sqlite_schema");
         let auto_rowid = cells
             .iter()

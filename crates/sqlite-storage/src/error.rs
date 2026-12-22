@@ -6,6 +6,7 @@ use crate::PageId;
 
 /// Errors returned by storage operations.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum StorageError {
     /// A zero page number was supplied where one-based page numbers are required.
     InvalidPageId(u32),

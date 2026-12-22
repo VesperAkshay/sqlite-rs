@@ -22,6 +22,7 @@ pub use table::{
 
 /// Errors returned while loading or mutating schema metadata.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum SchemaError {
     /// Failed to parse a schema DDL statement.
     Sql(SqlError),
@@ -79,9 +80,9 @@ pub enum SchemaError {
 impl fmt::Display for SchemaError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Sql(err) => write!(f, "schema SQL error: {err}"),
-            Self::Storage(err) => write!(f, "schema storage error: {err}"),
-            Self::Transaction(err) => write!(f, "schema transaction error: {err}"),
+            Self::Sql(err) => err.fmt(f),
+            Self::Storage(err) => err.fmt(f),
+            Self::Transaction(err) => err.fmt(f),
             Self::TableAlreadyExists(name) => write!(f, "table '{name}' already exists"),
             Self::ViewAlreadyExists(name) => write!(f, "view '{name}' already exists"),
             Self::IndexAlreadyExists(name) => write!(f, "index '{name}' already exists"),

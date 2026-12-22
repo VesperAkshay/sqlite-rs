@@ -100,7 +100,10 @@ fn format_outcomes(outcomes: &[ExecutionResult]) -> String {
 }
 
 fn verify_integrity_both(
-    db: &mut Database<sqlite_core::DatabaseFile, sqlite_core::FileJournalStore>,
+    db: &mut Database<
+        sqlite_core::__internal::DatabaseFile,
+        sqlite_core::__internal::FileJournalStore,
+    >,
     path: &Path,
 ) {
     let rs_check = db

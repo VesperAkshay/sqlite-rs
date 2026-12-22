@@ -2,6 +2,7 @@
 
 /// Lock acquisition policy for an explicit SQL transaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum TransactionMode {
     /// Wait until the first database access.
     #[default]

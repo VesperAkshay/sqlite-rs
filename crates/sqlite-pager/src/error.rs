@@ -6,7 +6,10 @@ use sqlite_types::{BtreeError, DatabaseError};
 
 /// Errors returned by pager operations.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum PagerError {
+    /// The linked types crate supplied an unknown auto-vacuum mode.
+    UnsupportedAutoVacuumMode,
     /// Cache capacity must be at least 1 frame.
     InvalidCacheCapacity,
 
@@ -41,15 +44,16 @@ pub enum PagerError {
 impl std::fmt::Display for PagerError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::UnsupportedAutoVacuumMode => f.write_str("unsupported auto-vacuum mode"),
             Self::InvalidCacheCapacity => f.write_str("pager cache capacity must be at least 1"),
             Self::NoEvictableFrame => {
                 f.write_str("cannot evict page: all cache frames are currently pinned")
             }
             Self::InvalidPageId(raw) => write!(f, "invalid SQLite page id: {raw}"),
-            Self::Storage(err) => write!(f, "storage error: {err}"),
-            Self::Wal(err) => write!(f, "WAL error: {err}"),
-            Self::Btree(err) => write!(f, "B-tree error: {err}"),
-            Self::Database(err) => write!(f, "database error: {err}"),
+            Self::Storage(err) => err.fmt(f),
+            Self::Wal(err) => err.fmt(f),
+            Self::Btree(err) => err.fmt(f),
+            Self::Database(err) => err.fmt(f),
             Self::PageOutOfRange(id) => write!(f, "page {id} is out of range"),
             Self::PageBusy(id) => write!(f, "page {id} is currently pinned or write-locked"),
             Self::StatementUndoAlreadyActive => {

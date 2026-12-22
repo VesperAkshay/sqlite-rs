@@ -90,7 +90,10 @@ fn parse_quote_tuples(raw: &str) -> Vec<(String, Option<String>, String)> {
 }
 
 fn rust_stat1_tuples(
-    db: &mut Database<sqlite_core::DatabaseFile, sqlite_core::FileJournalStore>,
+    db: &mut Database<
+        sqlite_core::__internal::DatabaseFile,
+        sqlite_core::__internal::FileJournalStore,
+    >,
 ) -> Vec<(String, Option<String>, String)> {
     let q = db
         .query("SELECT tbl, idx, stat FROM sqlite_stat1 ORDER BY tbl, idx;")

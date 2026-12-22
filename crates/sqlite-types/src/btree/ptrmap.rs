@@ -20,6 +20,7 @@ const PENDING_BYTE: usize = 0x4000_0000;
 /// SQLite `PRAGMA auto_vacuum` mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(u8)]
+#[non_exhaustive]
 pub enum AutoVacuumMode {
     /// `0` (`NONE`): no pointer-map pages; freed pages remain on the freelist.
     #[default]

@@ -10,5 +10,6 @@
 **/*.sqlite
 **/*.sqlite3
 !tests/fixtures/*.db
+!crates/sqlite-*/tests/fixtures/*-oracle.db
 *.profraw
 criterion/

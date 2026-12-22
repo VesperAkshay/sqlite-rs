@@ -6,6 +6,7 @@ use crate::{IndexColumnSpec, Value, ValueRef};
 
 /// Errors returned by record encoding and decoding.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum RecordError {
     /// Input ended before a complete value could be read.
     UnexpectedEof,

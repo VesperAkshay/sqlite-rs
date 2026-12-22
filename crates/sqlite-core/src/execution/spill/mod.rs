@@ -35,6 +35,7 @@ static NEXT_SPILL_FILE_ID: AtomicU64 = AtomicU64::new(1);
 /// Temp-file storage mode matching SQLite's `PRAGMA temp_store`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(u8)]
+#[non_exhaustive]
 pub enum TempStore {
     /// `0` / `DEFAULT`: spill to temp files for disk-backed databases; stay in memory for `:memory:`.
     #[default]

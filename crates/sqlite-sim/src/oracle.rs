@@ -356,6 +356,9 @@ fn build_epoch_script(
             sqlite_types::AutoVacuumMode::Incremental => {
                 script.push_str("PRAGMA auto_vacuum = INCREMENTAL;\n");
             }
+            mode => {
+                let _ = writeln!(script, "PRAGMA auto_vacuum = {};", mode.as_u8());
+            }
         }
         script.push_str("PRAGMA legacy_alter_table = OFF;\n");
         line_num += 2;

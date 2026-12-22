@@ -9,10 +9,11 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use sqlite_core::{
-    Database, EngineError, ExecutionResult, FileJournalStore, JournalStore, LockableStore,
-    MemoryJournalStore, MemoryPageStore, PageId, PageSize, StorageError, Value, WritablePageStore,
+use sqlite_core::__internal::{
+    FileJournalStore, JournalStore, LockableStore, MemoryJournalStore, MemoryPageStore, PageId,
+    WritablePageStore,
 };
+use sqlite_core::{Database, EngineError, ExecutionResult, PageSize, StorageError, Value};
 use sqlite_journal::{
     DEFAULT_SECTOR_SIZE, JournalHeader, encode_journal_header, encode_journal_record,
     journal_path_for,

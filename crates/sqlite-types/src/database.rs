@@ -13,6 +13,7 @@ const DATABASE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 
 /// Errors returned while reading a SQLite database.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum DatabaseError {
     /// The database header is truncated.
     TruncatedHeader,
@@ -601,7 +602,7 @@ mod tests {
     fn reads_single_leaf_oracle_database() {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../tests/fixtures/record-oracle.db"
+            "/tests/fixtures/record-oracle.db"
         );
         let database = std::fs::read(path).expect("record-oracle.db should exist");
 
@@ -624,7 +625,7 @@ mod tests {
     fn reads_multi_page_oracle_database() {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../tests/fixtures/multi-page-oracle.db"
+            "/tests/fixtures/multi-page-oracle.db"
         );
         let database = std::fs::read(path).expect("multi-page-oracle.db should exist");
 
@@ -924,7 +925,7 @@ mod tests {
     fn reads_overflow_oracle_database() {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../tests/fixtures/overflow-oracle.db"
+            "/tests/fixtures/overflow-oracle.db"
         );
         let database = std::fs::read(path).expect("overflow-oracle.db should exist");
 

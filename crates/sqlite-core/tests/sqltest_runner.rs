@@ -589,7 +589,7 @@ fn format_value(value: &Value) -> String {
     match value {
         Value::Null => "NULL".to_string(),
         Value::Integer(i) => i.to_string(),
-        Value::Real(r) => sqlite_core::format_sqlite_real(*r),
+        Value::Real(r) => sqlite_core::__internal::format_sqlite_real(*r),
         Value::Text(s) => s.clone(),
         Value::Blob(bytes) => {
             let mut out = String::with_capacity(bytes.len() * 2 + 3);
@@ -655,7 +655,10 @@ fn group_sql_batches(sql: &str) -> Vec<String> {
 }
 
 fn execute_on_sqlite_rs(
-    db: &mut Database<sqlite_core::DatabaseFile, sqlite_core::FileJournalStore>,
+    db: &mut Database<
+        sqlite_core::__internal::DatabaseFile,
+        sqlite_core::__internal::FileJournalStore,
+    >,
     sql: &str,
 ) -> Result<Vec<String>, String> {
     let batches = group_sql_batches(sql);

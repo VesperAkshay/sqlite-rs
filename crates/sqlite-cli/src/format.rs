@@ -202,7 +202,7 @@ fn display_cell(val: &Value, default_null: &str, opts: &RenderOptions) -> String
     match val {
         Value::Null => null_repr.to_owned(),
         Value::Integer(i) => i.to_string(),
-        Value::Real(f) => sqlite_core::format_sqlite_real(*f),
+        Value::Real(f) => sqlite_core::__internal::format_sqlite_real(*f),
         Value::Text(s) => s.clone(),
         Value::Blob(bytes) => format_blob(bytes, opts.blob_mode),
     }
@@ -413,7 +413,7 @@ fn format_json(result: &QueryResult, opts: &RenderOptions) -> String {
 fn json_value(val: &Value, blob_mode: BlobMode) -> String {
     match val {
         Value::Integer(i) => i.to_string(),
-        Value::Real(f) if f.is_finite() => sqlite_core::format_sqlite_real(*f),
+        Value::Real(f) if f.is_finite() => sqlite_core::__internal::format_sqlite_real(*f),
         Value::Null | Value::Real(_) => "null".to_owned(),
         Value::Text(s) => json_string(s),
         Value::Blob(bytes) => json_string(&format_blob(bytes, blob_mode)),

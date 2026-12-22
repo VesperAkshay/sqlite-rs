@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use sqlite_core::{Database, DatabaseFile, FileJournalStore, PageSize, Value};
+use sqlite_core::__internal::{DatabaseFile, FileJournalStore};
+use sqlite_core::{Database, PageSize, Value};
 
 fn sqlite_cli_path() -> PathBuf {
     common::resolve_sqlite3_bin()

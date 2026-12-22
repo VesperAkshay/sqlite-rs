@@ -6,10 +6,13 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 
 use sqlite_core::__internal::{Catalog, Statement, parse_statements};
+use sqlite_core::__internal::{
+    DatabaseFile, FileJournalStore, JournalStore, LockableStore, MemoryJournalStore,
+    MemoryPageStore, WritablePageStore,
+};
 use sqlite_core::{
-    Database, DatabaseFile, DatabaseStats, DeferredSession, EngineError, ExecutionResult,
-    ExecutionStats, FileJournalStore, JournalStore, LockableStore, MemoryJournalStore,
-    MemoryPageStore, PageSize, TransactionMode, WritablePageStore,
+    Database, DatabaseStats, DeferredSession, EngineError, ExecutionResult, ExecutionStats,
+    PageSize, TransactionMode,
 };
 
 use crate::dot::{

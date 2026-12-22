@@ -7,7 +7,7 @@ use sqlite_types::{
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../tests/fixtures/record-oracle.db"
+        "/tests/fixtures/record-oracle.db"
     );
 
     let database = std::fs::read(path)?;

@@ -7,6 +7,19 @@ use crate::planner::PhysicalPlan;
 use crate::sql::Statement;
 
 /// Converts a Rust value into a SQL [`Value`] for [`PreparedStatement`] parameter binding.
+///
+/// Open to application types. Binding is infallible, so built-in unsigned
+/// implementations stop at `u32`. Convert `u64` and `usize` with `i64::try_from`
+/// before binding to reject values outside SQLite's signed integer range.
+///
+/// ```compile_fail
+/// use sqlite_core::ToSql;
+/// let _ = u64::MAX.to_sql();
+/// ```
+/// ```compile_fail
+/// use sqlite_core::ToSql;
+/// let _ = usize::MAX.to_sql();
+/// ```
 pub trait ToSql {
     /// Converts `self` into a dynamically typed SQL [`Value`].
     fn to_sql(&self) -> Value;
@@ -293,11 +306,17 @@ impl PreparedStatement {
         self.params.fill(Value::Null);
     }
 
-    /// Resets execution state so the statement is ready to re-execute while preserving bound values.
+    /// Discards the compiled plan while preserving SQL and bound values.
+    ///
+    /// The next execution plans again. Ordinary reuse needs no reset, as
+    /// cursors belong to [`crate::Rows`] and schema changes invalidate plans
+    /// automatically. Use [`Self::clear_bindings`] to release bound values.
     pub fn reset(&mut self) {
         #[cfg(feature = "write-profile")]
+        let started = std::time::Instant::now();
+        self.cached = None;
+        #[cfg(feature = "write-profile")]
         {
-            let started = std::time::Instant::now();
             let elapsed = started.elapsed().as_nanos();
             sqlite_types::write_profile::with_write_profile_mut(|p| {
                 p.reset_ns += elapsed;
@@ -313,14 +332,31 @@ impl PreparedStatement {
     }
 }
 
+mod sealed {
+    pub trait Sealed {}
+}
+
 /// Binds a parameter collection into a [`PreparedStatement`].
-pub trait Params {
+///
+/// This trait is sealed. Implement [`ToSql`] on custom values and pass them
+/// in a tuple or through [`crate::params!`].
+///
+/// ```compile_fail
+/// use sqlite_core::{Error, Params, PreparedStatement};
+/// struct Custom;
+/// impl Params for Custom {
+///     fn bind_to(self, _: &mut PreparedStatement) -> Result<(), Error> { Ok(()) }
+/// }
+/// ```
+pub trait Params: sealed::Sealed {
     /// Clears existing bindings and binds `self` into `stmt`.
     ///
     /// # Errors
     /// Returns [`EngineError`] if parameter count or index binding fails.
     fn bind_to(self, stmt: &mut PreparedStatement) -> Result<(), EngineError>;
 }
+
+impl sealed::Sealed for () {}
 
 impl Params for () {
     fn bind_to(self, stmt: &mut PreparedStatement) -> Result<(), EngineError> {
@@ -335,6 +371,8 @@ impl Params for () {
     }
 }
 
+impl sealed::Sealed for &[Value] {}
+
 impl Params for &[Value] {
     fn bind_to(self, stmt: &mut PreparedStatement) -> Result<(), EngineError> {
         stmt.clear_bindings();
@@ -342,6 +380,8 @@ impl Params for &[Value] {
         Ok(())
     }
 }
+
+impl sealed::Sealed for Vec<Value> {}
 
 impl Params for Vec<Value> {
     fn bind_to(self, stmt: &mut PreparedStatement) -> Result<(), EngineError> {
@@ -351,6 +391,8 @@ impl Params for Vec<Value> {
     }
 }
 
+impl sealed::Sealed for &[&dyn ToSql] {}
+
 impl Params for &[&dyn ToSql] {
     fn bind_to(self, stmt: &mut PreparedStatement) -> Result<(), EngineError> {
         stmt.clear_bindings();
@@ -358,6 +400,8 @@ impl Params for &[&dyn ToSql] {
         Ok(())
     }
 }
+
+impl<const N: usize> sealed::Sealed for [&dyn ToSql; N] {}
 
 impl<const N: usize> Params for [&dyn ToSql; N] {
     fn bind_to(self, stmt: &mut PreparedStatement) -> Result<(), EngineError> {
@@ -367,6 +411,7 @@ impl<const N: usize> Params for [&dyn ToSql; N] {
 
 macro_rules! impl_params_tuple {
     ($($name:ident : $idx:tt),+) => {
+        impl<$($name: ToSql),+> sealed::Sealed for ($($name,)+) {}
         impl<$($name: ToSql),+> Params for ($($name,)+) {
             fn bind_to(self, stmt: &mut PreparedStatement) -> Result<(), EngineError> {
                 let slice: &[&dyn ToSql] = &[$(&self.$idx as &dyn ToSql),+];
@@ -410,6 +455,9 @@ macro_rules! params {
 }
 
 /// Extracts a typed Rust value from a SQLite [`Value`].
+///
+/// Applications may implement this for their own types. Unlike [`ToSql`],
+/// extraction can fail, so `u64` and `usize` are supported with range checks.
 pub trait FromSql: Sized {
     /// Converts `value` into `Self`, returning [`EngineError::TypeMismatch`] on incompatible
     /// types or numeric overflow.

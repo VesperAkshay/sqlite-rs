@@ -200,8 +200,8 @@ fn measure_batch_inserts(
 
 fn measure_query<S, J>(db: &mut Database<S, J>, iters: usize, sql: &str) -> SampleSummary
 where
-    S: sqlite_core::LockableStore + sqlite_core::WritablePageStore,
-    J: sqlite_core::JournalStore,
+    S: sqlite_core::__internal::LockableStore + sqlite_core::__internal::WritablePageStore,
+    J: sqlite_core::__internal::JournalStore,
 {
     for _ in 0..3 {
         let _ = db.query(sql).expect("warmup");
@@ -223,8 +223,8 @@ fn measure_point_lookups<S, J>(
     queries_per_trial: i64,
 ) -> SampleSummary
 where
-    S: sqlite_core::LockableStore + sqlite_core::WritablePageStore,
-    J: sqlite_core::JournalStore,
+    S: sqlite_core::__internal::LockableStore + sqlite_core::__internal::WritablePageStore,
+    J: sqlite_core::__internal::JournalStore,
 {
     for _ in 0..2 {
         for i in 0..queries_per_trial {
@@ -335,8 +335,8 @@ fn measure_prepared_point_lookups<S, J>(
     queries_per_trial: i64,
 ) -> SampleSummary
 where
-    S: sqlite_core::LockableStore + sqlite_core::WritablePageStore,
-    J: sqlite_core::JournalStore,
+    S: sqlite_core::__internal::LockableStore + sqlite_core::__internal::WritablePageStore,
+    J: sqlite_core::__internal::JournalStore,
 {
     let mut stmt = db
         .prepare("SELECT id, k FROM items WHERE k = ?;")

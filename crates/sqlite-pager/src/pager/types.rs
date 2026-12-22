@@ -82,6 +82,7 @@ pub enum BtreeMutation {
 /// Durability barrier policy corresponding to SQLite `PRAGMA synchronous`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(u8)]
+#[non_exhaustive]
 pub enum WalSyncMode {
     /// `PRAGMA synchronous = OFF (0)`: skip file sync and directory sync barriers.
     Off = 0,

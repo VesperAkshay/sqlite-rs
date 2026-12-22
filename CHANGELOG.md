@@ -4,6 +4,13 @@ All notable changes to `sqlite-rs` are documented in this file.
 
 ## [Unreleased]
 
+### API and packaging
+
+- Moved raw store types, store traits, page IDs, profiling hooks and the real-number formatter under the unsupported `sqlite_core::__internal` module. Added `Error` and `Transaction` aliases and re-exported `ValueRef` and `AutoVacuumMode`.
+- Sealed `Params` and kept `ToSql` and `FromSql` open. Documented checked unsigned conversion and marked extensible modes and errors non-exhaustive.
+- Made `PreparedStatement::reset` discard its cached plan without clearing bindings. Removed redundant resets from performance examples. Nested errors now delegate formatting to the underlying diagnostic.
+- Added package file lists, local licenses, test fixtures and a release checklist. The current `sqlite-types` and `sqlite-core` names collide with registry entries.
+
 ### Added
 - Phase 2.2 adds `JOIN ... USING`, `NATURAL JOIN`, `RIGHT [OUTER] JOIN` and `FULL [OUTER] JOIN`. Qualified references keep the original keys. Unqualified keys come from the left for INNER and LEFT, the right for RIGHT, and the first non-NULL side for FULL.
 - Nested loops, in-memory hash joins and partitioned disk joins preserve unmatched right rows after evaluating the entire ON predicate. The planner keeps WHERE filters above RIGHT and FULL joins.
@@ -112,7 +119,7 @@ All notable changes to `sqlite-rs` are documented in this file.
   - Added cached `CacheFrame` freeblock validation (`parse_with_usable_trusted`), zero-alloc `encode_record_refs_into` / `encode_index_cell_refs_with_overflow_into`, `WriteTransaction::max_rowids` cache hits, zero-clone single-row `VALUES`, and Halloween-safe streaming `INSERT INTO ... SELECT`.
   - Added `PatchRanges` clean-page promotion and unequal-length in-place `replace_in_staged` (`UndoCopy` `14 -> 6` / `1,023` `PatchOp`s on `prepared_update_500_indexed`), reusable `PagerBatchWorkspace` scratch buffers, `O(1)` slot-indexed `CleanLru`, `max_dirty_pages` (`4,096`) lifting the 64-page transaction ceiling, `FileWalStore` cached length, `O(delta_frames)` `WalIndex`, and streaming `recover_hot_journal`.
 - **API Encapsulation & `crates.io` Readiness (`N6.3`):**
-  - Sealed `sqlite-core` root public API (`pub(crate)` internals, `#[non_exhaustive]` enums, MSRV `1.89`, `cargo package --list` ready) and expanded `sqlite-sim` differential fuzzing across `v0.6.0` SQL features.
+  - Reduced the `sqlite-core` root public API (`pub(crate)` internals, `#[non_exhaustive]` enums, MSRV `1.89`, `cargo package --list` ready) and expanded `sqlite-sim` differential fuzzing across `v0.6.0` SQL features.
 
 ### Fixed
 - **Validation & Hardening (`N6.4`):**
@@ -148,7 +155,7 @@ All notable changes to `sqlite-rs` are documented in this file.
 - **SQL Compatibility Expansion (Milestones N5.4 + N5.4-H)**:
   - Added `CREATE TABLE` `UNIQUE` and composite `PRIMARY KEY` `sqlite_autoindex_*` enforcement, `CHECK` constraints, statement-atomic `UPSERT` (`ON CONFLICT ... DO NOTHING | DO UPDATE` via `BatchUndoOp`), Halloween-safe `INSERT ... SELECT`, `CASE`/`CAST`/linear `LIKE`/`GLOB`, Tier-1 scalar functions, `TOTAL`/`GROUP_CONCAT`/`FILTER`, compound `SELECT` (`UNION`/`UNION ALL`/`INTERSECT`/`EXCEPT`), subqueries (`FROM`, 3-valued `IN`/`NOT IN`, `EXISTS`, scalar, correlated), and `WITH` / `WITH RECURSIVE` CTEs.
 - **Ergonomic & Safe Rust API (`crates/sqlite-core`, Milestone N5.5-B)**:
-  - Added `OpenOptions`, `Database::open_in_memory`, `Params` / `params![]`, strict `FromSql` (`try_from` bounds checks rejecting integer truncation), `Row`, lending `Rows<'tx, S, J>` + `MappedRows` iterators with `Drop`-safe lock/snapshot release, `ReadSession`, closure `transaction()` / `read_transaction()` with `catch_unwind` rollback, structured `EngineError` / `ConstraintKind` / `ErrorCode` with `Error::source()`, and [`examples/api_quickstart.rs`](crates/sqlite-core/examples/api_quickstart.rs).
+  - Added `OpenOptions`, `Database::open_in_memory`, `Params` / `params![]`, strict `FromSql` (`try_from` bounds checks rejecting integer truncation), `Row`, lending `Rows<'tx, S, J>` + `MappedRows` iterators with `Drop`-safe lock/snapshot release, `ReadSession`, closure `transaction()` / `read_transaction()` with drop-based cleanup on unwind, structured `EngineError` / `ConstraintKind` / `ErrorCode` with `Error::source()`, and [`examples/api_quickstart.rs`](crates/sqlite-core/examples/api_quickstart.rs).
 - **Release Validation & Benchmark Baseline (`benchmarks/baseline-v0.5.0.md`, Milestone N5.6)**:
   - Verified `120,000` dual-mode differential steps (`50,000` `DELETE` disk + `50,000` `WAL` disk + `20,000` `DELETE` memory), `5,172` CLI `--fault-sweep` boundary cases (`DELETE` + `WAL`), `15/15` `sim_ci` tests, `6/6` exhaustive fault-sweep tests (`live_unusable = 0`), and full `v0.5.0` scorecard vs. SQLite `3.55.0`.
 

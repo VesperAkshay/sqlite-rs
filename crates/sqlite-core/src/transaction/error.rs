@@ -18,6 +18,7 @@ pub enum TransactionState {
 
 /// Errors returned by [`TransactionManager`] and [`WriteTransaction`].
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum TransactionError {
     /// Transaction is no longer in [`TransactionState::Active`].
     NotActive(TransactionState),
@@ -37,10 +38,10 @@ impl std::fmt::Display for TransactionError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NotActive(state) => write!(f, "transaction is not active (state={state:?})"),
-            Self::Pager(err) => write!(f, "pager error: {err}"),
-            Self::Journal(err) => write!(f, "journal error: {err}"),
-            Self::Wal(err) => write!(f, "WAL error: {err}"),
-            Self::Storage(err) => write!(f, "storage error: {err}"),
+            Self::Pager(err) => err.fmt(f),
+            Self::Journal(err) => err.fmt(f),
+            Self::Wal(err) => err.fmt(f),
+            Self::Storage(err) => err.fmt(f),
             Self::BusySnapshot => f.write_str(
                 "cannot upgrade read snapshot to write transaction: concurrent commit occurred (SQLITE_BUSY_SNAPSHOT)",
             ),

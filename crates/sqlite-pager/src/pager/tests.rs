@@ -4,7 +4,7 @@ use sqlite_types::{Value, read_table as direct_read_table};
 
 fn oracle_path(name: &str) -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/fixtures")
+        .join("tests/fixtures")
         .join(name)
 }
 

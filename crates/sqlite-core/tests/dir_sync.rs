@@ -7,10 +7,11 @@
 use std::sync::{Arc, Mutex};
 
 use sqlite_core::__internal::TransactionManager;
-use sqlite_core::{
-    Database, DatabaseFile, FileJournalStore, JournalError, JournalStore, LockableStore, PageId,
-    PageSize, StorageError, Value, WalError, WalStore, WalSyncMode, WritablePageStore,
+use sqlite_core::__internal::{
+    DatabaseFile, FileJournalStore, JournalStore, LockableStore, PageId, WalStore,
+    WritablePageStore,
 };
+use sqlite_core::{Database, JournalError, PageSize, StorageError, Value, WalError, WalSyncMode};
 use sqlite_journal::{FileWalStore, WAL_HEADER_SIZE, WalHeaderProbe};
 use sqlite_storage::{LockLevel, PageStore};
 use sqlite_types::DatabaseHeader;

@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use sqlite_core::{DatabaseFile, PageId, Value};
+use sqlite_core::__internal::{DatabaseFile, PageId};
+use sqlite_core::Value;
 use sqlite_pager::Pager;
 use sqlite_types::{Collation, IndexColumnSpec, compare_index_keys, encode_index_record};
 

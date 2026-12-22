@@ -24,6 +24,7 @@ pub use plan::{
 
 /// Errors produced while validating and planning SQL statements.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PlanError {
     /// Referenced table does not exist in the catalog.
     TableNotFound(String),

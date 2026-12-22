@@ -10,10 +10,8 @@ use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use sqlite_core::__internal::TransactionManager;
-use sqlite_core::{
-    Database, DatabaseFile, EngineError, FileJournalStore, PageSize, StorageError,
-    TransactionError, Value,
-};
+use sqlite_core::__internal::{DatabaseFile, FileJournalStore};
+use sqlite_core::{Database, EngineError, PageSize, StorageError, TransactionError, Value};
 use sqlite_journal::wal_path_for;
 use sqlite_storage::init_empty_database_page_one;
 

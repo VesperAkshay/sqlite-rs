@@ -13,8 +13,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use sqlite_core::__internal::PageId;
 use sqlite_core::{
-    Database, EngineError, ExecutionResult, PageId, PageSize, StorageError, TransactionError, Value,
+    Database, EngineError, ExecutionResult, PageSize, StorageError, TransactionError, Value,
 };
 use sqlite_journal::{
     DEFAULT_SECTOR_SIZE, JournalHeader, encode_journal_header, encode_journal_record,

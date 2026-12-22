@@ -416,7 +416,10 @@ impl fmt::Display for EngineError {
                 f,
                 "execution memory limit exceeded in {operator} (limit: {limit_bytes} bytes)"
             ),
-            Self::Execution(msg) => write!(f, "execution error: {msg}"),
+            Self::Execution(msg) => {
+                const PREFIX: &str = "execution error: ";
+                write!(f, "{PREFIX}{}", msg.trim_start_matches(PREFIX))
+            }
         }
     }
 }

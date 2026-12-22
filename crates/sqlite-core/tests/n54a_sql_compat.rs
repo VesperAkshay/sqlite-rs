@@ -16,7 +16,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use sqlite_core::{Database, DatabaseFile, FileJournalStore, PageSize, Value};
+use sqlite_core::__internal::{DatabaseFile, FileJournalStore};
+use sqlite_core::{Database, PageSize, Value};
 
 fn temp_pair(label: &str) -> (PathBuf, PathBuf) {
     let nanos = SystemTime::now()

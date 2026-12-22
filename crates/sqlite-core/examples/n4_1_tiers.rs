@@ -29,7 +29,8 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use sqlite_core::__internal::TransactionManager;
-use sqlite_core::{Database, DatabaseFile, FileJournalStore, PageSize, Value};
+use sqlite_core::__internal::{DatabaseFile, FileJournalStore};
+use sqlite_core::{Database, PageSize, Value};
 use sqlite_pager::Pager;
 use sqlite_types::{
     BtreePageType, BtreeScanMetrics, Collation, IndexColumnSpec, IndexRangeBound,
@@ -173,18 +174,18 @@ fn run_tier(label: &str, mut op: impl FnMut() -> (u64, u64)) {
     let mut last_pages = 0_u64;
 
     #[cfg(feature = "write-profile")]
-    let mut last_profile = sqlite_core::write_profile::WriteProfileData::default();
+    let mut last_profile = sqlite_core::__internal::write_profile::WriteProfileData::default();
 
     for iter in 0..(WARMUP_RUNS + MEASURED_RUNS) {
         #[cfg(feature = "write-profile")]
-        sqlite_core::write_profile::reset_write_profile();
+        sqlite_core::__internal::write_profile::reset_write_profile();
 
         let started = Instant::now();
         let (rows_ex, pg_count) = op();
         let elapsed = started.elapsed().as_nanos();
 
         #[cfg(feature = "write-profile")]
-        let prof = sqlite_core::write_profile::snapshot_write_profile();
+        let prof = sqlite_core::__internal::write_profile::snapshot_write_profile();
 
         if iter >= WARMUP_RUNS {
             times.push(elapsed);
@@ -266,7 +267,6 @@ fn setup_scorecard_db(db_path: &PathBuf) -> BenchDb {
             cat_stmt.bind(1, i)?;
             cat_stmt.bind(2, code.as_str())?;
             cat_stmt.bind(3, i * 10)?;
-            cat_stmt.reset();
             tx.execute_prepared(&mut cat_stmt)?;
         }
         Ok(())
@@ -289,7 +289,6 @@ fn setup_scorecard_db(db_path: &PathBuf) -> BenchDb {
             item_stmt.bind(3, k)?;
             item_stmt.bind(4, val)?;
             item_stmt.bind(5, label_buf.as_str())?;
-            item_stmt.reset();
             tx.execute_prepared(&mut item_stmt)?;
         }
         Ok(())
@@ -481,7 +480,7 @@ fn run_disk_tier_benchmarks() {
 
 fn run_t2_pager_tier(
     db_path: &PathBuf,
-    idx_root: sqlite_core::PageId,
+    idx_root: sqlite_core::__internal::PageId,
     idx_specs: &[IndexColumnSpec],
     pager_probe_vals: &[[Value; 1]],
 ) {
@@ -514,7 +513,7 @@ fn run_t2_pager_tier(
 
 fn run_t3_tx_tiers(
     db_path: &PathBuf,
-    idx_root: sqlite_core::PageId,
+    idx_root: sqlite_core::__internal::PageId,
     idx_specs: &[IndexColumnSpec],
     pager_probe_vals: &[[Value; 1]],
 ) {
@@ -560,7 +559,6 @@ fn run_t3_tx_tiers(
             for i in 0..1000_i64 {
                 let k = (i * 17) % 1000;
                 stmt.bind(1, k)?;
-                stmt.reset();
                 let qr = tx.query_prepared(&mut stmt)?;
                 let st = *tx.last_execution_stats();
                 rows_ex += st.rows_examined;

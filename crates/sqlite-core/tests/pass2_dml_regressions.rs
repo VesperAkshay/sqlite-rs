@@ -3,7 +3,10 @@
 use sqlite_core::{Database, EngineError, ExecutionResult, PageSize, Value};
 
 fn query_rows(
-    db: &mut Database<sqlite_core::MemoryPageStore, sqlite_core::MemoryJournalStore>,
+    db: &mut Database<
+        sqlite_core::__internal::MemoryPageStore,
+        sqlite_core::__internal::MemoryJournalStore,
+    >,
     sql: &str,
 ) -> Vec<Vec<Value>> {
     db.query(sql).expect("query should succeed").rows

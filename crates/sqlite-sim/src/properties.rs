@@ -7,7 +7,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use sqlite_core::{Database, DatabaseFile, FileJournalStore, OpenOptions, TempStore, Value};
+use sqlite_core::__internal::{DatabaseFile, FileJournalStore};
+use sqlite_core::{Database, OpenOptions, TempStore, Value};
 
 use crate::op::{SimJournalMode, format_sql_literal};
 use crate::snapshot::{rows_equal, sorted_rows};

@@ -21,7 +21,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use sqlite_core::{Database, DatabaseFile, ExecutionResult, FileJournalStore, PageSize, Value};
+use sqlite_core::__internal::{DatabaseFile, FileJournalStore};
+use sqlite_core::{Database, ExecutionResult, PageSize, Value};
 
 type BenchDb = Database<DatabaseFile, FileJournalStore>;
 
@@ -145,7 +146,6 @@ where
 
     for iter in 0..(WARMUP_RUNS + MEASURED_RUNS) {
         let t0 = Instant::now();
-        stmt.reset();
         let qr = db.query_prepared(&mut stmt).expect("execute bench query");
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
         last_chk = checksum_fn(&qr.rows);

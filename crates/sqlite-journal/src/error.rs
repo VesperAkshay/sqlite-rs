@@ -4,6 +4,7 @@ use sqlite_storage::StorageError;
 
 /// Errors returned by rollback journal encoding, I/O, or recovery.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum JournalError {
     /// Journal header is truncated or has invalid fields.
     InvalidHeader,

@@ -61,7 +61,7 @@
 | Crate | Scope |
 | :--- | :--- |
 | `sqlite-cli` | Thin CLI binary (`sqlite-rs`) and interactive SQL REPL (`--mode`, `--nullvalue`, `--blob-mode`, `--readonly`, `--stats`, dot commands) |
-| `sqlite-core` | SQL lexer/parser, catalog & `sqlite_stat1` loader, logical & cost-based DP planner, `PreparedStatement`, streaming executor, sealed public Rust API |
+| `sqlite-core` | SQL lexer/parser, catalog & `sqlite_stat1` loader, logical & cost-based DP planner, `PreparedStatement`, streaming executor, embedded Rust API |
 | `sqlite-pager` | `O(1)` LRU `PageCache`, RAII `Page`/`PageMut` pin guards, `max_dirty_pages` (`4,096`), `PatchRanges` statement undo, atomic `execute_mutations` |
 | `sqlite-journal` | Rollback journal & Format 3 `-wal` encoding/decoding, LE/BE cumulative checksums, `FileWalStore`, `WalIndex`, hot-journal & WAL recovery |
 | `sqlite-storage` | `DatabaseFile`, `MemoryPageStore`, contiguous page writes, `truncate_pages`, 5-state lock matrix (`Unlocked` → `Exclusive`), `busy_timeout` |
@@ -97,6 +97,20 @@ sqlite-rs --readonly app.db "PRAGMA integrity_check; SELECT * FROM t;"
 ```
 
 ### Rust API
+
+`Error` and `Transaction` are aliases for `EngineError` and `TransactionSession`.
+Use wildcard arms for non-exhaustive errors and modes. Both `Value` and
+`ValueRef` cover exactly the five SQLite storage classes. The hidden
+`sqlite_core::__internal` module supports workspace tools and may change at any time.
+
+Applications can implement `ToSql` and `FromSql`. The collection trait `Params`
+is sealed. SQLite integers are signed 64-bit values, so use `i64::try_from`
+before binding a `u64` or `usize`. Reading either type performs a range check.
+
+Reuse a prepared statement directly to keep its cached plan. Calling `reset()`
+discards that plan and preserves bindings. Call `clear_bindings()` to set
+every parameter to NULL. Transaction closures propagate panics. Cleanup by
+drop runs during unwinding and cannot run on process abort.
 
 See [crates/sqlite-core/examples/api_quickstart.rs](crates/sqlite-core/examples/api_quickstart.rs) (and [crates/sqlite-core/examples/basic_usage.rs](crates/sqlite-core/examples/basic_usage.rs)):
 
@@ -145,6 +159,29 @@ cargo run --locked -p sqlite-core --example api_quickstart
 ```
 
 ---
+
+## Packaging and release order
+
+These workspace names are provisional. The crates.io index already contains
+[`sqlite-types`](https://crates.io/crates/sqlite-types) and
+[`sqlite-core`](https://crates.io/crates/sqlite-core). Before release, resolve
+ownership or choose a consistent prefix, recheck every name including underscore
+variants, and update package names, dependency mappings and versions together.
+
+Publish in dependency order, waiting for each version to appear in the index
+before packaging its dependents.
+
+1. `sqlite-types`
+2. `sqlite-storage`
+3. `sqlite-journal`
+4. `sqlite-pager`
+5. `sqlite-core`
+6. `sqlite-cli` (binary `sqlite-rs`)
+
+`sqlite-sim` is private. The publishable crates ship local copies of the MIT
+license and the small database fixtures used by their tests. Keep those copies
+in sync with the root `LICENSE` and `tests/fixtures`. Oracle tests also need a
+SQLite CLI on `PATH` or configured through `SQLITE3_BIN`.
 
 ## Verification & Benchmarks
 
@@ -205,7 +242,7 @@ cargo run --locked --release -p sqlite-core --example scorecard_v040 -- --journa
 
 - **`v0.8.0` (shipped):** `||` concat, row values, date/time & core scalars, `ALTER TABLE DROP COLUMN`, `WITH` CTEs on `INSERT`/`DELETE`, `INSTEAD OF` view triggers, external temp-file spill (`Sort`/`HashJoin`/`GroupBy`/`Distinct`/`Window`) + `PRAGMA temp_store`, unbounded dirty-page spill + `PRAGMA cache_size`, persistent B-tree write cursors, `WITHOUT ROWID`, `PRAGMA auto_vacuum` / `incremental_vacuum`, `OR` factoring + outer-bound index seeks, `tpch_bench`, and `150,000`-step `--swarm` differential parity (`benchmarks/baseline-v0.8.0.md`).
 - **`v0.7.0` (shipped):** Full SQL Window Functions (`OVER`, named `WINDOW`, `ROWS`/`RANGE`/`GROUPS`, `EXCLUDE`), `UPDATE ... FROM`, aggregate `FILTER (WHERE ...)`, `ORDER BY ... NULLS FIRST/LAST`, `STRICT` tables, `VIRTUAL`/`STORED` generated columns, expression indexes, `CREATE`/`DROP TRIGGER` with `RAISE(...)` and `PRAGMA recursive_triggers`, `INTEGER PRIMARY KEY AUTOINCREMENT` Format 3 fix, multi-way overflow leaf splits, and `120,000`-step differential parity vs. SQLite `3.54.1`.
-- **`v0.6.0` (shipped):** Modularized `executor`/`pager`/`transaction`, write-path CPU & `PageCache` `O(1)` LRU + `> 64` dirty-page transactions, nested `SAVEPOINT` + RAII `Savepoint`, `OR IGNORE`/`REPLACE` + `RETURNING`, `CREATE`/`DROP VIEW`, `FOREIGN KEY` enforcement, partial indexes (`WHERE`), DP join optimizer, `max_operator_memory`, and sealed `crates.io`-ready public API.
+- **`v0.6.0` (shipped):** Modularized `executor`/`pager`/`transaction`, write-path CPU & `PageCache` `O(1)` LRU + `> 64` dirty-page transactions, nested `SAVEPOINT` + RAII `Savepoint`, `OR IGNORE`/`REPLACE` + `RETURNING`, `CREATE`/`DROP VIEW`, `FOREIGN KEY` enforcement, partial indexes (`WHERE`), DP join optimizer, `max_operator_memory`, and a smaller public API.
 - **`v0.5.1` (shipped):** Deep-audit correctness patch release across WAL locking, `FileWalStore` inode revalidation, pager statement undo, Format 3 bounds checks, planner/executor/API fixes (`SESSION_COUNTERS`, correlated joins, covering indexes, `UPSERT`, `ALTER TABLE CHECK`), `O(1)` `DistinctSet`, and expanded `sqlite-sim` differential fuzzing.
 - **`v0.5.0` (shipped):** Persistent WAL handle & validation optimization (`WOpen = 0`), deadlock-free 3-tier multi-process WAL concurrency, streaming query engine (`RowStream`, `HashJoin`, covering scans, Top-N `LIMIT`), `UNIQUE`/`CHECK`/`UPSERT`/CTEs/subqueries/compound `SELECT`, and ergonomic Rust API (`OpenOptions`, `Params`, `FromSql`, `Rows`, closure transactions, structured errors).
 - **`v0.9.0` (next):** Full `JSON1` (`->`/`->>`, `json_each`/`json_tree`, `json_group_*`), `TEMP` & `ATTACH DATABASE` with Format 3 super-journal, Rust UDFs/collations, `VACUUM INTO` / Backup API, `interrupt_handle`, and `sqlite-cli --mcp`.

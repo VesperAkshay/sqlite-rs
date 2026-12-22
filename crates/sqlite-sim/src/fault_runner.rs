@@ -9,9 +9,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use sqlite_core::__internal::TransactionManager;
+use sqlite_core::__internal::{FileJournalStore, JournalStore};
 use sqlite_core::{
-    Database, EngineError, ExecutionResult, FileJournalStore, JournalStore, PreparedStatement,
-    TransactionSession, Value,
+    Database, EngineError, ExecutionResult, PreparedStatement, TransactionSession, Value,
 };
 use sqlite_journal::FileWalStore;
 use sqlite_storage::{DatabaseFile, LockableStore, PageSize, WritablePageStore};

@@ -13,10 +13,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use sqlite_core::__internal::TransactionManager;
-use sqlite_core::{
-    Database, DatabaseFile, EngineError, ExecutionResult, FileJournalStore, LockableStore, PageId,
-    PageSize, StorageError, Value, WritablePageStore,
+use sqlite_core::__internal::{
+    DatabaseFile, FileJournalStore, LockableStore, PageId, WritablePageStore,
 };
+use sqlite_core::{Database, EngineError, ExecutionResult, PageSize, StorageError, Value};
 use sqlite_storage::{LockLevel, PageStore};
 
 fn temp_db_path(label: &str) -> PathBuf {
@@ -775,7 +775,7 @@ fn vacuum_preserves_reserved_bytes_per_page_and_usable_size() {
     cleanup(&db_path);
 
     let page_size = sqlite_core::PageSize::new(4096).unwrap();
-    let page1 = sqlite_core::MemoryPageStore::new_empty_with_reserved(page_size, 32)
+    let page1 = sqlite_core::__internal::MemoryPageStore::new_empty_with_reserved(page_size, 32)
         .unwrap()
         .to_bytes();
     std::fs::write(&db_path, &page1).unwrap();

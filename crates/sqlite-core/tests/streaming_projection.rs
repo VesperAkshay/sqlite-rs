@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use sqlite_core::{Database, DatabaseFile, EngineError, FileJournalStore, PageSize, Value};
+use sqlite_core::__internal::{DatabaseFile, FileJournalStore};
+use sqlite_core::{Database, EngineError, PageSize, Value};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -84,7 +85,10 @@ fn value_to_sqlite_cmp_str(v: &Value) -> String {
 }
 
 fn assert_matches_sqlite_ordered(
-    db: &mut Database<sqlite_core::DatabaseFile, sqlite_core::FileJournalStore>,
+    db: &mut Database<
+        sqlite_core::__internal::DatabaseFile,
+        sqlite_core::__internal::FileJournalStore,
+    >,
     db_path: &Path,
     sql: &str,
 ) {

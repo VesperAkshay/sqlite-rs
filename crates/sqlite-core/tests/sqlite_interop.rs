@@ -9,18 +9,14 @@ mod common;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use sqlite_core::{DatabaseFile, PageId, Value};
+use sqlite_core::__internal::{DatabaseFile, PageId};
+use sqlite_core::Value;
 use sqlite_pager::Pager;
 
-fn workspace_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize()
-        .expect("workspace root should resolve")
-}
-
 fn oracle_path(name: &str) -> PathBuf {
-    workspace_root().join("tests/fixtures").join(name)
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name)
 }
 
 fn sqlite_cli_path() -> PathBuf {

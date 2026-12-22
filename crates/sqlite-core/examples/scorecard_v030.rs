@@ -24,9 +24,8 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use sqlite_core::{
-    Database, DatabaseFile, ExecutionResult, FileJournalStore, PageSize, TransactionIoStats, Value,
-};
+use sqlite_core::__internal::{DatabaseFile, FileJournalStore};
+use sqlite_core::{Database, ExecutionResult, PageSize, TransactionIoStats, Value};
 
 type BenchDb = Database<DatabaseFile, FileJournalStore>;
 
@@ -41,7 +40,7 @@ struct RunSample {
     wall_ns: u128,
     io: TransactionIoStats,
     #[cfg(feature = "write-profile")]
-    profile: sqlite_core::write_profile::WriteProfileData,
+    profile: sqlite_core::__internal::write_profile::WriteProfileData,
     verify_note: String,
 }
 
@@ -221,7 +220,6 @@ fn run_prepared_inserts_a(db: &mut BenchDb) {
             stmt.bind(2, cat)?;
             stmt.bind(3, score)?;
             stmt.bind(4, name_buf.as_str())?;
-            stmt.reset();
             let res = tx.execute_prepared(&mut stmt)?;
             assert!(matches!(res, ExecutionResult::RowsAffected(1)));
         }
@@ -256,7 +254,6 @@ fn setup_and_seed_schema_b(db: &mut BenchDb) {
             cat_stmt.bind(1, i)?;
             cat_stmt.bind(2, code.as_str())?;
             cat_stmt.bind(3, i * 10)?;
-            cat_stmt.reset();
             tx.execute_prepared(&mut cat_stmt)?;
         }
         Ok(())
@@ -279,7 +276,6 @@ fn setup_and_seed_schema_b(db: &mut BenchDb) {
             item_stmt.bind(3, k)?;
             item_stmt.bind(4, val)?;
             item_stmt.bind(5, label_buf.as_str())?;
-            item_stmt.reset();
             tx.execute_prepared(&mut item_stmt)?;
         }
         Ok(())
@@ -392,7 +388,6 @@ fn run_fresh_db_sample(kind: WorkloadKind, iter: usize, adhoc_sql: &str) -> RunS
             .prepare("DELETE FROM items WHERE id <= ?1;")
             .expect("prepare 50pct delete");
         del.bind(1, VACUUM_DELETE_CUTOFF).expect("bind 1000");
-        del.reset();
         db.with_transaction(|tx| {
             let res = tx.execute_prepared(&mut del)?;
             assert!(matches!(res, ExecutionResult::RowsAffected(1000)));
@@ -415,7 +410,7 @@ fn run_fresh_db_sample(kind: WorkloadKind, iter: usize, adhoc_sql: &str) -> RunS
 
     let io_before = db.io_stats();
     #[cfg(feature = "write-profile")]
-    sqlite_core::write_profile::reset_write_profile();
+    sqlite_core::__internal::write_profile::reset_write_profile();
 
     let started = Instant::now();
     match kind {
@@ -433,7 +428,6 @@ fn run_fresh_db_sample(kind: WorkloadKind, iter: usize, adhoc_sql: &str) -> RunS
                 .expect("prepare update");
             stmt.bind(1, 1_000_i64).expect("bind delta");
             stmt.bind(2, MUTATE_CUTOFF).expect("bind cutoff");
-            stmt.reset();
             db.with_transaction(|tx| {
                 let res = tx.execute_prepared(&mut stmt)?;
                 assert!(matches!(res, ExecutionResult::RowsAffected(500)));
@@ -446,7 +440,6 @@ fn run_fresh_db_sample(kind: WorkloadKind, iter: usize, adhoc_sql: &str) -> RunS
                 .prepare("DELETE FROM items WHERE id <= ?1;")
                 .expect("prepare delete");
             stmt.bind(1, MUTATE_CUTOFF).expect("bind cutoff");
-            stmt.reset();
             db.with_transaction(|tx| {
                 let res = tx.execute_prepared(&mut stmt)?;
                 assert!(matches!(res, ExecutionResult::RowsAffected(500)));
@@ -466,7 +459,7 @@ fn run_fresh_db_sample(kind: WorkloadKind, iter: usize, adhoc_sql: &str) -> RunS
     let wall_ns = started.elapsed().as_nanos();
     let io_after = db.io_stats();
     #[cfg(feature = "write-profile")]
-    let profile = sqlite_core::write_profile::snapshot_write_profile();
+    let profile = sqlite_core::__internal::write_profile::snapshot_write_profile();
 
     let verify_note = match kind {
         WorkloadKind::BatchInsert2000
@@ -574,7 +567,7 @@ fn run_read_workload(db: &mut BenchDb, kind: WorkloadKind) -> Vec<RunSample> {
 
         let io_before = db.io_stats();
         #[cfg(feature = "write-profile")]
-        sqlite_core::write_profile::reset_write_profile();
+        sqlite_core::__internal::write_profile::reset_write_profile();
 
         let started = Instant::now();
         match kind {
@@ -582,7 +575,6 @@ fn run_read_workload(db: &mut BenchDb, kind: WorkloadKind) -> Vec<RunSample> {
                 for i in 0..200_i64 {
                     let k = (i * 17) % 1000;
                     stmt.bind(1, k).expect("bind");
-                    stmt.reset();
                     let qr = db.query_prepared(&mut stmt).expect("point x200");
                     for row in &qr.rows {
                         row_cnt += 1;
@@ -596,7 +588,6 @@ fn run_read_workload(db: &mut BenchDb, kind: WorkloadKind) -> Vec<RunSample> {
                     for i in 0..1000_i64 {
                         let k = (i * 17) % 1000;
                         stmt.bind(1, k)?;
-                        stmt.reset();
                         let qr = tx.query_prepared(&mut stmt)?;
                         for row in &qr.rows {
                             row_cnt += 1;
@@ -609,7 +600,6 @@ fn run_read_workload(db: &mut BenchDb, kind: WorkloadKind) -> Vec<RunSample> {
                 .expect("point x1000 tx");
             }
             WorkloadKind::TableScanCount => {
-                stmt.reset();
                 let qr = db.query_prepared(&mut stmt).expect("scan");
                 for row in &qr.rows {
                     row_cnt += 1;
@@ -618,7 +608,6 @@ fn run_read_workload(db: &mut BenchDb, kind: WorkloadKind) -> Vec<RunSample> {
                 }
             }
             WorkloadKind::IndexedRangeBetween => {
-                stmt.reset();
                 let qr = db.query_prepared(&mut stmt).expect("range");
                 for row in &qr.rows {
                     row_cnt += 1;
@@ -627,7 +616,6 @@ fn run_read_workload(db: &mut BenchDb, kind: WorkloadKind) -> Vec<RunSample> {
                 }
             }
             WorkloadKind::InnerJoinIndexed => {
-                stmt.reset();
                 let qr = db.query_prepared(&mut stmt).expect("join");
                 for row in &qr.rows {
                     row_cnt += 1;
@@ -635,7 +623,6 @@ fn run_read_workload(db: &mut BenchDb, kind: WorkloadKind) -> Vec<RunSample> {
                 }
             }
             WorkloadKind::AggregateGroupBy => {
-                stmt.reset();
                 let qr = db.query_prepared(&mut stmt).expect("agg");
                 for row in &qr.rows {
                     row_cnt += 1;
@@ -650,7 +637,7 @@ fn run_read_workload(db: &mut BenchDb, kind: WorkloadKind) -> Vec<RunSample> {
         let wall_ns = started.elapsed().as_nanos();
         let io_after = db.io_stats();
         #[cfg(feature = "write-profile")]
-        let profile = sqlite_core::write_profile::snapshot_write_profile();
+        let profile = sqlite_core::__internal::write_profile::snapshot_write_profile();
 
         let verify_note = match kind {
             WorkloadKind::PreparedIndexedPointX200 => {

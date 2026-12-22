@@ -63,16 +63,16 @@ fn count_dir_files(dir: &Path) -> usize {
 
 fn query_result<S, J>(db: &mut Database<S, J>, sql: &str) -> QueryResult
 where
-    S: sqlite_core::LockableStore + sqlite_core::WritablePageStore,
-    J: sqlite_core::JournalStore,
+    S: sqlite_core::__internal::LockableStore + sqlite_core::__internal::WritablePageStore,
+    J: sqlite_core::__internal::JournalStore,
 {
     db.query(sql).expect("query should succeed")
 }
 
 fn assert_integrity_ok<S, J>(db: &mut Database<S, J>)
 where
-    S: sqlite_core::LockableStore + sqlite_core::WritablePageStore,
-    J: sqlite_core::JournalStore,
+    S: sqlite_core::__internal::LockableStore + sqlite_core::__internal::WritablePageStore,
+    J: sqlite_core::__internal::JournalStore,
 {
     let qr = query_result(db, "PRAGMA integrity_check;");
     assert_eq!(qr.rows.len(), 1);
@@ -90,9 +90,9 @@ fn open_pair(
     tight_mem: usize,
 ) -> (
     TestPaths,
-    Database<sqlite_core::DatabaseFile, sqlite_core::FileJournalStore>,
+    Database<sqlite_core::__internal::DatabaseFile, sqlite_core::__internal::FileJournalStore>,
     TestPaths,
-    Database<sqlite_core::DatabaseFile, sqlite_core::FileJournalStore>,
+    Database<sqlite_core::__internal::DatabaseFile, sqlite_core::__internal::FileJournalStore>,
 ) {
     let tight_paths = TestPaths::new(&format!("{label}_tight"), journal_mode);
     let mut tight_db = OpenOptions::new()
@@ -119,8 +119,8 @@ fn open_pair(
 
 fn populate_order_table<S, J>(db: &mut Database<S, J>, rows: usize)
 where
-    S: sqlite_core::LockableStore + sqlite_core::WritablePageStore,
-    J: sqlite_core::JournalStore,
+    S: sqlite_core::__internal::LockableStore + sqlite_core::__internal::WritablePageStore,
+    J: sqlite_core::__internal::JournalStore,
 {
     db.execute(
         "CREATE TABLE t_ord (id INTEGER PRIMARY KEY, grp INTEGER, tag TEXT, val REAL, pad TEXT);",
@@ -197,8 +197,8 @@ fn order_by_spill_parity_delete_and_wal() {
 
 fn populate_join_tables<S, J>(db: &mut Database<S, J>)
 where
-    S: sqlite_core::LockableStore + sqlite_core::WritablePageStore,
-    J: sqlite_core::JournalStore,
+    S: sqlite_core::__internal::LockableStore + sqlite_core::__internal::WritablePageStore,
+    J: sqlite_core::__internal::JournalStore,
 {
     db.execute("CREATE TABLE j_left (id INTEGER PRIMARY KEY, k, payload TEXT, extra INTEGER);")
         .unwrap();
@@ -282,8 +282,8 @@ fn hash_join_spill_parity_delete_and_wal() {
 
 fn populate_group_table<S, J>(db: &mut Database<S, J>)
 where
-    S: sqlite_core::LockableStore + sqlite_core::WritablePageStore,
-    J: sqlite_core::JournalStore,
+    S: sqlite_core::__internal::LockableStore + sqlite_core::__internal::WritablePageStore,
+    J: sqlite_core::__internal::JournalStore,
 {
     db.execute("CREATE TABLE t_grp (id INTEGER PRIMARY KEY, g, sub_k INTEGER, v REAL, tag TEXT);")
         .unwrap();
@@ -365,8 +365,8 @@ fn group_by_and_distinct_spill_parity_delete_and_wal() {
 
 fn populate_window_table<S, J>(db: &mut Database<S, J>)
 where
-    S: sqlite_core::LockableStore + sqlite_core::WritablePageStore,
-    J: sqlite_core::JournalStore,
+    S: sqlite_core::__internal::LockableStore + sqlite_core::__internal::WritablePageStore,
+    J: sqlite_core::__internal::JournalStore,
 {
     db.execute("CREATE TABLE t_win (id INTEGER PRIMARY KEY, dept, ord_a INTEGER, ord_b INTEGER, amt REAL, pad TEXT);")
         .unwrap();

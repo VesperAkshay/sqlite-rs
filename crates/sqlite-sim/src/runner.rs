@@ -6,9 +6,10 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use sqlite_core::__internal::JournalStore;
 use sqlite_core::{
-    Database, EngineError, ExecutionResult, JournalStore, PreparedStatement, QueryResult,
-    TransactionSession, Value,
+    Database, EngineError, ExecutionResult, PreparedStatement, QueryResult, TransactionSession,
+    Value,
 };
 use sqlite_storage::{LockableStore, PageSize, WritablePageStore};
 
@@ -479,23 +480,17 @@ fn replay_trace_inner<B: SimBackend>(
     } else {
         sqlite_types::AutoVacuumMode::None
     };
-    if !backend.is_in_memory() {
-        let av_sql = match auto_vacuum {
-            sqlite_types::AutoVacuumMode::None => None,
-            sqlite_types::AutoVacuumMode::Full => Some("PRAGMA auto_vacuum = FULL;"),
-            sqlite_types::AutoVacuumMode::Incremental => Some("PRAGMA auto_vacuum = INCREMENTAL;"),
-        };
-        if let Some(sql) = av_sql {
-            db.execute(sql).map_err(|e| {
-                boxed_fail(
-                    seed,
-                    config.profile,
-                    0,
-                    FailureKind::OracleError(format!("{sql} failed: {e}")),
-                    ops,
-                )
-            })?;
-        }
+    if !backend.is_in_memory() && auto_vacuum != sqlite_types::AutoVacuumMode::None {
+        let sql = format!("PRAGMA auto_vacuum = {};", auto_vacuum.as_u8());
+        db.execute(&sql).map_err(|e| {
+            boxed_fail(
+                seed,
+                config.profile,
+                0,
+                FailureKind::OracleError(format!("{sql} failed: {e}")),
+                ops,
+            )
+        })?;
     }
 
     if !backend.is_in_memory() && config.journal_mode == SimJournalMode::Wal {

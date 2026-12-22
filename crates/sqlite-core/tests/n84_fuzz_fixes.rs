@@ -11,9 +11,8 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use sqlite_core::{
-    ConstraintKind, Database, DatabaseFile, EngineError, FileJournalStore, PageSize, Value,
-};
+use sqlite_core::__internal::{DatabaseFile, FileJournalStore};
+use sqlite_core::{ConstraintKind, Database, EngineError, PageSize, Value};
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 

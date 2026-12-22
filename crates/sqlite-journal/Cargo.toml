@@ -6,6 +6,12 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+include = [
+    "/src/**/*.rs", "/examples/**/*.rs", "/tests/**/*.rs",
+    "/tests/sqltest/*.sqltest", "/tests/fixtures/*-oracle.db",
+    "/tests/fixtures/legacy_v080_pk_desc.db", "/LICENSE",
+]
 readme = "../../README.md"
 keywords.workspace = true
 categories = ["database-implementations"]

@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use sqlite_core::{Database, DatabaseFile, ExecutionResult, FileJournalStore, PageSize, Value};
+use sqlite_core::__internal::{DatabaseFile, FileJournalStore};
+use sqlite_core::{Database, ExecutionResult, PageSize, Value};
 
 type DiskDb = Database<DatabaseFile, FileJournalStore>;
 
@@ -372,7 +373,7 @@ fn zero_decode_allocations_across_index_insert_update_delete() {
         .unwrap();
     let mut del = db.prepare("DELETE FROM t WHERE id <= ?1;").unwrap();
 
-    sqlite_core::write_profile::reset_write_profile();
+    sqlite_core::__internal::write_profile::reset_write_profile();
 
     db.with_transaction(|tx| {
         for i in 1_i64..=500 {
@@ -401,7 +402,7 @@ fn zero_decode_allocations_across_index_insert_update_delete() {
     })
     .unwrap();
 
-    let prof = sqlite_core::write_profile::snapshot_write_profile();
+    let prof = sqlite_core::__internal::write_profile::snapshot_write_profile();
     assert_eq!(
         prof.index_decode_alloc_calls, 0,
         "N3.4-A expects zero decode_record allocations in index mutations, observed {}",
@@ -579,7 +580,7 @@ fn bounded_undo_copies_on_2000_2idx_prepared_inserts() {
         .prepare("INSERT INTO items (id, category_id, score, name) VALUES (?1, ?2, ?3, ?4);")
         .unwrap();
 
-    sqlite_core::write_profile::reset_write_profile();
+    sqlite_core::__internal::write_profile::reset_write_profile();
     db.with_transaction(|tx| {
         for i in 1_i64..=2_000 {
             let cat = (i % 20) + 1;
@@ -597,7 +598,7 @@ fn bounded_undo_copies_on_2000_2idx_prepared_inserts() {
     })
     .unwrap();
 
-    let prof = sqlite_core::write_profile::snapshot_write_profile();
+    let prof = sqlite_core::__internal::write_profile::snapshot_write_profile();
     assert!(
         prof.undo_copy_count < 250,
         "N3.4-B expects full 4KB undo_copy_count << 250 (was 6,081 in N3.3/N3.4-A), observed {}",
@@ -640,7 +641,7 @@ fn n35a_append_balance_quick_and_overflow_integrity() {
             .unwrap();
 
         #[cfg(feature = "write-profile")]
-        sqlite_core::write_profile::reset_write_profile();
+        sqlite_core::__internal::write_profile::reset_write_profile();
 
         let batch_size = if page_size <= 512 { 50_i64 } else { 500_i64 };
         let mut start = 1_i64;
@@ -668,7 +669,7 @@ fn n35a_append_balance_quick_and_overflow_integrity() {
 
         #[cfg(feature = "write-profile")]
         {
-            let prof = sqlite_core::write_profile::snapshot_write_profile();
+            let prof = sqlite_core::__internal::write_profile::snapshot_write_profile();
             assert!(
                 prof.table_append_fast_hits > count.cast_unsigned() / 2,
                 "{label}: expected rightmost fast-append hits, got {prof:?}"
@@ -814,7 +815,7 @@ fn n35a_dml_access_paths_halloween_and_unchanged_index_skips() {
 
     // Test static untouched-index skip & equal-length in-place overwrite + delete telemetry.
     #[cfg(feature = "write-profile")]
-    sqlite_core::write_profile::reset_write_profile();
+    sqlite_core::__internal::write_profile::reset_write_profile();
 
     // Update fixed-length column `name` on ids 10..=20: idx_items_score / idx_items_nocase / idx_items_raw are skipped!
     db.execute("UPDATE items SET name = 'n_fix' WHERE id >= 10 AND id <= 20;")
@@ -827,7 +828,7 @@ fn n35a_dml_access_paths_halloween_and_unchanged_index_skips() {
 
     #[cfg(feature = "write-profile")]
     {
-        let prof = sqlite_core::write_profile::snapshot_write_profile();
+        let prof = sqlite_core::__internal::write_profile::snapshot_write_profile();
         assert!(
             prof.update_skipped_indexes >= 60,
             "expected static index skips, got {prof:?}"
@@ -939,7 +940,7 @@ fn n35b_contiguous_and_non_contiguous_growth_and_buffered_journal_integrity() {
         .prepare("INSERT INTO bulk (id, grp, body) VALUES (?1, ?2, ?3);")
         .unwrap();
     #[cfg(feature = "write-profile")]
-    sqlite_core::write_profile::reset_write_profile();
+    sqlite_core::__internal::write_profile::reset_write_profile();
     db.with_transaction(|tx| {
         for i in 1_i64..=320 {
             ins.bind(1, i)?;
@@ -954,7 +955,7 @@ fn n35b_contiguous_and_non_contiguous_growth_and_buffered_journal_integrity() {
 
     #[cfg(feature = "write-profile")]
     {
-        let prof = sqlite_core::write_profile::snapshot_write_profile();
+        let prof = sqlite_core::__internal::write_profile::snapshot_write_profile();
         assert!(
             prof.dirty_pages_total >= 40,
             "expected substantial page growth, got {prof:?}"
@@ -970,7 +971,7 @@ fn n35b_contiguous_and_non_contiguous_growth_and_buffered_journal_integrity() {
     // 2. Second transaction updating EVERY existing row (>70 pre-images => >256 KiB journal => >= 2 chunk appends)
     // AND adding non-contiguous scattered updates/inserts + growth.
     #[cfg(feature = "write-profile")]
-    sqlite_core::write_profile::reset_write_profile();
+    sqlite_core::__internal::write_profile::reset_write_profile();
     db.execute("UPDATE bulk SET grp = grp + 10 WHERE grp >= 0;")
         .unwrap();
     db.with_transaction(|tx| {
@@ -987,7 +988,7 @@ fn n35b_contiguous_and_non_contiguous_growth_and_buffered_journal_integrity() {
 
     #[cfg(feature = "write-profile")]
     {
-        let prof = sqlite_core::write_profile::snapshot_write_profile();
+        let prof = sqlite_core::__internal::write_profile::snapshot_write_profile();
         assert!(
             prof.journal_append_calls >= 2,
             "expected multi-chunk / batched journal appends across commits, got {prof:?}"

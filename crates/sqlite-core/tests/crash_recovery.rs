@@ -6,23 +6,19 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
-use sqlite_core::__internal::{TransactionManager, TransactionState};
-use sqlite_core::{
-    DatabaseFile, FileJournalStore, JournalError, JournalStore, LockableStore, MemoryJournalStore,
-    MemoryPageStore, PageId, PageSize, StorageError, Value, WritablePageStore,
+use sqlite_core::__internal::{
+    DatabaseFile, FileJournalStore, JournalStore, LockableStore, MemoryJournalStore,
+    MemoryPageStore, PageId, WritablePageStore,
 };
+use sqlite_core::__internal::{TransactionManager, TransactionState};
+use sqlite_core::{JournalError, PageSize, StorageError, Value};
 use sqlite_storage::{LockLevel, PageStore};
 use sqlite_types::{DatabaseHeader, TableLeafCell};
 
-fn workspace_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize()
-        .expect("workspace root should resolve")
-}
-
 fn oracle_path(name: &str) -> PathBuf {
-    workspace_root().join("tests/fixtures").join(name)
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name)
 }
 
 fn run_sqlite(db_path: &Path, sql: &str) -> String {

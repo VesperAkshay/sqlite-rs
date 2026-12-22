@@ -3,7 +3,8 @@
 
 use std::collections::BTreeMap;
 
-use sqlite_core::{Database, JournalStore};
+use sqlite_core::__internal::JournalStore;
+use sqlite_core::Database;
 use sqlite_storage::{LockableStore, WritablePageStore};
 use sqlite_types::Value;
 

@@ -1,4 +1,7 @@
 //! Fundamental SQLite-compatible value and storage types.
+//!
+//! [`Value`] and [`ValueRef`] are exhaustive. Error enums and [`AutoVacuumMode`]
+//! can gain variants, so callers should include a wildcard arm.
 #![forbid(unsafe_code)]
 
 mod btree;

@@ -1588,7 +1588,7 @@ mod tests {
     fn opens_record_oracle_and_reads_exact_pages() {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../tests/fixtures/record-oracle.db"
+            "/tests/fixtures/record-oracle.db"
         );
         let db = DatabaseFile::open(path).expect("record-oracle.db should open");
 
@@ -1605,7 +1605,7 @@ mod tests {
     fn rejects_writes_on_read_only_database_file() {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../tests/fixtures/record-oracle.db"
+            "/tests/fixtures/record-oracle.db"
         );
         let mut db = DatabaseFile::open(path).unwrap();
         let buf = [0_u8; 512];
@@ -1620,7 +1620,7 @@ mod tests {
     fn rejects_out_of_range_page_and_wrong_buffer_size() {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../tests/fixtures/record-oracle.db"
+            "/tests/fixtures/record-oracle.db"
         );
         let db = DatabaseFile::open(path).unwrap();
 
@@ -1645,7 +1645,7 @@ mod tests {
         let temp_path = std::env::temp_dir().join("sqlite_rs_alloc_pages_test.db");
         let src = concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../tests/fixtures/record-oracle.db"
+            "/tests/fixtures/record-oracle.db"
         );
         std::fs::copy(src, &temp_path).unwrap();
 
@@ -1679,7 +1679,7 @@ mod tests {
     fn enforces_sqlite_five_state_locking_matrix_in_process() {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../tests/fixtures/record-oracle.db"
+            "/tests/fixtures/record-oracle.db"
         );
         let base = MemoryPageStore::from_bytes(std::fs::read(path).unwrap()).unwrap();
         let mut r1 = base.open_shared_handle();
@@ -1734,7 +1734,7 @@ mod tests {
             std::env::temp_dir().join(format!("sqlite_rs_contig_growth_{}.db", std::process::id()));
         let src = concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../tests/fixtures/record-oracle.db"
+            "/tests/fixtures/record-oracle.db"
         );
         std::fs::copy(src, &temp_path).unwrap();
 

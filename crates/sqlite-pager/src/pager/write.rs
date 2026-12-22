@@ -922,6 +922,7 @@ impl<S: WritablePageStore> Pager<S> {
             sqlite_types::AutoVacuumMode::None => (0_u32, 0_u32, old_count.max(1)),
             sqlite_types::AutoVacuumMode::Full => (1_u32, 0_u32, old_count.max(2)),
             sqlite_types::AutoVacuumMode::Incremental => (1_u32, 1_u32, old_count.max(2)),
+            _ => return Err(PagerError::UnsupportedAutoVacuumMode),
         };
         let existing_largest = u32::from_be_bytes([p1_buf[52], p1_buf[53], p1_buf[54], p1_buf[55]]);
         let effective_largest = if largest_root == 0 {

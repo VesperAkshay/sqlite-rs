@@ -8,23 +8,19 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use sqlite_core::__internal::{TransactionManager, TransactionState};
-use sqlite_core::{
-    DatabaseFile, FileJournalStore, JournalError, JournalStore, LockableStore, MemoryJournalStore,
-    MemoryPageStore, PageId, StorageError, TransactionError, Value,
+use sqlite_core::__internal::{
+    DatabaseFile, FileJournalStore, JournalStore, LockableStore, MemoryJournalStore,
+    MemoryPageStore, PageId,
 };
+use sqlite_core::__internal::{TransactionManager, TransactionState};
+use sqlite_core::{JournalError, StorageError, TransactionError, Value};
 use sqlite_journal::journal_path_for;
 use sqlite_storage::{LockLevel, PageStore};
 
-fn workspace_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize()
-        .expect("workspace root should resolve")
-}
-
 fn oracle_path(name: &str) -> PathBuf {
-    workspace_root().join("tests/fixtures").join(name)
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name)
 }
 
 fn sqlite_cmd(db_path: &Path) -> Command {
@@ -578,7 +574,7 @@ impl PageStore for FailNextWriteStore {
     }
 }
 
-impl sqlite_core::WritablePageStore for FailNextWriteStore {
+impl sqlite_core::__internal::WritablePageStore for FailNextWriteStore {
     fn is_writable(&self) -> bool {
         self.inner.is_writable()
     }

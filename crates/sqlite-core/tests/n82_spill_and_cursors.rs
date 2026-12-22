@@ -47,16 +47,16 @@ impl Drop for TestDir {
 
 fn query_result<S, J>(db: &mut Database<S, J>, sql: &str) -> QueryResult
 where
-    S: sqlite_core::LockableStore + sqlite_core::WritablePageStore,
-    J: sqlite_core::JournalStore,
+    S: sqlite_core::__internal::LockableStore + sqlite_core::__internal::WritablePageStore,
+    J: sqlite_core::__internal::JournalStore,
 {
     db.query(sql).expect("query should succeed")
 }
 
 fn assert_integrity_ok<S, J>(db: &mut Database<S, J>)
 where
-    S: sqlite_core::LockableStore + sqlite_core::WritablePageStore,
-    J: sqlite_core::JournalStore,
+    S: sqlite_core::__internal::LockableStore + sqlite_core::__internal::WritablePageStore,
+    J: sqlite_core::__internal::JournalStore,
 {
     let qr = query_result(db, "PRAGMA integrity_check;");
     assert_eq!(qr.rows.len(), 1);
@@ -101,7 +101,7 @@ fn open_with_mode(
     db_path: &Path,
     mode: &str,
     max_dirty_pages: Option<usize>,
-) -> Database<sqlite_core::DatabaseFile, sqlite_core::FileJournalStore> {
+) -> Database<sqlite_core::__internal::DatabaseFile, sqlite_core::__internal::FileJournalStore> {
     let mut opts = OpenOptions::new();
     if let Some(limit) = max_dirty_pages {
         opts = opts.max_dirty_pages(limit);

@@ -4,6 +4,7 @@ use sqlite_storage::StorageError;
 
 /// Errors returned by SQLite Format 3 WAL encoding, storage I/O, indexing, or recovery.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum WalError {
     /// WAL header is malformed, truncated, or uses an invalid magic or page size.
     InvalidHeader,

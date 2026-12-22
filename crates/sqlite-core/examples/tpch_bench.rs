@@ -20,9 +20,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use sqlite_core::__internal::{DatabaseFile, FileJournalStore};
 use sqlite_core::{
-    Database, DatabaseFile, EngineError, ExecutionResult, FileJournalStore, OpenOptions, PageSize,
-    QueryResult, TempStore, Value,
+    Database, EngineError, ExecutionResult, OpenOptions, PageSize, QueryResult, TempStore, Value,
 };
 
 type BenchDb = Database<DatabaseFile, FileJournalStore>;
@@ -455,7 +455,6 @@ fn seed_tpch_data(db: &mut BenchDb, scale: f64) -> Result<TableCounts, EngineErr
             ins_region.bind(1, i64::try_from(idx).unwrap_or(0))?;
             ins_region.bind(2, *name)?;
             ins_region.bind(3, s_buf1.as_str())?;
-            ins_region.reset();
             let res = tx.execute_prepared(&mut ins_region)?;
             assert!(matches!(res, ExecutionResult::RowsAffected(1)));
         }
@@ -467,7 +466,6 @@ fn seed_tpch_data(db: &mut BenchDb, scale: f64) -> Result<TableCounts, EngineErr
             ins_nation.bind(2, name)?;
             ins_nation.bind(3, rkey)?;
             ins_nation.bind(4, s_buf1.as_str())?;
-            ins_nation.reset();
             tx.execute_prepared(&mut ins_nation)?;
         }
 
@@ -496,7 +494,6 @@ fn seed_tpch_data(db: &mut BenchDb, scale: f64) -> Result<TableCounts, EngineErr
             ins_supplier.bind(5, s_buf3.as_str())?;
             ins_supplier.bind(6, acctbal)?;
             ins_supplier.bind(7, s_buf4.as_str())?;
-            ins_supplier.reset();
             tx.execute_prepared(&mut ins_supplier)?;
         }
 
@@ -530,7 +527,6 @@ fn seed_tpch_data(db: &mut BenchDb, scale: f64) -> Result<TableCounts, EngineErr
             ins_part.bind(7, container.as_str())?;
             ins_part.bind(8, retailprice)?;
             ins_part.bind(9, "part comment")?;
-            ins_part.reset();
             tx.execute_prepared(&mut ins_part)?;
 
             let step = (n_supplier / 4).max(1);
@@ -543,7 +539,6 @@ fn seed_tpch_data(db: &mut BenchDb, scale: f64) -> Result<TableCounts, EngineErr
                 ins_partsupp.bind(3, availqty)?;
                 ins_partsupp.bind(4, supplycost)?;
                 ins_partsupp.bind(5, "partsupp comment")?;
-                ins_partsupp.reset();
                 tx.execute_prepared(&mut ins_partsupp)?;
                 total_partsupp += 1;
             }
@@ -577,7 +572,6 @@ fn seed_tpch_data(db: &mut BenchDb, scale: f64) -> Result<TableCounts, EngineErr
             ins_customer.bind(6, acctbal)?;
             ins_customer.bind(7, seg)?;
             ins_customer.bind(8, s_buf4.as_str())?;
-            ins_customer.reset();
             tx.execute_prepared(&mut ins_customer)?;
         }
 
@@ -642,7 +636,6 @@ fn seed_tpch_data(db: &mut BenchDb, scale: f64) -> Result<TableCounts, EngineErr
                 ins_lineitem.bind(14, shipinstruct)?;
                 ins_lineitem.bind(15, shipmode)?;
                 ins_lineitem.bind(16, "lineitem comment")?;
-                ins_lineitem.reset();
                 tx.execute_prepared(&mut ins_lineitem)?;
                 total_lineitem += 1;
             }
@@ -657,7 +650,6 @@ fn seed_tpch_data(db: &mut BenchDb, scale: f64) -> Result<TableCounts, EngineErr
             ins_orders.bind(7, s_buf1.as_str())?;
             ins_orders.bind(8, 0_i64)?;
             ins_orders.bind(9, s_buf2.as_str())?;
-            ins_orders.reset();
             tx.execute_prepared(&mut ins_orders)?;
         }
 

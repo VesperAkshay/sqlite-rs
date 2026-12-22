@@ -16,6 +16,7 @@ edition = "2024"
 rust-version = "1.89"
 license = "MIT"
 repository = "https://github.com/VesperAkshay/sqlite-rs"
+homepage = "https://github.com/VesperAkshay/sqlite-rs#readme"
 keywords = ["sqlite", "database", "sql", "btree", "embedded"]
 
 [workspace.dependencies]
