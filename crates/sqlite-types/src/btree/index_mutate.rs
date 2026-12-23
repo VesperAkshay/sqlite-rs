@@ -7,8 +7,8 @@ use super::BtreeError;
 use super::cell::{decode_raw_index_cell, index_local_payload_size};
 use super::mutate::{
     BtreeWorkspace, BtreeWritePlan, PathEntry, StagedPages, apply_leaf_cell_delete_in_place,
-    apply_leaf_cell_insert_in_place, can_delete_leaf_cell_in_place, can_insert_leaf_cell_in_place,
-    encode_content_start, with_trusted_view, write_overflow_chain,
+    apply_leaf_cell_insert_in_place, can_insert_leaf_cell_in_place, encode_content_start,
+    with_trusted_view, write_overflow_chain,
 };
 use super::page::{BtreePageType, BtreePageView, read_u32_be};
 use crate::{
@@ -1054,11 +1054,15 @@ fn delete_in_index_staged(
 ) -> Result<(), BtreeError> {
     let mut probe = IndexProbeScratch::new();
     let mut path = Vec::new();
-    let mut visited = HashSet::new();
+
     let mut current_page = root_page;
 
     loop {
-        if current_page == 0 || !visited.insert(current_page) {
+        if current_page == 0
+            || path
+                .iter()
+                .any(|ancestor: &PathEntry| ancestor.page_num == current_page)
+        {
             return Err(BtreeError::InvalidPageReference(current_page));
         }
         let (page_type, cell_count, rightmost_child) =
@@ -1143,8 +1147,9 @@ pub(super) fn delete_matched_leaf_index_cell(
     };
 
     let (cell_body_copy, is_root_last, needs_collapse) = {
-        let page_bytes = staged.current_page(leaf_page)?;
-        let view = BtreePageView::parse_with_usable(page_bytes, leaf_page, usable_size)?;
+        let (page_bytes, trusted) = staged.current_page_with_trust(leaf_page)?;
+        let view =
+            BtreePageView::parse_with_usable_trusted(page_bytes, leaf_page, usable_size, trusted)?;
         let ptr = view.cell_pointer(delete_idx)?;
         let start = usize::from(ptr);
         let cell_slice = page_bytes
@@ -1196,6 +1201,7 @@ fn walk_rightmost_index_leaf(
     full_path: &mut Vec<PathEntry>,
 ) -> Result<u32, BtreeError> {
     let usable_size = staged.usable_size();
+
     let mut visited = HashSet::new();
     let mut cursor_page = start_page;
     loop {
@@ -1565,22 +1571,14 @@ fn perform_index_leaf_cell_delete_in_place(
     usable_size: usize,
     delete_idx: usize,
 ) -> Result<(), BtreeError> {
-    let can_inplace = can_delete_leaf_cell_in_place(
-        staged.current_page(leaf_page)?,
+    // The commit helper already checks the fragment limit before writing.
+    if apply_leaf_cell_delete_in_place(
+        staged,
         leaf_page,
         usable_size,
         BtreePageType::LeafIndex,
         delete_idx,
-    )?;
-    if can_inplace
-        && apply_leaf_cell_delete_in_place(
-            staged,
-            leaf_page,
-            usable_size,
-            BtreePageType::LeafIndex,
-            delete_idx,
-        )?
-    {
+    )? {
         return Ok(());
     }
 

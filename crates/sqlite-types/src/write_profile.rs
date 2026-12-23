@@ -71,6 +71,33 @@ pub struct ReadProfile {
 /// Thread-local phase timings (`_ns`) and counts collected during `--features write-profile`.
 #[derive(Debug, Clone, Default)]
 pub struct WriteProfileData {
+    /// Executions of a pre-resolved covering equality lookup.
+    pub covering_lookups: u64,
+    /// Time through collection of update or delete targets, including decoding.
+    pub target_ns: u128,
+    /// Update preparation through staging, including target collection.
+    pub stage_ns: u128,
+    /// Time executing the batch of mutations.
+    pub batch_ns: u128,
+    /// Time collecting outer rows for an indexed count join.
+    pub outer_ns: u128,
+    /// Time probing the inner side of an indexed count join, including key evaluation.
+    pub inner_ns: u128,
+    /// Time evaluating and locating non-null hash probe keys.
+    pub hash_key_ns: u128,
+    /// Time materializing matched hash join rows.
+    pub merge_ns: u128,
+    /// Time decoding and materializing matched table records for range writes.
+    pub old_decode_ns: u128,
+    /// Time consuming owned result rows in the point benchmark.
+    pub iterate_ns: u128,
+    /// Combined row buffers constructed by in-memory hash joins.
+    pub merge_count: u128,
+    /// Rows collected for updates and deletes.
+    pub target_count: u128,
+    /// Non-null hash probes.
+    pub hash_count: u128,
+
     /// Prepared schema stamp check and any recompilation inside a write transaction.
     pub dispatch_ns: u128,
     /// AUTOINCREMENT detection and next-rowid setup for VALUES.

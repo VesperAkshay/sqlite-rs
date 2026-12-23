@@ -813,7 +813,7 @@ where
     if required_cols > specs.len() {
         return Ok(Vec::new());
     }
-    let mut visited = HashSet::new();
+    let mut visited = SeekPages::default();
     let mut entries = Vec::new();
     let comparator = IndexSeekComparator::new(specs, eq_prefix, range_lower, range_upper);
     let mut scratch = SeekScratch::default();
@@ -902,7 +902,7 @@ where
     if required_cols > specs.len() {
         return Ok(());
     }
-    let mut visited = HashSet::new();
+    let mut visited = SeekPages::default();
     let comparator = IndexSeekComparator::new(specs, eq_prefix, range_lower, range_upper)
         .with_resume_after(resume_after, reverse);
     let mut scratch = SeekScratch::default();
@@ -922,6 +922,28 @@ where
     Ok(())
 }
 
+// Most point probes touch only a root and a leaf. Keep the first few
+// page numbers inline, retaining duplicate detection across sibling subtrees.
+#[derive(Default)]
+struct SeekPages {
+    inline: [u32; 4],
+    extra: HashSet<u32>,
+}
+impl SeekPages {
+    fn insert(&mut self, page: u32) -> bool {
+        for slot in &mut self.inline {
+            if *slot == page {
+                return false;
+            }
+            if *slot == 0 {
+                *slot = page;
+                return true;
+            }
+        }
+        self.extra.insert(page)
+    }
+}
+
 #[derive(Default)]
 struct SeekScratch {
     record: RecordScratch,
@@ -936,7 +958,7 @@ fn seek_index_range_page<P, F>(
     comparator: &IndexSeekComparator<'_>,
     reverse: bool,
     read_page: &mut F,
-    visited: &mut HashSet<u32>,
+    visited: &mut SeekPages,
     scratch: &mut SeekScratch,
     entries: &mut Vec<Vec<Value>>,
     metrics: &mut BtreeScanMetrics,
@@ -1101,7 +1123,7 @@ fn execute_interior_seek_plan<P, F>(
     comparator: &IndexSeekComparator<'_>,
     reverse: bool,
     read_page: &mut F,
-    visited: &mut HashSet<u32>,
+    visited: &mut SeekPages,
     scratch: &mut SeekScratch,
     entries: &mut Vec<Vec<Value>>,
     metrics: &mut BtreeScanMetrics,
@@ -1440,43 +1462,19 @@ where
     P: AsRef<[u8]>,
     F: FnMut(u32) -> Result<P, BtreeError>,
 {
-    let cell_bytes = view.cell_slice(idx)?;
-    let (raw, _) = decode_raw_index_cell(cell_bytes, is_interior, Some(usable_size))?;
+    let (payload, left, record) = read_index_cell_payload_at(
+        view,
+        page_number,
+        idx,
+        is_interior,
+        usable_size,
+        read_page,
+        scratch,
+        metrics,
+    )?;
     #[cfg(feature = "write-profile")]
     crate::write_profile::with_write_profile_mut(|p| p.index_seek_probes += 1);
-
-    let payload = match raw.first_overflow_page {
-        None => raw.local_payload,
-        Some(first_overflow) => {
-            if scratch.cached_overflow != Some((page_number, idx)) {
-                scratch.cached_overflow = None;
-                #[cfg(feature = "write-profile")]
-                let cap_before = scratch.overflow_buf.capacity();
-                assemble_overflow_payload_into(
-                    raw.local_payload,
-                    raw.total_payload_size,
-                    first_overflow,
-                    usable_size,
-                    read_page,
-                    metrics,
-                    &mut scratch.overflow_buf,
-                )?;
-                scratch.cached_overflow = Some((page_number, idx));
-                #[cfg(feature = "write-profile")]
-                crate::write_profile::with_write_profile_mut(|p| {
-                    p.index_seek_overflow_assemblies += 1;
-                    p.index_seek_payload_bytes_copied += raw.total_payload_size as u64;
-                    if scratch.overflow_buf.capacity() > cap_before {
-                        p.index_seek_payload_allocs += 1;
-                    }
-                });
-            }
-            scratch.overflow_buf.as_slice()
-        }
-    };
-
-    let pos = comparator.classify_record(payload, &mut scratch.record)?;
-    Ok((pos, raw.left_child))
+    Ok((comparator.classify_record(payload, record)?, left))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1540,18 +1538,21 @@ fn read_index_cell_payload_at<'a, P, F>(
     read_page: &mut F,
     scratch: &'a mut SeekScratch,
     metrics: &mut BtreeScanMetrics,
-) -> Result<(&'a [u8], Option<u32>), BtreeError>
+) -> Result<(&'a [u8], Option<u32>, &'a mut RecordScratch), BtreeError>
 where
     P: AsRef<[u8]>,
     F: FnMut(u32) -> Result<P, BtreeError>,
 {
     let cell_bytes = view.cell_slice(idx)?;
     let (raw, _) = decode_raw_index_cell(cell_bytes, is_interior, Some(usable_size))?;
+
     let payload = match raw.first_overflow_page {
         None => raw.local_payload,
         Some(first_overflow) => {
             if scratch.cached_overflow != Some((page_number, idx)) {
                 scratch.cached_overflow = None;
+                #[cfg(feature = "write-profile")]
+                let cap_before = scratch.overflow_buf.capacity();
                 assemble_overflow_payload_into(
                     raw.local_payload,
                     raw.total_payload_size,
@@ -1562,11 +1563,20 @@ where
                     &mut scratch.overflow_buf,
                 )?;
                 scratch.cached_overflow = Some((page_number, idx));
+                #[cfg(feature = "write-profile")]
+                crate::write_profile::with_write_profile_mut(|p| {
+                    p.index_seek_overflow_assemblies += 1;
+                    p.index_seek_payload_bytes_copied += raw.total_payload_size as u64;
+                    if scratch.overflow_buf.capacity() > cap_before {
+                        p.index_seek_payload_allocs += 1;
+                    }
+                });
             }
-            &scratch.overflow_buf
+            scratch.overflow_buf.as_slice()
         }
     };
-    Ok((payload, raw.left_child))
+
+    Ok((payload, raw.left_child, &mut scratch.record))
 }
 
 struct InteriorStreamPlan {
@@ -1581,7 +1591,7 @@ fn visit_index_range_page_stream<P, F, E, C>(
     comparator: &IndexSeekComparator<'_>,
     reverse: bool,
     read_page: &mut F,
-    visited: &mut HashSet<u32>,
+    visited: &mut SeekPages,
     scratch: &mut SeekScratch,
     metrics: &mut BtreeScanMetrics,
     on_entry: &mut C,
@@ -1720,7 +1730,7 @@ where
 
     let mut separators = Vec::with_capacity(upper - lower);
     for idx in lower..upper {
-        let (payload, left_child) = read_index_cell_payload_at(
+        let (payload, left_child, _) = read_index_cell_payload_at(
             view,
             page_number,
             idx,
@@ -1746,7 +1756,7 @@ fn execute_interior_stream_plan<P, F, E, C>(
     comparator: &IndexSeekComparator<'_>,
     reverse: bool,
     read_page: &mut F,
-    visited: &mut HashSet<u32>,
+    visited: &mut SeekPages,
     scratch: &mut SeekScratch,
     metrics: &mut BtreeScanMetrics,
     on_entry: &mut C,
@@ -1856,7 +1866,7 @@ where
         for step in 0..n {
             let idx = if reverse { n - 1 - step } else { step };
             metrics.rows_examined += 1;
-            let (payload, _) = read_index_cell_payload_at(
+            let (payload, _, _) = read_index_cell_payload_at(
                 view,
                 page_number,
                 idx,
@@ -1913,22 +1923,25 @@ where
         } else {
             start_bound + step
         };
+        let (payload, _, record) = read_index_cell_payload_at(
+            view,
+            page_number,
+            idx,
+            false,
+            usable_size,
+            read_page,
+            scratch,
+            metrics,
+        )
+        .map_err(StreamScanError::Btree)?;
         let pos = match cached_pos {
             Some((cached_idx, pos)) if cached_idx == idx => pos,
             _ => {
-                classify_index_cell_at(
-                    view,
-                    page_number,
-                    idx,
-                    false,
-                    usable_size,
-                    comparator,
-                    read_page,
-                    scratch,
-                    metrics,
-                )
-                .map_err(StreamScanError::Btree)?
-                .0
+                #[cfg(feature = "write-profile")]
+                crate::write_profile::with_write_profile_mut(|p| p.index_seek_probes += 1);
+                comparator
+                    .classify_record(payload, record)
+                    .map_err(|e| StreamScanError::Btree(e.into()))?
             }
         };
         if pos == stop_pos {
@@ -1936,17 +1949,6 @@ where
         }
         if pos == IndexSeekPos::InRange {
             metrics.rows_examined += 1;
-            let (payload, _) = read_index_cell_payload_at(
-                view,
-                page_number,
-                idx,
-                false,
-                usable_size,
-                read_page,
-                scratch,
-                metrics,
-            )
-            .map_err(StreamScanError::Btree)?;
             if on_entry(payload).map_err(StreamScanError::Callback)? == ScanControl::Stop {
                 return Ok(ScanControl::Stop);
             }

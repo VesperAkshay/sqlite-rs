@@ -6,8 +6,8 @@ use super::{
     apply_value_affinity, collect_expr_required_cols, compute_aggregate_needed_cols,
     eval_bound_expr_ref, eval_bound_expr_with_params, eval_bound_expr_with_sq, eval_row_stream,
     expr_has_column_ref, for_each_index_nested_loop_match, is_plain_count_all, is_truthy,
-    materialize_row, max_record_cols_needed, parse_filtered_record, resolve_bound_column_index,
-    resolve_order_by_collations,
+    materialize_row_owned, max_record_cols_needed, parse_filtered_record,
+    resolve_bound_column_index, resolve_order_by_collations,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -559,7 +559,16 @@ pub(super) fn eval_streaming_index_join_aggregate<R: QueryReader>(
         && join_type == JoinType::Inner
         && residual_on.is_none()
     {
+        #[cfg(feature = "write-profile")]
+        let mark = std::time::Instant::now();
         let left_rows = eval_row_stream(left, reader, params, stats)?;
+        #[cfg(feature = "write-profile")]
+        sqlite_types::write_profile::with_write_profile_mut(|p| {
+            p.outer_ns += mark.elapsed().as_nanos();
+        });
+        #[cfg(feature = "write-profile")]
+        let mark = std::time::Instant::now();
+
         let mut probe_vals = Vec::with_capacity(lookup_keys.len());
         let specs = right_index.map(crate::schema::IndexSchema::specs);
         let mut total = 0_u64;
@@ -611,6 +620,10 @@ pub(super) fn eval_streaming_index_join_aggregate<R: QueryReader>(
             }
         }
 
+        #[cfg(feature = "write-profile")]
+        sqlite_types::write_profile::with_write_profile_mut(|p| {
+            p.inner_ns += mark.elapsed().as_nanos();
+        });
         let count_val = Value::Integer(i64::try_from(total).unwrap_or(i64::MAX));
         let bindings: Vec<AggregateBinding<'_>> = aggregates
             .iter()
@@ -665,8 +678,18 @@ pub(super) fn eval_streaming_index_join_aggregate<R: QueryReader>(
     aggregator.finalize(having, projections, order_by, params, stats)
 }
 
+#[derive(Default)]
+pub(in crate::execution) struct JoinScratch {
+    probe_vals: Vec<Value>,
+    matched_rowids: Vec<i64>,
+    index_scratch: RecordScratch,
+    rrow_buf: Vec<Value>,
+    combined_buf: Vec<Value>,
+}
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(in crate::execution) fn probe_index_nested_loop_row<R: QueryReader, F>(
+    scratch: &mut JoinScratch,
     lrow: &[Value],
     left_columns: &[BoundColumn],
     right_schema: &TableSchema,
@@ -685,7 +708,14 @@ pub(in crate::execution) fn probe_index_nested_loop_row<R: QueryReader, F>(
 where
     F: FnMut(&[Value]) -> Result<(), EngineError>,
 {
-    let mut probe_vals = Vec::with_capacity(lookup_keys.len());
+    let JoinScratch {
+        probe_vals,
+        matched_rowids,
+        index_scratch,
+        rrow_buf,
+        combined_buf,
+    } = scratch;
+    probe_vals.clear();
     let mut has_null = false;
     for (outer_expr, right_col_idx) in lookup_keys {
         let params = ctx.params;
@@ -704,9 +734,7 @@ where
     }
 
     let mut matched = false;
-    let mut index_scratch = RecordScratch::new();
-    let mut rrow_buf = Vec::with_capacity(right_schema.columns.len());
-    let mut combined_buf = Vec::new();
+
     let rowid_alias = right_schema.rowid_alias_index();
 
     if !has_null {
@@ -745,7 +773,7 @@ where
                         IndexSeekRequest {
                             root_page: index.root_page,
                             specs,
-                            eq_prefix: &probe_vals,
+                            eq_prefix: probe_vals,
                             range_lower: None,
                             range_upper: None,
                             reverse: false,
@@ -768,7 +796,7 @@ where
                                 is_truthy(&eval_bound_expr_with_sq(
                                     pred,
                                     joined_cols,
-                                    &combined_buf,
+                                    combined_buf,
                                     &[],
                                     &[],
                                     params,
@@ -779,7 +807,7 @@ where
                         };
                         if ok {
                             matched = true;
-                            on_match(&combined_buf)?;
+                            on_match(combined_buf)?;
                         }
                     }
                 } else {
@@ -809,12 +837,12 @@ where
                         }
                         combined_buf.clear();
                         combined_buf.extend_from_slice(lrow);
-                        combined_buf.extend_from_slice(&rrow_buf);
+                        combined_buf.extend_from_slice(rrow_buf);
                         let ok = match residual_on {
                             Some(pred) => is_truthy(&eval_bound_expr_with_params(
                                 pred,
                                 joined_cols,
-                                &combined_buf,
+                                combined_buf,
                                 &[],
                                 &[],
                                 params,
@@ -823,7 +851,7 @@ where
                         };
                         if ok {
                             matched = true;
-                            on_match(&combined_buf)?;
+                            on_match(combined_buf)?;
                         }
                         Ok(ScanControl::Continue)
                     };
@@ -831,7 +859,7 @@ where
                         IndexSeekRequest {
                             root_page: index.root_page,
                             specs,
-                            eq_prefix: &probe_vals,
+                            eq_prefix: probe_vals,
                             range_lower: None,
                             range_upper: None,
                             reverse: false,
@@ -842,7 +870,7 @@ where
                 }
             }
             (Some(index), Some(specs)) => {
-                let mut matched_rowids = Vec::new();
+                matched_rowids.clear();
                 let rowid_pos = index.columns.len();
                 let mut on_entry = |payload: &[u8]| -> Result<ScanControl, EngineError> {
                     let rec = index_scratch.parse(payload, None).map_err(|e| {
@@ -860,7 +888,7 @@ where
                     IndexSeekRequest {
                         root_page: index.root_page,
                         specs,
-                        eq_prefix: &probe_vals,
+                        eq_prefix: probe_vals,
                         range_lower: None,
                         range_upper: None,
                         reverse: false,
@@ -868,16 +896,16 @@ where
                     ctx.stats,
                     &mut on_entry,
                 )?;
-                for &rowid in &matched_rowids {
+                for &rowid in matched_rowids.iter() {
                     if let Some(cell) = ctx.reader.lookup_table_row_with_metrics(
                         right_schema.root_page,
                         rowid,
                         ctx.stats,
                     )? {
-                        let rrow = materialize_row(right_schema, &cell);
+                        let rrow = materialize_row_owned(right_schema, cell);
                         combined_buf.clear();
                         combined_buf.extend_from_slice(lrow);
-                        combined_buf.extend_from_slice(&rrow);
+                        combined_buf.extend(rrow);
                         let ok = match residual_on {
                             Some(pred) => {
                                 let params = ctx.params;
@@ -889,7 +917,7 @@ where
                                 is_truthy(&eval_bound_expr_with_sq(
                                     pred,
                                     joined_cols,
-                                    &combined_buf,
+                                    combined_buf,
                                     &[],
                                     &[],
                                     params,
@@ -900,7 +928,7 @@ where
                         };
                         if ok {
                             matched = true;
-                            on_match(&combined_buf)?;
+                            on_match(combined_buf)?;
                         }
                     }
                 }
@@ -913,10 +941,10 @@ where
                         ctx.stats,
                     )?
                 {
-                    let rrow = materialize_row(right_schema, &cell);
+                    let rrow = materialize_row_owned(right_schema, cell);
                     combined_buf.clear();
                     combined_buf.extend_from_slice(lrow);
-                    combined_buf.extend_from_slice(&rrow);
+                    combined_buf.extend(rrow);
                     let ok = match residual_on {
                         Some(pred) => {
                             let params = ctx.params;
@@ -928,7 +956,7 @@ where
                             is_truthy(&eval_bound_expr_with_sq(
                                 pred,
                                 joined_cols,
-                                &combined_buf,
+                                combined_buf,
                                 &[],
                                 &[],
                                 params,
@@ -939,7 +967,7 @@ where
                     };
                     if ok {
                         matched = true;
-                        on_match(&combined_buf)?;
+                        on_match(combined_buf)?;
                     }
                 }
             }
@@ -950,7 +978,7 @@ where
         combined_buf.clear();
         combined_buf.extend_from_slice(lrow);
         combined_buf.resize(lrow.len() + right_col_count, Value::Null);
-        on_match(&combined_buf)?;
+        on_match(combined_buf)?;
     }
 
     Ok(())

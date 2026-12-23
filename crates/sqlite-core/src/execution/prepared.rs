@@ -150,6 +150,7 @@ pub(crate) struct CompiledPreparedPlan {
     pub(crate) stamp: PlanSchemaStamp,
     pub(crate) physical: PhysicalPlan,
     pub(crate) insert: Option<Box<super::executor::BoundInsert>>,
+    pub(crate) point: Option<Box<super::executor::BoundPoint>>,
 }
 
 /// Reusable, owned prepared SQL statement bound to a single [`crate::Database`].

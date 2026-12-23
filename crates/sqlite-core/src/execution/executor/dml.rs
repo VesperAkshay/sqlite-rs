@@ -2165,6 +2165,11 @@ pub(super) fn execute_update<S: LockableStore + WritablePageStore, J: JournalSto
         super::fk::validate_child_fk_parents_cols(catalog, &plan.schema, Some(&modified_cols))?;
     }
     let (eval_columns, target_rows) = collect_update_targets(tx, plan, access, from_op, params)?;
+    #[cfg(feature = "write-profile")]
+    sqlite_types::write_profile::with_write_profile_mut(|p| {
+        p.target_ns += prep_started.elapsed().as_nanos();
+        p.target_count += target_rows.len() as u128;
+    });
     let rowid_alias_idx = plan.schema.rowid_alias_index();
     let touches_rowid_alias = rowid_alias_idx.is_some_and(|alias| {
         plan.assignments
@@ -2270,7 +2275,11 @@ pub(super) fn execute_update<S: LockableStore + WritablePageStore, J: JournalSto
                 new_rowid,
                 old_full_row: old_row,
                 new_full_row,
-                table_values: strip_virtual_columns(&plan.schema, &updated),
+                table_values: if plan.schema.has_virtual_columns() {
+                    strip_virtual_columns(&plan.schema, &updated)
+                } else {
+                    updated
+                },
             });
         }
 
@@ -2311,7 +2320,11 @@ pub(super) fn execute_update<S: LockableStore + WritablePageStore, J: JournalSto
         } else {
             Vec::new()
         };
-        let ops = build_update_ops(tx, plan, &staged, touches_rowid_alias)?;
+        #[cfg(feature = "write-profile")]
+        sqlite_types::write_profile::with_write_profile_mut(|p| {
+            p.stage_ns += prep_started.elapsed().as_nanos();
+        });
+        let ops = build_update_ops(tx, plan, &mut staged, touches_rowid_alias)?;
         #[cfg(feature = "write-profile")]
         {
             let prep_ns = prep_started.elapsed().as_nanos();
@@ -2324,8 +2337,15 @@ pub(super) fn execute_update<S: LockableStore + WritablePageStore, J: JournalSto
             tx.begin_statement_undo()?;
         }
         let upd_res = (|| -> Result<(), EngineError> {
+            #[cfg(feature = "write-profile")]
+            let mark = std::time::Instant::now();
             tx.execute_mutations(&ops)
                 .map_err(|err| map_unique_btree_err(err.into()))?;
+            #[cfg(feature = "write-profile")]
+            sqlite_types::write_profile::with_write_profile_mut(|p| {
+                p.batch_ns += mark.elapsed().as_nanos();
+            });
+
             if foreign_keys_enabled {
                 if !plan.schema.foreign_keys.is_empty() {
                     for (_, _, new_rid, new_row) in &fk_updates {
@@ -2611,12 +2631,16 @@ pub(super) fn execute_update<S: LockableStore + WritablePageStore, J: JournalSto
             row_ops.extend(build_update_ops(
                 tx,
                 plan,
-                &[PendingUpdate {
+                &mut [PendingUpdate {
                     old_rowid,
                     new_rowid,
                     old_full_row: old_row,
                     new_full_row,
-                    table_values: strip_virtual_columns(&plan.schema, &updated),
+                    table_values: if plan.schema.has_virtual_columns() {
+                        strip_virtual_columns(&plan.schema, &updated)
+                    } else {
+                        updated
+                    },
                 }],
                 touches_rowid_alias,
             )?);
@@ -2717,7 +2741,7 @@ pub(super) fn values_structurally_equal(a: &Value, b: &Value) -> bool {
 pub(super) fn build_update_ops<S: LockableStore + WritablePageStore, J: JournalStore>(
     tx: &WriteTransaction<'_, S, J>,
     plan: &UpdatePlan,
-    staged: &[PendingUpdate],
+    staged: &mut [PendingUpdate],
     touches_rowid_alias: bool,
 ) -> Result<Vec<BtreeMutation>, EngineError> {
     if staged.is_empty() {
@@ -2820,7 +2844,7 @@ pub(super) fn build_update_ops<S: LockableStore + WritablePageStore, J: JournalS
 
     if let Some(layout) = plan.schema.without_rowid_layout() {
         let wr_specs = layout.index_specs();
-        for item in staged {
+        for item in staged.iter() {
             let old_entry = if let Some(raw) =
                 without_rowid_row_exists(tx, &plan.schema, &item.old_full_row)?
             {
@@ -2837,7 +2861,7 @@ pub(super) fn build_update_ops<S: LockableStore + WritablePageStore, J: JournalS
                 entry: old_entry,
             });
         }
-        for item in staged {
+        for item in staged.iter() {
             ops.push(BtreeMutation::IndexInsert {
                 root_page: plan.schema.root_page,
                 specs: wr_specs.clone(),
@@ -2849,7 +2873,7 @@ pub(super) fn build_update_ops<S: LockableStore + WritablePageStore, J: JournalS
             });
         }
     } else {
-        for item in staged {
+        for item in staged.iter() {
             if item.old_rowid != item.new_rowid {
                 ops.push(BtreeMutation::TableDelete {
                     root_page: plan.schema.root_page,
@@ -2857,19 +2881,19 @@ pub(super) fn build_update_ops<S: LockableStore + WritablePageStore, J: JournalS
                 });
             }
         }
-        for item in staged {
+        for item in staged.iter_mut() {
             if item.old_rowid == item.new_rowid {
                 ops.push(BtreeMutation::TableUpdate {
                     root_page: plan.schema.root_page,
                     old_rowid: item.old_rowid,
                     new_rowid: item.new_rowid,
-                    values: item.table_values.clone(),
+                    values: std::mem::take(&mut item.table_values),
                 });
             } else {
                 ops.push(BtreeMutation::TableInsert {
                     root_page: plan.schema.root_page,
                     rowid: item.new_rowid,
-                    values: item.table_values.clone(),
+                    values: std::mem::take(&mut item.table_values),
                 });
             }
         }
@@ -2972,6 +2996,11 @@ pub(super) fn execute_delete<S: LockableStore + WritablePageStore, J: JournalSto
     } else {
         collect_dml_target_rows(tx, &plan.schema, plan.filter.as_ref(), access, params)?
     };
+    #[cfg(feature = "write-profile")]
+    sqlite_types::write_profile::with_write_profile_mut(|p| {
+        p.target_ns += prep_started.elapsed().as_nanos();
+        p.target_count += target_rows.len() as u128;
+    });
     let has_triggers = catalog.has_triggers_on_table(&plan.schema.name);
     let rowid_alias_idx = plan.schema.rowid_alias_index();
     let specs_by_index: Vec<Vec<IndexColumnSpec>> =
@@ -3184,7 +3213,13 @@ pub(super) fn execute_delete<S: LockableStore + WritablePageStore, J: JournalSto
         tx.begin_statement_undo()?;
     }
     let del_res = (|| -> Result<(), EngineError> {
+        #[cfg(feature = "write-profile")]
+        let mark = std::time::Instant::now();
         tx.execute_mutations(&ops)?;
+        #[cfg(feature = "write-profile")]
+        sqlite_types::write_profile::with_write_profile_mut(|p| {
+            p.batch_ns += mark.elapsed().as_nanos();
+        });
         if let Some(ref fk_list) = fk_deleted {
             let mut deferred_fk = Vec::new();
             let mut visited_deletes = HashSet::new();
@@ -3609,9 +3644,16 @@ pub(super) fn collect_dml_range_rows<S: LockableStore + WritablePageStore, J: Jo
                 return Ok(ScanControl::Continue);
             }
         }
+        #[cfg(feature = "write-profile")]
+        let mark = std::time::Instant::now();
         let values = decode_record(payload)
             .map_err(|e| EngineError::Execution(format!("corrupt record payload: {e}")))?;
         let row = materialize_row_owned(schema, TableLeafCell { rowid, values });
+        #[cfg(feature = "write-profile")]
+        sqlite_types::write_profile::with_write_profile_mut(|p| {
+            p.old_decode_ns += mark.elapsed().as_nanos();
+        });
+
         rows.push((rowid, row));
         Ok(ScanControl::Continue)
     };

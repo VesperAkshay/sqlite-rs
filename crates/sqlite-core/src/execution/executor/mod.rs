@@ -63,6 +63,8 @@ use crate::sql::{
 use crate::transaction::{ReadTransaction, TransactionManager, WriteTransaction};
 
 mod bound_insert;
+mod bound_point;
+pub(crate) use bound_point::BoundPoint;
 mod database;
 pub(crate) use bound_insert::BoundInsert;
 mod ddl;
@@ -102,7 +104,7 @@ use dml::{
     row_matches_partial_index, try_execute_cached_insert, validate_check_constraints,
     validate_not_null, values_structurally_equal,
 };
-pub(in crate::execution) use fast_paths_agg::probe_index_nested_loop_row;
+pub(in crate::execution) use fast_paths_agg::{JoinScratch, probe_index_nested_loop_row};
 #[allow(unused_imports)]
 use fast_paths_agg::{
     collect_cols_with_aliases, eval_streaming_aggregate, eval_streaming_index_join_aggregate,

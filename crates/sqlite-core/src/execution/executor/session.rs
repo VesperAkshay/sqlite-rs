@@ -913,7 +913,11 @@ impl<'db, S: LockableStore + WritablePageStore, J: JournalStore> TransactionSess
         }
         #[cfg(feature = "write-profile")]
         let exec_started = std::time::Instant::now();
-        let res = if let Some(result) = compiled
+        let res = if let Some(point) = compiled.point.as_mut() {
+            point
+                .execute(&mut &*tx, params, self.last_execution_stats)
+                .map(ExecutionResult::Query)
+        } else if let Some(result) = compiled
             .insert
             .as_mut()
             .and_then(|i| i.execute(tx, params, self.session_counters))

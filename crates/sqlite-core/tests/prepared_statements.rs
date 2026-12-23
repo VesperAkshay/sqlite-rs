@@ -940,3 +940,135 @@ fn bound_insert_reuses_affinities_and_index_buffers_across_rebindings() {
         "ok\n"
     );
 }
+
+#[test]
+fn prepared_range_writes_preserve_indexes_and_undo_after_ddl() {
+    let mut db = Database::open_memory(PageSize::new(4096).unwrap()).unwrap();
+    for sql in [
+        "PRAGMA foreign_keys=ON",
+        "CREATE TABLE t(id INTEGER PRIMARY KEY,k INTEGER CHECK(k>=0),name TEXT UNIQUE,note TEXT)",
+        "CREATE TABLE child(pid INTEGER REFERENCES t(id))",
+        "INSERT INTO t VALUES(1,127,'one','a'),(2,127,'two','b'),(3,128,'three','c')",
+        "INSERT INTO child VALUES(2)",
+    ] {
+        db.execute(sql).unwrap();
+    }
+    let mut find = db
+        .prepare("SELECT id,k FROM t WHERE k=?1 ORDER BY id")
+        .unwrap();
+    let mut update = db.prepare("UPDATE t SET k=k+?1 WHERE id<=2").unwrap();
+    let mut delete = db.prepare("DELETE FROM t WHERE id<=?1").unwrap();
+    find.bind(1, 127_i64).unwrap();
+    update.bind(1, 0_i64).unwrap();
+    delete.bind(1, 0_i64).unwrap();
+    db.execute_prepared(&mut update).unwrap();
+    db.execute_prepared(&mut delete).unwrap();
+    let original = db.query_prepared(&mut find).unwrap();
+    db.execute("CREATE INDEX by_k ON t(k DESC)").unwrap();
+    db.with_transaction(|tx| {
+        tx.execute("UPDATE t SET note='kept' WHERE id=3")?;
+        tx.execute("SAVEPOINT before_change")?;
+        update.bind(1, 1_i64)?;
+        tx.execute_prepared(&mut update)?;
+        assert_eq!(tx.query_prepared(&mut find)?.rows.len(), 0);
+        delete.bind(1, 1_i64)?;
+        tx.execute_prepared(&mut delete)?;
+        tx.execute("ROLLBACK TO before_change")?;
+        tx.execute("RELEASE before_change")?;
+        update.bind(1, -128_i64)?;
+        assert!(tx.execute_prepared(&mut update).is_err());
+        delete.bind(1, 2_i64)?;
+        assert!(tx.execute_prepared(&mut delete).is_err());
+        assert!(tx.execute("UPDATE t SET name='same' WHERE id<=2").is_err());
+        assert_eq!(tx.query_prepared(&mut find)?.rows, original.rows);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        format_rows_as_list(
+            &db.query("SELECT name,note FROM t ORDER BY id")
+                .unwrap()
+                .rows
+        ),
+        "one|a\ntwo|b\nthree|kept\n"
+    );
+    assert_eq!(
+        format_rows_as_list(&db.query("PRAGMA integrity_check").unwrap().rows),
+        "ok\n"
+    );
+}
+
+#[test]
+fn borrowed_hash_predicates_keep_duplicate_matches_nulls_and_collations() {
+    let mut db = Database::open_memory(PageSize::new(4096).unwrap()).unwrap();
+    for sql in [
+        "CREATE TABLE a(k INTEGER, v TEXT COLLATE NOCASE)",
+        "CREATE TABLE b(k TEXT, v TEXT)",
+        "INSERT INTO a VALUES(1,'X'),(2,NULL),(NULL,'x'),(3,'z')",
+        "INSERT INTO b VALUES('01','x'),('1','y'),('1','X'),('2',NULL),(NULL,'X')",
+    ] {
+        db.execute(sql).unwrap();
+    }
+    let sql = "SELECT a.k,b.v FROM a LEFT JOIN b ON a.k=b.k AND a.v=b.v ORDER BY a.k,b.v";
+    assert_eq!(
+        format_rows_as_list(&db.query(sql).unwrap().rows),
+        "|\n1|X\n1|x\n2|\n3|\n"
+    );
+    let sql = "SELECT a.k,b.v FROM a JOIN b ON a.k=b.k WHERE a.v=b.v ORDER BY b.v";
+    assert_eq!(
+        format_rows_as_list(&db.query(sql).unwrap().rows),
+        "1|X\n1|x\n"
+    );
+}
+
+#[test]
+fn covering_lookup_rebinds_and_replans_across_index_drop_and_rollback() {
+    let mut db = Database::open_memory(PageSize::new(4096).unwrap()).unwrap();
+    for sql in [
+        "CREATE TABLE t(id INTEGER PRIMARY KEY,k INTEGER,s TEXT COLLATE NOCASE)",
+        "CREATE INDEX ix ON t(k DESC)",
+        "CREATE INDEX ix_s ON t(s)",
+        "INSERT INTO t VALUES(1,-129,'A'),(2,-129,'a'),(3,0,NULL),(4,NULL,'z')",
+    ] {
+        db.execute(sql).unwrap();
+    }
+    let mut by_key = db.prepare("SELECT id,k FROM t WHERE k=?1").unwrap();
+    let mut by_text = db.prepare("SELECT s FROM t WHERE s=?1").unwrap();
+    db.with_transaction(|tx| {
+        #[cfg(feature = "write-profile")]
+        sqlite_core::__internal::write_profile::reset_write_profile();
+        by_key.bind(1, "-129")?;
+        let first = tx.query_prepared(&mut by_key)?;
+        #[cfg(feature = "write-profile")]
+        assert_eq!(
+            sqlite_core::__internal::write_profile::snapshot_write_profile().covering_lookups,
+            1
+        );
+        assert_eq!(first.columns, ["id", "k"]);
+        by_key.clear_bindings();
+        assert_eq!(tx.query_prepared(&mut by_key)?.rows.len(), 0);
+        by_key.bind(1, 0_i64)?;
+        assert_eq!(
+            format_rows_as_list(&tx.query_prepared(&mut by_key)?.rows),
+            "3|0\n"
+        );
+        by_text.bind(1, "a")?;
+        assert_eq!(
+            format_rows_as_list(&tx.query_prepared(&mut by_text)?.rows),
+            "A\na\n"
+        );
+        tx.execute("SAVEPOINT s")?;
+        tx.execute("DROP INDEX ix")?;
+        tx.execute("DELETE FROM t WHERE id=3")?;
+        assert_eq!(tx.query_prepared(&mut by_key)?.rows.len(), 0);
+        tx.execute("ROLLBACK TO s")?;
+        tx.execute("RELEASE s")?;
+        assert_eq!(
+            format_rows_as_list(&tx.query_prepared(&mut by_key)?.rows),
+            "3|0\n"
+        );
+        assert_eq!(format_rows_as_list(&first.rows), "1|-129\n2|-129\n");
+        Ok(())
+    })
+    .unwrap();
+}

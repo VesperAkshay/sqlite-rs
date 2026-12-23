@@ -479,9 +479,18 @@ pub(super) fn run_query_with_metrics<R: QueryReader>(
     reader: &mut R,
     params: &[Value],
 ) -> Result<(QueryResult, ExecutionStats), EngineError> {
+    measure_query(reader, |reader, stats| {
+        eval_physical_query(op, reader, params, stats)
+    })
+}
+
+pub(super) fn measure_query<R: QueryReader>(
+    reader: &mut R,
+    run: impl FnOnce(&mut R, &mut ExecutionStats) -> Result<QueryResult, EngineError>,
+) -> Result<(QueryResult, ExecutionStats), EngineError> {
     let before = reader.cache_stats();
     let mut stats = ExecutionStats::default();
-    let result = eval_physical_query(op, reader, params, &mut stats)?;
+    let result = run(reader, &mut stats)?;
     let after = reader.cache_stats();
     stats.cache_hits = after.hits.saturating_sub(before.hits);
     stats.cache_misses = after.misses.saturating_sub(before.misses);

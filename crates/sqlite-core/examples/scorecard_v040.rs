@@ -14,6 +14,7 @@
 //!
 //! Run with write-path API-call attribution telemetry:
 //! ```sh
+//! Set SQLITE_RS_MICRO=1 to restrict the instrumented run to reads, joins and range writes.
 //! cargo run --locked --offline --release -p sqlite-core --features write-profile --example scorecard_v040 -- --journal-mode wal --synchronous normal
 //! ```
 
@@ -699,11 +700,18 @@ fn run_read_workload(db: &mut BenchDb, kind: WorkloadKind) -> Vec<RunSample> {
                         let k = (i * 17) % 1000;
                         stmt.bind(1, k)?;
                         let qr = tx.query_prepared(&mut stmt)?;
+                        #[cfg(feature = "write-profile")]
+                        let mark = std::time::Instant::now();
+
                         for row in &qr.rows {
                             row_cnt += 1;
                             chk_a += val_i64(&row[0]);
                             chk_b += val_i64(&row[1]);
                         }
+                        #[cfg(feature = "write-profile")]
+                        sqlite_types::write_profile::with_write_profile_mut(|p| {
+                            p.iterate_ns += mark.elapsed().as_nanos();
+                        });
                     }
                     Ok(())
                 })
@@ -928,7 +936,42 @@ fn main() {
         &WorkloadKind::DELETE_ALL
     };
 
+    #[cfg(feature = "write-profile")]
+    if std::env::var_os("SQLITE_RS_MICRO").is_some() {
+        for sql in [
+            "SELECT COUNT(*) FROM items i JOIN categories c ON c.id=i.cat_id",
+            "SELECT SUM(i.val) FROM categories c JOIN items i ON i.cat_id=c.id WHERE c.code >= 'C00'",
+            "SELECT COUNT(*) FROM items i JOIN items j ON i.val=j.val WHERE i.label<>j.label",
+            "SELECT COUNT(*) FROM items i JOIN items j ON i.val=j.val AND i.label<>j.label",
+        ] {
+            let mut stmt = read_db.prepare(sql).expect("prepare join probe");
+            for _ in 0..3 {
+                sqlite_core::__internal::write_profile::reset_write_profile();
+                let t = Instant::now();
+                let q = read_db.query_prepared(&mut stmt).expect("run join probe");
+                println!(
+                    "MICRO {sql} {} {:?} {:?}",
+                    t.elapsed().as_nanos(),
+                    q.rows,
+                    sqlite_core::__internal::write_profile::snapshot_write_profile()
+                );
+            }
+        }
+    }
     for &kind in workloads {
+        #[cfg(feature = "write-profile")]
+        if std::env::var_os("SQLITE_RS_MICRO").is_some()
+            && !matches!(
+                kind,
+                WorkloadKind::PreparedPointX1000InTx
+                    | WorkloadKind::InnerJoinIndexed
+                    | WorkloadKind::PreparedUpdate500Indexed
+                    | WorkloadKind::PreparedDelete500Indexed
+            )
+        {
+            continue;
+        }
+
         let samples = if kind.is_read_workload() {
             run_read_workload(&mut read_db, kind)
         } else {
@@ -942,6 +985,15 @@ fn main() {
             v
         };
         let s = summarize_11(samples);
+        #[cfg(feature = "write-profile")]
+        if std::env::var_os("SQLITE_RS_MICRO").is_some() {
+            println!(
+                "MICRO {} {} {:?}",
+                kind.name(),
+                s.median.wall_ns,
+                s.median.profile
+            );
+        }
         println!(
             "{:<28} {:>9.3} {:>9.3} {:>9.3} {:>9.3} {:>9.3} {:>9.3} {:>7} {:>8}  {}",
             kind.name(),

@@ -355,7 +355,7 @@ pub(super) fn execute_upsert_rows<S: LockableStore + WritablePageStore, J: Journ
                         let update_ops = build_update_ops(
                             tx,
                             &dummy_update_plan,
-                            &[PendingUpdate {
+                            &mut [PendingUpdate {
                                 old_rowid: existing_rid,
                                 new_rowid,
                                 old_full_row: existing_row,

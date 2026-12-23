@@ -67,7 +67,7 @@ pub const fn varint_len(value: u64) -> usize {
     bytes_needed
 }
 
-/// Appends `value` in SQLite's 1–9 byte varint format directly onto `output`.
+/// Appends `value` in SQLite's 1ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã¢â‚¬Å“9 byte varint format directly onto `output`.
 pub fn encode_varint_into(value: u64, output: &mut Vec<u8>) {
     // SQLite's 9-byte varint stores bits 63..8 across 8 7-bit groups (MSB set),
     // followed by the full low byte (bits 7..0) in the 9th byte.
@@ -92,7 +92,7 @@ pub fn encode_varint_into(value: u64, output: &mut Vec<u8>) {
     }
 }
 
-/// Encodes an unsigned integer using SQLite's 1–9 byte varint format.
+/// Encodes an unsigned integer using SQLite's 1ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã¢â‚¬Å“9 byte varint format.
 #[must_use]
 pub fn encode_varint(value: u64) -> Vec<u8> {
     let mut output = Vec::with_capacity(varint_len(value));
@@ -541,7 +541,7 @@ pub enum IndexSeekPos {
 #[derive(Debug)]
 pub struct IndexSeekComparator<'a> {
     specs: &'a [IndexColumnSpec],
-    eq_refs: Vec<ValueRef<'a>>,
+    eq_prefix: &'a [Value],
     range_low: Option<(ValueRef<'a>, bool)>,
     range_high: Option<(ValueRef<'a>, bool)>,
     resume_after: Option<(Vec<ValueRef<'a>>, bool)>,
@@ -557,14 +557,9 @@ impl<'a> IndexSeekComparator<'a> {
         range_lower: Option<&'a IndexRangeBound>,
         range_upper: Option<&'a IndexRangeBound>,
     ) -> Self {
-        let eq_refs = if eq_prefix.is_empty() {
-            Vec::new()
-        } else {
-            eq_prefix.iter().map(Value::as_ref).collect()
-        };
         Self {
             specs,
-            eq_refs,
+            eq_prefix,
             range_low: range_lower.map(|b| (b.value.as_ref(), b.inclusive)),
             range_high: range_upper.map(|b| (b.value.as_ref(), b.inclusive)),
             resume_after: None,
@@ -583,7 +578,7 @@ impl<'a> IndexSeekComparator<'a> {
     /// Returns `true` when neither an equality prefix nor any range bound is present.
     #[must_use]
     pub const fn is_unbounded(&self) -> bool {
-        self.eq_refs.is_empty()
+        self.eq_prefix.is_empty()
             && self.range_low.is_none()
             && self.range_high.is_none()
             && self.resume_after.is_none()
@@ -621,14 +616,22 @@ impl<'a> IndexSeekComparator<'a> {
         record_bytes: &[u8],
         scratch: &mut RecordScratch,
     ) -> Result<IndexSeekPos, RecordError> {
-        let eq_len = self.eq_refs.len();
+        let eq_len = self.eq_prefix.len();
         if eq_len > 0 {
-            match compare_index_valuerefs_to_record_prefix(
-                &self.eq_refs,
-                record_bytes,
-                self.specs,
-                scratch,
-            )? {
+            // A following range column resumes the prefix decoder below.
+            // Only pure equality seeks may omit initializing its scratch.
+            let order = if self.range_low.is_none() && self.range_high.is_none() {
+                compare_record_prefix(self.eq_prefix, record_bytes, self.specs, scratch)?
+            } else {
+                compare_borrowed_columns(
+                    self.eq_prefix.iter().map(Value::as_ref),
+                    record_bytes,
+                    self.specs,
+                    true,
+                    scratch,
+                )?
+            };
+            match order {
                 Ordering::Greater => return Ok(IndexSeekPos::Before),
                 Ordering::Less => return Ok(IndexSeekPos::After),
                 Ordering::Equal => {}
@@ -646,12 +649,20 @@ impl<'a> IndexSeekComparator<'a> {
             });
         };
 
-        let rec = if eq_len == 0 {
-            scratch.parse(record_bytes, Some(1))?
+        // With no equality prefix the range is on the leading field.
+        // Keep the normal SQLite comparisons for real bounds and DESC keys.
+        let value = if eq_len == 0 {
+            if let Some(n) = leading_integer(record_bytes) {
+                Some(ValueRef::Integer(n))
+            } else {
+                scratch.parse(record_bytes, Some(1))?.get_column(0)?
+            }
         } else {
-            scratch.extend_to(record_bytes, Some(eq_len + 1))?
+            scratch
+                .extend_to(record_bytes, Some(eq_len + 1))?
+                .get_column(eq_len)?
         };
-        let Some(col_val) = rec.get_column(eq_len)? else {
+        let Some(col_val) = value else {
             return Ok(IndexSeekPos::Before);
         };
 
@@ -713,8 +724,67 @@ pub fn record_has_null_prefix(
     Ok(false)
 }
 
+// A single-byte header length >= 3 and a single-byte first serial type
+// imply another header field. As in extend_to(Some(1)), the trailing
+// fields are deliberately left uninspected. Short or unusual records
+// always go through the checked decoder.
+#[inline]
+fn leading_integer(bytes: &[u8]) -> Option<i64> {
+    let [header @ 3..=127, serial, ..] = bytes else {
+        return None;
+    };
+    let data = bytes.get(usize::from(*header)..)?;
+    Some(match serial {
+        1 => i64::from(i8::from_be_bytes([*data.first()?])),
+        2 => i64::from(i16::from_be_bytes(data.get(..2)?.try_into().ok()?)),
+        8 => 0,
+        9 => 1,
+        _ => return None,
+    })
+}
+
+fn compare_record_prefix(
+    target: &[Value],
+    bytes: &[u8],
+    specs: &[IndexColumnSpec],
+    scratch: &mut RecordScratch,
+) -> Result<Ordering, RecordError> {
+    if let ([Value::Integer(key)], Some(spec)) = (target, specs.first())
+        && let Some(value) = leading_integer(bytes)
+    {
+        return Ok(if spec.descending {
+            value.cmp(key)
+        } else {
+            key.cmp(&value)
+        });
+    }
+    compare_borrowed_columns(
+        target.iter().map(Value::as_ref),
+        bytes,
+        specs,
+        true,
+        scratch,
+    )
+}
+
 fn compare_valuerefs_with_borrowed_record(
     target: &[ValueRef<'_>],
+    record_bytes: &[u8],
+    specs: &[IndexColumnSpec],
+    prefix_only: bool,
+    scratch: &mut RecordScratch,
+) -> Result<Ordering, RecordError> {
+    compare_borrowed_columns(
+        target.iter().copied(),
+        record_bytes,
+        specs,
+        prefix_only,
+        scratch,
+    )
+}
+
+fn compare_borrowed_columns<'a>(
+    target: impl ExactSizeIterator<Item = ValueRef<'a>>,
     record_bytes: &[u8],
     specs: &[IndexColumnSpec],
     prefix_only: bool,
@@ -727,7 +797,7 @@ fn compare_valuerefs_with_borrowed_record(
         target.len()
     };
 
-    for (col, target_val) in target.iter().take(cmp_len).enumerate() {
+    for (col, target_val) in target.take(cmp_len).enumerate() {
         let rec = scratch.extend_to(record_bytes, Some(col + 1))?;
         let Some(cell_val) = rec.get_column(col)? else {
             return Ok(Ordering::Greater);
@@ -760,6 +830,16 @@ fn compare_record_columns(
     specs: &[IndexColumnSpec],
     prefix_only: bool,
 ) -> Result<Ordering, RecordError> {
+    if let (Some(Value::Integer(key)), Some(spec)) = (target.first(), specs.first())
+        && let Some(value) = leading_integer(record_bytes)
+        && *key != value
+    {
+        return Ok(if spec.descending {
+            value.cmp(key)
+        } else {
+            key.cmp(&value)
+        });
+    }
     let (header_size, header_varint_size) = decode_varint(record_bytes)?;
     let header_size = usize::try_from(header_size).map_err(|_| RecordError::LengthOverflow)?;
     if header_size < header_varint_size || header_size > record_bytes.len() {
@@ -1127,6 +1207,105 @@ fn read_signed(input: &[u8], cursor: &mut usize, width: usize) -> Result<i64, Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_integer_prefix_matches_general_decoder() {
+        let mut scratch = RecordScratch::new();
+        for descending in [false, true] {
+            let specs = [IndexColumnSpec {
+                descending,
+                ..Default::default()
+            }];
+            for n in [
+                -32769, -32768, -129, -128, -1, 0, 1, 2, 127, 128, 32767, 32768,
+            ] {
+                let record = encode_record(&[Value::Integer(n), Value::Integer(99)]).unwrap();
+                for key in [n - 1, n, n + 1] {
+                    let expected = compare_index_valuerefs_to_record_prefix(
+                        &[ValueRef::Integer(key)],
+                        &record,
+                        &specs,
+                        &mut scratch,
+                    );
+                    assert_eq!(
+                        compare_record_prefix(
+                            &[Value::Integer(key)],
+                            &record,
+                            &specs,
+                            &mut scratch
+                        ),
+                        expected
+                    );
+                }
+            }
+        }
+        let specs = [IndexColumnSpec::default()];
+        for bad in [
+            &[3, 2, 1, 0][..],
+            &[3, 1, 1],
+            &[4, 8, 9],
+            &[2, 8, 0],
+            &[3, 10, 8],
+        ] {
+            assert!(
+                compare_record_prefix(&[Value::Integer(1)], bad, &specs, &mut scratch).is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn leading_integer_range_preserves_direction_and_mixed_bounds() {
+        let lower = IndexRangeBound {
+            value: Value::Real(-129.0),
+            inclusive: false,
+        };
+        let upper = IndexRangeBound {
+            value: Value::Integer(128),
+            inclusive: true,
+        };
+        let mut scratch = RecordScratch::new();
+        for descending in [false, true] {
+            let specs = [IndexColumnSpec {
+                descending,
+                ..Default::default()
+            }];
+            let cmp = IndexSeekComparator::new(&specs, &[], Some(&lower), Some(&upper));
+            for n in [-129, -128, 0, 1, 127, 128, 129] {
+                let bytes = encode_record(&[Value::Integer(n), Value::Integer(42)]).unwrap();
+                let expected = if (-128..=128).contains(&n) {
+                    IndexSeekPos::InRange
+                } else if (n <= -129) != descending {
+                    IndexSeekPos::Before
+                } else {
+                    IndexSeekPos::After
+                };
+                assert_eq!(cmp.classify_record(&bytes, &mut scratch), Ok(expected));
+            }
+            assert!(cmp.classify_record(&[3, 2, 1, 0], &mut scratch).is_err());
+        }
+    }
+
+    #[test]
+    fn integer_equality_then_range_resumes_current_record() {
+        let specs = [IndexColumnSpec::default(); 2];
+        let prefix = [Value::Integer(5)];
+        let lower = IndexRangeBound {
+            value: Value::Integer(500),
+            inclusive: true,
+        };
+        let cmp = IndexSeekComparator::new(&specs, &prefix, Some(&lower), None);
+        let mut scratch = RecordScratch::new();
+        for (n, expected) in [
+            (499, IndexSeekPos::Before),
+            (500, IndexSeekPos::InRange),
+            (0, IndexSeekPos::Before),
+            (99999, IndexSeekPos::InRange),
+        ] {
+            let bytes =
+                encode_record(&[Value::Integer(5), Value::Integer(n), Value::Integer(42)]).unwrap();
+            assert_eq!(cmp.classify_record(&bytes, &mut scratch), Ok(expected));
+        }
+    }
 
     #[test]
     fn varint_round_trips() {
@@ -1514,11 +1693,11 @@ mod tests {
 
         // IndexSeekComparator::classify_base_range must return ColumnOutOfBounds when eq_prefix >= specs.len().
         let specs = [IndexColumnSpec::default()];
-        let eq_refs = [ValueRef::Integer(1)];
+        let eq_refs = [Value::Integer(1)];
         let low = ValueRef::Integer(0);
         let cmp = IndexSeekComparator {
             specs: &specs,
-            eq_refs: eq_refs.to_vec(),
+            eq_prefix: &eq_refs,
             range_low: Some((low, true)),
             range_high: None,
             resume_after: None,

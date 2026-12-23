@@ -748,6 +748,7 @@ pub(super) fn ensure_compiled_parts<'a>(
         }
         let insert = super::BoundInsert::compile(&physical, &schema.catalog);
         *cached = Some(CompiledPreparedPlan {
+            point: super::BoundPoint::compile(&physical),
             stamp,
             physical,
             insert,

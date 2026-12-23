@@ -537,8 +537,10 @@ where
         cache: Vec::new(),
         ctes: Vec::new(),
     };
+    let mut scratch = super::JoinScratch::default();
     for lrow in &left_rows {
         probe_index_nested_loop_row(
+            &mut scratch,
             lrow,
             left_columns,
             right_schema,

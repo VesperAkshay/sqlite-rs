@@ -1081,6 +1081,8 @@ fn run_benchmark(cfg: &Config) -> Result<(), String> {
         let mut samples = Vec::with_capacity(cfg.iters);
         let mut max_spill_files = 0_u64;
         for _ in 0..cfg.iters {
+            #[cfg(feature = "write-profile")]
+            sqlite_core::__internal::write_profile::reset_write_profile();
             let start = Instant::now();
             let (res, stats) = db
                 .query_with_stats(q.sql)
@@ -1093,6 +1095,20 @@ fn run_benchmark(cfg: &Config) -> Result<(), String> {
                     res.rows.len(),
                     expected_rows
                 ));
+            }
+            #[cfg(feature = "write-profile")]
+            if std::env::var_os("SQLITE_RS_MICRO").is_some() {
+                let p = sqlite_core::__internal::write_profile::snapshot_write_profile();
+                eprintln!(
+                    "{} hash probes={} merges={} merge_ns={} index seeks={} pages={} probes={}",
+                    q.name,
+                    p.hash_count,
+                    p.merge_count,
+                    p.merge_ns,
+                    p.index_seek_calls,
+                    p.index_seek_pages_visited,
+                    p.index_seek_probes
+                );
             }
             samples.push(elapsed_ms);
             max_spill_files = max_spill_files.max(stats.spill_files_created);

@@ -31,6 +31,13 @@ pub(crate) trait RowStream<R: QueryReader> {
         &mut self,
         ctx: &mut ExecutorSubqueryContext<'_, R>,
     ) -> Result<Option<Vec<Value>>, EngineError>;
+    fn next_filtered(
+        &mut self,
+        ctx: &mut ExecutorSubqueryContext<'_, R>,
+        filter: RowFilter<'_>,
+    ) -> Result<Option<Vec<Value>>, EngineError> {
+        filter.next_from(self, ctx)
+    }
 }
 
 macro_rules! wrap_cow {
@@ -262,6 +269,8 @@ macro_rules! build_stream_body {
                 let mut joined_cols = left_columns.clone();
                 joined_cols.extend(right_columns.iter().cloned());
                 Ok(Box::new(IndexNestedLoopJoinStream {
+                    scratch: Default::default(),
+                    specs: right_index.as_ref().map(IndexSchema::specs),
                     left: left_stream,
                     left_columns: wrap_cow_slice!($owned, left_columns),
                     right_schema: wrap_cow!($owned, right_schema),
@@ -755,26 +764,50 @@ impl<R: QueryReader> RowStream<R> for FilterStream<'_, R> {
         &mut self,
         ctx: &mut ExecutorSubqueryContext<'_, R>,
     ) -> Result<Option<Vec<Value>>, EngineError> {
-        while let Some(row) = self.input.next_row(ctx)? {
-            let params = ctx.params;
-            let sq = if ctx.has_active_scope(self.outer) {
-                Some(SubqueryEnv {
-                    driver: ctx,
-                    outer: self.outer,
-                })
-            } else {
-                None
-            };
-            let cond = eval_bound_expr_ref_with_sq(
-                &self.predicate,
-                &self.row_columns,
-                &&row[..],
-                &[],
-                &[],
-                params,
-                sq,
-            )?;
-            if is_truthy_ref(cond.as_ref()) {
+        self.input.next_filtered(
+            ctx,
+            RowFilter {
+                predicate: &self.predicate,
+                columns: &self.row_columns,
+                outer: self.outer,
+            },
+        )
+    }
+}
+
+/// A filter directly above a stream can inspect a join candidate before copying it.
+pub(crate) struct RowFilter<'a> {
+    predicate: &'a Expr,
+    columns: &'a [BoundColumn],
+    outer: &'a [OuterFrame<'a>],
+}
+impl RowFilter<'_> {
+    fn accepts<R: QueryReader>(
+        &self,
+        ctx: &mut ExecutorSubqueryContext<'_, R>,
+        row: JoinedRow<'_>,
+    ) -> Result<bool, EngineError> {
+        let params = ctx.params;
+        let sq = if ctx.has_active_scope(self.outer) {
+            Some(SubqueryEnv {
+                driver: ctx,
+                outer: self.outer,
+            })
+        } else {
+            None
+        };
+        let cond =
+            eval_bound_expr_ref_with_sq(self.predicate, self.columns, &row, &[], &[], params, sq)?;
+        Ok(is_truthy_ref(cond.as_ref()))
+    }
+
+    fn next_from<R: QueryReader>(
+        &self,
+        input: &mut (impl RowStream<R> + ?Sized),
+        ctx: &mut ExecutorSubqueryContext<'_, R>,
+    ) -> Result<Option<Vec<Value>>, EngineError> {
+        while let Some(row) = input.next_row(ctx)? {
+            if self.accepts(ctx, JoinedRow(&row, &[]))? {
                 return Ok(Some(row));
             }
         }
@@ -972,6 +1005,8 @@ impl<R: QueryReader> RowStream<R> for NestedLoopJoinStream<'_, R> {
 }
 
 struct IndexNestedLoopJoinStream<'op, R: QueryReader> {
+    scratch: super::executor::JoinScratch,
+    specs: Option<Vec<IndexColumnSpec>>,
     left: Box<dyn RowStream<R> + 'op>,
     left_columns: Cow<'op, [BoundColumn]>,
     right_schema: Cow<'op, TableSchema>,
@@ -1003,14 +1038,14 @@ impl<R: QueryReader> RowStream<R> for IndexNestedLoopJoinStream<'_, R> {
                 self.exhausted = true;
                 return Ok(None);
             };
-            let specs = self.right_index.as_deref().map(IndexSchema::specs);
-            let mut buf = VecDeque::new();
+
             probe_index_nested_loop_row(
+                &mut self.scratch,
                 &lrow,
                 &self.left_columns,
                 &self.right_schema,
                 self.right_index.as_deref(),
-                specs.as_deref(),
+                self.specs.as_deref(),
                 self.right_col_count,
                 &self.joined_cols,
                 self.join_type,
@@ -1020,11 +1055,10 @@ impl<R: QueryReader> RowStream<R> for IndexNestedLoopJoinStream<'_, R> {
                 ctx,
                 self.outer,
                 &mut |combined| {
-                    buf.push_back(combined.to_vec());
+                    self.buf.push_back(combined.to_vec());
                     Ok(())
                 },
             )?;
-            self.buf = buf;
         }
     }
 }
@@ -1232,17 +1266,53 @@ impl<R: QueryReader> HashJoinStream<'_, R> {
     }
 }
 
+/// Logical left/right order is independent of which input built the hash table.
+#[derive(Clone, Copy)]
+struct JoinedRow<'a>(&'a [Value], &'a [Value]);
+
+impl<'a> super::expression::BorrowedRowAccess<'a> for JoinedRow<'a> {
+    fn col_ref(&self, idx: usize) -> Result<sqlite_types::ValueRef<'a>, EngineError> {
+        if idx < self.0.len() {
+            self.0.col_ref(idx)
+        } else {
+            self.1.col_ref(idx - self.0.len())
+        }
+    }
+}
+
 impl<R: QueryReader> RowStream<R> for HashJoinStream<'_, R> {
-    #[allow(clippy::too_many_lines)]
     fn next_row(
         &mut self,
         ctx: &mut ExecutorSubqueryContext<'_, R>,
     ) -> Result<Option<Vec<Value>>, EngineError> {
         self.build_hash_table(ctx)?;
-        if let Some(ref mut iter) = self.spilled_results {
+        if let Some(iter) = &mut self.spilled_results {
             return Ok(iter.next());
         }
+        self.next_probe(ctx, None)
+    }
 
+    fn next_filtered(
+        &mut self,
+        ctx: &mut ExecutorSubqueryContext<'_, R>,
+        filter: RowFilter<'_>,
+    ) -> Result<Option<Vec<Value>>, EngineError> {
+        self.build_hash_table(ctx)?;
+        // A WHERE rejection must not turn an outer match into an unmatched row.
+        if self.join_type != JoinType::Inner || self.spilled_results.is_some() {
+            return filter.next_from(self, ctx);
+        }
+        self.next_probe(ctx, Some(&filter))
+    }
+}
+
+impl<R: QueryReader> HashJoinStream<'_, R> {
+    #[allow(clippy::too_many_lines)]
+    fn next_probe(
+        &mut self,
+        ctx: &mut ExecutorSubqueryContext<'_, R>,
+        filter: Option<&RowFilter<'_>>,
+    ) -> Result<Option<Vec<Value>>, EngineError> {
         let probe_cols: &[BoundColumn] = if self.build_on_left {
             &self.right_columns
         } else {
@@ -1256,6 +1326,8 @@ impl<R: QueryReader> RowStream<R> for HashJoinStream<'_, R> {
                         .right_matches
                         .next(&mut self.build_rows, self.left_columns.len()));
                 };
+                #[cfg(feature = "write-profile")]
+                let mark = std::time::Instant::now();
                 self.probe_keys.clear();
                 let mut has_null = false;
                 for (k, hk) in self.hash_keys.iter().enumerate() {
@@ -1294,6 +1366,11 @@ impl<R: QueryReader> RowStream<R> for HashJoinStream<'_, R> {
 
                 let hash = hash_join_keys(&self.probe_keys, &self.hash_keys);
                 self.next_entry_idx = self.heads.get(&hash).copied();
+                #[cfg(feature = "write-profile")]
+                sqlite_types::write_profile::with_write_profile_mut(|p| {
+                    p.hash_key_ns += mark.elapsed().as_nanos();
+                    p.hash_count += 1;
+                });
                 self.current_probe = Some(prow);
                 self.matched = false;
             }
@@ -1309,33 +1386,44 @@ impl<R: QueryReader> RowStream<R> for HashJoinStream<'_, R> {
                     } else {
                         (prow.as_slice(), brow.as_slice())
                     };
-                    let mut combined = Vec::with_capacity(lrow.len() + rrow.len());
-                    combined.extend_from_slice(lrow);
-                    combined.extend_from_slice(rrow);
-                    let ok = match self.residual_on.as_deref() {
-                        Some(pred) => {
-                            let params = ctx.params;
-                            let sq = if ctx.has_active_scope(self.outer) {
-                                Some(SubqueryEnv {
-                                    driver: ctx,
-                                    outer: self.outer,
-                                })
-                            } else {
-                                None
-                            };
-                            is_truthy(&eval_bound_expr_with_sq(
-                                pred,
-                                &self.joined_cols,
-                                &combined,
-                                &[],
-                                &[],
-                                params,
-                                sq,
-                            )?)
+                    if let Some(pred) = self.residual_on.as_deref() {
+                        let on = RowFilter {
+                            predicate: pred,
+                            columns: &self.joined_cols,
+                            outer: self.outer,
+                        };
+                        if !on.accepts(ctx, JoinedRow(lrow, rrow))? {
+                            continue;
                         }
-                        None => true,
-                    };
-                    if ok {
+                    }
+                    if let Some(filter) = filter
+                        && !filter.accepts(ctx, JoinedRow(lrow, rrow))?
+                    {
+                        continue;
+                    }
+                    {
+                        #[cfg(feature = "write-profile")]
+                        let mark = std::time::Instant::now();
+                        let mut combined = Vec::with_capacity(lrow.len() + rrow.len());
+                        if self.next_entry_idx.is_none() {
+                            // The last successful candidate can consume the probe row.
+                            let probe = self.current_probe.take().expect("current probe");
+                            if self.build_on_left {
+                                combined.extend_from_slice(brow);
+                                combined.extend(probe);
+                            } else {
+                                combined.extend(probe);
+                                combined.extend_from_slice(brow);
+                            }
+                        } else {
+                            combined.extend_from_slice(lrow);
+                            combined.extend_from_slice(rrow);
+                        }
+                        #[cfg(feature = "write-profile")]
+                        sqlite_types::write_profile::with_write_profile_mut(|p| {
+                            p.merge_ns += mark.elapsed().as_nanos();
+                            p.merge_count += 1;
+                        });
                         self.right_matches.record(entry.row_idx);
                         self.matched = true;
                         return Ok(Some(combined));
