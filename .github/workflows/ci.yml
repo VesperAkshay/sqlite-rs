@@ -42,7 +42,7 @@ jobs:
         uses: ./.github/actions/setup-sqlite
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
-      - run: cargo run --locked --release -p sqlite-core --example basic_usage
+      - run: cargo run --locked --release -p sqlite-rs-core --example basic_usage
       - run: cargo build --locked --release --bin sqlite-rs
       - name: Verify release binary and fresh install
         shell: bash

@@ -1,5 +1,5 @@
 [package]
-name = "sqlite-core"
+name = "sqlite-rs-core"
 description = "SQL parser, catalog, cost-based planner, streaming/spilling executor, and ACID transactions for sqlite-rs"
 version.workspace = true
 edition.workspace = true
@@ -30,6 +30,9 @@ sqlite-journal = { workspace = true }
 sqlite-pager = { workspace = true }
 sqlite-storage = { workspace = true }
 sqlite-types = { workspace = true }
+
+[lib]
+name = "sqlite_core"
 
 [lints]
 workspace = true

@@ -1,100 +1,52 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 315" width="100%" role="img" aria-label="sqlite-rs v0.8.0 vs SQLite 3.54.1 C benchmark scorecard">
-  <style>
-    .sans { font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Helvetica, Arial, sans-serif; }
-    .mono { font-family: ui-monospace, "JetBrains Mono", SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
-
-    .bar-grow {
-      transform-box: fill-box;
-      transform-origin: left center;
-      animation: growX 1.1s cubic-bezier(0.22, 1, 0.36, 1) both;
-    }
-    .dot-live {
-      animation: livePulse 2.8s ease-in-out infinite;
-    }
-
-    @keyframes growX {
-      from { transform: scaleX(0); }
-      to   { transform: scaleX(1); }
-    }
-    @keyframes livePulse {
-      0%, 100% { opacity: 1; }
-      50%      { opacity: 0.35; }
-    }
-  </style>
-
-  <!-- Canvas -->
-  <rect x="1" y="1" width="1118" height="313" rx="12" fill="#09090B" stroke="#222226" stroke-width="1"/>
-
-  <!-- Header + Legend -->
-  <rect x="44" y="31" width="7" height="7" rx="1" fill="#E54D2E" class="dot-live"/>
-  <text x="62" y="38" fill="#FAFAFA" font-size="12" font-weight="600" letter-spacing="1.6" class="mono">PERFORMANCE SCORECARD // MEDIAN LATENCY (LOWER IS BETTER)</text>
-
-  <!-- Legend -->
-  <rect x="786" y="30" width="10" height="10" rx="2" fill="#E54D2E"/>
-  <text x="804" y="39" fill="#E4E4E7" font-size="11" class="mono">sqlite-rs v0.8.0</text>
-
-  <rect x="938" y="30" width="10" height="10" rx="2" fill="#52525B"/>
-  <text x="956" y="39" fill="#A1A1AA" font-size="11" class="mono">SQLite 3.54.1 (C)</text>
-
-  <line x1="44" y1="54" x2="1076" y2="54" stroke="#1C1C20" stroke-width="1"/>
-
-  <!-- Vertical Subtle Gridlines (Chart Area: x=340..960, width=620) -->
-  <g stroke="#16161A" stroke-width="1">
-    <line x1="340" y1="68" x2="340" y2="274"/>
-    <line x1="495" y1="68" x2="495" y2="274"/>
-    <line x1="650" y1="68" x2="650" y2="274"/>
-    <line x1="805" y1="68" x2="805" y2="274"/>
-    <line x1="960" y1="68" x2="960" y2="274"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 424" width="1120" height="424" role="img" aria-labelledby="title desc">
+  <title id="title">sqlite-rs v0.9.0 · WAL + NORMAL</title>
+  <desc id="desc">Elapsed time relative to the SQLite 3.54.1 C API on Windows. Shorter bars are faster. The dashed line marks equal times.</desc>
+  <g font-family="Arial, sans-serif" font-size="17" fill="#fafafa">
+  <rect width="1120" height="424" fill="#101013" rx="16"/>
+  <rect x="36" y="30" width="6" height="26" rx="3" fill="#fa6948"/>
+  <text x="56" y="51" font-size="24" font-weight="bold">sqlite-rs v0.9.0</text>
+  <text x="1082" y="49" text-anchor="end" font-family="Consolas, monospace" font-weight="bold">WAL + NORMAL  /  Windows x86-64</text>
+  <text x="36" y="85" font-size="15" fill="#b4b4bd">Elapsed time relative to the SQLite 3.54.1 C API · Lower is faster</text>
+  <text x="1082" y="85" text-anchor="end" font-size="15" fill="#b4b4bd">Median of six runs</text>
+  <path stroke="#36363f" d="M36 105H1084 M36 374H1084 M340 126V363 M500 126V363 M660 126V363 M820 126V363 M980 126V363"/>
+  <g text-anchor="middle">
+    <text x="420" y="128" font-size="15" fill="#b4b4bd">1× parity</text>
+    <text x="500" y="128" font-size="15" fill="#b4b4bd">2×</text>
+    <text x="660" y="128" font-size="15" fill="#b4b4bd">4×</text>
+    <text x="820" y="128" font-size="15" fill="#b4b4bd">6×</text>
+    <text x="980" y="128" font-size="15" fill="#b4b4bd">8×</text>
   </g>
-
-  <!-- ROW 1: Verified v0.8.0 Batch Insert (2 indexes, WAL + NORMAL) -->
-  <g>
-    <text x="44" y="96" fill="#FAFAFA" font-size="13" font-weight="600" class="sans">Prepared Batch Insert</text>
-    <text x="44" y="114" fill="#71717A" font-size="11" class="mono">2 secondary indexes · WAL + NORMAL</text>
-
-    <!-- sqlite-rs: 16.799 ms -->
-    <rect x="340" y="80" width="540" height="15" rx="3" fill="#E54D2E" class="bar-grow"/>
-    <text x="892" y="92" fill="#FAFAFA" font-size="11.5" font-weight="600" class="mono">16.799 ms</text>
-
-    <!-- SQLite C: 3.108 ms (proportional: 3.108/16.799 * 540 = 100px) -->
-    <rect x="340" y="101" width="100" height="15" rx="3" fill="#52525B" class="bar-grow" style="animation-delay: 0.12s;"/>
-    <text x="452" y="113" fill="#A1A1AA" font-size="11.5" class="mono">3.108 ms</text>
+  <g transform="translate(0 156)">
+    <text x="36" y="6">GROUP BY</text>
+    <rect x="340" y="-8" width="54.4" height="16" rx="4" fill="#53cfac"/>
+    <text x="1082" y="6" text-anchor="end" font-family="Consolas, monospace" font-weight="bold">0.68×</text>
   </g>
-
-  <line x1="44" y1="136" x2="1076" y2="136" stroke="#16161A" stroke-width="1"/>
-
-  <!-- ROW 2: Verified v0.8.0 Point Lookup (200x autocommit, DELETE + FULL) -->
-  <g>
-    <text x="44" y="166" fill="#FAFAFA" font-size="13" font-weight="600" class="sans">Prepared Point Lookup</text>
-    <text x="44" y="184" fill="#71717A" font-size="11" class="mono">200x autocommit · DELETE + FULL</text>
-
-    <!-- sqlite-rs: 6.605 ms -->
-    <rect x="340" y="150" width="480" height="15" rx="3" fill="#E54D2E" class="bar-grow" style="animation-delay: 0.2s;"/>
-    <text x="832" y="162" fill="#FAFAFA" font-size="11.5" font-weight="600" class="mono">6.605 ms (1.03x)</text>
-
-    <!-- SQLite C: 6.424 ms (proportional: 6.424/6.605 * 480 = 467px) -->
-    <rect x="340" y="171" width="467" height="15" rx="3" fill="#52525B" class="bar-grow" style="animation-delay: 0.3s;"/>
-    <text x="819" y="183" fill="#A1A1AA" font-size="11.5" class="mono">6.424 ms</text>
+  <g transform="translate(0 194)">
+    <text x="36" y="6">Insert 2,000 rows · no indexes</text>
+    <rect x="340" y="-8" width="175.2" height="16" rx="4" fill="#f66a47"/>
+    <text x="1082" y="6" text-anchor="end" font-family="Consolas, monospace" font-weight="bold">2.19×</text>
   </g>
-
-  <line x1="44" y1="206" x2="1076" y2="206" stroke="#16161A" stroke-width="1"/>
-
-  <!-- ROW 3: Verified v0.8.0 Aggregation (COUNT / SUM / GROUP BY, DELETE + FULL) -->
-  <g>
-    <text x="44" y="236" fill="#FAFAFA" font-size="13" font-weight="600" class="sans">Full Scan &amp; Aggregation</text>
-    <text x="44" y="254" fill="#71717A" font-size="11" class="mono">GROUP BY · DELETE + FULL</text>
-
-    <!-- sqlite-rs: 0.210 ms (proportional: 0.210/0.304 * 290 = 200px) -->
-    <rect x="340" y="220" width="200" height="15" rx="3" fill="#E54D2E" class="bar-grow" style="animation-delay: 0.38s;"/>
-    <text x="552" y="232" fill="#FAFAFA" font-size="11.5" font-weight="600" class="mono">0.210 ms (0.69x)</text>
-
-    <!-- SQLite C: 0.304 ms -->
-    <rect x="340" y="241" width="290" height="15" rx="3" fill="#52525B" class="bar-grow" style="animation-delay: 0.48s;"/>
-    <text x="642" y="253" fill="#A1A1AA" font-size="11.5" class="mono">0.304 ms</text>
+  <g transform="translate(0 232)">
+    <text x="36" y="6">Point reads · in transaction</text>
+    <rect x="340" y="-8" width="276.0" height="16" rx="4" fill="#f66a47"/>
+    <text x="1082" y="6" text-anchor="end" font-family="Consolas, monospace" font-weight="bold">3.45×</text>
   </g>
-
-  <!-- Footer Note -->
-  <line x1="44" y1="276" x2="1076" y2="276" stroke="#1C1C20" stroke-width="1"/>
-  <text x="44" y="298" fill="#52525B" font-size="10.5" class="mono">RELEASE PROFILE · PURE SAFE RUST (#![forbid(unsafe_code)]) · ZERO C FFI</text>
-  <text x="1076" y="298" text-anchor="end" fill="#52525B" font-size="10.5" class="mono">V0.8.0 BASELINE</text>
+  <g transform="translate(0 270)">
+    <text x="36" y="6">Indexed join</text>
+    <rect x="340" y="-8" width="440.0" height="16" rx="4" fill="#f66a47"/>
+    <text x="1082" y="6" text-anchor="end" font-family="Consolas, monospace" font-weight="bold">5.50×</text>
+  </g>
+  <g transform="translate(0 308)">
+    <text x="36" y="6">Update 500 rows · indexed</text>
+    <rect x="340" y="-8" width="465.6" height="16" rx="4" fill="#f66a47"/>
+    <text x="1082" y="6" text-anchor="end" font-family="Consolas, monospace" font-weight="bold">5.82×</text>
+  </g>
+  <g transform="translate(0 346)">
+    <text x="36" y="6">Point reads · autocommit</text>
+    <rect x="340" y="-8" width="612.0" height="16" rx="4" fill="#f66a47"/>
+    <text x="1082" y="6" text-anchor="end" font-family="Consolas, monospace" font-weight="bold">7.65×</text>
+  </g>
+  <path d="M420 137V363" stroke="#eeeef0" stroke-dasharray="4 4"/>
+  <text x="36" y="405" font-size="15" fill="#b4b4bd">1,000 transactional reads took 1.039 ms. The 200 autocommit reads took 2.880 ms.</text>
+  </g>
 </svg>

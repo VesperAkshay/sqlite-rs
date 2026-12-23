@@ -1,5 +1,5 @@
 [package]
-name = "sqlite-types"
+name = "sqlite-rs-types"
 description = "SQLite Format 3 headers, B-tree/WITHOUT ROWID pages, ptrmap, records, varints, and collations"
 version.workspace = true
 edition.workspace = true
@@ -19,6 +19,9 @@ categories = ["database-implementations"]
 [features]
 default = []
 write-profile = []
+
+[lib]
+name = "sqlite_types"
 
 [lints]
 workspace = true

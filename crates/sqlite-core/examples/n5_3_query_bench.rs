@@ -10,7 +10,7 @@
 //!
 //! Run uninstrumented:
 //! ```sh
-//! cargo run --locked --offline --release -p sqlite-core --example n5_3_query_bench
+//! cargo run --locked --offline --release -p sqlite-rs-core --example n5_3_query_bench
 //! ```
 
 #![forbid(unsafe_code)]

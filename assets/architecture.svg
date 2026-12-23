@@ -72,7 +72,7 @@
   <!-- ROW 1: Interfaces -->
   <g>
     <rect x="44" y="78" width="330" height="66" rx="8" fill="#111113" stroke="#242428" stroke-width="1"/>
-    <text x="62" y="104" fill="#FAFAFA" font-size="14" font-weight="600" class="mono">sqlite-cli</text>
+    <text x="62" y="104" fill="#FAFAFA" font-size="14" font-weight="600" class="mono">sqlite-rs-cli</text>
     <text x="356" y="104" text-anchor="end" fill="#52525B" font-size="10.5" class="mono">01</text>
     <text x="62" y="126" fill="#8A8A93" font-size="12" class="sans">REPL, dot-commands, batch SQL execution</text>
 
@@ -86,7 +86,7 @@
   <g>
     <rect x="44" y="180" width="676" height="70" rx="8" fill="#141418" stroke="#323238" stroke-width="1"/>
     <rect x="44" y="192" width="3" height="46" rx="1.5" fill="#E54D2E"/>
-    <text x="64" y="208" fill="#FAFAFA" font-size="15" font-weight="700" class="mono">sqlite-core</text>
+    <text x="64" y="208" fill="#FAFAFA" font-size="15" font-weight="700" class="mono">sqlite-rs-core</text>
     <text x="702" y="208" text-anchor="end" fill="#E54D2E" font-size="10.5" font-weight="600" letter-spacing="1.2" class="mono">03 · SQL ENGINE</text>
     <text x="64" y="232" fill="#A1A1AA" font-size="12.5" class="sans">Lexer · Parser · Planner · Prepared Statements · Aggregations · ACID Transactions</text>
   </g>
@@ -94,17 +94,17 @@
   <!-- ROW 3: Storage Subsystem -->
   <g>
     <rect x="44" y="286" width="214" height="70" rx="8" fill="#111113" stroke="#242428" stroke-width="1"/>
-    <text x="60" y="313" fill="#FAFAFA" font-size="13.5" font-weight="600" class="mono">sqlite-storage</text>
+    <text x="60" y="313" fill="#FAFAFA" font-size="13.5" font-weight="600" class="mono">sqlite-rs-storage</text>
     <text x="242" y="313" text-anchor="end" fill="#52525B" font-size="10.5" class="mono">04</text>
     <text x="60" y="336" fill="#8A8A93" font-size="11.5" class="sans">Format 3 B-Trees &amp; Cells</text>
 
     <rect x="275" y="286" width="214" height="70" rx="8" fill="#111113" stroke="#242428" stroke-width="1"/>
-    <text x="291" y="313" fill="#FAFAFA" font-size="13.5" font-weight="600" class="mono">sqlite-pager</text>
+    <text x="291" y="313" fill="#FAFAFA" font-size="13.5" font-weight="600" class="mono">sqlite-rs-pager</text>
     <text x="473" y="313" text-anchor="end" fill="#52525B" font-size="10.5" class="mono">05</text>
     <text x="291" y="336" fill="#8A8A93" font-size="11.5" class="sans">Page Cache &amp; Snapshots</text>
 
     <rect x="506" y="286" width="214" height="70" rx="8" fill="#111113" stroke="#242428" stroke-width="1"/>
-    <text x="522" y="313" fill="#FAFAFA" font-size="13.5" font-weight="600" class="mono">sqlite-journal</text>
+    <text x="522" y="313" fill="#FAFAFA" font-size="13.5" font-weight="600" class="mono">sqlite-rs-journal</text>
     <text x="704" y="313" text-anchor="end" fill="#52525B" font-size="10.5" class="mono">06</text>
     <text x="522" y="336" fill="#8A8A93" font-size="11.5" class="sans">WAL &amp; Rollback Journals</text>
   </g>
@@ -112,8 +112,8 @@
   <!-- ROW 4: Foundation -->
   <g>
     <rect x="44" y="388" width="676" height="46" rx="8" fill="#0E0E11" stroke="#222226" stroke-width="1"/>
-    <text x="62" y="416" fill="#D4D4D8" font-size="13.5" font-weight="600" class="mono">sqlite-types</text>
-    <text x="190" y="416" fill="#71717A" font-size="12" class="sans">SQLite Values · Serial Types · Varints · Page IDs · Error Taxonomy</text>
+    <text x="62" y="416" fill="#D4D4D8" font-size="13.5" font-weight="600" class="mono">sqlite-rs-types</text>
+    <text x="215" y="416" fill="#71717A" font-size="12" class="sans">SQLite Values · Serial Types · Varints · Page IDs · Error Taxonomy</text>
     <text x="702" y="416" text-anchor="end" fill="#52525B" font-size="10.5" class="mono">07</text>
   </g>
 

@@ -8,12 +8,12 @@
 //!
 //! Run uninstrumented for official release scorecard timings:
 //! ```sh
-//! cargo run --locked --offline --release -p sqlite-core --example scorecard_v030
+//! cargo run --locked --offline --release -p sqlite-rs-core --example scorecard_v030
 //! ```
 //!
 //! Run with write-path API-call attribution telemetry:
 //! ```sh
-//! cargo run --locked --offline --release -p sqlite-core --features write-profile --example scorecard_v030
+//! cargo run --locked --offline --release -p sqlite-rs-core --features write-profile --example scorecard_v030
 //! ```
 
 #![forbid(unsafe_code)]

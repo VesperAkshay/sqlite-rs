@@ -1,17 +1,17 @@
 # Architecture Overview
 
-`sqlite-rs` is organized as a seven-crate layered workspace (`sqlite-cli`, `sqlite-core`, `sqlite-pager`, `sqlite-journal`, `sqlite-storage`, `sqlite-types`, plus the `sqlite-sim` simulation/differential oracle crate) where each layer enforces `#![forbid(unsafe_code)]` and exposes explicit invariants upward.
+`sqlite-rs` is organized as a seven-crate layered workspace (`sqlite-rs-cli`, `sqlite-rs-core`, `sqlite-rs-pager`, `sqlite-rs-journal`, `sqlite-rs-storage`, `sqlite-rs-types`, plus the `sqlite-sim` simulation/differential oracle crate) where each layer enforces `#![forbid(unsafe_code)]` and exposes explicit invariants upward.
 
 ## Layered crate stack
 
 ```text
 +-------------------------------------------------------------------+
-|                     sqlite-cli (`sqlite-rs`)                      |
+|                  sqlite-rs-cli (`sqlite-rs`)                      |
 |  CLI flags, REPL loop, dot commands, table/csv/json/list output   |
 +---------------------------------+---------------------------------+
                                   | public Database / TransactionSession / PreparedStatement
 +---------------------------------v---------------------------------+
-|                            sqlite-core                            |
+|                         sqlite-rs-core                            |
 |  sql (lexer, AST, parser) -> schema (Catalog, sqlite_stat1)       |
 |  -> planner (logical, cost model, physical)                       |
 |  -> execution (PreparedStatement, PRAGMA, VACUUM, streaming)      |
@@ -19,7 +19,7 @@
 +----------------+----------------------------------+---------------+
                  |                                  |
      +-----------v------------+          +----------v-----------+
-     |      sqlite-pager      |          |    sqlite-journal    |
+     |   sqlite-rs-pager      |          | sqlite-rs-journal    |
      |  O(1) LRU, WAL MVCC,   |          | Rollback journal,    |
      |  dirty-page spill,     |          | Format 3 -wal,       |
      |  execute_mutations     |          | subjournal & recov.  |
@@ -28,20 +28,20 @@
                  +----------------+-----------------+
                                   |
                  +----------------v-----------------+
-                 |          sqlite-storage          |
+                 |       sqlite-rs-storage          |
                  |  DatabaseFile, MemoryPageStore,  |
                  |  dir-fsync, 5-state & sidecar    |
                  +----------------+-----------------+
                                   |
                  +----------------v-----------------+
-                 |           sqlite-types           |
+                 |        sqlite-rs-types           |
                  |  DB header, B-tree pages/cells,  |
                  |  records, varints, collations,   |
                  |  mutators & Format 3 freelist    |
                  +----------------------------------+
 ```
 
-## Query & statement pipeline (`sqlite-core`)
+## Query & statement pipeline (`sqlite-rs-core`)
 
 1. **Lexer & recursive-descent parser** (`sqlite_core::sql`): Tokenizes SQL text (including `DROP`, `ALTER`, `PRAGMA`, `VACUUM`, `[NOT] IN`, and `?`/`?NNN`/`:name`/`@name`/`$name` parameter slots), tracks byte offsets (`SqlError { position, message }`), and builds typed `Statement` ASTs.
 2. **Schema catalog & statistics** (`sqlite_core::schema`): Decodes `sqlite_schema` (page 1) and loads `sqlite_stat1` distributions on open, after `ANALYZE`, and across DDL (`CREATE`/`DROP`/`ALTER`). Tracks local `Catalog` version and generation numbers for invalidation.

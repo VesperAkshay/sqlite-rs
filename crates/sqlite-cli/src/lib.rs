@@ -1,4 +1,4 @@
-//! Thin command-line shell, batch script runner, and output formatter over `sqlite-core`.
+//! Thin command-line shell, batch script runner, and output formatter over `sqlite-rs-core`.
 #![forbid(unsafe_code)]
 
 pub mod dot;
@@ -16,7 +16,7 @@ pub use format::{
 };
 pub use session::{CliConfig, CliDb, CliError, drain_complete_statements};
 
-/// Parsed command-line arguments for `sqlite-cli`.
+/// Parsed command-line arguments for `sqlite-rs-cli`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CliArgs {
     /// Target database path (`None` or `":memory:"` uses an in-memory database).
@@ -137,7 +137,7 @@ pub fn cli_usage() -> String {
     .join("\n")
 }
 
-/// Executes `sqlite-cli` using explicit argument slice, reader, and output writers.
+/// Executes `sqlite-rs-cli` using explicit argument slice, reader, and output writers.
 ///
 /// # Errors
 /// Returns [`CliError`] on bad options, I/O errors, or failed SQL/batch commands.
@@ -194,7 +194,7 @@ where
     db.run_stream(stdin, out, err, &mut parsed.config, interactive)
 }
 
-/// Runs `sqlite-cli` using process environment arguments and standard I/O handles.
+/// Runs `sqlite-rs-cli` using process environment arguments and standard I/O handles.
 #[must_use]
 pub fn run_from_env() -> i32 {
     let stdin = std::io::stdin();

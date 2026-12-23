@@ -1,5 +1,5 @@
 [package]
-name = "sqlite-pager"
+name = "sqlite-rs-pager"
 description = "O(1) LRU page cache, WAL MVCC snapshots, dirty-page spill, and atomic B-tree mutations for sqlite-rs"
 version.workspace = true
 edition.workspace = true
@@ -24,6 +24,9 @@ write-profile = ["sqlite-types/write-profile"]
 sqlite-journal = { workspace = true }
 sqlite-storage = { workspace = true }
 sqlite-types = { workspace = true }
+
+[lib]
+name = "sqlite_pager"
 
 [lints]
 workspace = true

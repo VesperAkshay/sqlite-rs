@@ -7,15 +7,15 @@
 //!
 //! Run uninstrumented for official release scorecard timings:
 //! ```sh
-//! cargo run --locked --offline --release -p sqlite-core --example scorecard_v040 -- --journal-mode delete --synchronous full
-//! cargo run --locked --offline --release -p sqlite-core --example scorecard_v040 -- --journal-mode wal --synchronous normal
-//! cargo run --locked --offline --release -p sqlite-core --example scorecard_v040 -- --journal-mode wal --synchronous full
+//! cargo run --locked --offline --release -p sqlite-rs-core --example scorecard_v040 -- --journal-mode delete --synchronous full
+//! cargo run --locked --offline --release -p sqlite-rs-core --example scorecard_v040 -- --journal-mode wal --synchronous normal
+//! cargo run --locked --offline --release -p sqlite-rs-core --example scorecard_v040 -- --journal-mode wal --synchronous full
 //! ```
 //!
 //! Run with write-path API-call attribution telemetry:
 //! ```sh
 //! Set SQLITE_RS_MICRO=1 to restrict the instrumented run to reads, joins and range writes.
-//! cargo run --locked --offline --release -p sqlite-core --features write-profile --example scorecard_v040 -- --journal-mode wal --synchronous normal
+//! cargo run --locked --offline --release -p sqlite-rs-core --features write-profile --example scorecard_v040 -- --journal-mode wal --synchronous normal
 //! ```
 
 #![forbid(unsafe_code)]

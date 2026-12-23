@@ -1,6 +1,6 @@
 //! Independent, pure-Rust (`#![forbid(unsafe_code)]`) SQLite Format 3 compatible database engine.
 //!
-//! `sqlite-core` provides a high-level embedded SQL API with ACID transactions (`DELETE` rollback
+//! `sqlite-rs-core` provides a high-level embedded SQL API with ACID transactions (`DELETE` rollback
 //! journal and `WAL` modes), nested `SAVEPOINT`s, prepared statements, typed parameter binding,
 //! views, foreign keys, partial indexes, and cost-based query planning.
 //!

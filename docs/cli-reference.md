@@ -1,6 +1,6 @@
 # `sqlite-rs` CLI Reference
 
-`sqlite-rs` (built from the `sqlite-cli` crate) is a thin command-line shell and batch SQL runner built directly over `sqlite-core`.
+`sqlite-rs` (built from the `sqlite-rs-cli` crate) is a thin command-line shell and batch SQL runner built directly over `sqlite-rs-core`.
 
 ## Synopsis
 

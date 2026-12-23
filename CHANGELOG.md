@@ -4,12 +4,21 @@ All notable changes to `sqlite-rs` are documented in this file.
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-24
+
+### Performance
+
+- Reuse Windows lock and WAL handles with snapshot validation. Cache AUTOINCREMENT metadata and reuse prepared insert buffers.
+- Cache covering lookup projections, filter hash matches before copying rows, reuse indexed join scratch space and move UPDATE rows into the mutation batch.
+- In-transaction point reads took 1.02–1.04 µs per query in the [Windows benchmarks](benchmarks/baseline-v0.9.0.md).
+
+
 ### API and packaging
 
 - Moved raw store types, store traits, page IDs, profiling hooks and the real-number formatter under the unsupported `sqlite_core::__internal` module. Added `Error` and `Transaction` aliases and re-exported `ValueRef` and `AutoVacuumMode`.
 - Sealed `Params` and kept `ToSql` and `FromSql` open. Documented checked unsigned conversion and marked extensible modes and errors non-exhaustive.
 - Made `PreparedStatement::reset` discard its cached plan without clearing bindings. Removed redundant resets from performance examples. Nested errors now delegate formatting to the underlying diagnostic.
-- Added package file lists, local licenses, test fixtures and a release checklist. The current `sqlite-types` and `sqlite-core` names collide with registry entries.
+- Added package file lists, local licenses, test fixtures and a release checklist. Public packages use the `sqlite-rs-*` prefix. Add `sqlite-rs-core` to import `sqlite_core`, or install `sqlite-rs-cli` for the `sqlite-rs` executable.
 
 ### Added
 - Phase 2.2 adds `JOIN ... USING`, `NATURAL JOIN`, `RIGHT [OUTER] JOIN` and `FULL [OUTER] JOIN`. Qualified references keep the original keys. Unqualified keys come from the left for INNER and LEFT, the right for RIGHT, and the first non-NULL side for FULL.

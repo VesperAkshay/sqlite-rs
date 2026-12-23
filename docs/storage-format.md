@@ -1,6 +1,6 @@
 # Storage and File Format
 
-`sqlite-rs` implements SQLite's standard on-disk Format 3 layout directly in `sqlite-types`, `sqlite-storage`, `sqlite-pager`, and `sqlite-journal`.
+`sqlite-rs` implements SQLite's standard on-disk Format 3 layout directly in `sqlite-rs-types`, `sqlite-rs-storage`, `sqlite-rs-pager`, and `sqlite-rs-journal`.
 
 ## Database File Header (Page 1, Bytes 0–99)
 
@@ -13,7 +13,7 @@
 
 ## B-Tree Pages, Overflow & Short-Record `DEFAULT`s
 
-`sqlite-types::btree` supports all four standard SQLite B-tree page types:
+`sqlite_types::btree` supports all four standard SQLite B-tree page types:
 
 - `0x0D` — Leaf table page (`rowid` + record payload, sorted by `rowid`)
 - `0x05` — Interior table page (left child `u32` + separator `rowid` varint, plus rightmost child in header)

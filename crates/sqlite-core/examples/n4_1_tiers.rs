@@ -11,12 +11,12 @@
 //!
 //! Run uninstrumented for timings:
 //! ```sh
-//! cargo run --locked --offline --release -p sqlite-core --example n4_1_tiers
+//! cargo run --locked --offline --release -p sqlite-rs-core --example n4_1_tiers
 //! ```
 //!
 //! Run with `--features write-profile` for deterministic allocation & probe counters:
 //! ```sh
-//! cargo run --locked --offline --release -p sqlite-core --features write-profile --example n4_1_tiers
+//! cargo run --locked --offline --release -p sqlite-rs-core --features write-profile --example n4_1_tiers
 //! ```
 
 #![forbid(unsafe_code)]

@@ -1,5 +1,5 @@
 [package]
-name = "sqlite-storage"
+name = "sqlite-rs-storage"
 description = "Random-access SQLite page stores, 5-state/sidecar OS locking, and durable file sync for sqlite-rs"
 version.workspace = true
 edition.workspace = true
@@ -22,6 +22,9 @@ write-profile = ["sqlite-types/write-profile"]
 
 [dependencies]
 sqlite-types = { workspace = true }
+
+[lib]
+name = "sqlite_storage"
 
 [lints]
 workspace = true

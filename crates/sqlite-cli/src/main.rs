@@ -1,4 +1,4 @@
-//! Command-line binary entry point for `sqlite-cli`.
+//! Command-line binary entry point for `sqlite-rs-cli`.
 #![forbid(unsafe_code)]
 
 fn main() {

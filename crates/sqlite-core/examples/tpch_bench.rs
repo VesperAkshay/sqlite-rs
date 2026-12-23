@@ -6,8 +6,8 @@
 //!
 //! Example usage:
 //! ```sh
-//! cargo run --locked --offline --release -p sqlite-core --example tpch_bench -- --scale 0.01 --mode wal --iters 3
-//! cargo run --locked --offline -p sqlite-core --example tpch_bench -- --scale 0.002 --mode wal --iters 1 --work-mem 32768
+//! cargo run --locked --offline --release -p sqlite-rs-core --example tpch_bench -- --scale 0.01 --mode wal --iters 3
+//! cargo run --locked --offline -p sqlite-rs-core --example tpch_bench -- --scale 0.002 --mode wal --iters 1 --work-mem 32768
 //! ```
 
 #![forbid(unsafe_code)]

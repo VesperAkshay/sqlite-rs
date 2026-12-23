@@ -1,5 +1,5 @@
 [package]
-name = "sqlite-journal"
+name = "sqlite-rs-journal"
 description = "SQLite Format 3 rollback journal, WAL (-wal), subjournal spill, and crash recovery for sqlite-rs"
 version.workspace = true
 edition.workspace = true
@@ -23,6 +23,9 @@ write-profile = ["sqlite-types/write-profile"]
 [dependencies]
 sqlite-storage = { workspace = true }
 sqlite-types = { workspace = true }
+
+[lib]
+name = "sqlite_journal"
 
 [lints]
 workspace = true

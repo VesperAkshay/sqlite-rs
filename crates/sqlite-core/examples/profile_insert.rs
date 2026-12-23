@@ -4,12 +4,12 @@
 //!
 //! Run uninstrumented for official release baseline timings:
 //! ```sh
-//! cargo run --locked --offline --release -p sqlite-core --example profile_insert
+//! cargo run --locked --offline --release -p sqlite-rs-core --example profile_insert
 //! ```
 //!
 //! Run with compile-time phase instrumentation:
 //! ```sh
-//! cargo run --locked --offline --release -p sqlite-core --features write-profile --example profile_insert
+//! cargo run --locked --offline --release -p sqlite-rs-core --features write-profile --example profile_insert
 //! ```
 
 #![allow(clippy::cast_precision_loss)]

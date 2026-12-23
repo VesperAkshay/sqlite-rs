@@ -3,56 +3,56 @@
 version = 4
 
 [[package]]
-name = "sqlite-cli"
-version = "0.9.0-dev"
+name = "sqlite-rs-cli"
+version = "0.9.0"
 dependencies = [
- "sqlite-core",
+ "sqlite-rs-core",
 ]
 
 [[package]]
-name = "sqlite-core"
-version = "0.9.0-dev"
+name = "sqlite-rs-core"
+version = "0.9.0"
 dependencies = [
- "sqlite-journal",
- "sqlite-pager",
- "sqlite-storage",
- "sqlite-types",
+ "sqlite-rs-journal",
+ "sqlite-rs-pager",
+ "sqlite-rs-storage",
+ "sqlite-rs-types",
 ]
 
 [[package]]
-name = "sqlite-journal"
-version = "0.9.0-dev"
+name = "sqlite-rs-journal"
+version = "0.9.0"
 dependencies = [
- "sqlite-storage",
- "sqlite-types",
+ "sqlite-rs-storage",
+ "sqlite-rs-types",
 ]
 
 [[package]]
-name = "sqlite-pager"
-version = "0.9.0-dev"
+name = "sqlite-rs-pager"
+version = "0.9.0"
 dependencies = [
- "sqlite-journal",
- "sqlite-storage",
- "sqlite-types",
+ "sqlite-rs-journal",
+ "sqlite-rs-storage",
+ "sqlite-rs-types",
 ]
 
 [[package]]
 name = "sqlite-sim"
-version = "0.9.0-dev"
+version = "0.9.0"
 dependencies = [
- "sqlite-core",
- "sqlite-journal",
- "sqlite-storage",
- "sqlite-types",
+ "sqlite-rs-core",
+ "sqlite-rs-journal",
+ "sqlite-rs-storage",
+ "sqlite-rs-types",
 ]
 
 [[package]]
-name = "sqlite-storage"
-version = "0.9.0-dev"
+name = "sqlite-rs-storage"
+version = "0.9.0"
 dependencies = [
- "sqlite-types",
+ "sqlite-rs-types",
 ]
 
 [[package]]
-name = "sqlite-types"
-version = "0.9.0-dev"
+name = "sqlite-rs-types"
+version = "0.9.0"

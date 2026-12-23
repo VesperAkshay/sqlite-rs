@@ -1,6 +1,9 @@
 name: Full Differential & Fault Sweep
 
 on:
+  push:
+    branches: [main]
+    paths: ["benchmarks/baseline-v*.md"]
   workflow_dispatch:
   schedule:
     # Weekly Sunday 04:00 UTC
