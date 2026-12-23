@@ -255,13 +255,11 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
             }
             n_backfill = backfill_limit;
             let _ = self.pager.store_mut().bump_wal_checkpoint_epoch()?;
-            let base_window = self.pager.store().read_version_window()?;
             let mut coord = self
                 .wal_coord
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             coord.n_backfill = n_backfill;
-            coord.last_base_window = base_window;
         }
 
         match mode {

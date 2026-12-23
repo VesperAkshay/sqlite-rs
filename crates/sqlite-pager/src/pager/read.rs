@@ -21,6 +21,9 @@ impl<S: PageStore> Pager<S> {
             store,
             cache: Arc::new(Mutex::new(cache)),
             validation: CacheValidationState::Unvalidated,
+            wal_base_window: None,
+            wal_base_modified: None,
+            wal_base_epoch: 0,
             wal_schema_cookie: None,
             change_counter_updated: false,
             wal_overlay: None,
@@ -208,6 +211,30 @@ impl<S: PageStore> Pager<S> {
             schema_cookie,
             schema_changed,
         })
+    }
+
+    /// Tracks the base image per pager, since each connection has its own
+    /// clean pages and WAL handle even when it shares an index with siblings.
+    #[doc(hidden)]
+    pub fn observe_wal_base(
+        &mut self,
+        window: Option<([u8; 20], u64)>,
+        modified: Option<std::time::SystemTime>,
+    ) -> bool {
+        let changed = self.wal_base_window != window || self.wal_base_modified != modified;
+        if changed {
+            self.invalidate_base_clean_pages();
+            self.wal_base_window = window;
+            self.wal_base_modified = modified;
+        }
+        changed
+    }
+
+    /// Detect checkpoints even when the WAL is empty and the base length
+    /// and version window are unchanged.
+    #[doc(hidden)]
+    pub fn observe_wal_epoch(&mut self, epoch: u64) -> bool {
+        std::mem::replace(&mut self.wal_base_epoch, epoch) != epoch
     }
 
     /// Invalidates all unpinned `(PageId, wal_frame = 0)` base database cache entries

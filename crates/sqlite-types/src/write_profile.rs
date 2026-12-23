@@ -18,9 +18,61 @@ pub enum MutStageContext {
     IndexBtree,
 }
 
+/// Shared-read timings in nanoseconds and operation counts for the scorecard.
+/// Timers overlap. Counts describe calls at the Rust storage boundary, not
+/// kernel traces. The harness supplies the cache deltas after the timed loop.
+/// `index_ns` includes the covering scan callback (`decode_ns` and `output_ns`).
+#[derive(Debug, Clone, Default)]
+pub struct ReadProfile {
+    /// Shared read setup, including lock acquisition and validation.
+    pub begin_ns: u128,
+    /// Shared lock acquisition, including the pending gate and base header.
+    pub lock_ns: u128,
+    /// Pending gate check, including any sidecar open.
+    pub pending_ns: u128,
+    /// Base file metadata and 100-byte database header refresh.
+    pub header_ns: u128,
+    /// Snapshot validation, including WAL probing and any recovery.
+    pub refresh_ns: u128,
+    /// WAL metadata and header inspection.
+    pub probe_ns: u128,
+    /// WAL schema cookie validation, including cache hits.
+    pub cookie_ns: u128,
+    /// Read callback, including schema refresh and plan validation.
+    pub execute_ns: u128,
+    /// Prepared plan validation or compilation.
+    pub plan_ns: u128,
+    /// Covering index traversal including callbacks.
+    pub index_ns: u128,
+    /// Record parsing and predicate evaluation for projected rows.
+    pub decode_ns: u128,
+    /// Projected expression evaluation and owned result row construction.
+    pub output_ns: u128,
+    /// Shared lock release.
+    pub end_ns: u128,
+    /// Full WAL recovery attempts.
+    pub full_scans: u64,
+    /// Incremental WAL recovery attempts.
+    pub incremental_scans: u64,
+    /// Schema catalog reloads from the pager.
+    pub reloads: u64,
+    /// Database and checkpoint epoch read calls, excluding WAL reads.
+    pub file_reads: u64,
+    /// Pending gate and checkpoint epoch open attempts, including missing paths.
+    pub sidecar_opens: u64,
+    /// Pending probe and database shared lock attempts, excluding releases.
+    pub os_locks: u64,
+    /// Page cache hits during the measured sample.
+    pub hits: u64,
+    /// Page cache misses during the measured sample.
+    pub misses: u64,
+}
+
 /// Thread-local phase timings (`_ns`) and counts collected during `--features write-profile`.
 #[derive(Debug, Clone, Default)]
 pub struct WriteProfileData {
+    /// Shared read path instrumentation.
+    pub read_path: ReadProfile,
     /// Total time spent inside `Database::prepare` / `TransactionSession::prepare`.
     pub prepare_ns: u128,
     /// Number of `prepare()` calls.

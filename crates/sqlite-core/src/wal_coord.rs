@@ -46,9 +46,6 @@ pub(crate) struct WalCoordinationEntry {
     pub(crate) restart_pending: bool,
     pub(crate) last_observed_len: u64,
     pub(crate) last_observed_hdr: Option<[u8; WAL_HEADER_SIZE]>,
-    pub(crate) last_base_window: Option<([u8; 20], u64)>,
-    pub(crate) last_base_modified: Option<std::time::SystemTime>,
-    pub(crate) last_wal_epoch: u64,
     pub(crate) last_generation: Option<WalGeneration>,
 }
 
@@ -62,9 +59,6 @@ impl WalCoordinationEntry {
             restart_pending: false,
             last_observed_len: 0,
             last_observed_hdr: None,
-            last_base_window: None,
-            last_base_modified: None,
-            last_wal_epoch: 0,
             last_generation: None,
         }
     }
@@ -79,9 +73,6 @@ impl WalCoordinationEntry {
         self.restart_pending = false;
         self.last_observed_len = 0;
         self.last_observed_hdr = None;
-        self.last_base_window = None;
-        self.last_base_modified = None;
-        self.last_wal_epoch = 0;
     }
 }
 
@@ -155,28 +146,7 @@ pub(crate) fn sync_wal_from_store<S: PageStore>(
         .map_err(|err| WalError::Io(std::io::Error::other(err.to_string())))?;
     let base_modified = pager.store().last_modified();
 
-    let mut base_changed = false;
-    {
-        let mut coord = wal_coord
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if coord.last_base_window != base_window {
-            if coord.last_base_window.is_some() {
-                base_changed = true;
-            }
-            coord.last_base_window = base_window;
-        }
-        if coord.last_base_modified != base_modified {
-            if coord.last_base_modified.is_some() {
-                base_changed = true;
-            }
-            coord.last_base_modified = base_modified;
-        }
-    }
-    if base_changed {
-        pager.invalidate_base_clean_pages();
-    }
-
+    let base_changed = pager.observe_wal_base(base_window, base_modified);
     #[cfg(feature = "write-profile")]
     sqlite_types::write_profile::with_write_profile_mut(|p| {
         p.wal_header_validations += 1;
@@ -185,7 +155,17 @@ pub(crate) fn sync_wal_from_store<S: PageStore>(
         let wal = wal_store_arc
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let probe = wal.inspect_header()?;
+        #[cfg(feature = "write-profile")]
+        let probe_at = std::time::Instant::now();
+        let probe = if !base_changed && base_window.is_some() && pager.wal_read_mark().is_some() {
+            wal.inspect_live_header()?
+        } else {
+            wal.inspect_header()?
+        };
+        #[cfg(feature = "write-profile")]
+        sqlite_types::write_profile::with_write_profile_mut(|p| {
+            p.read_path.probe_ns += probe_at.elapsed().as_nanos();
+        });
         let state = WalDiskState::classify(probe.exists, probe.file_len, probe.header);
         (probe.file_len, state)
     };
@@ -203,8 +183,7 @@ pub(crate) fn sync_wal_from_store<S: PageStore>(
                 .store()
                 .read_wal_checkpoint_epoch()
                 .map_err(|err| WalError::Io(std::io::Error::other(err.to_string())))?;
-            let epoch_changed = coord.last_wal_epoch != wal_epoch;
-            coord.last_wal_epoch = wal_epoch;
+            let epoch_changed = pager.observe_wal_epoch(wal_epoch);
             let had_state = coord.last_observed_len != 0
                 || coord.last_observed_hdr.is_some()
                 || coord
@@ -247,10 +226,16 @@ pub(crate) fn sync_wal_from_store<S: PageStore>(
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .max_committed_frame();
-        return Ok((coord.generation_seq, mx));
+        // An uncommitted or torn tail can be overwritten by a commit of
+        // exactly the same length. Only a fully committed prefix is reusable.
+        if mx.checked_add(1).is_some_and(|next| {
+            sqlite_journal::wal_frame_byte_offset(next, page_size).ok() == Some(wal_len)
+        }) {
+            return Ok((coord.generation_seq, mx));
+        }
     }
 
-    if coord.last_observed_hdr == wal_hdr && wal_len > coord.last_observed_len {
+    if coord.last_observed_hdr == wal_hdr && wal_len >= coord.last_observed_len {
         let inc_res = {
             let wal = wal_store_arc
                 .lock()
@@ -259,6 +244,10 @@ pub(crate) fn sync_wal_from_store<S: PageStore>(
                 .index
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            #[cfg(feature = "write-profile")]
+            sqlite_types::write_profile::with_write_profile_mut(|p| {
+                p.read_path.incremental_scans += 1;
+            });
             recover_wal_incremental(&**wal, &mut idx)?
         };
         if let Some(report) = inc_res {
@@ -273,6 +262,8 @@ pub(crate) fn sync_wal_from_store<S: PageStore>(
         let wal = wal_store_arc
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        #[cfg(feature = "write-profile")]
+        sqlite_types::write_profile::with_write_profile_mut(|p| p.read_path.full_scans += 1);
         recover_wal(&**wal, Some(page_size))?
     };
 
@@ -366,6 +357,37 @@ mod tests {
         let coord = Arc::new(Mutex::new(WalCoordinationEntry::new(page_size)));
         let wal_arc: Arc<Mutex<Box<dyn WalStore + Send>>> = Arc::new(Mutex::new(Box::new(wal)));
         (pager, coord, wal_arc)
+    }
+
+    #[test]
+    fn same_length_commit_replaces_an_uncommitted_tail() {
+        let ps = PageSize::new(4096).unwrap();
+        let header = WalHeader::new(ChecksumEndian::Little, ps, 1, 11, 22);
+        let mut store = MemoryWalStore::new();
+        store.write_header(&header.encode()).unwrap();
+        let frame = |pages| {
+            let mut bytes = Vec::new();
+            sqlite_journal::encode_wal_frame_into(
+                &header,
+                header.checksum,
+                PageId::new(1).unwrap(),
+                pages,
+                &vec![0; ps.as_usize()],
+                &mut bytes,
+            )
+            .unwrap();
+            bytes
+        };
+        let offset = WAL_HEADER_SIZE as u64;
+        store.write_raw_at(offset, &frame(0)).unwrap();
+        let (mut pager, coord, wal) = make_sync_env(ps, store);
+        let (generation, mx) = sync_wal_from_store(&mut pager, &wal, &coord).unwrap();
+        assert_eq!(mx, 0);
+        wal.lock().unwrap().write_raw_at(offset, &frame(1)).unwrap();
+        assert_eq!(
+            sync_wal_from_store(&mut pager, &wal, &coord).unwrap(),
+            (generation, 1)
+        );
     }
 
     #[test]

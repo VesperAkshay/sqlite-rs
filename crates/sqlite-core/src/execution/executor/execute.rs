@@ -190,7 +190,13 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
                     cached,
                     ..
                 } = stmt;
+                #[cfg(feature = "write-profile")]
+                let plan_at = std::time::Instant::now();
                 let physical = ensure_compiled_parts(statement, cached, schema, None)?;
+                #[cfg(feature = "write-profile")]
+                sqlite_types::write_profile::with_write_profile_mut(|p| {
+                    p.read_path.plan_ns += plan_at.elapsed().as_nanos();
+                });
                 match physical {
                     PhysicalPlan::Query(op) => {
                         let (query, exec_stats) =

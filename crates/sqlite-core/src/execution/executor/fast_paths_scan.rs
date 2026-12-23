@@ -749,6 +749,8 @@ pub(super) fn eval_streaming_index_projection<R: QueryReader>(
         let mut owned_allocs = 0_u64;
 
         let mut on_entry = |payload: &[u8]| -> Result<ScanControl, EngineError> {
+            #[cfg(feature = "write-profile")]
+            let decode_at = std::time::Instant::now();
             let mut record = scratch
                 .parse(
                     payload,
@@ -790,12 +792,22 @@ pub(super) fn eval_streaming_index_projection<R: QueryReader>(
                 rowid_pos,
                 &decoded_cell,
             );
+            #[cfg(feature = "write-profile")]
+            sqlite_types::write_profile::with_write_profile_mut(|p| {
+                p.read_path.decode_ns += decode_at.elapsed().as_nanos();
+            });
+            #[cfg(feature = "write-profile")]
+            let output_at = std::time::Instant::now();
             let mut projected = Vec::with_capacity(columns.len());
             for proj in columns {
                 let val = eval_bound_expr_ref(&proj.expr, row_columns, &lazy, &[], &[], params)?;
                 projected.push(val.into_owned_counted(&mut owned_allocs));
             }
             rows.push(projected);
+            #[cfg(feature = "write-profile")]
+            sqlite_types::write_profile::with_write_profile_mut(|p| {
+                p.read_path.output_ns += output_at.elapsed().as_nanos();
+            });
             if let Some(limit_n) = take_limit
                 && rows.len() >= limit_n
             {
@@ -804,6 +816,8 @@ pub(super) fn eval_streaming_index_projection<R: QueryReader>(
             Ok(ScanControl::Continue)
         };
 
+        #[cfg(feature = "write-profile")]
+        let index_at = std::time::Instant::now();
         stream_index_scan_with_in_list(
             scan,
             &specs,
@@ -813,6 +827,10 @@ pub(super) fn eval_streaming_index_projection<R: QueryReader>(
             stats,
             &mut on_entry,
         )?;
+        #[cfg(feature = "write-profile")]
+        sqlite_types::write_profile::with_write_profile_mut(|p| {
+            p.read_path.index_ns += index_at.elapsed().as_nanos();
+        });
         stats.values_decoded = stats.values_decoded.saturating_add(decoded_cell.get());
         stats.owned_values_allocated = stats.owned_values_allocated.saturating_add(owned_allocs);
         return Ok(QueryResult {

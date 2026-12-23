@@ -72,6 +72,7 @@ pub(crate) fn transition_lock(
     handle_id: u64,
     target: LockLevel,
     os_file: Option<&File>,
+    #[cfg(windows)] pending_probe: Option<&mut Option<File>>,
 ) -> Result<LockLevel, StorageError> {
     let mut reg = registry()
         .lock()
@@ -99,7 +100,14 @@ pub(crate) fn transition_lock(
 
     let desired_os = compute_aggregate_os_lock(&state.handles);
     if desired_os != state.os_lock {
-        if let Err(err) = reconcile_os_lock(key, state, desired_os, os_file) {
+        if let Err(err) = reconcile_os_lock(
+            key,
+            state,
+            desired_os,
+            os_file,
+            #[cfg(windows)]
+            pending_probe,
+        ) {
             if state.os_lock.is_none() || current == LockLevel::Unlocked {
                 state.handles.remove(&handle_id);
             } else {
@@ -207,14 +215,45 @@ fn pending_lock_path_for(db_path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-fn probe_pending_absent(pen_path: &Path) -> Result<(), StorageError> {
-    let probe = match OpenOptions::new().read(true).open(pen_path) {
+fn probe_pending_absent(
+    db_path: &Path,
+    #[cfg(windows)] slot: Option<&mut Option<File>>,
+) -> Result<(), StorageError> {
+    #[cfg(windows)]
+    if let Some(probe) = slot.as_deref().and_then(Option::as_ref) {
+        return check_pending(probe);
+    }
+    let pen_path = pending_lock_path_for(db_path);
+    let mut options = OpenOptions::new();
+    options.read(true);
+    // Windows keeps this sidecar between transactions. Deny replacement while
+    // the handle is cached, but allow writers to open and exclusively lock it.
+    // Unix writers unlink it on release, so always resolve the current inode.
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.share_mode(0x1 | 0x2); // FILE_SHARE_READ | FILE_SHARE_WRITE
+    }
+    #[cfg(feature = "write-profile")]
+    sqlite_types::write_profile::with_write_profile_mut(|p| p.read_path.sidecar_opens += 1);
+    let probe = match options.open(&pen_path) {
         Ok(f) => f,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => return Err(map_lck_io_err(pen_path, err)),
+        Err(err) => return Err(map_lck_io_err(&pen_path, err)),
     };
+    check_pending(&probe)?;
+    #[cfg(windows)]
+    if let Some(slot) = slot {
+        *slot = Some(probe);
+    }
+    Ok(())
+}
+
+fn check_pending(probe: &File) -> Result<(), StorageError> {
+    #[cfg(feature = "write-profile")]
+    sqlite_types::write_profile::with_write_profile_mut(|p| p.read_path.os_locks += 1);
     map_try_lock(probe.try_lock_shared())?;
-    let _ = probe.unlock();
+    probe.unlock()?;
     Ok(())
 }
 
@@ -278,6 +317,7 @@ fn reconcile_os_lock(
     state: &mut ResourceLockState,
     desired_os: Option<LockLevel>,
     caller_file: Option<&File>,
+    #[cfg(windows)] pending_probe: Option<&mut Option<File>>,
 ) -> Result<(), StorageError> {
     let prev_os = state.os_lock;
     if desired_os.is_none() {
@@ -318,9 +358,21 @@ fn reconcile_os_lock(
             if state.pen_holder.is_none()
                 && let LockKey::File(db_path) = key
             {
-                probe_pending_absent(&pending_lock_path_for(db_path))?;
+                #[cfg(feature = "write-profile")]
+                let pending_at = std::time::Instant::now();
+                probe_pending_absent(
+                    db_path,
+                    #[cfg(windows)]
+                    pending_probe,
+                )?;
+                #[cfg(feature = "write-profile")]
+                sqlite_types::write_profile::with_write_profile_mut(|p| {
+                    p.read_path.pending_ns += pending_at.elapsed().as_nanos();
+                });
             }
             let holder = file.try_clone()?;
+            #[cfg(feature = "write-profile")]
+            sqlite_types::write_profile::with_write_profile_mut(|p| p.read_path.os_locks += 1);
             map_try_lock(holder.try_lock_shared())?;
             state.os_holder = Some(holder);
             acquired_shared = true;
@@ -620,6 +672,10 @@ pub(crate) fn release_wal_writer_lock(
 
 fn map_lck_io_err(path: &Path, err: std::io::Error) -> StorageError {
     #[cfg(windows)]
+    if matches!(err.raw_os_error(), Some(32 | 303)) {
+        return StorageError::Busy;
+    }
+    #[cfg(windows)]
     if err.kind() == std::io::ErrorKind::PermissionDenied
         && std::fs::metadata(path).err().is_some_and(|meta_err| {
             matches!(
@@ -648,6 +704,12 @@ pub(crate) fn read_wal_checkpoint_epoch(
         }
         LockKey::File(db_path) => {
             let lck_path = wal_lock_path_for(db_path);
+            #[cfg(feature = "write-profile")]
+            if lck_file.is_none() {
+                sqlite_types::write_profile::with_write_profile_mut(|p| {
+                    p.read_path.sidecar_opens += 1;
+                });
+            }
             let tmp_file: Option<File>;
             let mut file_ref = match lck_file {
                 Some(f) => f,
@@ -664,6 +726,10 @@ pub(crate) fn read_wal_checkpoint_epoch(
             file_ref.seek(SeekFrom::Start(0))?;
             let mut total = 0;
             while total < buf.len() {
+                #[cfg(feature = "write-profile")]
+                sqlite_types::write_profile::with_write_profile_mut(|p| {
+                    p.read_path.file_reads += 1;
+                });
                 match file_ref.read(&mut buf[total..]) {
                     Ok(0) => return Ok(0),
                     Ok(n) => total += n,
@@ -883,14 +949,30 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            transition_lock(&key, 1, LockLevel::Shared, Some(&file)).unwrap(),
+            transition_lock(
+                &key,
+                1,
+                LockLevel::Shared,
+                Some(&file),
+                #[cfg(windows)]
+                None
+            )
+            .unwrap(),
             LockLevel::Shared
         );
         set_wal_checkpoint_os_lock_suspended(&key, Some(&file), true).unwrap();
 
         // While OS lock is suspended, escalating to Exclusive must still acquire a real OS lock.
         assert_eq!(
-            transition_lock(&key, 1, LockLevel::Exclusive, Some(&file)).unwrap(),
+            transition_lock(
+                &key,
+                1,
+                LockLevel::Exclusive,
+                Some(&file),
+                #[cfg(windows)]
+                None
+            )
+            .unwrap(),
             LockLevel::Exclusive
         );
         assert!(matches!(
@@ -898,7 +980,15 @@ mod tests {
             Err(std::fs::TryLockError::WouldBlock)
         ));
 
-        transition_lock(&key, 1, LockLevel::Unlocked, Some(&file)).unwrap();
+        transition_lock(
+            &key,
+            1,
+            LockLevel::Unlocked,
+            Some(&file),
+            #[cfg(windows)]
+            None,
+        )
+        .unwrap();
         drop(external);
         drop(file);
         let _ = std::fs::remove_dir_all(&dir);

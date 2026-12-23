@@ -331,7 +331,14 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
             self.pager
                 .set_wal_overlay(wal_gen, mx_frame, idx_arc, Arc::clone(&self.wal));
         }
-        Ok(self.pager.validate_wal_snapshot_cache()?)
+        #[cfg(feature = "write-profile")]
+        let cookie_at = std::time::Instant::now();
+        let outcome = self.pager.validate_wal_snapshot_cache()?;
+        #[cfg(feature = "write-profile")]
+        sqlite_types::write_profile::with_write_profile_mut(|p| {
+            p.read_path.cookie_ns += cookie_at.elapsed().as_nanos();
+        });
+        Ok(outcome)
     }
 
     pub(super) fn clear_wal_mode_state(&mut self) {
@@ -464,6 +471,8 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
             return reader(&self.pager, validation);
         }
 
+        #[cfg(feature = "write-profile")]
+        let begin_at = std::time::Instant::now();
         let timeout = self.busy_timeout;
         if let Err(err) = self
             .pager
@@ -476,47 +485,15 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
             return Err(TransactionError::from(err).into());
         }
 
+        #[cfg(feature = "write-profile")]
+        sqlite_types::write_profile::with_write_profile_mut(|p| {
+            p.read_path.lock_ns += begin_at.elapsed().as_nanos();
+        });
         let result = (|| -> Result<T, E> {
             let wal_mode_active = self.is_wal_mode();
-            let fresh_base_window = if wal_mode_active {
-                self.pager
-                    .store()
-                    .cached_version_window()
-                    .map_err(TransactionError::from)?
-            } else {
-                None
-            };
-            let skip_journal_check = wal_mode_active
-                && self.pager.store().header().is_wal_mode()
-                && self.verified_wal_base_window.is_some()
-                && self.verified_wal_base_window == fresh_base_window;
-            if !skip_journal_check {
-                if self.journal.exists().map_err(TransactionError::from)? {
-                    self.verified_wal_base_window = None;
-                    self.pager
-                        .store_mut()
-                        .acquire_lock_with_timeout(LockLevel::Pending, timeout)
-                        .map_err(TransactionError::from)?;
-                    self.pager
-                        .store_mut()
-                        .acquire_lock_with_timeout(LockLevel::Exclusive, timeout)
-                        .map_err(TransactionError::from)?;
-                    if self.journal.exists().map_err(TransactionError::from)? {
-                        recover_hot_journal(self.pager.store_mut(), &mut self.journal)
-                            .map_err(TransactionError::from)?;
-                        self.pager.mark_unvalidated();
-                    }
-                    self.pager
-                        .store_mut()
-                        .acquire_lock(LockLevel::Shared)
-                        .map_err(TransactionError::from)?;
-                } else if wal_mode_active && self.pager.store().header().is_wal_mode() {
-                    self.verified_wal_base_window = fresh_base_window;
-                } else {
-                    self.verified_wal_base_window = None;
-                }
-            }
-
+            self.check_read_journal(wal_mode_active)?;
+            #[cfg(feature = "write-profile")]
+            let refresh_at = std::time::Instant::now();
             let validation = if wal_mode_active {
                 #[cfg(feature = "write-profile")]
                 sqlite_types::write_profile::with_write_profile_mut(|p| {
@@ -531,11 +508,67 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
                     .validate_cache()
                     .map_err(TransactionError::from)?
             };
-            reader(&self.pager, validation)
+            #[cfg(feature = "write-profile")]
+            sqlite_types::write_profile::with_write_profile_mut(|p| {
+                p.read_path.refresh_ns += refresh_at.elapsed().as_nanos();
+            });
+            #[cfg(feature = "write-profile")]
+            sqlite_types::write_profile::with_write_profile_mut(|p| {
+                p.read_path.begin_ns += begin_at.elapsed().as_nanos();
+            });
+            #[cfg(feature = "write-profile")]
+            let exec_at = std::time::Instant::now();
+            let result = reader(&self.pager, validation);
+            #[cfg(feature = "write-profile")]
+            sqlite_types::write_profile::with_write_profile_mut(|p| {
+                p.read_path.execute_ns += exec_at.elapsed().as_nanos();
+            });
+            result
         })();
+        #[cfg(feature = "write-profile")]
+        let end_at = std::time::Instant::now();
 
         let _ = self.pager.store_mut().release_lock();
+        #[cfg(feature = "write-profile")]
+        sqlite_types::write_profile::with_write_profile_mut(|p| {
+            p.read_path.end_ns += end_at.elapsed().as_nanos();
+        });
         result
+    }
+
+    fn check_read_journal(&mut self, wal_mode_active: bool) -> Result<(), TransactionError> {
+        let timeout = self.busy_timeout;
+        let fresh_base_window = if wal_mode_active {
+            self.pager.store().cached_version_window()?
+        } else {
+            None
+        };
+        let skip_journal_check = wal_mode_active
+            && self.pager.store().header().is_wal_mode()
+            && self.verified_wal_base_window.is_some()
+            && self.verified_wal_base_window == fresh_base_window;
+        if !skip_journal_check {
+            if self.journal.exists()? {
+                self.verified_wal_base_window = None;
+                self.pager
+                    .store_mut()
+                    .acquire_lock_with_timeout(LockLevel::Pending, timeout)?;
+                self.pager
+                    .store_mut()
+                    .acquire_lock_with_timeout(LockLevel::Exclusive, timeout)?;
+                if self.journal.exists()? {
+                    recover_hot_journal(self.pager.store_mut(), &mut self.journal)?;
+                    self.pager.mark_unvalidated();
+                }
+                self.pager.store_mut().acquire_lock(LockLevel::Shared)?;
+            } else if wal_mode_active && self.pager.store().header().is_wal_mode() {
+                self.verified_wal_base_window = fresh_base_window;
+            } else {
+                self.verified_wal_base_window = None;
+            }
+        }
+
+        Ok(())
     }
 
     fn with_shared_read_lock<T, F>(&mut self, reader: F) -> Result<T, TransactionError>

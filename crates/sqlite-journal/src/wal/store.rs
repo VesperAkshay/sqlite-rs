@@ -80,6 +80,13 @@ pub trait WalStore {
         })
     }
 
+    /// Probe an active WAL while the caller holds the database shared lock
+    /// and has revalidated the base version. Other backends use the normal probe.
+    #[doc(hidden)]
+    fn inspect_live_header(&self) -> Result<WalHeaderProbe, WalError> {
+        self.inspect_header()
+    }
+
     /// Reads the raw `page_size` payload bytes of 1-based `frame_index` directly into
     /// `out` (reading at byte offset `32 + (frame_index - 1) * (24 + page_size) + 24`).
     ///
@@ -283,6 +290,10 @@ struct CachedWalFile {
 
 fn map_wal_io_err(path: &Path, err: std::io::Error) -> WalError {
     #[cfg(windows)]
+    if matches!(err.raw_os_error(), Some(32 | 303)) {
+        return WalError::Storage(sqlite_storage::StorageError::Busy);
+    }
+    #[cfg(windows)]
     if err.kind() == std::io::ErrorKind::PermissionDenied
         && std::fs::metadata(path)
             .err()
@@ -295,6 +306,31 @@ fn map_wal_io_err(path: &Path, err: std::io::Error) -> WalError {
 }
 
 impl CachedWalFile {
+    fn probe_header(&mut self, file_len: u64) -> Result<WalHeaderProbe, WalError> {
+        let mut buf = [0_u8; WAL_HEADER_SIZE];
+        self.file.seek(SeekFrom::Start(0))?;
+        wp_wal_read();
+        let mut total = 0;
+        while total < buf.len() {
+            match self.file.read(&mut buf[total..]) {
+                Ok(0) => break,
+                Ok(n) => total += n,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(err) => return Err(WalError::Io(err)),
+            }
+        }
+        let header = if total == WAL_HEADER_SIZE {
+            Some(buf)
+        } else {
+            None
+        };
+        Ok(WalHeaderProbe {
+            exists: true,
+            file_len,
+            header,
+        })
+    }
+
     fn open_for_read(path: &Path) -> Result<Option<Self>, WalError> {
         wp_wal_open();
         match OpenOptions::new().read(true).write(true).open(path) {
@@ -518,6 +554,32 @@ impl WalStore for FileWalStore {
         }
     }
 
+    #[cfg(windows)]
+    fn inspect_live_header(&self) -> Result<WalHeaderProbe, WalError> {
+        {
+            let mut guard = self
+                .file
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(cached) = guard.as_mut() {
+                // The engine appends and restarts in place. A mode switch
+                // truncates the old file before unlink, so resolve the path
+                // again for short files. Never trust the previous length.
+                wp_wal_stat();
+                let file_len = cached
+                    .file
+                    .metadata()
+                    .map_err(|err| map_wal_io_err(&self.path, err))?
+                    .len();
+                if file_len >= WAL_HEADER_SIZE as u64 {
+                    cached.cached_len = Some(file_len);
+                    return cached.probe_header(file_len);
+                }
+            }
+        }
+        self.inspect_header()
+    }
+
     fn inspect_header(&self) -> Result<WalHeaderProbe, WalError> {
         wp_wal_stat();
         let meta = match std::fs::metadata(&self.path) {
@@ -558,6 +620,18 @@ impl WalStore for FileWalStore {
             *guard = None;
         }
 
+        // A cold probe or a changed base may refer to a replacement file.
+        // Reopen by name, carrying any directory-sync debt from an earlier
+        // synchronous=OFF creation. Leave the old state intact on I/O error.
+        #[cfg(windows)]
+        if let Some(previous) = guard.as_ref() {
+            let mut replacement = CachedWalFile::open_for_read(&self.path)?;
+            if let Some(next) = replacement.as_mut() {
+                next.needs_dir_sync = previous.needs_dir_sync;
+            }
+            *guard = replacement;
+        }
+
         if file_len < header_size_u64 {
             return Ok(WalHeaderProbe {
                 exists: true,
@@ -574,28 +648,7 @@ impl WalStore for FileWalStore {
             });
         };
 
-        let mut buf = [0_u8; WAL_HEADER_SIZE];
-        cached.file.seek(SeekFrom::Start(0))?;
-        wp_wal_read();
-        let mut total = 0;
-        while total < buf.len() {
-            match cached.file.read(&mut buf[total..]) {
-                Ok(0) => break,
-                Ok(n) => total += n,
-                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(err) => return Err(WalError::Io(err)),
-            }
-        }
-        let header = if total == WAL_HEADER_SIZE {
-            Some(buf)
-        } else {
-            None
-        };
-        Ok(WalHeaderProbe {
-            exists: true,
-            file_len,
-            header,
-        })
+        cached.probe_header(file_len)
     }
 
     fn read_frame_payload_into(

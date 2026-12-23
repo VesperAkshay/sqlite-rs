@@ -22,7 +22,9 @@ fn temp_db_path(name: &str) -> PathBuf {
 }
 
 fn cleanup(db_path: &Path) {
-    for suffix in ["", "-journal", "-wal", "-shm", "-wal-lck"] {
+    for suffix in [
+        "", "-journal", "-wal", "-shm", "-wal-lck", "-pen-lck", "-res-lck",
+    ] {
         let mut os = db_path.as_os_str().to_os_string();
         os.push(suffix);
         let _ = std::fs::remove_file(PathBuf::from(os));
@@ -77,6 +79,17 @@ fn mp_worker_entrypoint() {
     let arg = std::env::var("SQLITE_RS_MP_ARG").unwrap_or_default();
 
     match role.as_str() {
+        "mutate" => {
+            let mut db = Database::open(&db_path).unwrap();
+            db.execute("PRAGMA wal_autocheckpoint = 0;").unwrap();
+            for sql in arg.split_terminator(';') {
+                if sql.starts_with("PRAGMA wal_checkpoint") {
+                    assert_eq!(db.query(sql).unwrap().rows[0][0], Value::Integer(0));
+                } else {
+                    db.execute(sql).unwrap();
+                }
+            }
+        }
         "pin_reader" => {
             let mut db = Database::open(&db_path).unwrap();
             let mut tx = db.begin_deferred().unwrap();
@@ -192,6 +205,53 @@ fn read_line_matching(reader: &mut BufReader<std::process::ChildStdout>, expecte
             return;
         }
     }
+}
+
+#[test]
+fn prepared_reader_sees_external_commits_checkpoints_and_schema_changes() {
+    let path = temp_db_path("prepared_refresh");
+    let mut db = Database::create(&path, PageSize::new(4096).unwrap()).unwrap();
+    db.execute("PRAGMA journal_mode=WAL;").unwrap();
+    db.execute("PRAGMA wal_autocheckpoint=0;").unwrap();
+    db.execute("CREATE TABLE t(id INTEGER PRIMARY KEY,k INTEGER);")
+        .unwrap();
+    db.execute("CREATE INDEX by_k ON t(k);").unwrap();
+    db.execute("INSERT INTO t VALUES(1,7);").unwrap();
+    let mut stmt = db.prepare("SELECT * FROM t WHERE k=?1;").unwrap();
+    stmt.bind(1, 7).unwrap();
+    let mut sibling = Database::open(&path).unwrap();
+    let mut second = sibling.prepare("SELECT * FROM t WHERE k=?1;").unwrap();
+    second.bind(1, 7).unwrap();
+    let mut check = |id, extra| {
+        let result = db.query_prepared(&mut stmt).unwrap();
+        let mut expected = vec![Value::Integer(id), Value::Integer(7)];
+        if extra {
+            expected.push(Value::Integer(42));
+        }
+        assert_eq!(result.rows, vec![expected]);
+        assert_eq!(sibling.query_prepared(&mut second).unwrap(), result);
+    };
+    let mutate = |sql| assert!(spawn_worker("mutate", &path, sql).wait().unwrap().success());
+    let wal = PathBuf::from(format!("{}-wal", path.display()));
+    let salt = || std::fs::read(&wal).unwrap()[16..24].to_vec();
+    check(1, false);
+    let first = salt();
+    mutate("INSERT INTO t VALUES(2,7);DELETE FROM t WHERE id=1;");
+    check(2, false);
+    assert_eq!(salt(), first);
+    mutate("PRAGMA wal_checkpoint(RESTART);INSERT INTO t VALUES(3,7);DELETE FROM t WHERE id=2;");
+    check(3, false);
+    assert_ne!(salt(), first);
+    mutate("INSERT INTO t VALUES(4,7);DELETE FROM t WHERE id=3;PRAGMA wal_checkpoint(TRUNCATE);");
+    check(4, false);
+    assert_eq!(wal.metadata().unwrap().len(), 0);
+    mutate("ALTER TABLE t ADD COLUMN v INTEGER DEFAULT 42;");
+    check(4, true);
+    mutate("CREATE INDEX by_k_v ON t(k,v);UPDATE t SET k=8;INSERT INTO t VALUES(5,7,42);");
+    check(5, true);
+    drop(sibling);
+    drop(db);
+    cleanup(&path);
 }
 
 #[test]

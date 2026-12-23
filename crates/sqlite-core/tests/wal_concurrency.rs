@@ -22,11 +22,60 @@ fn temp_db_path(name: &str) -> PathBuf {
 }
 
 fn cleanup(db_path: &Path) {
-    for suffix in ["", "-journal", "-wal", "-shm", "-wal-lck"] {
+    for suffix in [
+        "", "-journal", "-wal", "-shm", "-wal-lck", "-pen-lck", "-res-lck",
+    ] {
         let mut os = db_path.as_os_str().to_os_string();
         os.push(suffix);
         let _ = std::fs::remove_file(PathBuf::from(os));
     }
+}
+
+#[test]
+fn prepared_plan_tracks_schema_changes_from_another_connection() {
+    let path = temp_db_path("plan_refresh");
+    let mut writer = Database::create(&path, PageSize::new(4096).unwrap()).unwrap();
+    writer.execute("PRAGMA journal_mode=WAL;").unwrap();
+    writer
+        .execute("CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER);")
+        .unwrap();
+    writer.execute("INSERT INTO t VALUES(1,7);").unwrap();
+    let mut reader = Database::open(&path).unwrap();
+    let mut stmt = reader.prepare("SELECT * FROM t WHERE k=?1;").unwrap();
+    stmt.bind(1, 7).unwrap();
+    let first = reader.query_prepared(&mut stmt).unwrap();
+    writer.execute("CREATE INDEX by_k ON t(k);").unwrap();
+    #[cfg(feature = "write-profile")]
+    sqlite_core::__internal::write_profile::reset_write_profile();
+    assert_eq!(reader.query_prepared(&mut stmt).unwrap(), first);
+    #[cfg(feature = "write-profile")]
+    {
+        let p = sqlite_core::__internal::write_profile::snapshot_write_profile();
+        assert_eq!(p.plan_calls, 1);
+        assert_eq!(p.read_path.reloads, 1);
+        sqlite_core::__internal::write_profile::reset_write_profile();
+        assert_eq!(reader.query_prepared(&mut stmt).unwrap(), first);
+        let warm = sqlite_core::__internal::write_profile::snapshot_write_profile();
+        assert_eq!(warm.plan_calls, 0);
+        assert_eq!(warm.read_path.reloads, 0);
+        assert_eq!(warm.read_path.full_scans, 0);
+        assert_eq!(warm.read_path.incremental_scans, 0);
+    }
+    writer
+        .execute("ALTER TABLE t ADD COLUMN extra TEXT DEFAULT 'new';")
+        .unwrap();
+    let after = reader.query_prepared(&mut stmt).unwrap();
+    assert_eq!(
+        after.rows,
+        vec![vec![
+            Value::Integer(1),
+            Value::Integer(7),
+            Value::Text("new".into())
+        ]]
+    );
+    drop(reader);
+    drop(writer);
+    cleanup(&path);
 }
 
 #[test]

@@ -673,6 +673,8 @@ fn run_read_workload(db: &mut BenchDb, kind: WorkloadKind) -> Vec<RunSample> {
         let mut dbl_a = 0.0_f64;
         let mut dbl_b = 0.0_f64;
 
+        #[cfg(feature = "write-profile")]
+        let cache_before = db.cache_stats();
         let io_before = db.io_stats();
         #[cfg(feature = "write-profile")]
         sqlite_core::__internal::write_profile::reset_write_profile();
@@ -745,7 +747,13 @@ fn run_read_workload(db: &mut BenchDb, kind: WorkloadKind) -> Vec<RunSample> {
         let wall_ns = started.elapsed().as_nanos();
         let io_after = db.io_stats();
         #[cfg(feature = "write-profile")]
-        let profile = sqlite_core::__internal::write_profile::snapshot_write_profile();
+        let profile = {
+            let mut p = sqlite_core::__internal::write_profile::snapshot_write_profile();
+            let cache = db.cache_stats();
+            p.read_path.hits = cache.hits - cache_before.hits;
+            p.read_path.misses = cache.misses - cache_before.misses;
+            p
+        };
 
         let verify_note = match kind {
             WorkloadKind::PreparedIndexedPointX200 => {
@@ -947,6 +955,25 @@ fn main() {
             s.median.io.journal_bytes,
             s.median.verify_note
         );
+        #[cfg(feature = "write-profile")]
+        if matches!(
+            kind,
+            WorkloadKind::PreparedIndexedPointX200 | WorkloadKind::InnerJoinIndexed
+        ) {
+            let p = &s.median.profile;
+            println!(
+                "READ {} ns={} bind={} replan={} wal_open={} wal_stat={} wal_read={} base_headers={} {:?}",
+                kind.name(),
+                s.median.wall_ns,
+                p.bind_ns,
+                p.plan_calls,
+                p.wal_open_calls,
+                p.wal_stat_calls,
+                p.wal_read_calls,
+                p.base_header_validations,
+                p.read_path
+            );
+        }
         telemetry_rows.push((kind, s));
     }
 

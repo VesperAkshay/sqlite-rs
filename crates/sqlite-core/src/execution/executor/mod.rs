@@ -191,6 +191,8 @@ impl SchemaState {
         validation_cookie: Option<[u8; 4]>,
     ) -> Result<(), EngineError> {
         if validation_cookie != self.loaded_schema_cookie || self.loaded_schema_cookie.is_none() {
+            #[cfg(feature = "write-profile")]
+            sqlite_types::write_profile::with_write_profile_mut(|p| p.read_path.reloads += 1);
             self.catalog = Catalog::load_from_pager(pager)?;
             self.stats = self.catalog.load_stats_from_pager(pager)?;
             self.loaded_schema_cookie = validation_cookie;

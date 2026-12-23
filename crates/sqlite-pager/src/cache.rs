@@ -1104,6 +1104,8 @@ impl PageCache {
             }
         }
         if let Some((p1, wal_frame, p1_bytes)) = extra_p1 {
+            // A patched Page 1 supersedes any pre-patch dirty copy.
+            self.dirty.remove(&p1);
             let key = CacheKey {
                 page_id: p1,
                 wal_frame,

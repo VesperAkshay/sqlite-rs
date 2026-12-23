@@ -355,6 +355,8 @@ pub fn sync_parent_dir(_path: &Path) -> Result<(), StorageError> {
 pub struct DatabaseFile {
     file: Mutex<File>,
     lock_file: File,
+    #[cfg(windows)]
+    pending_probe: Option<File>,
     wal_lck_file: Mutex<Option<File>>,
     #[cfg(unix)]
     wal_lck_dev_ino: Mutex<Option<(u64, u64)>>,
@@ -458,6 +460,8 @@ impl DatabaseFile {
         }
         let mut header_bytes = [0_u8; 100];
         file.seek(SeekFrom::Start(0))?;
+        #[cfg(feature = "write-profile")]
+        sqlite_types::write_profile::with_write_profile_mut(|p| p.read_path.file_reads += 1);
         file.read_exact(&mut header_bytes)?;
         let (header, usable_size) = decode_database_header_with_file_len(&header_bytes, file_len)?;
         if header.forces_read_only() {
@@ -495,6 +499,8 @@ impl DatabaseFile {
             return Ok(Self {
                 file: Mutex::new(file),
                 lock_file,
+                #[cfg(windows)]
+                pending_probe: None,
                 wal_lck_file: Mutex::new(None),
                 #[cfg(unix)]
                 wal_lck_dev_ino: Mutex::new(None),
@@ -558,6 +564,8 @@ impl DatabaseFile {
         Ok(Self {
             file: Mutex::new(file),
             lock_file,
+            #[cfg(windows)]
+            pending_probe: None,
             wal_lck_file: Mutex::new(None),
             #[cfg(unix)]
             wal_lck_dev_ino: Mutex::new(None),
@@ -673,6 +681,8 @@ impl Drop for DatabaseFile {
             self.lock_handle_id,
             LockLevel::Unlocked,
             Some(&self.lock_file),
+            #[cfg(windows)]
+            None,
         );
         let lck_guard = self
             .wal_lck_file
@@ -715,6 +725,8 @@ impl PageStore for DatabaseFile {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         file.seek(SeekFrom::Start(offset))?;
+        #[cfg(feature = "write-profile")]
+        sqlite_types::write_profile::with_write_profile_mut(|p| p.read_path.file_reads += 1);
         file.read_exact(buf)?;
         Ok(())
     }
@@ -734,6 +746,8 @@ impl PageStore for DatabaseFile {
         }
         let mut window = [0_u8; 20];
         file.seek(SeekFrom::Start(24))?;
+        #[cfg(feature = "write-profile")]
+        sqlite_types::write_profile::with_write_profile_mut(|p| p.read_path.file_reads += 1);
         file.read_exact(&mut window)?;
         Ok(Some((window, file_len)))
     }
@@ -770,9 +784,13 @@ impl LockableStore for DatabaseFile {
             self.lock_handle_id,
             target,
             Some(&self.lock_file),
+            #[cfg(windows)]
+            Some(&mut self.pending_probe),
         )?;
         self.lock_level = new_level;
         if target >= LockLevel::Shared {
+            #[cfg(feature = "write-profile")]
+            let header_at = std::time::Instant::now();
             if let Err(err) = self.refresh_header() {
                 let recovery_or_wal_active = match &self.lock_key {
                     LockKey::File(db_path) => {
@@ -793,12 +811,18 @@ impl LockableStore for DatabaseFile {
                         self.lock_handle_id,
                         prev_level,
                         Some(&self.lock_file),
+                        #[cfg(windows)]
+                        None,
                     ) {
                         self.lock_level = rolled_back;
                     }
                     return Err(err);
                 }
             }
+            #[cfg(feature = "write-profile")]
+            sqlite_types::write_profile::with_write_profile_mut(|p| {
+                p.read_path.header_ns += header_at.elapsed().as_nanos();
+            });
         } else if target == LockLevel::Unlocked {
             self.cached_version_window = None;
         }
@@ -1179,6 +1203,8 @@ impl Drop for MemoryPageStore {
             self.lock_handle_id,
             LockLevel::Unlocked,
             None,
+            #[cfg(windows)]
+            None,
         );
     }
 }
@@ -1368,7 +1394,14 @@ impl LockableStore for MemoryPageStore {
     }
 
     fn acquire_lock(&mut self, target: LockLevel) -> Result<(), StorageError> {
-        let new_level = transition_lock(&self.lock_key, self.lock_handle_id, target, None)?;
+        let new_level = transition_lock(
+            &self.lock_key,
+            self.lock_handle_id,
+            target,
+            None,
+            #[cfg(windows)]
+            None,
+        )?;
         self.lock_level = new_level;
         if target >= LockLevel::Shared {
             let guard = self

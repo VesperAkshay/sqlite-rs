@@ -204,6 +204,9 @@ impl<S: WritablePageStore> Pager<S> {
             if let Some((_, p1_arc)) = dirty.iter_mut().find(|(id, _)| *id == p1) {
                 let p1_data = Arc::make_mut(p1_arc);
                 patch_header_bytes(p1_data, logical_count, bump_counter, bump_schema_cookie);
+                // make_mut detached the committed header from the dirty cache.
+                // Promote the exact bytes written to WAL, including the new cookie.
+                extra_p1_buf = Some(Arc::clone(p1_arc));
             } else {
                 let mut p1_buf = self.read_committed_page_for_wal(p1, wal_index, wal_store)?;
                 patch_header_bytes(&mut p1_buf, logical_count, bump_counter, bump_schema_cookie);
