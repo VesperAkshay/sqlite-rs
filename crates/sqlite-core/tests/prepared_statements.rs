@@ -810,3 +810,133 @@ fn differential_in_list_limit_offset_types_injection_and_atomicity() {
     remove_db_files(&rust_path);
     remove_db_files(&sqlite_path);
 }
+
+#[test]
+fn prepared_insert_replans_after_schema_changes_and_recovers_after_errors() {
+    let mut db = Database::open_memory(PageSize::new(4096).unwrap()).unwrap();
+    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT NOT NULL)")
+        .unwrap();
+    db.execute("CREATE TABLE audit (v TEXT)").unwrap();
+    let mut insert = db.prepare("INSERT INTO t(v,id) VALUES (?2,?1)").unwrap();
+    db.with_transaction(|tx| {
+        insert.bind(1,1_i64)?;
+        insert.bind(2,"one")?;
+        tx.execute_prepared(&mut insert)?;
+        tx.execute("CREATE UNIQUE INDEX by_v ON t(v)")?;
+        insert.bind(1,2_i64)?;
+        assert!(tx.execute_prepared(&mut insert).is_err());
+        insert.clear_bindings();
+        insert.bind(1,2_i64)?;
+        assert!(tx.execute_prepared(&mut insert).is_err());
+        insert.bind(2,"two")?;
+        tx.execute_prepared(&mut insert)?;
+        tx.execute("SAVEPOINT s")?;
+        insert.bind(1,3_i64)?;
+        insert.bind(2,"three")?;
+        tx.execute_prepared(&mut insert)?;
+        tx.execute("ROLLBACK TO s")?;
+        tx.execute("RELEASE s")?;
+        tx.execute("ALTER TABLE t ADD COLUMN extra INT DEFAULT 7")?;
+        tx.execute_prepared(&mut insert)?;
+        tx.execute("CREATE TRIGGER log_insert AFTER INSERT ON t BEGIN INSERT INTO audit VALUES (NEW.v); END;")?;
+        insert.bind(1,4_i64)?;
+        insert.bind(2,"four")?;
+        tx.execute_prepared(&mut insert)?;
+        Ok(())
+    }).unwrap();
+    assert_eq!(
+        format_rows_as_list(
+            &db.query("SELECT id,v,extra FROM t ORDER BY id")
+                .unwrap()
+                .rows
+        ),
+        "1|one|7\n2|two|7\n3|three|7\n4|four|7\n"
+    );
+    assert_eq!(
+        format_rows_as_list(&db.query("SELECT v FROM audit").unwrap().rows),
+        "four\n"
+    );
+    assert_eq!(
+        format_rows_as_list(&db.query("PRAGMA integrity_check").unwrap().rows),
+        "ok\n"
+    );
+}
+
+#[test]
+fn prepared_insert_checks_and_foreign_keys_preserve_prior_rows() {
+    let mut db = Database::open_memory(PageSize::new(4096).unwrap()).unwrap();
+    db.execute("PRAGMA foreign_keys = ON").unwrap();
+    db.execute("CREATE TABLE parent(id INTEGER PRIMARY KEY)")
+        .unwrap();
+    db.execute("INSERT INTO parent VALUES (1)").unwrap();
+    db.execute("CREATE TABLE child(id INTEGER PRIMARY KEY AUTOINCREMENT, pid INTEGER REFERENCES parent(id), v INTEGER CHECK(v > 0))").unwrap();
+    let mut stmt = db
+        .prepare("INSERT INTO child(pid,v) VALUES (?1,?2)")
+        .unwrap();
+    db.with_transaction(|tx| {
+        for (pid, v, ok) in [
+            (1_i64, 5_i64, true),
+            (2, 6, false),
+            (1, -1, false),
+            (1, 7, true),
+        ] {
+            stmt.bind(1, pid)?;
+            stmt.bind(2, v)?;
+            assert_eq!(tx.execute_prepared(&mut stmt).is_ok(), ok);
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        format_rows_as_list(&db.query("SELECT id,v FROM child ORDER BY id").unwrap().rows),
+        "1|5\n2|7\n"
+    );
+}
+
+#[test]
+fn bound_insert_reuses_affinities_and_index_buffers_across_rebindings() {
+    let mut db = Database::open_memory(PageSize::new(4096).unwrap()).unwrap();
+    db.execute("CREATE TABLE t (v TEXT, id INTEGER PRIMARY KEY, n INTEGER)")
+        .unwrap();
+    db.execute("CREATE INDEX by_text ON t(v COLLATE NOCASE, id DESC)")
+        .unwrap();
+    db.execute("CREATE UNIQUE INDEX by_number ON t(n)").unwrap();
+    db.with_transaction(|tx| {
+        #[cfg(feature = "write-profile")]
+        sqlite_core::__internal::write_profile::reset_write_profile();
+        let mut stmt = tx.prepare("INSERT INTO t(id, n, v) VALUES (?2, ?1, ?1)")?;
+        for i in 1_i64..=100 {
+            stmt.bind(1, format!("{i:04}"))?;
+            stmt.bind(2, i)?;
+            tx.execute_prepared(&mut stmt)?;
+        }
+        #[cfg(feature = "write-profile")]
+        {
+            let p = sqlite_core::__internal::write_profile::snapshot_write_profile();
+            assert_eq!(p.row_buffers, 5);
+            assert_eq!(p.table_btree_calls, 100);
+            assert_eq!(p.index_btree_calls, 200);
+        }
+        stmt.bind(2, 101_i64)?;
+        assert!(tx.execute_prepared(&mut stmt).is_err());
+        stmt.bind(1, 101_i64)?;
+        tx.execute_prepared(&mut stmt)?;
+        stmt.clear_bindings();
+        stmt.bind(1, "free")?;
+        tx.execute_prepared(&mut stmt)?;
+        Ok(())
+    })
+    .unwrap();
+    let rows = db
+        .query("SELECT v,id,n,typeof(v),typeof(n) FROM t WHERE id >= 100 ORDER BY id")
+        .unwrap()
+        .rows;
+    assert_eq!(
+        format_rows_as_list(&rows),
+        "0100|100|100|text|integer\n101|101|101|text|integer\nfree|102|free|text|text\n"
+    );
+    assert_eq!(
+        format_rows_as_list(&db.query("PRAGMA integrity_check").unwrap().rows),
+        "ok\n"
+    );
+}

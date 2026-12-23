@@ -506,6 +506,8 @@ fn coerce_values_row(
     row_exprs: &[Option<Expr>],
     params: &[Value],
 ) -> Result<Vec<Value>, EngineError> {
+    #[cfg(feature = "write-profile")]
+    sqlite_types::write_profile::with_write_profile_mut(|p| p.row_buffers += 1);
     let mut coerced = Vec::with_capacity(schema.columns.len());
     for (col_idx, (col, maybe_expr)) in schema.columns.iter().zip(row_exprs).enumerate() {
         let raw_val = match maybe_expr {
@@ -1605,12 +1607,18 @@ where
     } else {
         tx.max_table_rowid(target.schema.root_page)?
     };
+    #[cfg(feature = "write-profile")]
+    let stage_start = std::time::Instant::now();
     let mut autoinc = AutoincState::prepare(tx, None, &target.schema, highest_existing)?;
     let mut next_auto_rowid = if let Some(ref ai) = autoinc {
         ai.next_auto_rowid()
     } else {
         highest_existing.unwrap_or(0).checked_add(1)
     };
+    #[cfg(feature = "write-profile")]
+    sqlite_types::write_profile::with_write_profile_mut(|p| {
+        p.autoinc_ns += stage_start.elapsed().as_nanos();
+    });
     let mut batch_rowids = if !target.schema.without_rowid && row_count > 1 {
         Some(HashSet::with_capacity(row_count))
     } else {
@@ -1630,7 +1638,13 @@ where
     let mut row_op_ranges = use_per_row_abort.then(|| Vec::with_capacity(row_count));
 
     for row_idx in 0..row_count {
+        #[cfg(feature = "write-profile")]
+        let stage_start = std::time::Instant::now();
         let mut coerced = eval_row(row_idx)?;
+        #[cfg(feature = "write-profile")]
+        sqlite_types::write_profile::with_write_profile_mut(|p| {
+            p.values_ns += stage_start.elapsed().as_nanos();
+        });
         let rowid = if target.schema.without_rowid {
             0
         } else {
@@ -1681,12 +1695,18 @@ where
             rowid
         };
 
+        #[cfg(feature = "write-profile")]
+        let stage_start = std::time::Instant::now();
         finalize_and_validate_insert_row(
             &target.schema,
             target.rowid_alias_idx,
             rowid,
             &mut coerced,
         )?;
+        #[cfg(feature = "write-profile")]
+        sqlite_types::write_profile::with_write_profile_mut(|p| {
+            p.constraints_ns += stage_start.elapsed().as_nanos();
+        });
         if !target.schema.without_rowid {
             last_inserted_rowid = Some(rowid);
             if let Some(ref mut ai) = autoinc {
@@ -1694,7 +1714,13 @@ where
             }
         }
         let op_start = ops.len();
+        #[cfg(feature = "write-profile")]
+        let stage_start = std::time::Instant::now();
         push_insert_row_ops(target, rowid, coerced, ops)?;
+        #[cfg(feature = "write-profile")]
+        sqlite_types::write_profile::with_write_profile_mut(|p| {
+            p.mutations_ns += stage_start.elapsed().as_nanos();
+        });
         if let Some(ref mut ranges) = row_op_ranges {
             ranges.push((rowid, op_start, ops.len()));
         }
@@ -1850,6 +1876,10 @@ pub(super) fn push_insert_row_ops(
         });
         return Ok(());
     }
+    #[cfg(feature = "write-profile")]
+    sqlite_types::write_profile::with_write_profile_mut(|p| {
+        p.row_buffers += 2 * target.indexes.len() as u64;
+    });
     let table_op_idx = ops.len();
     ops.push(BtreeMutation::TableInsert {
         root_page: target.schema.root_page,

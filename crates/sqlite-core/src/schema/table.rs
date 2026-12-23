@@ -441,6 +441,8 @@ pub struct TableSchema {
     pub strict: bool,
     /// Whether `WITHOUT ROWID` clustered primary-key mode is enabled.
     pub without_rowid: bool,
+    /// Validated at schema construction, including reloads after DDL.
+    pub(crate) autoincrement: bool,
     /// Precomputed `WITHOUT ROWID` physical layout (present iff `without_rowid == true`).
     pub(crate) without_rowid_layout: Option<crate::schema::without_rowid::WithoutRowidLayout>,
     /// Topologically sorted indices of generated columns (`VIRTUAL` and `STORED`).
@@ -734,7 +736,8 @@ impl TableSchema {
                 }
             }
         }
-        if !autoinc_indices.is_empty() {
+        let autoincrement = !autoinc_indices.is_empty();
+        if autoincrement {
             if without_rowid {
                 return Err(SchemaError::InvalidTableDefinition(
                     "AUTOINCREMENT not allowed on WITHOUT ROWID tables".to_owned(),
@@ -759,6 +762,7 @@ impl TableSchema {
             foreign_keys,
             strict,
             without_rowid,
+            autoincrement,
             without_rowid_layout: None,
             gen_eval_order,
             raw_sql,
@@ -950,14 +954,8 @@ impl TableSchema {
 
     /// Returns `true` if this table has an `INTEGER PRIMARY KEY AUTOINCREMENT` column.
     #[must_use]
-    pub fn has_autoincrement(&self) -> bool {
-        if self.without_rowid {
-            return false;
-        }
-        let Ok(Statement::CreateTable { columns, .. }) = parse_statement(&self.raw_sql) else {
-            return false;
-        };
-        columns.iter().any(|col| col.autoincrement)
+    pub const fn has_autoincrement(&self) -> bool {
+        self.autoincrement
     }
 
     /// Returns `true` if any column in this table is `VIRTUAL` generated.

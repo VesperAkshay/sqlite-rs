@@ -98,6 +98,10 @@ impl<S: WritablePageStore> Pager<S> {
         }
 
         wal_store.write_frames_at(start_frame, page_size, &self.wal_frame_buf)?;
+        #[cfg(feature = "write-profile")]
+        sqlite_types::write_profile::with_write_profile_mut(|p| {
+            p.wal_frames += (self.wal_frame_buf.len() / frame_stride) as u64;
+        });
 
         let count_u32 = u32::try_from(evict_pairs.len()).map_err(|_| WalError::InvalidFrame)?;
         let next_frame = start_frame
@@ -295,6 +299,11 @@ impl<S: WritablePageStore> Pager<S> {
         let write_t0 = std::time::Instant::now();
         wal_store.write_frames_at(start_frame, page_size, &self.wal_frame_buf)?;
         #[cfg(feature = "write-profile")]
+        sqlite_types::write_profile::with_write_profile_mut(|p| {
+            p.wal_frames += (self.wal_frame_buf.len() / frame_stride) as u64;
+        });
+
+        #[cfg(feature = "write-profile")]
         let write_ns = write_t0.elapsed().as_nanos();
 
         #[cfg(feature = "write-profile")]
@@ -446,6 +455,11 @@ impl<S: WritablePageStore> Pager<S> {
         }
 
         wal_store.write_frames_at(start_frame, page_size, &self.wal_frame_buf)?;
+        #[cfg(feature = "write-profile")]
+        sqlite_types::write_profile::with_write_profile_mut(|p| {
+            p.wal_frames += (self.wal_frame_buf.len() / frame_stride) as u64;
+        });
+
         if sync_mode.sync_wal_on_commit() {
             wal_store.sync()?;
         }

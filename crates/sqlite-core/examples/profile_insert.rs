@@ -1,5 +1,7 @@
 //! Write-path profiler and baseline harness for `sqlite-rs` (Milestone N3.3).
 //!
+//! Append -- --wal to select WAL/NORMAL instead of DELETE/FULL.
+//!
 //! Run uninstrumented for official release baseline timings:
 //! ```sh
 //! cargo run --locked --offline --release -p sqlite-core --example profile_insert
@@ -224,10 +226,15 @@ fn run_prepared_delete(db: &mut BenchDb) {
     .expect("commit delete tx");
 }
 
-fn run_single_sample(kind: WorkloadKind, iter: usize, adhoc_sql: &str) -> RunSample {
+fn run_single_sample(kind: WorkloadKind, iter: usize, adhoc_sql: &str, wal: bool) -> RunSample {
     let tmp = TempDbDir::new(kind.name(), iter);
     let page_size = PageSize::new(4096).expect("valid page size");
     let mut db = Database::create(&tmp.db_path, page_size).expect("create temp db");
+    if wal {
+        db.query("PRAGMA journal_mode = WAL").expect("enable WAL");
+        db.execute("PRAGMA synchronous = NORMAL")
+            .expect("set synchronous");
+    }
     setup_items_schema(&mut db, kind.index_count());
     if matches!(
         kind,
@@ -301,6 +308,17 @@ fn print_commit_breakdown(
             (v as f64) * 100.0 / (total_ns as f64)
         }
     };
+    if p.wal_frames > 0 {
+        println!(
+            "  WAL commit (ms)            : total={:.3} pack={:.3} write={:.3} sync={:.3} frames={}",
+            ns_to_ms(p.commit_total_ns),
+            ns_to_ms(p.wal_pack_checksum_ns),
+            ns_to_ms(p.wal_write_frames_ns),
+            ns_to_ms(p.wal_sync_ns),
+            p.wal_frames
+        );
+        return;
+    }
     let db_flush_sum = p.db_alloc_ns + p.db_write_ns + p.db_sync_ns;
     let commit_known = p.commit_lock_ns
         + p.journal_write_ns
@@ -475,6 +493,30 @@ fn print_profile_breakdown(kind: WorkloadKind, sample: &RunSample, min_ns: u128,
         ns_to_ms(p.bind_ns),
         ns_to_ms(p.reset_ns)
     );
+    if p.row_buffers != 0 {
+        let us = |ns| ns_to_ms(ns) * 1000.0 / ROW_COUNT as f64;
+        println!(
+            "  Insert (us/row)            : dispatch={:.3} bind={:.3} autoinc={:.3} values={:.3} constraints={:.3} mutations={:.3}",
+            us(p.dispatch_ns),
+            us(p.bind_ns),
+            us(p.autoinc_ns),
+            us(p.values_ns),
+            us(p.constraints_ns),
+            us(p.mutations_ns)
+        );
+        println!(
+            "  Batch counters             : row_buffers={} table_descents={} index_descents={} page_lookups={} page_clones={} dirty_copies={}",
+            p.row_buffers,
+            p.table_descents,
+            p.index_descents,
+            p.page_lookups,
+            p.page_clones,
+            p.dirty_copies
+        );
+    }
+    if std::env::var_os("SQLITE_RS_PROFILE_RAW").is_some() {
+        println!("PROFILE {} wall_ns={total_ns} {p:?}", kind.name());
+    }
     print_mutation_breakdown(p, total_ns);
     print_commit_breakdown(p, &sample.io, total_ns);
     println!(
@@ -485,6 +527,11 @@ fn print_profile_breakdown(kind: WorkloadKind, sample: &RunSample, min_ns: u128,
 }
 
 fn main() {
+    let wal = std::env::args().skip(1).any(|arg| arg == "--wal");
+    println!(
+        "journal/sync = {}",
+        if wal { "WAL/NORMAL" } else { "DELETE/FULL" }
+    );
     let mode = if cfg!(feature = "write-profile") {
         "instrumented (write-profile)"
     } else {
@@ -505,11 +552,11 @@ fn main() {
     let mut medians = Vec::new();
     for kind in WorkloadKind::ALL {
         for w in 0..WARMUP_RUNS {
-            let _ = run_single_sample(kind, w, &adhoc_sql);
+            let _ = run_single_sample(kind, w, &adhoc_sql, wal);
         }
         let mut samples = Vec::with_capacity(MEASURED_RUNS);
         for r in 0..MEASURED_RUNS {
-            samples.push(run_single_sample(kind, WARMUP_RUNS + r, &adhoc_sql));
+            samples.push(run_single_sample(kind, WARMUP_RUNS + r, &adhoc_sql, wal));
         }
         let (med, min_ns, p95_ns) = median_sample(samples);
         println!(

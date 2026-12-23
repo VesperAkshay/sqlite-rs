@@ -523,6 +523,10 @@ impl PageCache {
             }
             frame.dirty = true;
             frame.validated_freeblocks_usable = None;
+            #[cfg(feature = "write-profile")]
+            sqlite_types::write_profile::with_write_profile_mut(|p| {
+                p.page_clones += u64::from(Arc::strong_count(&frame.data) > 1);
+            });
             return Ok(std::mem::take(Arc::make_mut(&mut frame.data)));
         }
 
@@ -539,6 +543,8 @@ impl PageCache {
         };
         let mut copy = self.alloc_buffer(clean_len);
         if let Some(frame) = self.clean.get(&clean_key) {
+            #[cfg(feature = "write-profile")]
+            sqlite_types::write_profile::with_write_profile_mut(|p| p.page_clones += 1);
             copy.copy_from_slice(&frame.data);
         }
         self.ensure_dirty_capacity(1)?;
@@ -661,6 +667,9 @@ impl PageCache {
         let mut copy = self.alloc_buffer(clean_len);
         if let Some(frame) = self.clean.get(&clean_key) {
             on_first_dirty(page_id, &frame.data);
+            #[cfg(feature = "write-profile")]
+            sqlite_types::write_profile::with_write_profile_mut(|p| p.page_clones += 1);
+
             copy.copy_from_slice(&frame.data);
         }
         self.dirty.insert(

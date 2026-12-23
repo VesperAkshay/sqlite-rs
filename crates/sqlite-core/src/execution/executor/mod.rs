@@ -62,7 +62,9 @@ use crate::sql::{
 };
 use crate::transaction::{ReadTransaction, TransactionManager, WriteTransaction};
 
+mod bound_insert;
 mod database;
+pub(crate) use bound_insert::BoundInsert;
 mod ddl;
 mod dml;
 mod execute;

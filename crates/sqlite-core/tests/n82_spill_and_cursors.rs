@@ -120,7 +120,7 @@ fn make_payload(id: i64, total_len: usize) -> String {
 
 #[test]
 fn tight_max_dirty_pages_spill_and_commit_delete_and_wal() {
-    const ROW_COUNT: i64 = 1_600;
+    const ROW_COUNT: i64 = 2_048;
     const PAYLOAD_LEN: usize = 2_048;
 
     for mode in ["DELETE", "WAL"] {

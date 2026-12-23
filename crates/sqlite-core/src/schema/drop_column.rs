@@ -1285,6 +1285,7 @@ mod tests {
             foreign_keys: vec![],
             strict: false,
             without_rowid: false,
+            autoincrement: false,
             without_rowid_layout: None,
             gen_eval_order: vec![],
             raw_sql: "CREATE TABLE t (a INT)".to_owned(),

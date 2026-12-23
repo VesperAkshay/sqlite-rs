@@ -71,6 +71,30 @@ pub struct ReadProfile {
 /// Thread-local phase timings (`_ns`) and counts collected during `--features write-profile`.
 #[derive(Debug, Clone, Default)]
 pub struct WriteProfileData {
+    /// Prepared schema stamp check and any recompilation inside a write transaction.
+    pub dispatch_ns: u128,
+    /// AUTOINCREMENT detection and next-rowid setup for VALUES.
+    pub autoinc_ns: u128,
+    /// VALUES evaluation and affinity conversion.
+    pub values_ns: u128,
+    /// Row validation including NOT NULL and generated columns.
+    pub constraints_ns: u128,
+    /// Time building mutation arguments and secondary keys.
+    pub mutations_ns: u128,
+    /// Table write searches starting from the root.
+    pub table_descents: u64,
+    /// Index write searches starting from the root.
+    pub index_descents: u64,
+    /// Batch workspace page requests, including dirty hits.
+    pub page_lookups: u64,
+    /// Full undo images taken from already dirty pages.
+    pub dirty_copies: u64,
+    /// Clean-to-dirty and shared dirty buffer copies during batch writes.
+    pub page_clones: u64,
+    /// Frames successfully submitted to the WAL store, including spills.
+    pub wal_frames: u64,
+    /// New table row, index key and spec vectors on plain VALUES paths.
+    pub row_buffers: u64,
     /// Shared read path instrumentation.
     pub read_path: ReadProfile,
     /// Total time spent inside `Database::prepare` / `TransactionSession::prepare`.

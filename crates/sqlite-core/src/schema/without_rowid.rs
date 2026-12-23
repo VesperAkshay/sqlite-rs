@@ -608,6 +608,7 @@ mod tests {
             foreign_keys: Vec::new(),
             strict: false,
             without_rowid: true,
+            autoincrement: false,
             without_rowid_layout: None,
             gen_eval_order: Vec::new(),
             raw_sql: "CREATE TABLE t (a INT, b TEXT, PRIMARY KEY(a, a)) WITHOUT ROWID".to_owned(),

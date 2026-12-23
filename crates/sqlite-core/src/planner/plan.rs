@@ -1966,6 +1966,7 @@ fn synthesized_table_schema(name: &str, columns: Vec<ColumnSchema>) -> TableSche
         foreign_keys: Vec::new(),
         strict: false,
         without_rowid: false,
+        autoincrement: false,
         without_rowid_layout: None,
         gen_eval_order: Vec::new(),
         raw_sql: String::new(),
@@ -2590,6 +2591,7 @@ fn sqlite_schema_virtual_table() -> TableSchema {
         foreign_keys: Vec::new(),
         strict: false,
         without_rowid: false,
+        autoincrement: false,
         without_rowid_layout: None,
         gen_eval_order: Vec::new(),
         raw_sql: "CREATE TABLE sqlite_schema(type text,name text,tbl_name text,rootpage integer,sql text)"

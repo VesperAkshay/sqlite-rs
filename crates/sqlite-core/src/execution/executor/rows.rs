@@ -686,7 +686,7 @@ pub(super) fn ensure_compiled_plan<'a>(
     let PreparedStatement {
         statement, cached, ..
     } = stmt;
-    ensure_compiled_parts(statement, cached, schema, insert_cache)
+    Ok(&ensure_compiled_parts(statement, cached, schema, insert_cache)?.physical)
 }
 
 pub(super) fn ensure_compiled_parts<'a>(
@@ -694,7 +694,7 @@ pub(super) fn ensure_compiled_parts<'a>(
     cached: &'a mut Option<CompiledPreparedPlan>,
     schema: &SchemaState,
     insert_cache: Option<&mut InsertPlanCache>,
-) -> Result<&'a PhysicalPlan, EngineError> {
+) -> Result<&'a mut CompiledPreparedPlan, EngineError> {
     let stamp = schema.stamp();
     let is_fresh = cached.as_ref().is_some_and(|entry| entry.stamp == stamp);
     if !is_fresh {
@@ -746,7 +746,12 @@ pub(super) fn ensure_compiled_parts<'a>(
                 p.plan_calls += 1;
             });
         }
-        *cached = Some(CompiledPreparedPlan { stamp, physical });
+        let insert = super::BoundInsert::compile(&physical, &schema.catalog);
+        *cached = Some(CompiledPreparedPlan {
+            stamp,
+            physical,
+            insert,
+        });
     }
-    Ok(&cached.as_ref().expect("compiled plan populated").physical)
+    Ok(cached.as_mut().expect("compiled plan populated"))
 }

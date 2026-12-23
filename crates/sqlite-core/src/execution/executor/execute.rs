@@ -100,7 +100,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
                     cached,
                     ..
                 } = stmt;
-                let plan = ensure_compiled_parts(statement, cached, &self.schema, None)?;
+                let plan = &ensure_compiled_parts(statement, cached, &self.schema, None)?.physical;
                 #[cfg(feature = "write-profile")]
                 let exec_started = std::time::Instant::now();
                 let res = crate::execution::with_spill_context(spill_config, || {
@@ -192,7 +192,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
                 } = stmt;
                 #[cfg(feature = "write-profile")]
                 let plan_at = std::time::Instant::now();
-                let physical = ensure_compiled_parts(statement, cached, schema, None)?;
+                let physical = &ensure_compiled_parts(statement, cached, schema, None)?.physical;
                 #[cfg(feature = "write-profile")]
                 sqlite_types::write_profile::with_write_profile_mut(|p| {
                     p.read_path.plan_ns += plan_at.elapsed().as_nanos();

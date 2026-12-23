@@ -841,8 +841,15 @@ impl<'db, S: LockableStore + WritablePageStore, J: JournalStore> TransactionSess
             cached,
             ..
         } = stmt;
-        let plan =
+        #[cfg(feature = "write-profile")]
+        let stage_start = std::time::Instant::now();
+        let compiled =
             ensure_compiled_parts(statement, cached, self.schema, Some(&mut self.insert_cache))?;
+        let plan = &compiled.physical;
+        #[cfg(feature = "write-profile")]
+        sqlite_types::write_profile::with_write_profile_mut(|p| {
+            p.dispatch_ns += stage_start.elapsed().as_nanos();
+        });
         match plan {
             PhysicalPlan::TransactionControl(TxControlOp::Begin) => {
                 return Err(EngineError::Execution(
@@ -906,16 +913,24 @@ impl<'db, S: LockableStore + WritablePageStore, J: JournalStore> TransactionSess
         }
         #[cfg(feature = "write-profile")]
         let exec_started = std::time::Instant::now();
-        let res = execute_in_tx_ref(
-            tx,
-            self.schema,
-            self.last_execution_stats,
-            self.session_counters,
-            plan,
-            &mut self.insert_ops,
-            params,
-            self.foreign_keys_enabled,
-        );
+        let res = if let Some(result) = compiled
+            .insert
+            .as_mut()
+            .and_then(|i| i.execute(tx, params, self.session_counters))
+        {
+            result
+        } else {
+            execute_in_tx_ref(
+                tx,
+                self.schema,
+                self.last_execution_stats,
+                self.session_counters,
+                plan,
+                &mut self.insert_ops,
+                params,
+                self.foreign_keys_enabled,
+            )
+        };
         #[cfg(feature = "write-profile")]
         {
             let exec_ns = exec_started.elapsed().as_nanos();

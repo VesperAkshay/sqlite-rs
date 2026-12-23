@@ -256,6 +256,7 @@ pub(super) fn fire_instead_of_triggers<S: LockableStore + WritablePageStore, J: 
         foreign_keys: Vec::new(),
         strict: false,
         without_rowid: false,
+        autoincrement: false,
         without_rowid_layout: None,
         gen_eval_order: Vec::new(),
         raw_sql: String::new(),

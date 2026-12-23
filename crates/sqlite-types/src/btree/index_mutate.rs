@@ -549,21 +549,17 @@ fn compare_workspace_index_cell(
     }
 }
 
-fn binary_search_interior_index_page(
+// Hold one validated page view for the whole search. Overflow reads can
+// change the workspace, so reacquire the view after assembling a payload.
+fn binary_search_index_page(
     staged: &mut dyn BtreeWorkspace,
     page_number: u32,
     cell_count: usize,
     target: IndexSearchKey<'_>,
-    specs: &[IndexColumnSpec],
+    cfg: ProbeCfg<'_>,
     probe: &mut IndexProbeScratch,
 ) -> Result<Result<usize, usize>, BtreeError> {
-    let usable_size = staged.usable_size();
-    let cfg = ProbeCfg {
-        usable_size,
-        is_interior: true,
-        specs,
-        prefix_only: false,
-    };
+    let usable_size = cfg.usable_size;
     let mut low = 0_usize;
     let mut high = cell_count;
     let (mut page_bytes, mut trusted) = staged.current_page_with_trust(page_number)?;
@@ -587,7 +583,7 @@ fn binary_search_interior_index_page(
                     first_overflow_page,
                     total_payload_size,
                     target,
-                    specs,
+                    cfg.specs,
                     false,
                     probe,
                 )?;
@@ -648,17 +644,11 @@ pub(super) fn search_index_leaf(
         specs,
         prefix_only: false,
     };
-    let mut low = 0usize;
-    let mut high = cell_count;
-    while low < high {
-        let mid = low + (high - low) / 2;
-        let ptr = with_trusted_view(staged, page_number, |view| view.cell_pointer(mid))?;
-        match compare_workspace_index_cell(staged, page_number, ptr, target, full_cfg, probe)? {
-            Ordering::Less => high = mid,
-            Ordering::Greater => low = mid + 1,
-            Ordering::Equal => return Ok(Err(mid)),
-        }
-    }
+    let low =
+        match binary_search_index_page(staged, page_number, cell_count, target, full_cfg, probe)? {
+            Ok(idx) => idx,
+            Err(idx) => return Ok(Err(idx)),
+        };
 
     if check_unique {
         let prefix_cfg = ProbeCfg {
@@ -694,6 +684,8 @@ pub(super) fn descend_index_to_leaf(
     target: IndexSearchKey<'_>,
     probe: &mut IndexProbeScratch,
 ) -> Result<(u32, Vec<PathEntry>), BtreeError> {
+    #[cfg(feature = "write-profile")]
+    crate::write_profile::with_write_profile_mut(|p| p.index_descents += 1);
     let usable_size = staged.usable_size();
     let mut path = Vec::new();
     let mut visited = HashSet::new();
@@ -713,12 +705,17 @@ pub(super) fn descend_index_to_leaf(
         match page_type {
             BtreePageType::LeafIndex => return Ok((current_page, path)),
             BtreePageType::InteriorIndex => {
-                let Ok(low) = binary_search_interior_index_page(
+                let Ok(low) = binary_search_index_page(
                     staged,
                     current_page,
                     cell_count,
                     target,
-                    specs,
+                    ProbeCfg {
+                        usable_size,
+                        is_interior: true,
+                        specs,
+                        prefix_only: false,
+                    },
                     probe,
                 )?
                 else {
@@ -1082,12 +1079,18 @@ fn delete_in_index_staged(
                 );
             }
             BtreePageType::InteriorIndex => {
-                let pos = binary_search_interior_index_page(
+                let usable_size = staged.usable_size();
+                let pos = binary_search_index_page(
                     staged,
                     current_page,
                     cell_count,
                     target,
-                    specs,
+                    ProbeCfg {
+                        usable_size,
+                        is_interior: true,
+                        specs,
+                        prefix_only: false,
+                    },
                     &mut probe,
                 )?;
 

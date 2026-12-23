@@ -1930,6 +1930,8 @@ pub(super) fn descend_to_leaf(
     root_page: u32,
     rowid: i64,
 ) -> Result<(u32, Vec<PathEntry>), BtreeError> {
+    #[cfg(feature = "write-profile")]
+    crate::write_profile::with_write_profile_mut(|p| p.table_descents += 1);
     let mut path = Vec::new();
     let mut visited = HashSet::new();
     let mut current_page = root_page;

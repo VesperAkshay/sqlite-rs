@@ -672,10 +672,20 @@ impl IndexWriteCursor {
         {
             let leaf_page = pos.leaf_page;
             let old_cell_count = pos.expected_cell_count;
-            let Ok(insert_idx) =
+            // validate_index_cache checked every byte of a local maximum.
+            // Overflow bounds only validate their prefix. UNIQUE also needs
+            // the adjacent prefix check even when the rowid sorts higher.
+            let max = &pos.max_key_bytes;
+            let insert_idx = if !unique
+                && pos.is_rightmost_leaf
+                && old_cell_count > 0
+                && super::cell::index_local_payload_size(max.len(), usable_size) == max.len()
+                && compare_index_values_to_record(entry, max, specs)? == Ordering::Greater
+            {
+                old_cell_count
+            } else {
                 search_index_leaf(ws, leaf_page, specs, unique, target, &mut probe)?
-            else {
-                return Err(BtreeError::UniqueConstraintFailed);
+                    .map_err(|_| BtreeError::UniqueConstraintFailed)?
             };
 
             let mut cell_body = ws.take_scratch();
@@ -1020,18 +1030,15 @@ fn index_key_in_leaf_bounds(
     if pos.expected_cell_count == 0 {
         return Ok(true);
     }
-    let ord_min = compare_index_values_to_record(entry, &pos.min_key_bytes, specs)?;
-    if ord_min == Ordering::Less {
-        return Ok(pos.is_leftmost_leaf);
+    // A single-leaf root admits every key. An outer edge has no
+    // separator on its open side.
+    if !pos.is_leftmost_leaf
+        && compare_index_values_to_record(entry, &pos.min_key_bytes, specs)? == Ordering::Less
+    {
+        return Ok(false);
     }
-    if ord_min == Ordering::Equal {
-        return Ok(true);
-    }
-    let ord_max = compare_index_values_to_record(entry, &pos.max_key_bytes, specs)?;
-    if ord_max == Ordering::Greater {
-        return Ok(pos.is_rightmost_leaf);
-    }
-    Ok(true)
+    Ok(pos.is_rightmost_leaf
+        || compare_index_values_to_record(entry, &pos.max_key_bytes, specs)? != Ordering::Greater)
 }
 
 fn read_index_leaf_bounds(

@@ -198,6 +198,7 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> WriteTransaction<'_,
             {
                 let total_commit_ns = commit_t0.elapsed().as_nanos();
                 sqlite_types::write_profile::with_write_profile_mut(|p| {
+                    p.commit_total_ns += total_commit_ns;
                     let accounted = p.wal_resolve_stream_ns
                         + p.wal_pack_checksum_ns
                         + p.wal_write_frames_ns

@@ -404,6 +404,9 @@ impl<S: WritablePageStore> PagerBatchWorkspace<'_, S> {
     }
 
     fn ensure_loaded(&mut self, page_num: u32) -> Result<PageId, PagerError> {
+        #[cfg(feature = "write-profile")]
+        sqlite_types::write_profile::with_write_profile_mut(|p| p.page_lookups += 1);
+
         let page_id = PageId::new(page_num).map_err(PagerError::Storage)?;
         if page_num >= self.next_free {
             return Err(PagerError::PageOutOfRange(page_id));
@@ -445,6 +448,10 @@ impl<S: WritablePageStore> PagerBatchWorkspace<'_, S> {
         }
         #[cfg(feature = "write-profile")]
         let undo_t0 = std::time::Instant::now();
+        #[cfg(feature = "write-profile")]
+        sqlite_types::write_profile::with_write_profile_mut(|p| {
+            p.dirty_copies += u64::from(was_dirty);
+        });
         let mut prev_bytes = self.cache.alloc_buffer(self.page_len);
         prev_bytes.copy_from_slice(self.cache.batch_frame_slice(page_id, clean_key)?);
         self.undo.push(BatchUndoOp::FullPage {

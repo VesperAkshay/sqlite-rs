@@ -149,6 +149,7 @@ pub(crate) struct PlanSchemaStamp {
 pub(crate) struct CompiledPreparedPlan {
     pub(crate) stamp: PlanSchemaStamp,
     pub(crate) physical: PhysicalPlan,
+    pub(crate) insert: Option<Box<super::executor::BoundInsert>>,
 }
 
 /// Reusable, owned prepared SQL statement bound to a single [`crate::Database`].
@@ -304,6 +305,9 @@ impl PreparedStatement {
     /// Resets all parameter slots to `NULL`.
     pub fn clear_bindings(&mut self) {
         self.params.fill(Value::Null);
+        if let Some(insert) = self.cached.as_mut().and_then(|plan| plan.insert.as_mut()) {
+            insert.clear_values();
+        }
     }
 
     /// Discards the compiled plan while preserving SQL and bound values.
