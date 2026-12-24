@@ -1,6 +1,6 @@
-# Storage and runtime controls (0.10.0-dev)
+# Storage and runtime controls (0.10.0)
 
-The examples target the development workspace. The published 0.9 API predates these controls.
+These examples use sqlite-rs-core 0.10.0. See the [upgrade notes](../CHANGELOG.md) when moving from 0.9.
 
 ## Named databases
 

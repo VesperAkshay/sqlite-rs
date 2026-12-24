@@ -9,7 +9,7 @@
 
 **sqlite-rs is an embedded SQL database built from scratch in Rust.** It reads and writes UTF-8 SQLite Format 3 files, runs SQL in your process, and handles transactions and crash recovery without linking to `libsqlite3`. The entire workspace uses `#![forbid(unsafe_code)]` and has zero third-party crate dependencies.
 
-Use it to **embed a local database** in a Rust app, **inspect a database offline** from the command line, or **study how a SQL engine works** from parser to disk. Start with the [Rust library](#rust-api) or [download the CLI](https://github.com/VesperAkshay/sqlite-rs/releases/tag/v0.9.0) for Windows x86-64, Linux x86-64 or Apple Silicon macOS.
+Use it to **embed a local database** in a Rust app, **inspect a database offline** from the command line, or **study how a SQL engine works** from parser to disk. Start with the [Rust library](#rust-api) or [download the CLI](https://github.com/VesperAkshay/sqlite-rs/releases/tag/v0.10.0) for Windows x86-64, Linux x86-64 or Apple Silicon macOS.
 
 > [!IMPORTANT]
 > **Close upstream SQLite connections before opening the same file with sqlite-rs, and vice versa.** The engines use different locking protocols. Multiple sqlite-rs processes can share a database in DELETE or WAL mode. See [compatibility and limits](#compatibility-and-limits) before using an existing file.
@@ -20,10 +20,10 @@ Use it to **embed a local database** in a Rust app, **inspect a database offline
 
 ### CLI
 
-Install with Cargo (Rust 1.89 or newer) or use a [prebuilt binary](https://github.com/VesperAkshay/sqlite-rs/releases/tag/v0.9.0). This example creates a temporary database, inserts two readings and returns their average.
+Install with Cargo (Rust 1.89 or newer) or use a [prebuilt binary](https://github.com/VesperAkshay/sqlite-rs/releases/tag/v0.10.0). This example creates a temporary database, inserts two readings and returns their average.
 
 ```sh
-cargo install sqlite-rs-cli --version 0.9.0 --locked
+cargo install sqlite-rs-cli --version 0.10.0 --locked
 sqlite-rs :memory: "CREATE TABLE readings(value INTEGER); INSERT INTO readings VALUES (18), (24); SELECT avg(value) AS mean FROM readings;"
 ```
 
@@ -32,7 +32,7 @@ Use `sqlite-rs app.db` for an interactive session that persists changes. To chec
 ### Rust API
 
 ```sh
-cargo add sqlite-rs-core@0.9.0
+cargo add sqlite-rs-core@0.10.0
 ```
 
 Import the library as `sqlite_core`. Bind values with `params!` and read a typed result with `query_row`.
@@ -55,7 +55,39 @@ fn main() -> Result<(), EngineError> {
 }
 ```
 
-For a file-backed example with prepared statements and transactions, see [basic_usage.rs](crates/sqlite-core/examples/basic_usage.rs). The [API quickstart](crates/sqlite-core/examples/api_quickstart.rs) demonstrates savepoints and rollback. Browse the [public API](https://docs.rs/sqlite-rs-core/0.9.0/sqlite_core/) for configuration options.
+For a file-backed example with prepared statements and transactions, see [basic_usage.rs](crates/sqlite-core/examples/basic_usage.rs). The [API quickstart](crates/sqlite-core/examples/api_quickstart.rs) demonstrates savepoints and rollback. Browse the [public API](https://docs.rs/sqlite-rs-core/0.10.0/sqlite_core/) for configuration options.
+
+### Borrow values in a prepared query
+
+For a hot lookup, bind the key once per call and consume each row inside a callback.
+A covering index can supply both the search key and the requested text. This lets
+the callback read the name without allocating a `String` for every match.
+
+```rust
+use sqlite_core::{Database, Error, ValueRef};
+use std::ops::ControlFlow;
+
+fn main() -> Result<(), Error> {
+    let mut db = Database::open_in_memory()?;
+    db.execute("CREATE TABLE users(team INTEGER, name TEXT);
+                CREATE INDEX roster ON users(team, name);
+                INSERT INTO users VALUES (7, 'Ada'), (7, 'Lin');")?;
+    let mut names = db.prepare("SELECT name FROM users WHERE team = ?1")?;
+    db.with_transaction(|tx| {
+        names.bind(1, 7)?;
+        names.query_each_ref(tx, |row| {
+            if let ValueRef::Text(name) = row.get(0)? {
+                println!("{name}");
+            }
+            Ok(ControlFlow::Continue(()))
+        })
+    })
+}
+```
+
+Use `ControlFlow::Break(())` to stop visiting rows. A `RowRef` lives only for the
+callback. Other SELECT plans can materialize the result before iteration.
+See [runtime controls](docs/runtime-controls.md) for the borrowing rules.
 
 <details>
 <summary>Parameter binding, statement reuse and transaction cleanup</summary>
@@ -78,7 +110,12 @@ drop runs during unwinding and cannot run on process abort.
 
 ## Release progress
 
-**v0.9.0 is available on crates.io.** You can now add the engine directly to a Rust project. This release also adds `BEGIN IMMEDIATE` and `BEGIN EXCLUSIVE`, expression defaults, bitwise operators, and `USING`, `NATURAL`, `RIGHT` and `FULL OUTER` joins.
+**v0.10.0 adds control over where a database lives and how queries run.** Keep named databases in memory, move a committed snapshot between processes or stop a long-running query from another thread.
+
+- **Choose storage and host services.** Use `OpenOptions::vfs` with `MemoryVfs` or implement `Vfs` for your host. `PlatformHooks` supplies time and randomness. All five library crates compile for `wasm32-unknown-unknown`. Persistent storage on that target depends on the host.
+- **Move a snapshot.** `serialize()` includes committed WAL pages in a standalone Format 3 image. `Database::deserialize` opens an independent in-memory copy.
+- **Control execution.** Use `interrupt_handle()` for cancellation, a progress handler for deadlines, and `Limits` to bound SQL size, nesting, row bytes and page growth.
+- **Reduce lookup overhead.** Borrow values with [`query_each_ref`](#borrow-values-in-a-prepared-query) or retain locks with `PRAGMA locking_mode=EXCLUSIVE` when a single connection owns the database. Other connections can receive `Busy` until the owner releases its locks.
 
 | Release | What changed for users |
 |---|---|
@@ -87,10 +124,16 @@ drop runs during unwinding and cannot run on process abort.
 | v0.6–0.7 | Roll back to savepoints, use window functions and filter aggregates. |
 | v0.8 | Use `WITHOUT ROWID` tables, reclaim space with incremental vacuum and spill large query operations to disk. |
 | [v0.9](https://github.com/VesperAkshay/sqlite-rs/releases/tag/v0.9.0) | Install six published crates, use more SQLite syntax and run prepared reads and writes with less overhead. |
+| [v0.10](benchmarks/baseline-v0.10.0.md) | Borrow covering reads, run on WebAssembly hosts and configure storage, locking and execution limits. |
 
 The [changelog](CHANGELOG.md) records the correctness fixes behind these releases, including handling of `INTEGER PRIMARY KEY DESC`, directory syncs on Unix and SQLite-compatible floating-point text.
 
-### From v0.8 to v0.9
+### From v0.9 to v0.10
+
+On the same Windows machine, v0.10.0 finished sooner in **36 of 47** normal-locking comparisons. In WAL + NORMAL, indexed range scans were **1.80× faster** and updating 500 indexed rows was **1.29× faster**. Autocommit reads took 24% longer and unindexed inserts took 11% longer. The [paired measurements](benchmarks/baseline-v0.10.0.md) include the timing ranges.
+
+<details>
+<summary>Earlier progress from v0.8 to v0.9</summary>
 
 <img src="./assets/progress.svg" alt="Windows WAL NORMAL medians in milliseconds from v0.8 to v0.9. Autocommit reads fell from 19.044 to 2.880, inserts from 7.613 to 1.436, and transactional reads from 2.044 to 1.039." width="100%" />
 
@@ -98,30 +141,34 @@ For **200 prepared autocommit reads**, the recorded time fell from **19.044 ms t
 
 These are separate Windows x86-64 runs with WAL and `synchronous=NORMAL`. The chart divides [v0.8 baseline](benchmarks/baseline-v0.8.0.md) times by [v0.9 baseline](benchmarks/baseline-v0.9.0.md) times. Machine load and sampling can affect the differences. In a paired comparison against the preceding optimization build, v0.9 won **18 of 18** transactional lookup comparisons across three journal and sync configurations.
 
+</details>
+
 ## Performance
 
-**Prepared point reads took 1.02–1.04 µs per query inside a transaction** on the Windows test machine. When several reads can share a snapshot, group them in one transaction and reuse a prepared statement. Autocommit reads pay for locking and snapshot validation on each query.
+**Choose the query and locking mode that fits your application.** In WAL + NORMAL, 1,000 indexed reads inside one transaction took **0.6995 ms** with lending callbacks and **0.9010 ms** with owned results. The same owned workload took 1.1290 ms in a fresh v0.9.0 run. Each query returned two rows.
 
-<img src="./assets/benchmarks.svg" alt="WAL NORMAL elapsed time relative to the SQLite C API. GROUP BY took 0.68 times the C time and autocommit point reads took 7.65 times." width="100%" />
+<img src="./assets/benchmarks.svg" alt="WAL + NORMAL with normal locking. Lending point reads took 1.44 times the SQLite C API time and owned reads took 1.85 times." width="100%" />
 
-The table divides **sqlite-rs elapsed time by SQLite 3.54.1 C API time**. Below 1× means sqlite-rs finished sooner. Each entry is the median of six run medians on Windows x86-64.
+Each ratio divides **sqlite-rs elapsed time by SQLite 3.54.1 C API time**. Below 1× means sqlite-rs finished sooner. These Windows x86-64 medians use six rounds, normal locking and owned query results.
 
 | Workload | DELETE + FULL | WAL + NORMAL | WAL + FULL |
 |---|---:|---:|---:|
-| 200 indexed reads, autocommit | 0.52× | 7.65× | 8.09× |
-| 1,000 indexed reads, one transaction | 2.48× | 3.45× | 3.46× |
-| 2,000 prepared inserts, no indexes | 1.26× | 2.19× | 2.10× |
-| Update 500 indexed rows | 2.03× | 5.82× | 5.17× |
-| Indexed join | 0.41× | 5.50× | 5.50× |
-| Grouped aggregation | 0.63× | 0.68× | 0.69× |
+| 200 indexed reads, autocommit | 0.66× | 4.20× | 6.67× |
+| 1,000 indexed reads, one transaction | 1.62× | 1.85× | 2.87× |
+| 2,000 prepared inserts, no indexes | 1.18× | 1.24× | 1.33× |
+| Update 500 indexed rows | 1.41× | 2.74× | 2.11× |
+| Delete 500 indexed rows | 1.26× | 3.12× | 1.82× |
+| Indexed range scan | 1.30× | 0.98× | 1.20× |
+| Indexed join | 0.73× | 4.00× | 3.71× |
+| Grouped aggregation | 1.15× | 0.57× | 0.56× |
 
-**The workload matters.** Grouped aggregation finished sooner in all three configurations. WAL autocommit reads remain the biggest gap in this table. The indexed join took just 0.017 ms in WAL + NORMAL, so a small absolute difference produced a large ratio.
+**One owner can avoid repeated locking work.** With WAL + NORMAL, 200 autocommit reads took 2.6985 ms under normal locking and 0.3980 ms with `locking_mode=EXCLUSIVE`. This 6.78× difference depends on keeping the database to one active owner. For shared files, keep normal locking and group related reads into a transaction.
 
-All ten synthetic TPC-H queries at scale factor 0.01 matched SQLite's results. Q1 took 0.29× SQLite's time and Q18 took 5.88×. See the [full scorecard](benchmarks/baseline-v0.9.0.md) for 16 workloads, timing ranges, query results and reproduction commands.
+All ten synthetic TPC-H queries at scale factor 0.01 matched SQLite. Q1 took 0.29× the SQLite CLI time and Q18 took 7.49×. These timings include CLI startup on the SQLite side. The [v0.10.0 benchmark report](benchmarks/baseline-v0.10.0.md) covers all 16 workloads, timing ranges, hardware and reproduction commands.
 
 ## Compatibility and limits
 
-| Area | Available in v0.9 |
+| Area | Available in v0.10 |
 |---|---|
 | Storage | UTF-8 Format 3 files, in-memory databases, rowid and `WITHOUT ROWID` tables, overflow pages, `VACUUM` and auto-vacuum. |
 | Transactions | Rollback journals (`DELETE`), write-ahead logging (`WAL`), snapshot reads, savepoints and `synchronous` modes `OFF`, `NORMAL`, `FULL` and `EXTRA`. |
@@ -139,11 +186,7 @@ The test harness runs the same generated SQL against sqlite-rs and a pinned SQLi
 
 <img src="./assets/sim-crash-loop.svg" alt="sqlite-sim generates a workload, injects failures, reopens the database and checks integrity and transaction outcomes." width="100%" />
 
-| v0.9.0 check | Result |
-|---|---|
-| [Cross-platform CI](https://github.com/VesperAkshay/sqlite-rs/actions/runs/51442600850) | All six jobs passed, including Windows, macOS, Linux and Rust 1.89. |
-| [Full differential and fault sweep](https://github.com/VesperAkshay/sqlite-rs/actions/runs/51442600746) | 150,000 differential steps, 10,000 additional randomized steps and four fault profiles in both journal modes passed. |
-| [Release builds](https://github.com/VesperAkshay/sqlite-rs/actions/runs/51444736129) | All three platform archives shipped with [SHA-256 checksums](https://github.com/VesperAkshay/sqlite-rs/releases/download/v0.9.0/SHA256SUMS.txt). |
+The [v0.10.0 engine CI run](https://github.com/VesperAkshay/sqlite-rs/actions/runs/51619031392) passed all six jobs, including tests on Windows, macOS and Linux, the Rust 1.89 check, WebAssembly compilation, and differential and fault testing against SQLite 3.54.1.
 
 The [full workflow](.github/workflows/full-differential.yml) runs weekly, on demand and when a versioned benchmark baseline changes on `main`. For local oracle tests, put `sqlite3` on your `PATH` or set `SQLITE3_BIN`.
 
@@ -196,11 +239,7 @@ SQLite CLI on `PATH` or configured through `SQLITE3_BIN`.
 
 ## Roadmap
 
-The [v0.9.0 release](https://github.com/VesperAkshay/sqlite-rs/releases/tag/v0.9.0) focused on correctness, everyday SQL and prepared statement performance. The proposed **v0.10.0** work expands the applications that can use the engine.
-
-1. **JSON1** would let applications extract, filter and aggregate JSON inside SQL.
-2. **Temporary tables and attached databases** would support staging data and querying across files.
-3. **Rust functions, collations and `VACUUM INTO`** would let applications customize queries and export compact database copies.
+The next planned work includes JSON1 functions, temporary tables, `ATTACH`, online backup and incremental BLOB I/O. See the [compatibility matrix](docs/compatibility-matrix.md) for the SQL supported today.
 
 ## Documentation
 

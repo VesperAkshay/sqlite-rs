@@ -2,27 +2,26 @@
 
 All notable changes to `sqlite-rs` are documented in this file.
 
-## [Unreleased]
+## [0.10.0] - 2026-12-24
 
-### 0.10.0-dev · Prepared statements and scans
+### Upgrade / API Notes
 
-- Added `PreparedStatement::query_each_ref` and `RowRef` for transaction-scoped SELECT callbacks. Covering equality seeks borrow projected values directly. Other SELECTs use the existing owned result.
-- Prepared updates and deletes with a bound integer primary key upper limit reuse mutation buffers on eligible tables. Changes to the schema invalidate the compiled plan. Statement rollback still records undo even without a named savepoint.
-- Reduced repeated page lookups on append and index mutation, reused projection positions on covering scans, and batched interrupt checks while keeping progress callback intervals.
-- Added a WebAssembly compilation check for all five library crates on pushes and pull requests.
+- Update `sqlite-rs-core` to `0.10.0` in Cargo. The Rust import remains `sqlite_core` and the minimum Rust version is 1.89. No public methods were removed or renamed. Existing owned queries and Format 3 databases need no migration.
+- Review [runtime controls](docs/runtime-controls.md) if your application runs unusually deep expressions or large statements. Handle interruption and limit errors, and keep a wildcard arm when matching non-exhaustive errors.
+- Normal locking remains the default. Use `PRAGMA locking_mode=EXCLUSIVE` only when one connection owns the database. Other connections can receive `Busy` while the owner holds locks.
 
-### 0.10.0-dev · Storage and runtime
+### Storage and runtime
 
-- Added named virtual files through `OpenOptions::vfs`, `MemoryVfs`, `StdFsVfs` and synchronous `Vfs` / `VfsFile` traits. Native opens keep the cached file, lock and WAL paths. The core library builds for `wasm32-unknown-unknown` and supports in-memory SQL on that target.
-- Added `PlatformHooks` for UTC time, `random()`, `randomblob()` and WAL generation entropy.
-- Added `PRAGMA locking_mode`. Exclusive connections can keep a verified snapshot across reads. A WAL opened in exclusive mode must leave WAL before its pager can return to normal locking.
-- Added committed Format 3 snapshot export and in-memory import through `serialize` and `deserialize`.
-- Added cooperative interruption, progress callbacks and configurable limits on SQL length, expression nesting, recursive CTEs, triggers, row bytes and page growth.
-- Changed the clean and dirty pager maps to hash integer page keys directly. LRU policy, cache bounds and statement undo are unchanged.
+- Added `Vfs`, `VfsFile`, `MemoryVfs` and `StdFsVfs` for named files and `PlatformHooks` for time and randomness. CI now checks all five libraries for `wasm32-unknown-unknown`.
+- Added `serialize` and `deserialize` to export a committed database image, including committed WAL pages, and open a copy in memory.
+- Added `interrupt_handle`, progress callbacks and configurable limits for SQL length, expressions, recursive CTEs, triggers, rows and database growth.
+- Changed the pager to hash integer page keys directly. Exclusive connections can retain a verified snapshot between reads.
 
-### Upgrade notes
+### Prepared statements and scans
 
-Existing native opens and in-memory constructors remain available. On bare WebAssembly, use `Database::open_in_memory()` or a named `MemoryVfs` and supply host clock and entropy hooks. Code matching engine or transaction errors should handle interrupts, oversized values and page-budget exhaustion. See [runtime controls](docs/runtime-controls.md).
+- Added `PreparedStatement::query_each_ref` and `RowRef`. Simple covering equality seeks lend values directly to callbacks. Other SELECTs materialize an owned result before iteration.
+- Prepared updates and deletes with a bound integer primary key upper limit reuse mutation buffers on eligible tables. Schema changes invalidate the plan. Statement rollback retains undo even without a named savepoint.
+- Reduced repeated page lookups and resolved covering projections before scanning. Hot loops batch interrupt checks while preserving progress handler intervals. See the [Windows benchmarks](benchmarks/baseline-v0.10.0.md).
 
 ## [0.9.0] - 2026-12-24
 
