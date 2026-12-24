@@ -32,7 +32,9 @@ pub(crate) fn eval_concat(lhs: &Value, rhs: &Value) -> Value {
 pub(crate) fn is_extra_scalar_function(name: &str) -> bool {
     matches!(
         name.to_ascii_uppercase().as_str(),
-        "PRINTF"
+        "RANDOM"
+            | "RANDOMBLOB"
+            | "PRINTF"
             | "FORMAT"
             | "UNICODE"
             | "CHAR"
@@ -50,9 +52,10 @@ pub(crate) fn is_extra_scalar_function(name: &str) -> bool {
 #[must_use]
 pub(crate) fn extra_scalar_arity(name: &str) -> Option<(usize, Option<usize>)> {
     match name.to_ascii_uppercase().as_str() {
+        "RANDOM" => Some((0, Some(0))),
         "PRINTF" | "FORMAT" | "CONCAT" => Some((1, None)),
         "CONCAT_WS" | "IIF" => Some((2, None)),
-        "UNICODE" | "HEX" | "SIGN" | "OCTET_LENGTH" => Some((1, Some(1))),
+        "RANDOMBLOB" | "UNICODE" | "HEX" | "SIGN" | "OCTET_LENGTH" => Some((1, Some(1))),
         "CHAR" => Some((0, None)),
         "UNHEX" => Some((1, Some(2))),
         _ => None,
@@ -78,6 +81,22 @@ pub(crate) fn eval_extra_scalar_function(name: &str, args: &[Value]) -> Result<V
     }
 
     match upper.as_str() {
+        "RANDOM" => {
+            let mut b = [0; 8];
+            crate::runtime::hooks(|h| h.fill_random_bytes(&mut b));
+            let v = i64::from_le_bytes(b);
+            Ok(Value::Integer(if v == i64::MIN { 0 } else { v }))
+        }
+        "RANDOMBLOB" => {
+            let len =
+                usize::try_from(cast_to_i64(&args[0]).max(1)).map_err(|_| EngineError::TooBig)?;
+            if len > crate::runtime::limits().max_row_bytes {
+                return Err(EngineError::TooBig);
+            }
+            let mut bytes = vec![0; len];
+            crate::runtime::hooks(|h| h.fill_random_bytes(&mut bytes));
+            Ok(Value::Blob(bytes))
+        }
         "PRINTF" | "FORMAT" => {
             if matches!(args[0], Value::Null) {
                 return Ok(Value::Null);

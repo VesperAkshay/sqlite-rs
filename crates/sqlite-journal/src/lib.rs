@@ -27,3 +27,6 @@ pub use wal::{
     WalRecoveryStopReason, WalStore, decode_wal_header, encode_wal_frame_into, recover_wal,
     recover_wal_incremental, wal_checksum_bytes, wal_frame_byte_offset, wal_path_for,
 };
+
+mod vfs;
+pub use vfs::VfsLog;

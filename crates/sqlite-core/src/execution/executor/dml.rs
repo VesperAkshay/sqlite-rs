@@ -462,6 +462,7 @@ pub(super) fn validate_insert_row_constraints(
     rowid: i64,
     coerced: &[Value],
 ) -> Result<(), EngineError> {
+    crate::runtime::tick()?;
     validate_not_null(schema, rowid_alias_idx, coerced)?;
     validate_check_constraints(schema, rowid_alias_idx, rowid, coerced)
 }
@@ -2033,8 +2034,10 @@ fn collect_update_targets<S: LockableStore + WritablePageStore, J: JournalStore>
         let mut matched = Vec::with_capacity(target_rows.len());
         let mut scratch = Vec::with_capacity(combined_columns.len());
         for (old_rowid, old_row) in target_rows {
+            crate::runtime::tick()?;
             let mut matched_combined: Option<Vec<Value>> = None;
             for from_row in &from_res.rows {
+                crate::runtime::tick()?;
                 scratch.clear();
                 scratch.extend(old_row.iter().cloned());
                 scratch.extend(from_row.iter().cloned());
@@ -2101,6 +2104,7 @@ fn collect_update_targets<S: LockableStore + WritablePageStore, J: JournalStore>
         };
         let mut matched = Vec::new();
         for (rid, row) in all_rows {
+            crate::runtime::tick()?;
             let cond = if has_pseudo_rowid_filter {
                 let mut eval_row = row.clone();
                 append_pseudo_rowid_values(&plan.schema, rid, &mut eval_row);
@@ -2193,6 +2197,7 @@ pub(super) fn execute_update<S: LockableStore + WritablePageStore, J: JournalSto
         let mut ret_rows =
             (!plan.returning.is_empty()).then(|| Vec::with_capacity(target_rows.len()));
         for (old_rowid, old_row, combined_row) in target_rows {
+            crate::runtime::tick()?;
             let eval_row = combined_row.as_deref().unwrap_or(&old_row);
             let mut updated = old_row.clone();
             for (col_idx, expr) in &plan.assignments {
@@ -2408,6 +2413,7 @@ pub(super) fn execute_update<S: LockableStore + WritablePageStore, J: JournalSto
         let mut visited_deletes = HashSet::new();
         let mut visited_updates = HashSet::new();
         for (old_rowid, old_row, combined_row) in target_rows {
+            crate::runtime::tick()?;
             // In OR REPLACE / OR IGNORE / OR FAIL, verify the target row still exists (may have been
             // deleted by an earlier OR REPLACE iteration).
             if plan.schema.without_rowid {
@@ -2959,6 +2965,7 @@ pub(super) fn execute_delete<S: LockableStore + WritablePageStore, J: JournalSto
         };
         let mut matched = Vec::new();
         for (rowid, row) in all_rows {
+            crate::runtime::tick()?;
             let cond = if has_pseudo {
                 let mut eval_row = row.clone();
                 append_pseudo_rowid_values(&plan.schema, rowid, &mut eval_row);
@@ -3014,6 +3021,7 @@ pub(super) fn execute_delete<S: LockableStore + WritablePageStore, J: JournalSto
             let mut deferred_fk = Vec::new();
             let mut visited_deletes = HashSet::new();
             for (rowid, row) in target_rows {
+                crate::runtime::tick()?;
                 if plan.schema.without_rowid {
                     if without_rowid_row_exists(tx, &plan.schema, &row)?.is_none() {
                         continue;
@@ -3153,6 +3161,7 @@ pub(super) fn execute_delete<S: LockableStore + WritablePageStore, J: JournalSto
     let mut fk_deleted = foreign_keys_enabled.then(|| Vec::with_capacity(deleted));
 
     for (rowid, row) in target_rows {
+        crate::runtime::tick()?;
         if let Some(ref mut rr) = ret_rows {
             rr.push(eval_returning_row(
                 &plan.returning,
@@ -3676,6 +3685,7 @@ pub(super) fn validate_not_null(
     rowid_alias_idx: Option<usize>,
     values: &[Value],
 ) -> Result<(), EngineError> {
+    crate::runtime::row(values)?;
     for (idx, (col, val)) in schema.columns.iter().zip(values).enumerate() {
         if col.not_null && Some(idx) != rowid_alias_idx && matches!(val, Value::Null) {
             return Err(SchemaError::NotNullViolation {

@@ -4,6 +4,19 @@ All notable changes to `sqlite-rs` are documented in this file.
 
 ## [Unreleased]
 
+### 0.10.0-dev · Storage and runtime
+
+- Added named virtual files through `OpenOptions::vfs`, `MemoryVfs`, `StdFsVfs` and synchronous `Vfs` / `VfsFile` traits. Native opens keep the cached file, lock and WAL paths. The core library builds for `wasm32-unknown-unknown` and supports in-memory SQL on that target.
+- Added `PlatformHooks` for UTC time, `random()`, `randomblob()` and WAL generation entropy.
+- Added `PRAGMA locking_mode`. Exclusive connections can keep a verified snapshot across reads. A WAL opened in exclusive mode must leave WAL before its pager can return to normal locking.
+- Added committed Format 3 snapshot export and in-memory import through `serialize` and `deserialize`.
+- Added cooperative interruption, progress callbacks and configurable limits on SQL length, expression nesting, recursive CTEs, triggers, row bytes and page growth.
+- Changed the clean and dirty pager maps to hash integer page keys directly. LRU policy, cache bounds and statement undo are unchanged.
+
+### Upgrade notes
+
+Existing native opens and in-memory constructors remain available. On bare WebAssembly, use `Database::open_in_memory()` or a named `MemoryVfs` and supply host clock and entropy hooks. Code matching engine or transaction errors should handle interrupts, oversized values and page-budget exhaustion. See [runtime controls](docs/runtime-controls.md).
+
 ## [0.9.0] - 2026-12-24
 
 ### Performance

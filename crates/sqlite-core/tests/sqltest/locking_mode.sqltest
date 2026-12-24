@@ -1,0 +1,11 @@
+test locking-mode-default {
+    PRAGMA locking_mode;
+} expect {
+    normal
+}
+
+test locking-mode-exclusive {
+    PRAGMA locking_mode=EXCLUSIVE;
+} expect {
+    exclusive
+}

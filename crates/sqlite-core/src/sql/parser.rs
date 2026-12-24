@@ -32,7 +32,11 @@ pub struct PreparedParseResult {
 ///
 /// Returns `SqlError` on lexical or syntax errors.
 pub fn parse_statements(sql: &str) -> Result<Vec<Statement>, SqlError> {
+    if sql.len() > crate::runtime::limits().max_sql_length {
+        return Err(SqlError::new(0, "SQL length limit exceeded"));
+    }
     let tokens = tokenize(sql)?;
+    check_stack_budget(&tokens)?;
     let mut parser = Parser {
         sql,
         tokens: &tokens,
@@ -69,7 +73,11 @@ pub fn parse_statements(sql: &str) -> Result<Vec<Statement>, SqlError> {
 /// Returns [`SqlError`] if the input does not contain exactly one valid statement or
 /// exceeds [`MAX_VARIABLE_NUMBER`].
 pub fn parse_statement_for_prepare(sql: &str) -> Result<PreparedParseResult, SqlError> {
+    if sql.len() > crate::runtime::limits().max_sql_length {
+        return Err(SqlError::new(0, "SQL length limit exceeded"));
+    }
     let tokens = tokenize(sql)?;
+    check_stack_budget(&tokens)?;
     let mut parser = Parser {
         sql,
         tokens: &tokens,
@@ -2659,6 +2667,64 @@ impl Parser<'_> {
             }
         }
     }
+}
+
+// Reject dangerous nesting *before* recursive descent. Count tokens, never
+// punctuation inside a comment, quoted identifier or string literal.
+fn check_stack_budget(tokens: &[Token]) -> Result<(), SqlError> {
+    let max = crate::runtime::limits().max_expr_depth;
+    let mut depth = 0_usize;
+    let mut chain = 0_usize;
+    let mut unary = 0_usize;
+    for token in tokens {
+        match token.kind {
+            TokenKind::LParen | TokenKind::Keyword(Keyword::Case) => {
+                depth += 1;
+                unary = 0;
+            }
+            TokenKind::RParen | TokenKind::Keyword(Keyword::End) => {
+                depth = depth.saturating_sub(1);
+                unary = 0;
+            }
+            TokenKind::Comma | TokenKind::Semicolon => {
+                chain = 0;
+                unary = 0;
+            }
+            TokenKind::Plus
+            | TokenKind::Minus
+            | TokenKind::Keyword(Keyword::Not)
+            | TokenKind::BitNot => {
+                unary += 1;
+                chain += 1;
+            }
+            TokenKind::Keyword(Keyword::And | Keyword::Or)
+            | TokenKind::Eq
+            | TokenKind::Neq
+            | TokenKind::Lt
+            | TokenKind::Gt
+            | TokenKind::Lte
+            | TokenKind::Gte
+            | TokenKind::Star
+            | TokenKind::Slash
+            | TokenKind::Rem
+            | TokenKind::ShiftLeft
+            | TokenKind::ShiftRight
+            | TokenKind::Concat
+            | TokenKind::BitAnd
+            | TokenKind::BitOr => {
+                chain += 1;
+                unary = 0;
+            }
+            _ => unary = 0,
+        }
+        if depth > max.min(32) || unary > max.min(64) || chain > max.min(256) {
+            return Err(SqlError::new(
+                token.start,
+                "expression depth limit exceeded",
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -395,7 +395,7 @@ pub(crate) fn validate_pragma_schema(schema: Option<&str>) -> Result<(), EngineE
     Ok(())
 }
 
-fn single_cell_query(column: &str, value: Value) -> ExecutionResult {
+pub(crate) fn single_cell_query(column: &str, value: Value) -> ExecutionResult {
     ExecutionResult::Query(QueryResult {
         columns: vec![column.to_owned()],
         rows: vec![vec![value]],

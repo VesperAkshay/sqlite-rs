@@ -139,6 +139,7 @@ impl ExternalSorter {
         row: Vec<Value>,
         sort_keys: Vec<Value>,
     ) -> Result<(), EngineError> {
+        crate::runtime::tick()?;
         match &mut self.state {
             SorterState::Empty => Ok(()),
             SorterState::TopN {

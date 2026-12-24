@@ -1,6 +1,29 @@
 //! Bounded LRU page cache with pin, pooled buffer reuse, snapshot keys, and dirty-page isolation.
 
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
+
+// Only fixed-width internal page, frame and generation numbers use this map.
+// Leave SQL values and user-controlled strings on RandomState.
+#[derive(Default)]
+struct PageHash(u64);
+impl Hasher for PageHash {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write_u32(&mut self, n: u32) {
+        self.write_u64(u64::from(n));
+    }
+    fn write_u64(&mut self, n: u64) {
+        self.0 = (self.0.rotate_left(17) ^ n).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &v in bytes {
+            self.write_u64(u64::from(v));
+        }
+    }
+}
+type PageMap<K, V> = HashMap<K, V, BuildHasherDefault<PageHash>>;
 use std::sync::Arc;
 
 use sqlite_storage::PageId;
@@ -227,9 +250,9 @@ pub(crate) struct PageCache {
     in_memory: bool,
     logical_page_count: u32,
     base_gen: u64,
-    clean: HashMap<CacheKey, CacheFrame>,
+    clean: PageMap<CacheKey, CacheFrame>,
     clean_lru: CleanLru,
-    dirty: HashMap<PageId, CacheFrame>,
+    dirty: PageMap<PageId, CacheFrame>,
     free_buffers: Vec<Vec<u8>>,
     hits: u64,
     misses: u64,
@@ -250,9 +273,9 @@ impl PageCache {
             in_memory: false,
             logical_page_count: initial_page_count,
             base_gen: 0,
-            clean: HashMap::with_capacity(capacity),
+            clean: PageMap::with_capacity_and_hasher(capacity, BuildHasherDefault::default()),
             clean_lru: CleanLru::default(),
-            dirty: HashMap::new(),
+            dirty: PageMap::default(),
             free_buffers: Vec::with_capacity(capacity),
             hits: 0,
             misses: 0,

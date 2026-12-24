@@ -902,6 +902,9 @@ pub(crate) fn retry_on_busy<T, F>(timeout: Duration, mut op: F) -> Result<T, Sto
 where
     F: FnMut() -> Result<T, StorageError>,
 {
+    if timeout.is_zero() || cfg!(target_arch = "wasm32") {
+        return op();
+    }
     let start = Instant::now();
     let mut backoff = Duration::from_millis(1);
     loop {

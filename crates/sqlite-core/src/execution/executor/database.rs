@@ -1,16 +1,27 @@
 use super::{
-    CacheStats, Catalog, DEFAULT_CACHE_CAPACITY, DatabaseFile, DatabaseStats, DeferredSession,
-    Duration, EngineError, ExecutionResult, ExecutionStats, FileJournalStore, InsertPlanCache,
-    JournalStore, LockableStore, MemoryJournalStore, MemoryPageStore, NEXT_DATABASE_ID, Ordering,
-    PageSize, Pager, Params, Path, PreparedStatement, QueryResult, ReadSession, ReadTransaction,
-    Row, Rows, RowsReader, SchemaState, TransactionManager, TransactionSession, WritablePageStore,
-    WriteTransaction, collect_exactly_one_row, collect_optional_row, ensure_compiled_plan,
-    is_returning_dml_stmt, open_rows_from_plan, parse_statement_for_prepare,
-    validate_preparable_statement, validate_query_statement,
+    CacheStats, Catalog, DEFAULT_CACHE_CAPACITY, DatabaseStats, DeferredSession, Duration,
+    EngineError, ExecutionResult, ExecutionStats, InsertPlanCache, JournalStore, LockableStore,
+    MemoryJournalStore, MemoryPageStore, NEXT_DATABASE_ID, Ordering, PageSize, Pager, Params, Path,
+    PreparedStatement, QueryResult, ReadSession, ReadTransaction, Row, Rows, RowsReader,
+    SchemaState, TransactionManager, TransactionSession, WritablePageStore, WriteTransaction,
+    collect_exactly_one_row, collect_optional_row, ensure_compiled_plan, is_returning_dml_stmt,
+    open_rows_from_plan, parse_statement_for_prepare, validate_preparable_statement,
+    validate_query_statement,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use sqlite_journal::FileJournalStore;
+#[cfg(not(target_arch = "wasm32"))]
+use sqlite_storage::DatabaseFile;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum LockMode {
+    Normal,
+    Exclusive,
+}
 /// Embedded SQL database engine owning storage, journaling, transaction, and schema state.
 pub struct Database<S: LockableStore, J> {
+    pub(super) default_mode: LockMode,
+    pub(super) runtime: crate::runtime::Runtime,
     pub(super) db_id: u64,
     pub(super) tx_manager: TransactionManager<S, J>,
     pub(in crate::execution::executor) schema: SchemaState,
@@ -27,6 +38,7 @@ pub struct Database<S: LockableStore, J> {
     pub(super) db_path: Option<std::path::PathBuf>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Database<DatabaseFile, FileJournalStore> {
     /// Creates a new empty SQLite database file on disk and opens it.
     ///
@@ -88,6 +100,17 @@ impl Database<DatabaseFile, FileJournalStore> {
 }
 
 impl Database<MemoryPageStore, MemoryJournalStore> {
+    /// Opens an independent copy of a complete UTF-8 Format 3 image.
+    ///
+    /// # Errors
+    /// Returns an error for an empty, malformed or unsupported database.
+    pub fn deserialize(bytes: &[u8]) -> Result<Self, EngineError> {
+        if bytes.len() < 100 {
+            return Err(EngineError::Execution("truncated database image".into()));
+        }
+        let store = MemoryPageStore::from_bytes(bytes.to_vec())?;
+        Self::from_parts(store, MemoryJournalStore::new(), DEFAULT_CACHE_CAPACITY)
+    }
     /// Creates an empty in-memory SQLite database with the default 4096-byte page size.
     ///
     /// # Errors
@@ -133,6 +156,7 @@ impl Database<MemoryPageStore, MemoryJournalStore> {
 /// ```
 #[derive(Debug, Clone)]
 pub struct OpenOptions {
+    hooks: Option<std::sync::Arc<dyn sqlite_storage::PlatformHooks>>,
     read_only: bool,
     create_if_missing: bool,
     page_size: Option<PageSize>,
@@ -151,12 +175,65 @@ impl Default for OpenOptions {
     }
 }
 
+/// Open options bound to a virtual filesystem.
+pub struct VfsOptions(OpenOptions, std::sync::Arc<dyn sqlite_storage::Vfs>);
+impl VfsOptions {
+    /// Open the named database and recover its virtual sidecars.
+    /// # Errors
+    /// Fails on inaccessible files, invalid headers or recovery errors.
+    pub fn open(
+        self,
+        path: impl AsRef<Path>,
+    ) -> Result<Database<sqlite_storage::VfsPages, sqlite_journal::VfsLog>, EngineError> {
+        let Self(opts, fs) = self;
+        let path = path.as_ref();
+        let pages = sqlite_storage::VfsPages::open(
+            fs.clone(),
+            path,
+            opts.create_if_missing,
+            !opts.read_only,
+            opts.page_size.unwrap_or(PageSize::new(4096)?),
+        )?;
+        let journal =
+            sqlite_journal::VfsLog::new(fs.clone(), sqlite_journal::journal_path_for(path));
+        let wal = sqlite_journal::VfsLog::new(fs, sqlite_journal::wal_path_for(path));
+        let mut db = Database::open_with_wal(pages, journal, Box::new(wal), opts.cache_capacity)?;
+        db.set_busy_timeout(opts.busy_timeout);
+        db.set_temp_store(crate::execution::TempStore::Memory);
+        db.set_max_operator_memory(opts.max_operator_memory);
+        if let Some(n) = opts.max_dirty_pages {
+            db.set_max_dirty_pages(n);
+        }
+        if let Some(hooks) = opts.hooks {
+            db.set_platform_hooks(hooks);
+        }
+        db.db_path = Some(path.into());
+        Ok(db)
+    }
+}
 impl OpenOptions {
+    /// Select virtual file services after setting connection options.
+    #[must_use]
+    pub fn vfs(self, fs: std::sync::Arc<dyn sqlite_storage::Vfs>) -> VfsOptions {
+        VfsOptions(self, fs)
+    }
+
+    /// Select application-provided time and random services.
+    #[must_use]
+    pub fn platform_hooks(
+        mut self,
+        hooks: std::sync::Arc<dyn sqlite_storage::PlatformHooks>,
+    ) -> Self {
+        self.hooks = Some(hooks);
+        self
+    }
+
     /// Creates a new [`OpenOptions`] with read-write, create-if-missing, 4096-byte pages,
     /// default cache capacity, and zero busy timeout.
     #[must_use]
     pub const fn new() -> Self {
         Self {
+            hooks: None,
             read_only: false,
             create_if_missing: true,
             page_size: None,
@@ -241,6 +318,7 @@ impl OpenOptions {
         self
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     /// Opens or creates the database at `path` using the configured options.
     ///
     /// # Errors
@@ -250,17 +328,12 @@ impl OpenOptions {
         path: P,
     ) -> Result<Database<DatabaseFile, FileJournalStore>, EngineError> {
         let path_ref = path.as_ref();
-        let store = if self.read_only {
-            DatabaseFile::open(path_ref)?
-        } else if path_ref.exists() || !self.create_if_missing {
-            DatabaseFile::open_read_write(path_ref)?
-        } else {
-            let page_size = match self.page_size {
-                Some(ps) => ps,
-                None => PageSize::new(4096)?,
-            };
-            DatabaseFile::create(path_ref, page_size)?
-        };
+        let store = sqlite_storage::StdFsVfs.open_database(
+            path_ref,
+            self.read_only,
+            self.create_if_missing,
+            self.page_size,
+        )?;
         let journal = FileJournalStore::for_database(path_ref);
         let mut tx_manager = TransactionManager::open_with_busy_timeout(
             store,
@@ -272,6 +345,9 @@ impl OpenOptions {
             tx_manager.set_busy_timeout(self.busy_timeout);
         }
         let mut db = Database::from_tx_manager(tx_manager)?;
+        if let Some(hooks) = self.hooks {
+            db.set_platform_hooks(hooks);
+        }
         if let Some(max_dirty) = self.max_dirty_pages {
             db.set_max_dirty_pages(max_dirty);
         }
@@ -286,6 +362,77 @@ impl OpenOptions {
 }
 
 impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
+    /// Clone the thread-safe cancellation signal for this connection.
+    #[must_use]
+    pub fn interrupt_handle(&self) -> crate::InterruptHandle {
+        self.runtime.interrupt.clone()
+    }
+    /// Invoke a progress callback every n execution checks. Return true to cancel.
+    /// A zero interval unregisters the callback.
+    pub fn set_progress_handler(
+        &mut self,
+        n_steps: usize,
+        callback: impl FnMut() -> bool + Send + 'static,
+    ) {
+        self.runtime.progress = if n_steps == 0 {
+            None
+        } else {
+            Some((
+                n_steps,
+                std::sync::Arc::new(std::sync::Mutex::new(callback)),
+            ))
+        };
+    }
+    /// Remove the progress callback.
+    pub fn clear_progress_handler(&mut self) {
+        self.runtime.progress = None;
+    }
+    /// Read connection budgets.
+    #[must_use]
+    pub const fn limits(&self) -> crate::Limits {
+        self.runtime.limits
+    }
+    /// Configure execution budgets for subsequent statements.
+    pub const fn set_limits(&mut self, limits: crate::Limits) {
+        self.runtime.limits = limits;
+        self.tx_manager.max_pages = limits.max_page_count;
+    }
+    /// Select connection time and random services.
+    pub fn set_platform_hooks(&mut self, hooks: std::sync::Arc<dyn sqlite_storage::PlatformHooks>) {
+        self.tx_manager.set_platform_hooks(hooks.clone());
+        self.runtime.hooks = Some(hooks);
+    }
+
+    /// Copies a single committed snapshot including pages visible in the WAL.
+    ///
+    /// # Errors
+    /// Fails if the snapshot cannot be pinned, read or represented in memory.
+    pub fn serialize(&mut self) -> Result<Vec<u8>, EngineError> {
+        let tx = self.tx_manager.begin_read()?;
+        let size = tx.page_size().as_usize();
+        let count = tx.page_count();
+        let len = (count as usize)
+            .checked_mul(size)
+            .ok_or_else(|| EngineError::Execution("database too large".into()))?;
+        let mut image = Vec::new();
+        image
+            .try_reserve_exact(len)
+            .map_err(|_| EngineError::Execution("database too large".into()))?;
+        for id in 1..=count {
+            tx.with_page(sqlite_storage::PageId::new(id)?, |page| {
+                image.extend_from_slice(page);
+            })?;
+        }
+        // A standalone snapshot has no sidecar. Record the logical size, even
+        // when the main file has yet to catch up with the latest WAL commit.
+        if image.len() >= 100 {
+            image[18..20].fill(1);
+            image[28..32].copy_from_slice(&count.to_be_bytes());
+            image.copy_within(24..28, 92);
+        }
+        Ok(image)
+    }
+
     /// Constructs a [`Database`] from explicit storage, journal, and pager capacity.
     ///
     /// # Errors
@@ -315,6 +462,8 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
         let stats = catalog.load_stats(&mut tx_manager)?;
         let loaded_schema_cookie = tx_manager.pager().current_schema_cookie();
         Ok(Self {
+            default_mode: LockMode::Normal,
+            runtime: crate::runtime::Runtime::default(),
             db_id: NEXT_DATABASE_ID.fetch_add(1, Ordering::Relaxed),
             tx_manager,
             schema: SchemaState::new(catalog, stats, loaded_schema_cookie),
@@ -470,6 +619,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
     /// Returns [`EngineError`] if lexing/parsing fails, the input does not contain a single
     /// preparable statement, or schema/plan validation fails.
     pub fn prepare(&mut self, sql: &str) -> Result<PreparedStatement, EngineError> {
+        let _scope = self.runtime.start(sql)?;
         #[cfg(feature = "write-profile")]
         let prepare_started = std::time::Instant::now();
         #[cfg(feature = "write-profile")]
@@ -528,6 +678,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
     ) -> Result<DeferredSession<'_, S, J>, EngineError> {
         let tx = ActiveDeferredTx::start(&mut self.tx_manager, &mut self.schema, mode)?;
         Ok(DeferredSession {
+            runtime: self.runtime.clone(),
             tx: Some(tx),
             schema: &mut self.schema,
             last_execution_stats: &mut self.last_execution_stats,
@@ -590,6 +741,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
     where
         F: FnOnce(&mut TransactionSession<'_, S, J>) -> Result<T, EngineError>,
     {
+        let _scope = self.runtime.enter();
         if self.query_only {
             return Err(EngineError::Execution(
                 "attempt to write a readonly database".to_owned(),
@@ -716,6 +868,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
         params: P,
         batch_hint: usize,
     ) -> Result<Rows<'_, S, J>, EngineError> {
+        let _scope = self.runtime.enter();
         if stmt.db_id != self.db_id {
             return Err(EngineError::Execution(
                 "prepared statement belongs to a different Database instance".to_owned(),
@@ -878,6 +1031,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
         E: From<EngineError>,
         F: FnOnce(&mut TransactionSession<'_, S, J>) -> Result<T, E>,
     {
+        let _scope = self.runtime.enter();
         if self.query_only {
             return Err(
                 EngineError::Execution("attempt to write a readonly database".to_owned()).into(),
@@ -952,6 +1106,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
         E: From<EngineError>,
         F: FnOnce(&mut ReadSession<'_, S, J>) -> Result<T, E>,
     {
+        let _scope = self.runtime.enter();
         let db_id = self.db_id;
         let rtx = self.tx_manager.begin_read().map_err(EngineError::from)?;
         {

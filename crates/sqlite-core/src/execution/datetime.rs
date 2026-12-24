@@ -1,7 +1,6 @@
 //! Pure-`std`, zero-dependency SQLite date and time functions.
 
 use std::fmt::Write as _;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use sqlite_types::Value;
 
@@ -87,14 +86,7 @@ impl DateTime {
     }
 
     fn now_utc() -> Self {
-        let ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or_else(
-            |err| {
-                let dur = err.duration();
-                let whole = i64::try_from(dur.as_millis()).unwrap_or(i64::MAX);
-                whole.saturating_neg()
-            },
-            |dur| i64::try_from(dur.as_millis()).unwrap_or(i64::MAX),
-        );
+        let ms = crate::runtime::hooks(|h| h.now_unix_millis());
         Self::from_unix_ms(ms)
     }
 

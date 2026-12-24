@@ -121,6 +121,10 @@ impl fmt::Display for ConstraintKind {
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum EngineError {
+    /// Execution interrupted by the application.
+    Interrupt,
+    /// SQL or row payload exceeded a connection limit.
+    TooBig,
     /// SQL lexing or parsing failure.
     Sql(SqlError),
     /// Schema lookup or DDL validation failure.
@@ -283,6 +287,9 @@ impl EngineError {
             return ErrorCode::Corrupt;
         }
         match self {
+            Self::Interrupt => ErrorCode::Interrupt,
+            Self::TooBig => ErrorCode::TooBig,
+            Self::Transaction(TransactionError::Full) => ErrorCode::Full,
             Self::TypeMismatch { .. } => ErrorCode::Mismatch,
             Self::MemoryLimitExceeded { .. } => ErrorCode::NoMem,
             Self::ColumnOutOfBounds { .. }
@@ -393,6 +400,8 @@ impl EngineError {
 impl fmt::Display for EngineError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Interrupt => f.write_str("interrupted"),
+            Self::TooBig => f.write_str("string or blob too big"),
             Self::Sql(err) => write!(f, "{err}"),
             Self::Schema(err) => write!(f, "{err}"),
             Self::Plan(err) => write!(f, "{err}"),
@@ -432,7 +441,9 @@ impl std::error::Error for EngineError {
             Self::Plan(err) => Some(err),
             Self::Transaction(err) => Some(err),
             Self::Storage(err) => Some(err),
-            Self::Constraint { .. }
+            Self::Interrupt
+            | Self::TooBig
+            | Self::Constraint { .. }
             | Self::QueryReturnedNoRows
             | Self::QueryReturnedMoreThanOneRow
             | Self::TypeMismatch { .. }

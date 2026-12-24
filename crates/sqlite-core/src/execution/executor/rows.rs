@@ -366,6 +366,7 @@ pub struct Rows<'tx, S: LockableStore + WritablePageStore, J: JournalStore> {
     stream: Box<dyn super::stream::RowStream<RowsReader<'tx, S, J>> + 'tx>,
     columns: Vec<String>,
     current_row: Vec<Value>,
+    runtime: crate::runtime::CursorRuntime,
     finished: bool,
     session_counters: (i64, usize),
     last_execution_stats: Option<&'tx mut ExecutionStats>,
@@ -402,7 +403,13 @@ impl<'tx, S: LockableStore + WritablePageStore, J: JournalStore> Rows<'tx, S, J>
         };
         let res = crate::execution::with_spill_context(self.spill_config.clone(), || {
             with_session_counters(self.session_counters.0, self.session_counters.1, || {
-                let out = self.stream.next_row(&mut ctx);
+                let out = self.runtime.run(|| {
+                    let row = self.stream.next_row(&mut ctx)?;
+                    if let Some(ref values) = row {
+                        crate::runtime::row(values)?;
+                    }
+                    Ok::<_, EngineError>(row)
+                });
                 crate::execution::flush_spill_stats(ctx.stats);
                 out
             })
@@ -457,6 +464,7 @@ impl<'tx, S: LockableStore + WritablePageStore, J: JournalStore> Rows<'tx, S, J>
             stream: super::stream::build_slice_row_stream(qr.rows),
             columns: qr.columns,
             current_row: Vec::new(),
+            runtime: crate::runtime::CursorRuntime::capture(),
             finished: false,
             session_counters,
             last_execution_stats,
@@ -614,6 +622,7 @@ pub(super) fn open_rows_from_plan<
         stream,
         columns,
         current_row: Vec::new(),
+        runtime: crate::runtime::CursorRuntime::capture(),
         finished: false,
         session_counters,
         last_execution_stats,

@@ -34,6 +34,7 @@ pub(super) fn eval_projection_with_ctx<R: QueryReader>(
     let mut rows = Vec::with_capacity(source_rows.len());
     let params = ctx.params;
     for row in source_rows {
+        crate::runtime::tick()?;
         let mut projected = Vec::with_capacity(columns.len());
         for proj in columns {
             let sq = if ctx.has_active_scope(outer) {
@@ -86,6 +87,7 @@ pub(super) fn eval_sort_with_ctx<R: QueryReader>(
     let params = ctx.params;
 
     for row in source_rows {
+        crate::runtime::tick()?;
         let mut projected = Vec::with_capacity(projections.len());
         for proj in projections {
             let sq = if ctx.has_active_scope(outer) {
@@ -161,6 +163,7 @@ pub(super) fn eval_row_stream_with_ctx<R: QueryReader>(
             let params = ctx.params;
             let mut write_idx = 0usize;
             for read_idx in 0..rows.len() {
+                crate::runtime::tick()?;
                 let sq = if ctx.has_active_scope(outer) {
                     Some(SubqueryEnv { driver: ctx, outer })
                 } else {
@@ -354,6 +357,7 @@ fn eval_row_stream_with_outer<R: QueryReader>(
             let mut rows = eval_row_stream_with_outer(input, reader, outer, params, stats)?;
             let mut write_idx = 0usize;
             for read_idx in 0..rows.len() {
+                crate::runtime::tick()?;
                 let cond = eval_bound_expr_with_params(
                     predicate,
                     row_columns,
@@ -539,6 +543,7 @@ where
     };
     let mut scratch = super::JoinScratch::default();
     for lrow in &left_rows {
+        crate::runtime::tick()?;
         probe_index_nested_loop_row(
             &mut scratch,
             lrow,

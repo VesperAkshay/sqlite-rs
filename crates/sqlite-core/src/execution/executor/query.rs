@@ -358,6 +358,10 @@ pub(super) fn eval_cte_rows<R: QueryReader>(
     ctx.ctes.push((cte.name.clone(), Vec::new()));
 
     for iter in 0..MAX_RECURSIVE_CTE_ITERATIONS {
+        crate::runtime::tick()?;
+        if iter >= crate::runtime::limits().max_cte_depth {
+            return Err(EngineError::TooBig);
+        }
         if working.is_empty() {
             break;
         }

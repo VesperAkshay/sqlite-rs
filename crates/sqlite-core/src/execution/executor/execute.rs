@@ -44,12 +44,19 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
         &mut self,
         stmt: &mut PreparedStatement,
     ) -> Result<ExecutionResult, EngineError> {
+        let _scope = self.runtime.start("")?;
+
         if stmt.db_id != self.db_id {
             return Err(EngineError::Execution(
                 "prepared statement belongs to a different Database instance".to_owned(),
             ));
         }
 
+        if let Statement::Pragma { schema, name, arg } = &stmt.statement
+            && name.eq_ignore_ascii_case("locking_mode")
+        {
+            return self.locking_mode(schema.as_deref(), arg.as_ref());
+        }
         let is_read_only = matches!(
             &stmt.statement,
             Statement::Select(_) | Statement::ExplainQueryPlan(_)
@@ -58,7 +65,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
             Statement::Pragma { name, arg, .. } if !is_mutating_pragma(name, arg.as_ref())
         );
         if is_read_only {
-            return self.execute_prepared_read(stmt);
+            return self.execute_prepared_read(stmt).and_then(check_output);
         }
         if let Statement::Vacuum { schema } = &stmt.statement {
             let db_schema = schema.clone();
@@ -139,7 +146,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
                 {
                     commit_on_fail_err = true;
                 }
-                res
+                res.and_then(check_output)
             })();
             match init_res {
                 Ok(res) => match tx.commit() {
@@ -268,7 +275,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
                     .to_owned(),
             ));
         }
-        match self.execute_prepared_read(stmt)? {
+        match self.execute_prepared(stmt)? {
             ExecutionResult::Query(result) => Ok(result),
             _ => Err(EngineError::Execution(
                 "query_prepared() requires a SELECT statement".to_owned(),
@@ -299,6 +306,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
     /// is left open without `COMMIT` or `ROLLBACK`.
     #[allow(clippy::too_many_lines)]
     pub fn execute(&mut self, sql: &str) -> Result<Vec<ExecutionResult>, EngineError> {
+        let _scope = self.runtime.start(sql)?;
         #[cfg(feature = "write-profile")]
         let parse_started = std::time::Instant::now();
         let statements = parse_statements(sql)?;
@@ -315,6 +323,13 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
 
         while let Some(stmt) = iter.next() {
             match stmt {
+                Statement::Pragma {
+                    ref schema,
+                    ref name,
+                    ref arg,
+                } if name.eq_ignore_ascii_case("locking_mode") => {
+                    results.push(self.locking_mode(schema.as_deref(), arg.as_ref())?);
+                }
                 Statement::Begin(mode) => {
                     results.push(ExecutionResult::Ok);
                     self.execute_explicit_block(mode, None, &mut iter, &mut results)?;
@@ -602,9 +617,52 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
             }
         }
 
+        if self.runtime.limits.max_row_bytes < 1_000_000_000 {
+            for result in &results {
+                check_rows(result)?;
+            }
+        }
         Ok(results)
     }
 
+    fn locking_mode(
+        &mut self,
+        schema: Option<&str>,
+        arg: Option<&crate::sql::PragmaArg>,
+    ) -> Result<ExecutionResult, EngineError> {
+        validate_pragma_schema(schema)?;
+        // The unqualified getter reports the connection default. An in-memory
+        // pager or a WAL opened without shared memory may stay exclusive.
+        let requested =
+            arg.and_then(|a| parse_journal_mode_name(a).ok())
+                .and_then(|mode| match mode.to_ascii_lowercase().as_str() {
+                    "exclusive" => Some(true),
+                    "normal" => Some(false),
+                    _ => None,
+                });
+        if let Some(enabled) = requested {
+            if schema.is_none() {
+                self.default_mode = if enabled {
+                    super::database::LockMode::Exclusive
+                } else {
+                    super::database::LockMode::Normal
+                };
+            }
+            if !self.tx_manager.exclusive_wal {
+                self.tx_manager.set_exclusive_mode(enabled);
+            }
+        }
+        let exclusive = if requested.is_none() && schema.is_none() {
+            self.default_mode == super::database::LockMode::Exclusive
+        } else {
+            self.tx_manager.is_in_memory() || self.tx_manager.exclusive_mode
+        };
+        let value = if exclusive { "exclusive" } else { "normal" };
+        Ok(crate::execution::pragma::single_cell_query(
+            "locking_mode",
+            sqlite_types::Value::Text(value.into()),
+        ))
+    }
     fn execute_journal_mode_pragma(
         &mut self,
         schema_name: Option<&str>,
@@ -627,12 +685,17 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
             ));
         }
         if requested.eq_ignore_ascii_case("wal") {
+            let sticky = self.tx_manager.exclusive_mode && !self.tx_manager.is_wal_mode();
             self.tx_manager.switch_to_wal_mode()?;
+            self.tx_manager.exclusive_wal |= sticky;
+            self.tx_manager.exclusive_validated = false;
             self.schema.reload(&mut self.tx_manager)?;
             return Ok(journal_mode_query_result("wal"));
         }
         if requested.eq_ignore_ascii_case("delete") {
             self.tx_manager.switch_to_delete_mode()?;
+            self.tx_manager.exclusive_wal = false;
+            self.tx_manager.exclusive_validated = false;
             self.schema.reload(&mut self.tx_manager)?;
             return Ok(journal_mode_query_result("delete"));
         }
@@ -659,6 +722,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
     ) -> Result<ExecutionResult, EngineError> {
         validate_pragma_schema(schema_name)?;
         let mode = parse_wal_checkpoint_mode_arg(arg)?;
+        self.tx_manager.exclusive_validated = false;
         let outcome = self.tx_manager.checkpoint(mode)?;
         Ok(wal_checkpoint_query_result(outcome))
     }
@@ -821,7 +885,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
                 {
                     commit_on_fail_err = true;
                 }
-                res
+                res.and_then(check_output)
             })();
             match init_res {
                 Ok(res) => match tx.commit() {
@@ -1170,7 +1234,9 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
                                 &[],
                                 self.foreign_keys_enabled,
                             )
-                        }) {
+                        })
+                        .and_then(check_output)
+                        {
                             Ok(res) => results.push(res),
                             Err(err) => {
                                 end = BlockEnd::Failed(err);
@@ -1909,4 +1975,17 @@ pub(super) fn try_execute_view_dml_on_tx<S: LockableStore + WritablePageStore, J
     })();
 
     Some(res)
+}
+
+fn check_rows(result: &ExecutionResult) -> Result<(), EngineError> {
+    if let ExecutionResult::Query(q) = result {
+        for row in &q.rows {
+            crate::runtime::row(row)?;
+        }
+    }
+    Ok(())
+}
+fn check_output(result: ExecutionResult) -> Result<ExecutionResult, EngineError> {
+    check_rows(&result)?;
+    Ok(result)
 }

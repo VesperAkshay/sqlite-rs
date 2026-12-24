@@ -160,3 +160,8 @@ mod tests {
         );
     }
 }
+
+mod runtime;
+pub use runtime::{InterruptHandle, Limits};
+pub use sqlite_storage::{LockLevel, MemoryVfs, StdFsVfs, Vfs, VfsFile};
+pub use sqlite_storage::{PlatformHooks, StdPlatformHooks};

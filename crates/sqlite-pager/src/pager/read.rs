@@ -6,6 +6,11 @@ use super::{
 };
 
 impl<S: PageStore> Pager<S> {
+    /// Supply entropy for new WAL generations.
+    pub fn set_platform_hooks(&mut self, hooks: std::sync::Arc<dyn sqlite_storage::PlatformHooks>) {
+        self.hooks = Some(hooks);
+    }
+
     /// Creates a new [`Pager`] backed by `store` with a bounded cache of `capacity` pages.
     ///
     /// # Errors
@@ -41,6 +46,7 @@ impl<S: PageStore> Pager<S> {
             spill_stats: DirtyPageSpillStats::default(),
             has_unsynced_delete_spill: false,
             spilled_pages_ever: HashSet::new(),
+            hooks: None,
             spilled_wal_frames: HashMap::new(),
             uncommitted_wal_header: None,
             uncommitted_wal_start_frame: None,

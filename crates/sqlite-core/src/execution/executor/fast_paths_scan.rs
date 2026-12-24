@@ -361,6 +361,7 @@ pub(super) fn eval_streaming_rowid_projection<R: QueryReader>(
             };
 
             let mut on_row = |rowid: i64, payload: &[u8]| -> Result<ScanControl, EngineError> {
+                crate::runtime::tick()?;
                 if !rowid_matches_extra_bounds(rowid, extra_lower.as_ref(), extra_upper.as_ref()) {
                     return Ok(ScanControl::Continue);
                 }
@@ -462,6 +463,7 @@ pub(super) fn eval_rowid_scan<R: QueryReader>(
         } => {
             let mut rows = Vec::new();
             let mut on_row = |rowid: i64, payload: &[u8]| -> Result<ScanControl, EngineError> {
+                crate::runtime::tick()?;
                 if !rowid_matches_extra_bounds(rowid, extra_lower.as_ref(), extra_upper.as_ref()) {
                     return Ok(ScanControl::Continue);
                 }
@@ -639,6 +641,7 @@ pub(super) fn stream_index_scan_with_in_list<R: QueryReader>(
             eq_buf.push(key);
             let mut stopped = false;
             let mut wrapped = |payload: &[u8]| -> Result<ScanControl, EngineError> {
+                crate::runtime::tick()?;
                 let ctrl = on_entry(payload)?;
                 if ctrl == ScanControl::Stop {
                     stopped = true;
@@ -749,6 +752,7 @@ pub(super) fn eval_streaming_index_projection<R: QueryReader>(
         let mut owned_allocs = 0_u64;
 
         let mut on_entry = |payload: &[u8]| -> Result<ScanControl, EngineError> {
+            crate::runtime::tick()?;
             #[cfg(feature = "write-profile")]
             let decode_at = std::time::Instant::now();
             let mut record = scratch
@@ -847,6 +851,7 @@ pub(super) fn eval_streaming_index_projection<R: QueryReader>(
     };
     let mut scratch = RecordScratch::new();
     let mut on_entry = |payload: &[u8]| -> Result<ScanControl, EngineError> {
+        crate::runtime::tick()?;
         let record = scratch
             .parse(payload, Some(rowid_pos + 1))
             .map_err(|err| EngineError::Execution(format!("corrupt index record: {err}")))?;
@@ -978,6 +983,7 @@ pub(super) fn eval_streaming_index_aggregate<R: QueryReader>(
     let mut owned_allocs = 0_u64;
 
     let mut on_entry = |payload: &[u8]| -> Result<ScanControl, EngineError> {
+        crate::runtime::tick()?;
         let mut record = scratch
             .parse(
                 payload,

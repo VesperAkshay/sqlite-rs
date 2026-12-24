@@ -51,6 +51,7 @@ pub(super) type DirtyPageBatch = Vec<(PageId, Vec<u8>)>;
 #[derive(Debug)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct Pager<S> {
+    hooks: Option<std::sync::Arc<dyn sqlite_storage::PlatformHooks>>,
     pub(in crate::pager) store: S,
     pub(in crate::pager) cache: Arc<Mutex<PageCache>>,
     pub(in crate::pager) validation: types::CacheValidationState,

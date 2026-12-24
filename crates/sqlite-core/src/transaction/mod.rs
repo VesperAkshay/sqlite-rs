@@ -2,7 +2,38 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Instant;
+#[cfg(target_arch = "wasm32")]
+use wasm::Instant;
+
+// Bare wasm has neither a monotonic clock nor blocking sleep. Deadlines
+// expire immediately so contention is returned to the event loop.
+#[cfg(target_arch = "wasm32")]
+mod wasm {
+    use super::Duration;
+    #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
+    pub(super) struct Instant;
+    impl Instant {
+        pub(super) const fn now() -> Self {
+            Self
+        }
+        pub(super) const fn saturating_duration_since(self, _: Self) -> Duration {
+            Duration::ZERO
+        }
+        #[cfg(feature = "write-profile")]
+        pub(super) const fn elapsed(self) -> Duration {
+            Duration::ZERO
+        }
+    }
+    impl std::ops::Add<Duration> for Instant {
+        type Output = Self;
+        fn add(self, _: Duration) -> Self {
+            Self
+        }
+    }
+}
 
 use sqlite_journal::{
     DEFAULT_SECTOR_SIZE, JournalError, JournalHeader, JournalStore, RecoveryReport, WalGeneration,

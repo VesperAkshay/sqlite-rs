@@ -217,6 +217,10 @@ fn apply_pragmas(db: &mut BenchDb, cfg: BenchConfig) {
         assert_eq!(val_text(&qr.rows[0][0]), "delete");
     }
     if cfg.sync_normal {
+        if std::env::var_os("SQLITE_RS_BENCH_EXCLUSIVE").is_some() {
+            db.execute("PRAGMA locking_mode=EXCLUSIVE;")
+                .expect("set locking_mode");
+        }
         db.execute("PRAGMA synchronous = NORMAL;")
             .expect("set synchronous=NORMAL");
     } else {

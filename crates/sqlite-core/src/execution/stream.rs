@@ -427,6 +427,7 @@ impl<R: QueryReader> RowStream<R> for SliceStream {
         &mut self,
         _ctx: &mut ExecutorSubqueryContext<'_, R>,
     ) -> Result<Option<Vec<Value>>, EngineError> {
+        crate::runtime::tick()?;
         Ok(self.rows.next())
     }
 }
@@ -444,6 +445,7 @@ impl<R: QueryReader> RowStream<R> for TableScanStream<'_> {
         &mut self,
         ctx: &mut ExecutorSubqueryContext<'_, R>,
     ) -> Result<Option<Vec<Value>>, EngineError> {
+        crate::runtime::tick()?;
         if let Some(row) = self.buf.pop_front() {
             return Ok(Some(row));
         }
@@ -565,6 +567,7 @@ impl<R: QueryReader> RowStream<R> for RowidScanStream<'_> {
         &mut self,
         ctx: &mut ExecutorSubqueryContext<'_, R>,
     ) -> Result<Option<Vec<Value>>, EngineError> {
+        crate::runtime::tick()?;
         if let Some(row) = self.buf.pop_front() {
             return Ok(Some(row));
         }
@@ -674,6 +677,7 @@ impl<R: QueryReader> RowStream<R> for IndexRangeScanStream<'_> {
         &mut self,
         ctx: &mut ExecutorSubqueryContext<'_, R>,
     ) -> Result<Option<Vec<Value>>, EngineError> {
+        crate::runtime::tick()?;
         loop {
             if let Some(row) = self.buf.pop_front() {
                 return Ok(Some(row));
@@ -764,6 +768,7 @@ impl<R: QueryReader> RowStream<R> for FilterStream<'_, R> {
         &mut self,
         ctx: &mut ExecutorSubqueryContext<'_, R>,
     ) -> Result<Option<Vec<Value>>, EngineError> {
+        crate::runtime::tick()?;
         self.input.next_filtered(
             ctx,
             RowFilter {
@@ -827,6 +832,7 @@ impl<R: QueryReader> RowStream<R> for ProjectionStream<'_, R> {
         &mut self,
         ctx: &mut ExecutorSubqueryContext<'_, R>,
     ) -> Result<Option<Vec<Value>>, EngineError> {
+        crate::runtime::tick()?;
         let Some(row) = self.input.next_row(ctx)? else {
             return Ok(None);
         };
@@ -866,6 +872,7 @@ impl<R: QueryReader> RowStream<R> for LimitStream<'_, R> {
         &mut self,
         ctx: &mut ExecutorSubqueryContext<'_, R>,
     ) -> Result<Option<Vec<Value>>, EngineError> {
+        crate::runtime::tick()?;
         if self.remaining == Some(0) {
             return Ok(None);
         }
@@ -933,6 +940,7 @@ impl<R: QueryReader> RowStream<R> for NestedLoopJoinStream<'_, R> {
         &mut self,
         ctx: &mut ExecutorSubqueryContext<'_, R>,
     ) -> Result<Option<Vec<Value>>, EngineError> {
+        crate::runtime::tick()?;
         if let Some(mut rstream) = self.right_stream.take() {
             while let Some(rrow) = rstream.next_row(ctx)? {
                 self.right_rows.push(rrow);
@@ -1027,6 +1035,7 @@ impl<R: QueryReader> RowStream<R> for IndexNestedLoopJoinStream<'_, R> {
         &mut self,
         ctx: &mut ExecutorSubqueryContext<'_, R>,
     ) -> Result<Option<Vec<Value>>, EngineError> {
+        crate::runtime::tick()?;
         loop {
             if let Some(row) = self.buf.pop_front() {
                 return Ok(Some(row));
@@ -1285,6 +1294,7 @@ impl<R: QueryReader> RowStream<R> for HashJoinStream<'_, R> {
         &mut self,
         ctx: &mut ExecutorSubqueryContext<'_, R>,
     ) -> Result<Option<Vec<Value>>, EngineError> {
+        crate::runtime::tick()?;
         self.build_hash_table(ctx)?;
         if let Some(iter) = &mut self.spilled_results {
             return Ok(iter.next());

@@ -19,11 +19,15 @@ pub struct TransactionManager<S, J> {
     pub(super) wal_autocheckpoint: u32,
     pub(super) pinned_snapshot: Option<PinnedWalSnapshot>,
     pub(super) last_recovery: RecoveryReport,
+    pub(crate) max_pages: u32,
     pub(super) nonce_counter: u32,
     pub(super) rowid_probe_seq: u64,
     pub(super) busy_timeout: Duration,
     pub(super) io_stats: TransactionIoStats,
     pub(super) journal_batch_buf: Vec<u8>,
+    pub(crate) exclusive_mode: bool,
+    pub(crate) exclusive_wal: bool,
+    pub(crate) exclusive_validated: bool,
     pub(super) verified_wal_base_window: Option<([u8; 20], u64)>,
 }
 
@@ -161,11 +165,15 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
             wal_autocheckpoint: 1000,
             pinned_snapshot: None,
             last_recovery,
+            max_pages: u32::MAX - 1,
             nonce_counter: 0x517C_C1B7,
             rowid_probe_seq: 0,
             busy_timeout: Duration::ZERO,
             io_stats: TransactionIoStats::default(),
             journal_batch_buf: Vec::new(),
+            exclusive_mode: false,
+            exclusive_wal: false,
+            exclusive_validated: false,
             verified_wal_base_window: None,
         })
     }
@@ -247,6 +255,9 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
     #[must_use]
     pub const fn pager(&self) -> &Pager<S> {
         &self.pager
+    }
+    pub(crate) fn set_platform_hooks(&mut self, hooks: Arc<dyn sqlite_storage::PlatformHooks>) {
+        self.pager.set_platform_hooks(hooks);
     }
 
     /// Borrows the underlying [`JournalStore`].
@@ -490,6 +501,19 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
             p.read_path.lock_ns += begin_at.elapsed().as_nanos();
         });
         let result = (|| -> Result<T, E> {
+            self.promote_exclusive_read()?;
+            let held =
+                self.exclusive_mode && self.pager.store().lock_level() == LockLevel::Exclusive;
+            if held && self.exclusive_validated {
+                return reader(
+                    &self.pager,
+                    CacheValidationOutcome {
+                        invalidated: false,
+                        schema_changed: false,
+                        schema_cookie: self.pager.current_schema_cookie(),
+                    },
+                );
+            }
             let wal_mode_active = self.is_wal_mode();
             self.check_read_journal(wal_mode_active)?;
             #[cfg(feature = "write-profile")]
@@ -518,6 +542,7 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
             });
             #[cfg(feature = "write-profile")]
             let exec_at = std::time::Instant::now();
+            self.exclusive_validated = held;
             let result = reader(&self.pager, validation);
             #[cfg(feature = "write-profile")]
             sqlite_types::write_profile::with_write_profile_mut(|p| {
@@ -577,6 +602,28 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
     {
         self.with_shared_read(|pager| reader(pager).map_err(TransactionError::from))
     }
+    pub(crate) fn set_exclusive_mode(&mut self, enabled: bool) {
+        self.exclusive_mode = enabled;
+        self.exclusive_validated = false;
+        self.pager.store_mut().retain_exclusive(enabled);
+    }
+    fn promote_exclusive_read(&mut self) -> Result<(), TransactionError> {
+        if self.exclusive_mode
+            && self.is_wal_mode()
+            && self.pager.store().lock_level() != LockLevel::Exclusive
+        {
+            for level in [
+                LockLevel::Reserved,
+                LockLevel::Pending,
+                LockLevel::Exclusive,
+            ] {
+                self.pager
+                    .store_mut()
+                    .acquire_lock_with_timeout(level, self.busy_timeout)?;
+            }
+        }
+        Ok(())
+    }
 
     /// Begins a pinned snapshot [`ReadTransaction`] holding a `Shared` lock.
     ///
@@ -602,6 +649,7 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
         }
 
         let init_res = (|| -> Result<Option<PinnedWalSnapshot>, TransactionError> {
+            self.promote_exclusive_read()?;
             if self.journal.exists()? {
                 self.pager
                     .store_mut()
@@ -688,6 +736,7 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
         let deadline = Instant::now() + timeout;
         let mut backoff = Duration::from_millis(1);
 
+        self.exclusive_validated = false;
         let mut held_wal_l1 = false;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -726,7 +775,7 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
                 // Never sleep holding `Shared` while waiting for `Reserved`, or an
                 // active writer trying to escalate to `Exclusive` will deadlock.
                 self.pager.store_mut().acquire_lock(LockLevel::Reserved)?;
-                if exclusive && !self.is_wal_mode() {
+                if self.exclusive_mode || (exclusive && !self.is_wal_mode()) {
                     for level in [LockLevel::Pending, LockLevel::Exclusive] {
                         self.pager.store_mut().acquire_lock_with_timeout(
                             level,

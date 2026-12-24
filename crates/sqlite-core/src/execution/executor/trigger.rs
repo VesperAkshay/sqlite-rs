@@ -149,7 +149,7 @@ pub(super) fn fire_triggers<S: LockableStore + WritablePageStore, J: JournalStor
             continue;
         }
         let depth = ACTIVE_TRIGGERS.with(|s| s.borrow().len());
-        if depth >= MAX_TRIGGER_DEPTH {
+        if depth >= MAX_TRIGGER_DEPTH.min(crate::runtime::limits().max_trigger_depth) {
             return Err(EngineError::Execution(
                 "too many levels of trigger recursion".to_owned(),
             ));
@@ -223,7 +223,7 @@ pub(super) fn fire_instead_of_triggers<S: LockableStore + WritablePageStore, J: 
     }
 
     let depth = ACTIVE_TRIGGERS.with(|s| s.borrow().len());
-    if depth >= MAX_TRIGGER_DEPTH {
+    if depth >= MAX_TRIGGER_DEPTH.min(crate::runtime::limits().max_trigger_depth) {
         return Err(EngineError::Execution(
             "too many levels of trigger recursion".to_owned(),
         ));

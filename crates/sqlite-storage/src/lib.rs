@@ -16,3 +16,11 @@ pub use file::{
 };
 pub use lock::LockLevel;
 pub use page::{PageId, PageSize};
+
+mod platform;
+pub use platform::{PlatformHooks, StdPlatformHooks};
+
+mod vfs;
+pub use vfs::{MemoryVfs, StdFsVfs, Vfs, VfsFile};
+mod pages;
+pub use pages::VfsPages;

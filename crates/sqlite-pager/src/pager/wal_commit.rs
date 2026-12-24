@@ -66,6 +66,7 @@ impl<S: WritablePageStore> Pager<S> {
             };
             let (hdr, first_frame, first_cksum, need_reset_index, wrote_header) =
                 resolve_or_init_wal_stream(
+                    self.hooks.as_deref(),
                     page_size,
                     logical_count,
                     change_counter,
@@ -261,6 +262,7 @@ impl<S: WritablePageStore> Pager<S> {
                 )
             } else {
                 let (hdr, first_f, cksum, reset_idx, wrote_hdr) = resolve_or_init_wal_stream(
+                    self.hooks.as_deref(),
                     page_size,
                     logical_count,
                     change_counter,
@@ -417,6 +419,7 @@ impl<S: WritablePageStore> Pager<S> {
 
         let (header, start_frame, prev_cksum, need_reset_index, wrote_header) =
             resolve_or_init_wal_stream(
+                self.hooks.as_deref(),
                 page_size,
                 new_page_count,
                 change_counter,
@@ -541,6 +544,7 @@ fn sync_new_wal_dir_if_needed(
 }
 
 pub(super) fn resolve_or_init_wal_stream(
+    hooks: Option<&dyn sqlite_storage::PlatformHooks>,
     page_size: PageSize,
     db_pages: u32,
     change_counter: u32,
@@ -568,7 +572,16 @@ pub(super) fn resolve_or_init_wal_stream(
     } else {
         let checkpoint_seq = prev_generation.map_or(0, |g| g.checkpoint_seq.wrapping_add(1));
         let prev_salts = prev_generation.map(|g| (g.salt1, g.salt2));
-        let (salt1, salt2) = next_wal_salts(checkpoint_seq, db_pages, change_counter, prev_salts);
+        let mut entropy = [0; 4];
+        hooks
+            .unwrap_or(&sqlite_storage::StdPlatformHooks)
+            .fill_random_bytes(&mut entropy);
+        let (salt1, salt2) = next_wal_salts(
+            checkpoint_seq ^ u32::from_le_bytes(entropy),
+            db_pages,
+            change_counter,
+            prev_salts,
+        );
         let header = WalHeader::new(
             ChecksumEndian::Little,
             page_size,

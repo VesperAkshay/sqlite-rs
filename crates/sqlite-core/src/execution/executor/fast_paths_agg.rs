@@ -70,6 +70,7 @@ pub(super) fn eval_streaming_projection<R: QueryReader>(
     };
 
     let mut on_row = |rowid: i64, payload: &[u8]| -> Result<ScanControl, EngineError> {
+        crate::runtime::tick()?;
         let Some(record) = parse_filtered_record(
             &mut scratch,
             payload,
@@ -316,6 +317,7 @@ pub(super) fn eval_streaming_sort<R: QueryReader>(
     };
 
     let mut on_row = |rowid: i64, payload: &[u8]| -> Result<ScanControl, EngineError> {
+        crate::runtime::tick()?;
         let Some(record) = parse_filtered_record(
             &mut scratch,
             payload,
@@ -476,6 +478,7 @@ pub(super) fn eval_streaming_aggregate<R: QueryReader>(
         let mut decoded_count = 0_u64;
         let filter_ref = compiled_filter.as_ref();
         let mut on_row = |rowid: i64, payload: &[u8]| -> Result<ScanControl, EngineError> {
+            crate::runtime::tick()?;
             let val = if rowid_alias == Some(agg_col) {
                 sqlite_types::ValueRef::Integer(rowid)
             } else {
@@ -502,6 +505,7 @@ pub(super) fn eval_streaming_aggregate<R: QueryReader>(
     }
 
     let mut on_row = |rowid: i64, payload: &[u8]| -> Result<ScanControl, EngineError> {
+        crate::runtime::tick()?;
         let Some(record) = parse_filtered_record(
             &mut scratch,
             payload,
@@ -592,6 +596,7 @@ pub(super) fn eval_streaming_index_join_aggregate<R: QueryReader>(
             match (right_index, specs.as_deref()) {
                 (Some(index), Some(specs)) => {
                     let mut on_entry = |_payload: &[u8]| -> Result<ScanControl, EngineError> {
+                        crate::runtime::tick()?;
                         total = total.saturating_add(1);
                         Ok(ScanControl::Continue)
                     };
@@ -745,6 +750,7 @@ where
                 if need_sq_defer {
                     let mut collected_rrows: Vec<Vec<Value>> = Vec::new();
                     let mut on_entry = |payload: &[u8]| -> Result<ScanControl, EngineError> {
+                        crate::runtime::tick()?;
                         let rec = index_scratch.parse(payload, None).map_err(|e| {
                             EngineError::Execution(format!("corrupt index record: {e}"))
                         })?;
@@ -813,6 +819,7 @@ where
                 } else {
                     let params = ctx.params;
                     let mut on_entry = |payload: &[u8]| -> Result<ScanControl, EngineError> {
+                        crate::runtime::tick()?;
                         let rec = index_scratch.parse(payload, None).map_err(|e| {
                             EngineError::Execution(format!("corrupt index record: {e}"))
                         })?;
@@ -873,6 +880,7 @@ where
                 matched_rowids.clear();
                 let rowid_pos = index.columns.len();
                 let mut on_entry = |payload: &[u8]| -> Result<ScanControl, EngineError> {
+                    crate::runtime::tick()?;
                     let rec = index_scratch.parse(payload, None).map_err(|e| {
                         EngineError::Execution(format!("corrupt index record: {e}"))
                     })?;

@@ -288,6 +288,7 @@ pub(super) fn execute_in_deferred_tx<S: LockableStore + WritablePageStore, J: Jo
 /// Interactive deferred transaction session holding a pinned read snapshot that lazily
 /// upgrades on the first write statement (`BusySnapshot` if stale in WAL mode).
 pub struct DeferredSession<'tx, S: LockableStore + WritablePageStore, J: JournalStore> {
+    pub(super) runtime: crate::runtime::Runtime,
     pub(super) tx: Option<ActiveDeferredTx<'tx, S, J>>,
     pub(in crate::execution::executor) schema: &'tx mut SchemaState,
     pub(super) last_execution_stats: &'tx mut ExecutionStats,
@@ -346,6 +347,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> DeferredSession<'_, 
     /// upgrading a stale WAL snapshot on write.
     #[allow(clippy::too_many_lines)]
     pub fn execute(&mut self, sql: &str) -> Result<Vec<ExecutionResult>, EngineError> {
+        let _scope = self.runtime.start(sql)?;
         if !self.is_active() {
             return Err(EngineError::Execution(
                 "transaction already closed".to_owned(),

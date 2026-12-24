@@ -97,6 +97,8 @@ pub trait PageStore {
 pub trait LockableStore: PageStore {
     /// Returns the [`LockLevel`] currently held by this handle.
     fn lock_level(&self) -> LockLevel;
+    /// Retain a successfully acquired exclusive lock until normal mode resumes.
+    fn retain_exclusive(&mut self, _enabled: bool) {}
 
     /// Transitions this handle's lock to `target` without blocking.
     ///
@@ -362,6 +364,8 @@ pub struct DatabaseFile {
     wal_lck_dev_ino: Mutex<Option<(u64, u64)>>,
     lock_key: LockKey,
     lock_handle_id: u64,
+    retained_writer: bool,
+    retain: bool,
     lock_level: LockLevel,
     writable: bool,
     header: DatabaseHeader,
@@ -506,6 +510,8 @@ impl DatabaseFile {
                 wal_lck_dev_ino: Mutex::new(None),
                 lock_key: LockKey::File(canonical_path),
                 lock_handle_id: next_lock_id(),
+                retained_writer: false,
+                retain: false,
                 lock_level: LockLevel::Unlocked,
                 writable,
                 header,
@@ -571,6 +577,8 @@ impl DatabaseFile {
             wal_lck_dev_ino: Mutex::new(None),
             lock_key: LockKey::File(canonical_path),
             lock_handle_id: next_lock_id(),
+            retained_writer: false,
+            retain: false,
             lock_level: LockLevel::Unlocked,
             writable,
             header,
@@ -773,11 +781,18 @@ impl PageStore for DatabaseFile {
 }
 
 impl LockableStore for DatabaseFile {
+    fn retain_exclusive(&mut self, enabled: bool) {
+        self.retain = enabled;
+    }
+
     fn lock_level(&self) -> LockLevel {
         self.lock_level
     }
 
     fn acquire_lock(&mut self, target: LockLevel) -> Result<(), StorageError> {
+        if self.retain && self.lock_level == LockLevel::Exclusive {
+            return Ok(());
+        }
         let prev_level = self.lock_level;
         let new_level = transition_lock(
             &self.lock_key,
@@ -825,6 +840,9 @@ impl LockableStore for DatabaseFile {
             });
         } else if target == LockLevel::Unlocked {
             self.cached_version_window = None;
+            if self.retained_writer {
+                self.release_wal_writer_lock()?;
+            }
         }
         Ok(())
     }
@@ -834,6 +852,9 @@ impl LockableStore for DatabaseFile {
     }
 
     fn acquire_wal_writer_lock(&mut self) -> Result<(), StorageError> {
+        if self.retained_writer {
+            return Ok(());
+        }
         let mut lck_guard = self
             .wal_lck_file
             .lock()
@@ -849,10 +870,21 @@ impl LockableStore for DatabaseFile {
             Some(&mut *lck_guard),
             #[cfg(unix)]
             Some(&mut *dev_ino_guard),
-        )
+        )?;
+        self.retained_writer = self.retain;
+        Ok(())
     }
 
     fn release_wal_writer_lock(&mut self) -> Result<(), StorageError> {
+        if self.retained_writer
+            && self.retain
+            && self.lock_level == LockLevel::Exclusive
+            && self.header.is_wal_mode()
+        {
+            return Ok(());
+        }
+        self.retained_writer = false;
+
         let lck_guard = self
             .wal_lck_file
             .lock()

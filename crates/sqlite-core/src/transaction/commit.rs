@@ -31,6 +31,9 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> WriteTransaction<'_,
 
         let dirty = self.manager.pager.dirty_pages();
         let grew = self.manager.pager.page_count() > self.initial_db_pages;
+        if grew && self.manager.pager.page_count() > self.manager.max_pages {
+            return Err(TransactionError::Full);
+        }
         let has_spilled = self.hot_journal_active
             || !self.journaled_pages.is_empty()
             || self.manager.pager.spill_stats().dirty_pages_spilled > 0;
