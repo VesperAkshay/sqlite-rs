@@ -1,212 +1,37 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 360" width="100%" role="img" aria-label="sqlite-rs embedded SQL engine">
-  <defs>
-    <pattern id="hairGrid" width="40" height="40" patternUnits="userSpaceOnUse">
-      <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#151518" stroke-width="1"/>
-    </pattern>
-  </defs>
-
-  <style>
-    .sans { font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Helvetica, Arial, sans-serif; }
-    .mono { font-family: ui-monospace, "JetBrains Mono", SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
-
-    /* Hardware status LED */
-    .led { animation: ledBlink 2.6s ease-in-out infinite; }
-    @keyframes ledBlink {
-      0%, 100% { opacity: 1; }
-      50%      { opacity: 0.3; }
-    }
-
-    /* B-Tree traversal sequence: P01 -> P04 -> L09 */
-    .bt-root { animation: hiRoot 4.8s ease-in-out infinite; }
-    .bt-edge1 { animation: hiEdge1 4.8s ease-in-out infinite; }
-    .bt-mid  { animation: hiMid 4.8s ease-in-out infinite; }
-    .bt-edge2 { animation: hiEdge2 4.8s ease-in-out infinite; }
-    .bt-leaf { animation: hiLeaf 4.8s ease-in-out infinite; }
-
-    @keyframes hiRoot {
-      0%, 8%   { stroke: #27272A; fill: #111113; }
-      14%, 58% { stroke: #E54D2E; fill: #1F1210; }
-      72%, 100%{ stroke: #27272A; fill: #111113; }
-    }
-    @keyframes hiEdge1 {
-      0%, 18%  { stroke: #27272A; }
-      24%, 60% { stroke: #E54D2E; }
-      72%, 100%{ stroke: #27272A; }
-    }
-    @keyframes hiMid {
-      0%, 24%  { stroke: #27272A; fill: #111113; }
-      30%, 62% { stroke: #E54D2E; fill: #1F1210; }
-      74%, 100%{ stroke: #27272A; fill: #111113; }
-    }
-    @keyframes hiEdge2 {
-      0%, 34%  { stroke: #27272A; }
-      40%, 64% { stroke: #E54D2E; }
-      74%, 100%{ stroke: #27272A; }
-    }
-    @keyframes hiLeaf {
-      0%, 40%  { stroke: #27272A; fill: #111113; }
-      46%, 68% { stroke: #FAFAFA; fill: #1C1C20; }
-      78%, 100%{ stroke: #27272A; fill: #111113; }
-    }
-
-    /* Sequential WAL frame append + checkpoint reset */
-    .wf1 { animation: wfFill 6s steps(1) infinite; animation-delay: 0s; }
-    .wf2 { animation: wfFill 6s steps(1) infinite; animation-delay: 0.45s; }
-    .wf3 { animation: wfFill 6s steps(1) infinite; animation-delay: 0.9s; }
-    .wf4 { animation: wfFill 6s steps(1) infinite; animation-delay: 1.35s; }
-    .wf5 { animation: wfFill 6s steps(1) infinite; animation-delay: 1.8s; }
-    .wf6 { animation: wfFill 6s steps(1) infinite; animation-delay: 2.25s; }
-    .wf7 { animation: wfFill 6s steps(1) infinite; animation-delay: 2.7s; }
-    .wf8 { animation: wfCommit 6s steps(1) infinite; animation-delay: 3.15s; }
-
-    @keyframes wfFill {
-      0%, 72%   { fill: #27272A; stroke: #3F3F46; }
-      73%, 100% { fill: #111113; stroke: #222226; }
-    }
-    @keyframes wfCommit {
-      0%, 38%   { fill: #E54D2E; stroke: #E54D2E; }
-      39%, 100% { fill: #111113; stroke: #222226; }
-    }
-  </style>
-
-  <!-- Base Surface -->
-  <rect x="1" y="1" width="1198" height="358" rx="12" fill="#09090B" stroke="#222226" stroke-width="1"/>
-  <rect x="1" y="1" width="1198" height="358" rx="12" fill="url(#hairGrid)"/>
-
-  <!-- Subtle Corner Registration Marks -->
-  <g stroke="#3F3F46" stroke-width="1">
-    <path d="M 24 18 V 30 M 18 24 H 30"/>
-    <path d="M 1176 18 V 30 M 1170 24 H 1182"/>
-    <path d="M 24 330 V 342 M 18 336 H 30"/>
-    <path d="M 1176 330 V 342 M 1170 336 H 1182"/>
-  </g>
-
-  <!-- LEFT COLUMN: Editorial Typography -->
-  <g>
-    <!-- Eyebrow -->
-    <rect x="56" y="57" width="7" height="7" rx="1" fill="#E54D2E" class="led"/>
-    <text x="74" y="64" fill="#71717A" font-size="11" font-weight="600" letter-spacing="1.8" class="mono">
-      EMBEDDED SQL ENGINE  ·  PURE SAFE RUST
-    </text>
-
-    <!-- Main Wordmark -->
-    <text x="53" y="148" fill="#FAFAFA" font-size="68" font-weight="700" letter-spacing="-2.6" class="sans">
-      sqlite-rs
-    </text>
-
-    <!-- Subtitle -->
-    <text x="56" y="188" fill="#A1A1AA" font-size="16" font-weight="400" class="sans">
-      SQLite Format 3 B-Tree &amp; WAL database engine built from scratch.
-    </text>
-    <text x="56" y="212" fill="#71717A" font-size="14.5" font-weight="400" class="sans">
-      Clean-room storage engine · zero third-party crates · deterministic crash testing.
-    </text>
-
-    <!-- Horizontal Rule above Spec Strip -->
-    <line x1="56" y1="252" x2="640" y2="252" stroke="#1E1E22" stroke-width="1"/>
-
-    <!-- 4-Column Hardware Spec Strip -->
-    <g>
-      <text x="56" y="278" fill="#52525B" font-size="10" font-weight="600" letter-spacing="1.4" class="mono">SAFETY</text>
-      <text x="56" y="300" fill="#E4E4E7" font-size="13" font-weight="600" class="mono">forbid(unsafe)</text>
-
-      <line x1="192" y1="268" x2="192" y2="306" stroke="#1E1E22" stroke-width="1"/>
-      <text x="210" y="278" fill="#52525B" font-size="10" font-weight="600" letter-spacing="1.4" class="mono">DEPS</text>
-      <text x="210" y="300" fill="#E4E4E7" font-size="13" font-weight="600" class="mono">0 crates</text>
-
-      <line x1="316" y1="268" x2="316" y2="306" stroke="#1E1E22" stroke-width="1"/>
-      <text x="334" y="278" fill="#52525B" font-size="10" font-weight="600" letter-spacing="1.4" class="mono">STORAGE</text>
-      <text x="334" y="300" fill="#E4E4E7" font-size="13" font-weight="600" class="mono">Format 3 · WAL</text>
-
-      <line x1="484" y1="268" x2="484" y2="306" stroke="#1E1E22" stroke-width="1"/>
-      <text x="502" y="278" fill="#52525B" font-size="10" font-weight="600" letter-spacing="1.4" class="mono">VERIFICATION</text>
-      <text x="502" y="300" fill="#E54D2E" font-size="13" font-weight="600" class="mono">50k-step DST</text>
-    </g>
-  </g>
-
-  <!-- RIGHT COLUMN: Live Page Engine Schematic -->
-  <g>
-    <rect x="680" y="46" width="464" height="268" rx="8" fill="#0E0E11" stroke="#222226" stroke-width="1"/>
-
-    <!-- Panel Header -->
-    <line x1="680" y1="78" x2="1144" y2="78" stroke="#1C1C20" stroke-width="1"/>
-    <text x="698" y="66" fill="#A1A1AA" font-size="10.5" font-weight="600" letter-spacing="1.4" class="mono">B-TREE PAGE INSPECTOR</text>
-    <text x="1126" y="66" text-anchor="end" fill="#52525B" font-size="10.5" class="mono">4096 B / PAGE</text>
-
-    <!-- Orthogonal Tree Edges -->
-    <g fill="none" stroke-width="1.2">
-      <!-- Root to Interior -->
-      <path d="M 912 120 V 131 H 812 V 142" stroke="#27272A" class="bt-edge1"/>
-      <path d="M 912 120 V 131 H 1012 V 142" stroke="#27272A"/>
-      <!-- Interior Left to Leaves -->
-      <path d="M 812 166 V 177 H 744 V 188" stroke="#27272A"/>
-      <path d="M 812 166 V 177 H 856 V 188" stroke="#27272A" class="bt-edge2"/>
-      <!-- Interior Right to Leaves -->
-      <path d="M 1012 166 V 177 H 968 V 188" stroke="#27272A"/>
-      <path d="M 1012 166 V 177 H 1080 V 188" stroke="#27272A"/>
-    </g>
-
-    <!-- Root Node -->
-    <rect x="874" y="96" width="76" height="24" rx="4" fill="#111113" stroke="#27272A" stroke-width="1.2" class="bt-root"/>
-    <text x="912" y="112" text-anchor="middle" fill="#E4E4E7" font-size="10.5" font-weight="600" class="mono">ROOT P01</text>
-
-    <!-- Interior Nodes -->
-    <rect x="778" y="142" width="68" height="24" rx="4" fill="#111113" stroke="#27272A" stroke-width="1.2" class="bt-mid"/>
-    <text x="812" y="158" text-anchor="middle" fill="#D4D4D8" font-size="10.5" class="mono">INT P04</text>
-
-    <rect x="978" y="142" width="68" height="24" rx="4" fill="#111113" stroke="#27272A" stroke-width="1"/>
-    <text x="1012" y="158" text-anchor="middle" fill="#71717A" font-size="10.5" class="mono">INT P07</text>
-
-    <!-- Leaf Pages -->
-    <rect x="712" y="188" width="64" height="24" rx="4" fill="#111113" stroke="#27272A" stroke-width="1"/>
-    <text x="744" y="204" text-anchor="middle" fill="#71717A" font-size="10" class="mono">LEAF 08</text>
-
-    <rect x="824" y="188" width="64" height="24" rx="4" fill="#111113" stroke="#27272A" stroke-width="1.2" class="bt-leaf"/>
-    <text x="856" y="204" text-anchor="middle" fill="#FAFAFA" font-size="10" font-weight="600" class="mono">LEAF 09</text>
-
-    <rect x="936" y="188" width="64" height="24" rx="4" fill="#111113" stroke="#27272A" stroke-width="1"/>
-    <text x="968" y="204" text-anchor="middle" fill="#71717A" font-size="10" class="mono">LEAF 12</text>
-
-    <rect x="1048" y="188" width="64" height="24" rx="4" fill="#111113" stroke="#27272A" stroke-width="1"/>
-    <text x="1080" y="204" text-anchor="middle" fill="#71717A" font-size="10" class="mono">LEAF 15</text>
-
-    <!-- Divider to WAL Strip -->
-    <line x1="698" y1="229" x2="1126" y2="229" stroke="#1C1C20" stroke-width="1"/>
-
-    <!-- WAL Strip Labels -->
-    <text x="698" y="250" fill="#71717A" font-size="10" font-weight="600" letter-spacing="1.3" class="mono">WAL APPEND LOG</text>
-    <text x="1126" y="250" text-anchor="end" fill="#E54D2E" font-size="10" font-weight="600" letter-spacing="1.1" class="mono">COMMIT · FSYNC</text>
-
-    <!-- 12 WAL Frame Slots -->
-    <g stroke-width="1">
-      <rect x="698"  y="264" width="29" height="24" rx="3" fill="#111113" stroke="#222226" class="wf1"/>
-      <rect x="733"  y="264" width="29" height="24" rx="3" fill="#111113" stroke="#222226" class="wf2"/>
-      <rect x="768"  y="264" width="29" height="24" rx="3" fill="#111113" stroke="#222226" class="wf3"/>
-      <rect x="803"  y="264" width="29" height="24" rx="3" fill="#111113" stroke="#222226" class="wf4"/>
-      <rect x="838"  y="264" width="29" height="24" rx="3" fill="#111113" stroke="#222226" class="wf5"/>
-      <rect x="873"  y="264" width="29" height="24" rx="3" fill="#111113" stroke="#222226" class="wf6"/>
-      <rect x="908"  y="264" width="29" height="24" rx="3" fill="#111113" stroke="#222226" class="wf7"/>
-      <rect x="943"  y="264" width="29" height="24" rx="3" fill="#111113" stroke="#222226" class="wf8"/>
-      <rect x="978"  y="264" width="29" height="24" rx="3" fill="#111113" stroke="#1E1E22"/>
-      <rect x="1013" y="264" width="29" height="24" rx="3" fill="#111113" stroke="#1E1E22"/>
-      <rect x="1048" y="264" width="29" height="24" rx="3" fill="#111113" stroke="#1E1E22"/>
-      <rect x="1083" y="264" width="29" height="24" rx="3" fill="#111113" stroke="#1E1E22"/>
-    </g>
-
-    <!-- Frame Index Ticks -->
-    <g fill="#52525B" font-size="8.5" text-anchor="middle" class="mono">
-      <text x="712"  y="301">01</text>
-      <text x="747"  y="301">02</text>
-      <text x="782"  y="301">03</text>
-      <text x="817"  y="301">04</text>
-      <text x="852"  y="301">05</text>
-      <text x="887"  y="301">06</text>
-      <text x="922"  y="301">07</text>
-      <text x="957"  y="301" fill="#E54D2E">TX</text>
-      <text x="992"  y="301">09</text>
-      <text x="1027" y="301">10</text>
-      <text x="1062" y="301">11</text>
-      <text x="1097" y="301">12</text>
-    </g>
-  </g>
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="285" viewBox="0 0 1120 285" role="img">
+  <title>sqlite-rs · Embedded SQL in safe Rust</title>
+  <rect width="1120" height="285" rx="18" fill="#111115"/>
+  <text x="42" y="53" font-family="Consolas, monospace" font-size="18" font-weight="700" fill="#ff7654" text-anchor="start">EMBEDDED SQL   /   RUST 2024</text>
+  <text x="38" y="139" font-family="Arial, sans-serif" font-size="85" font-weight="700" fill="#f8f8fa" text-anchor="start">sqlite-rs</text>
+  <text x="43" y="188" font-family="Arial, sans-serif" font-size="29" font-weight="700" fill="#f8f8fa" text-anchor="start">Read and write SQLite files in safe Rust.</text>
+  <text x="44" y="240" font-family="Arial, sans-serif" font-size="19" font-weight="400" fill="#bcbcc7" text-anchor="start">Rust standard library only. No libsqlite3 dependency.</text>
+  <path d="M869 87 V105 H780 V123 M869 105 H957 V123" stroke="#ff7654" stroke-width="3" fill="none"/>
+  <rect x="810" y="40" width="118" height="47" rx="7" fill="#30201f"/>
+  <text x="822" y="70" font-family="Consolas, monospace" font-size="17" font-weight="700" fill="#ff7654" text-anchor="start">ROOT</text>
+  <rect x="885" y="54" width="6" height="19" rx="2" fill="#ff7654"/>
+  <rect x="896" y="54" width="6" height="19" rx="2" fill="#ff7654"/>
+  <rect x="907" y="54" width="6" height="19" rx="2" fill="#ff7654"/>
+  <rect x="720" y="123" width="120" height="47" rx="7" fill="#222228"/>
+  <text x="732" y="153" font-family="Consolas, monospace" font-size="17" font-weight="700" fill="#f8f8fa" text-anchor="start">LEAF</text>
+  <rect x="795" y="137" width="6" height="19" rx="2" fill="#bcbcc7"/>
+  <rect x="806" y="137" width="6" height="19" rx="2" fill="#bcbcc7"/>
+  <rect x="817" y="137" width="6" height="19" rx="2" fill="#bcbcc7"/>
+  <rect x="897" y="123" width="120" height="47" rx="7" fill="#222228"/>
+  <text x="909" y="153" font-family="Consolas, monospace" font-size="17" font-weight="700" fill="#f8f8fa" text-anchor="start">LEAF</text>
+  <rect x="972" y="137" width="6" height="19" rx="2" fill="#bcbcc7"/>
+  <rect x="983" y="137" width="6" height="19" rx="2" fill="#bcbcc7"/>
+  <rect x="994" y="137" width="6" height="19" rx="2" fill="#bcbcc7"/>
+  <text x="720" y="226" font-family="Consolas, monospace" font-size="18" font-weight="700" fill="#65dec0" text-anchor="start">WAL</text>
+  <rect x="771" y="204" width="21" height="30" rx="3" fill="#34564e"/>
+  <rect x="796" y="204" width="21" height="30" rx="3" fill="#34564e"/>
+  <rect x="821" y="204" width="21" height="30" rx="3" fill="#34564e"/>
+  <rect x="846" y="204" width="21" height="30" rx="3" fill="#34564e"/>
+  <rect x="871" y="204" width="21" height="30" rx="3" fill="#34564e"/>
+  <rect x="896" y="204" width="21" height="30" rx="3" fill="#34564e"/>
+  <rect x="921" y="204" width="21" height="30" rx="3" fill="#34564e"/>
+  <rect x="946" y="204" width="21" height="30" rx="3" fill="#65dec0"/>
+  <rect x="971" y="204" width="21" height="30" rx="3" fill="#393940"/>
+  <rect x="996" y="204" width="21" height="30" rx="3" fill="#393940"/>
+  <path d="M958 238 V249 H912" stroke="#65dec0" stroke-width="2" fill="none"/>
+  <text x="905" y="254" font-family="Consolas, monospace" font-size="14" font-weight="700" fill="#65dec0" text-anchor="end">COMMIT</text>
 </svg>

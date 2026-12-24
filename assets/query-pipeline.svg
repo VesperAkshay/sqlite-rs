@@ -1,127 +1,29 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 300" width="100%" role="img" aria-label="sqlite-rs prepared query execution pipeline">
-  <style>
-    .sans { font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Helvetica, Arial, sans-serif; }
-    .mono { font-family: ui-monospace, "JetBrains Mono", SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
-
-    /* 5-stage sequential sweep (5s cycle) */
-    .s1-bar { animation: stageBar 5s ease-in-out infinite; animation-delay: 0s; }
-    .s2-bar { animation: stageBar 5s ease-in-out infinite; animation-delay: 1s; }
-    .s3-bar { animation: stageBar 5s ease-in-out infinite; animation-delay: 2s; }
-    .s4-bar { animation: stageBar 5s ease-in-out infinite; animation-delay: 3s; }
-    .s5-bar { animation: stageBar 5s ease-in-out infinite; animation-delay: 4s; }
-
-    .s1-box { animation: stageBox 5s ease-in-out infinite; animation-delay: 0s; }
-    .s2-box { animation: stageBox 5s ease-in-out infinite; animation-delay: 1s; }
-    .s3-box { animation: stageBox 5s ease-in-out infinite; animation-delay: 2s; }
-    .s4-box { animation: stageBox 5s ease-in-out infinite; animation-delay: 3s; }
-    .s5-box { animation: stageBox 5s ease-in-out infinite; animation-delay: 4s; }
-
-    .e1 { animation: edgePulse 5s ease-in-out infinite; animation-delay: 0.7s; }
-    .e2 { animation: edgePulse 5s ease-in-out infinite; animation-delay: 1.7s; }
-    .e3 { animation: edgePulse 5s ease-in-out infinite; animation-delay: 2.7s; }
-    .e4 { animation: edgePulse 5s ease-in-out infinite; animation-delay: 3.7s; }
-
-    @keyframes stageBar {
-      0%, 4%   { opacity: 0.15; }
-      10%, 24% { opacity: 1; }
-      32%, 100%{ opacity: 0.15; }
-    }
-    @keyframes stageBox {
-      0%, 4%   { stroke: #222226; fill: #111113; }
-      10%, 24% { stroke: #3F3F46; fill: #16161A; }
-      32%, 100%{ stroke: #222226; fill: #111113; }
-    }
-    @keyframes edgePulse {
-      0%, 5%   { stroke: #27272A; }
-      12%, 22% { stroke: #E54D2E; }
-      30%, 100%{ stroke: #27272A; }
-    }
-  </style>
-
-  <!-- Canvas -->
-  <rect x="1" y="1" width="1118" height="298" rx="12" fill="#09090B" stroke="#222226" stroke-width="1"/>
-
-  <!-- Header -->
-  <text x="44" y="40" fill="#FAFAFA" font-size="12" font-weight="600" letter-spacing="1.6" class="mono">EXECUTION PIPELINE // PREPARED STATEMENT</text>
-  <text x="1076" y="40" text-anchor="end" fill="#52525B" font-size="11" class="mono">SQL TEXT  -&gt;  TYPED LENDING ROWS</text>
-  <line x1="44" y1="54" x2="1076" y2="54" stroke="#1C1C20" stroke-width="1"/>
-
-  <!-- Query Input Bar -->
-  <rect x="44" y="70" width="1032" height="38" rx="6" fill="#0E0E11" stroke="#222226" stroke-width="1"/>
-  <text x="62" y="93" fill="#E54D2E" font-size="11.5" font-weight="700" class="mono">SQL</text>
-  <line x1="102" y1="79" x2="102" y2="99" stroke="#222226" stroke-width="1"/>
-  <text x="118" y="93" fill="#E4E4E7" font-size="12" class="mono">SELECT id, name FROM users WHERE score &gt;= ?1 ORDER BY id LIMIT 10;</text>
-  <rect x="920" y="78" width="144" height="22" rx="4" fill="#18181B" stroke="#27272A"/>
-  <text x="992" y="93" text-anchor="middle" fill="#A1A1AA" font-size="10.5" class="mono">params![95_i64]</text>
-
-  <!-- Connector Arrows -->
-  <g fill="none" stroke-width="1.5" stroke-linecap="round">
-    <path d="M 228 176 H 254 M 249 171 L 254 176 L 249 181" stroke="#27272A" class="e1"/>
-    <path d="M 440 176 H 466 M 461 171 L 466 176 L 461 181" stroke="#27272A" class="e2"/>
-    <path d="M 652 176 H 678 M 673 171 L 678 176 L 673 181" stroke="#27272A" class="e3"/>
-    <path d="M 864 176 H 890 M 885 171 L 890 176 L 885 181" stroke="#27272A" class="e4"/>
-  </g>
-
-  <!-- Stage 01: Lexer -->
-  <g>
-    <rect x="44" y="130" width="184" height="92" rx="8" fill="#111113" stroke="#222226" stroke-width="1" class="s1-box"/>
-    <rect x="44" y="130" width="184" height="2.5" rx="1" fill="#E54D2E" class="s1-bar"/>
-    <text x="60" y="154" fill="#52525B" font-size="10" font-weight="600" class="mono">01 · TOKENIZE</text>
-    <text x="60" y="177" fill="#FAFAFA" font-size="14" font-weight="600" class="mono">Lexer</text>
-    <text x="60" y="202" fill="#8A8A93" font-size="11.5" class="sans">Zero-copy UTF-8 slices</text>
-  </g>
-
-  <!-- Stage 02: Parser -->
-  <g>
-    <rect x="256" y="130" width="184" height="92" rx="8" fill="#111113" stroke="#222226" stroke-width="1" class="s2-box"/>
-    <rect x="256" y="130" width="184" height="2.5" rx="1" fill="#E54D2E" class="s2-bar"/>
-    <text x="272" y="154" fill="#52525B" font-size="10" font-weight="600" class="mono">02 · SYNTAX</text>
-    <text x="272" y="177" fill="#FAFAFA" font-size="14" font-weight="600" class="mono">Parser</text>
-    <text x="272" y="202" fill="#8A8A93" font-size="11.5" class="sans">Typed SQL AST nodes</text>
-  </g>
-
-  <!-- Stage 03: Planner -->
-  <g>
-    <rect x="468" y="130" width="184" height="92" rx="8" fill="#111113" stroke="#222226" stroke-width="1" class="s3-box"/>
-    <rect x="468" y="130" width="184" height="2.5" rx="1" fill="#E54D2E" class="s3-bar"/>
-    <text x="484" y="154" fill="#52525B" font-size="10" font-weight="600" class="mono">03 · PLAN</text>
-    <text x="484" y="177" fill="#FAFAFA" font-size="14" font-weight="600" class="mono">Planner</text>
-    <text x="484" y="202" fill="#8A8A93" font-size="11.5" class="sans">Index &amp; predicate push</text>
-  </g>
-
-  <!-- Stage 04: B-Tree Cursor -->
-  <g>
-    <rect x="680" y="130" width="184" height="92" rx="8" fill="#111113" stroke="#222226" stroke-width="1" class="s4-box"/>
-    <rect x="680" y="130" width="184" height="2.5" rx="1" fill="#E54D2E" class="s4-bar"/>
-    <text x="696" y="154" fill="#52525B" font-size="10" font-weight="600" class="mono">04 · STORAGE</text>
-    <text x="696" y="177" fill="#FAFAFA" font-size="14" font-weight="600" class="mono">B-Tree Scan</text>
-    <text x="696" y="202" fill="#8A8A93" font-size="11.5" class="sans">Snapshot page cursor</text>
-  </g>
-
-  <!-- Stage 05: Lending Rows -->
-  <g>
-    <rect x="892" y="130" width="184" height="92" rx="8" fill="#111113" stroke="#222226" stroke-width="1" class="s5-box"/>
-    <rect x="892" y="130" width="184" height="2.5" rx="1" fill="#E54D2E" class="s5-bar"/>
-    <text x="908" y="154" fill="#52525B" font-size="10" font-weight="600" class="mono">05 · STREAM</text>
-    <text x="908" y="177" fill="#FAFAFA" font-size="14" font-weight="600" class="mono">Rows&lt;'_&gt;</text>
-    <text x="908" y="202" fill="#8A8A93" font-size="11.5" class="sans">Lending safe iterator</text>
-  </g>
-
-  <!-- Artifact Output Strip -->
-  <g font-size="10.5" class="mono" fill="#71717A">
-    <rect x="44"  y="240" width="184" height="32" rx="5" fill="#0E0E11" stroke="#1C1C20"/>
-    <text x="136" y="260" text-anchor="middle">[KW, IDENT, GE, BIND]</text>
-
-    <rect x="256" y="240" width="184" height="32" rx="5" fill="#0E0E11" stroke="#1C1C20"/>
-    <text x="348" y="260" text-anchor="middle">SelectStmt { limit: 10 }</text>
-
-    <rect x="468" y="240" width="184" height="32" rx="5" fill="#0E0E11" stroke="#1C1C20"/>
-    <text x="560" y="260" text-anchor="middle">IndexRange(idx_score)</text>
-
-    <rect x="680" y="240" width="184" height="32" rx="5" fill="#0E0E11" stroke="#1C1C20"/>
-    <text x="772" y="260" text-anchor="middle">Pages 01 -&gt; 04 -&gt; 09</text>
-
-    <rect x="892" y="240" width="184" height="32" rx="5" fill="#0E0E11" stroke="#1C1C20"/>
-    <text x="984" y="260" text-anchor="middle" fill="#E4E4E7">Ok(Some(Row))</text>
-  </g>
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="274" viewBox="0 0 1120 274" role="img">
+  <title>Prepared reads</title>
+  <rect width="1120" height="274" rx="18" fill="#111115"/>
+  <rect x="34" y="28" width="5" height="26" rx="2" fill="#ff7654"/>
+  <text x="53" y="50" font-family="Arial, sans-serif" font-size="25" font-weight="700" fill="#f8f8fa" text-anchor="start">Prepared reads</text>
+  <text x="1086" y="49" font-family="Consolas, monospace" font-size="17" font-weight="700" fill="#bcbcc7" text-anchor="end">COVERING INDEX EXAMPLE</text>
+  <rect x="34" y="74" width="1052" height="1" rx="0" fill="#393940"/>
+  <text x="35" y="113" font-family="Consolas, monospace" font-size="23" font-weight="700" fill="#65dec0" text-anchor="start">SELECT id FROM users WHERE score = ?1</text>
+  <text x="1084" y="112" font-family="Arial, sans-serif" font-size="18" font-weight="400" fill="#bcbcc7" text-anchor="end">Index on score · id is the rowid</text>
+  <text x="35" y="183" font-family="Consolas, monospace" font-size="17" font-weight="700" fill="#ff7654" text-anchor="start">01</text>
+  <text x="72" y="183" font-family="Arial, sans-serif" font-size="21" font-weight="700" fill="#f8f8fa" text-anchor="start">Prepare</text>
+  <text x="35" y="218" font-family="Arial, sans-serif" font-size="18" font-weight="400" fill="#bcbcc7" text-anchor="start">Parse SQL and choose</text>
+  <text x="35" y="243" font-family="Arial, sans-serif" font-size="18" font-weight="400" fill="#bcbcc7" text-anchor="start">an indexed lookup.</text>
+  <rect x="286" y="162" width="1" height="91" rx="0" fill="#393940"/>
+  <text x="302" y="183" font-family="Consolas, monospace" font-size="17" font-weight="700" fill="#ff7654" text-anchor="start">02</text>
+  <text x="339" y="183" font-family="Arial, sans-serif" font-size="21" font-weight="700" fill="#f8f8fa" text-anchor="start">Bind</text>
+  <text x="302" y="218" font-family="Arial, sans-serif" font-size="18" font-weight="400" fill="#bcbcc7" text-anchor="start">Pass a score and reuse</text>
+  <text x="302" y="243" font-family="Arial, sans-serif" font-size="18" font-weight="400" fill="#bcbcc7" text-anchor="start">the prepared plan.</text>
+  <rect x="553" y="162" width="1" height="91" rx="0" fill="#393940"/>
+  <text x="569" y="183" font-family="Consolas, monospace" font-size="17" font-weight="700" fill="#ff7654" text-anchor="start">03</text>
+  <text x="606" y="183" font-family="Arial, sans-serif" font-size="21" font-weight="700" fill="#f8f8fa" text-anchor="start">Seek</text>
+  <text x="569" y="218" font-family="Arial, sans-serif" font-size="18" font-weight="400" fill="#bcbcc7" text-anchor="start">Find the matching keys</text>
+  <text x="569" y="243" font-family="Arial, sans-serif" font-size="18" font-weight="400" fill="#bcbcc7" text-anchor="start">in the index B-tree.</text>
+  <rect x="820" y="162" width="1" height="91" rx="0" fill="#393940"/>
+  <text x="836" y="183" font-family="Consolas, monospace" font-size="17" font-weight="700" fill="#ff7654" text-anchor="start">04</text>
+  <text x="873" y="183" font-family="Arial, sans-serif" font-size="21" font-weight="700" fill="#f8f8fa" text-anchor="start">Return</text>
+  <text x="836" y="218" font-family="Arial, sans-serif" font-size="18" font-weight="400" fill="#bcbcc7" text-anchor="start">Read rowids directly</text>
+  <text x="836" y="243" font-family="Arial, sans-serif" font-size="18" font-weight="400" fill="#bcbcc7" text-anchor="start">from index entries.</text>
 </svg>

@@ -1,139 +1,27 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 320" width="100%" role="img" aria-label="SQLite Format 3 4096-byte leaf page layout">
-  <defs>
-    <pattern id="freeHatch" width="10" height="10" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
-      <line x1="0" y1="0" x2="0" y2="10" stroke="#1C1C20" stroke-width="1.5"/>
-    </pattern>
-  </defs>
-
-  <style>
-    .sans { font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Helvetica, Arial, sans-serif; }
-    .mono { font-family: ui-monospace, "JetBrains Mono", SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
-
-    /* New cell + pointer insertion animation */
-    .ins-cell { animation: insertReveal 4.8s ease-in-out infinite; }
-    .ins-ptr  { animation: ptrReveal 4.8s ease-in-out infinite; }
-    .ins-arc  {
-      stroke-dasharray: 460;
-      animation: drawArc 4.8s ease-in-out infinite;
-    }
-
-    @keyframes insertReveal {
-      0%, 14%   { opacity: 0.12; }
-      24%, 78%  { opacity: 1; }
-      90%, 100% { opacity: 0.12; }
-    }
-    @keyframes ptrReveal {
-      0%, 28%   { opacity: 0.12; }
-      38%, 78%  { opacity: 1; }
-      90%, 100% { opacity: 0.12; }
-    }
-    @keyframes drawArc {
-      0%, 34%   { stroke-dashoffset: 460; opacity: 0; }
-      40%       { opacity: 1; }
-      58%, 78%  { stroke-dashoffset: 0; opacity: 1; }
-      90%, 100% { stroke-dashoffset: 0; opacity: 0; }
-    }
-  </style>
-
-  <!-- Frame -->
-  <rect x="1" y="1" width="1118" height="318" rx="12" fill="#09090B" stroke="#222226" stroke-width="1"/>
-
-  <!-- Header -->
-  <text x="44" y="40" fill="#FAFAFA" font-size="12" font-weight="600" letter-spacing="1.6" class="mono">STORAGE FORMAT // 4096-BYTE B-TREE LEAF PAGE</text>
-  <text x="1076" y="40" text-anchor="end" fill="#52525B" font-size="11" class="mono">SQLITE FORMAT 3 · BIG-ENDIAN</text>
-  <line x1="44" y1="54" x2="1076" y2="54" stroke="#1C1C20" stroke-width="1"/>
-
-  <!-- Byte Offset Ruler -->
-  <g fill="#52525B" font-size="10" class="mono">
-    <text x="44"   y="82">0x0000</text>
-    <text x="164"  y="82">0x0064</text>
-    <text x="240"  y="82">0x006C</text>
-    <text x="560"  y="82" text-anchor="middle">UNALLOCATED FREE SPACE</text>
-    <text x="714"  y="82">0x0D98</text>
-    <text x="1076" y="82" text-anchor="end">0x1000 (4096 B)</text>
-  </g>
-
-  <!-- Outer Page Container -->
-  <rect x="44" y="92" width="1032" height="84" rx="6" fill="#0E0E11" stroke="#27272A" stroke-width="1"/>
-
-  <!-- 1. Database Header (100 B, Page 1) -->
-  <rect x="48" y="96" width="112" height="76" rx="4" fill="#141418" stroke="#27272A"/>
-  <text x="104" y="128" text-anchor="middle" fill="#E4E4E7" font-size="11.5" font-weight="600" class="mono">DB Header</text>
-  <text x="104" y="148" text-anchor="middle" fill="#71717A" font-size="10" class="mono">100 B (Pg 1)</text>
-
-  <!-- 2. B-Tree Page Header (8 B) -->
-  <rect x="164" y="96" width="72" height="76" rx="4" fill="#141418" stroke="#27272A"/>
-  <text x="200" y="128" text-anchor="middle" fill="#E4E4E7" font-size="11.5" font-weight="600" class="mono">Hdr</text>
-  <text x="200" y="148" text-anchor="middle" fill="#71717A" font-size="10" class="mono">0x0D · 8B</text>
-
-  <!-- 3. Cell Pointer Array (grows right ->) -->
-  <g>
-    <rect x="240" y="96" width="38" height="76" rx="4" fill="#18181B" stroke="#323238"/>
-    <text x="259" y="132" text-anchor="middle" fill="#D4D4D8" font-size="11" font-weight="600" class="mono">P0</text>
-    <text x="259" y="150" text-anchor="middle" fill="#52525B" font-size="9" class="mono">2B</text>
-
-    <rect x="282" y="96" width="38" height="76" rx="4" fill="#18181B" stroke="#323238"/>
-    <text x="301" y="132" text-anchor="middle" fill="#D4D4D8" font-size="11" font-weight="600" class="mono">P1</text>
-    <text x="301" y="150" text-anchor="middle" fill="#52525B" font-size="9" class="mono">2B</text>
-
-    <rect x="324" y="96" width="38" height="76" rx="4" fill="#18181B" stroke="#323238"/>
-    <text x="343" y="132" text-anchor="middle" fill="#D4D4D8" font-size="11" font-weight="600" class="mono">P2</text>
-    <text x="343" y="150" text-anchor="middle" fill="#52525B" font-size="9" class="mono">2B</text>
-
-    <!-- Newly appended cell pointer -->
-    <g class="ins-ptr">
-      <rect x="366" y="96" width="38" height="76" rx="4" fill="#1F1210" stroke="#E54D2E" stroke-width="1.2"/>
-      <text x="385" y="132" text-anchor="middle" fill="#FAFAFA" font-size="11" font-weight="700" class="mono">P3</text>
-      <text x="385" y="150" text-anchor="middle" fill="#E54D2E" font-size="9" class="mono">NEW</text>
-    </g>
-  </g>
-
-  <!-- 4. Free Space (hatched gap) -->
-  <rect x="410" y="96" width="298" height="76" rx="4" fill="url(#freeHatch)" stroke="#1C1C20" stroke-dasharray="4 4"/>
-  <text x="559" y="138" text-anchor="middle" fill="#52525B" font-size="11" letter-spacing="1.2" class="mono">-&gt;  FREE GAP  &lt;-</text>
-
-  <!-- 5. Cell Content Area (grows left <- from 0x1000) -->
-  <g>
-    <!-- Newly written cell -->
-    <g class="ins-cell">
-      <rect x="714" y="96" width="86" height="76" rx="4" fill="#1F1210" stroke="#E54D2E" stroke-width="1.2"/>
-      <text x="757" y="128" text-anchor="middle" fill="#FAFAFA" font-size="11.5" font-weight="700" class="mono">Cell 03</text>
-      <text x="757" y="148" text-anchor="middle" fill="#E54D2E" font-size="9.5" class="mono">rowid #409</text>
-    </g>
-
-    <rect x="804" y="96" width="86" height="76" rx="4" fill="#141418" stroke="#27272A"/>
-    <text x="847" y="128" text-anchor="middle" fill="#D4D4D8" font-size="11.5" font-weight="600" class="mono">Cell 02</text>
-    <text x="847" y="148" text-anchor="middle" fill="#71717A" font-size="9.5" class="mono">rowid #408</text>
-
-    <rect x="894" y="96" width="86" height="76" rx="4" fill="#141418" stroke="#27272A"/>
-    <text x="937" y="128" text-anchor="middle" fill="#D4D4D8" font-size="11.5" font-weight="600" class="mono">Cell 01</text>
-    <text x="937" y="148" text-anchor="middle" fill="#71717A" font-size="9.5" class="mono">rowid #407</text>
-
-    <rect x="984" y="96" width="88" height="76" rx="4" fill="#141418" stroke="#27272A"/>
-    <text x="1028" y="128" text-anchor="middle" fill="#D4D4D8" font-size="11.5" font-weight="600" class="mono">Cell 00</text>
-    <text x="1028" y="148" text-anchor="middle" fill="#71717A" font-size="9.5" class="mono">rowid #406</text>
-  </g>
-
-  <!-- Animated Pointer Wiring Arc: P3 -> Cell 03 -->
-  <path d="M 385 176 V 208 H 757 V 176" fill="none" stroke="#E54D2E" stroke-width="1.4" class="ins-arc"/>
-  <text x="571" y="224" text-anchor="middle" fill="#A1A1AA" font-size="10.5" class="mono">WRITE CELL AT 0x0D98  ·  APPEND SORTED u16 OFFSET IN POINTER ARRAY</text>
-
-  <!-- Bottom 4-Column Spec Footer -->
-  <line x1="44" y1="244" x2="1076" y2="244" stroke="#1C1C20" stroke-width="1"/>
-  <g>
-    <text x="44" y="268" fill="#52525B" font-size="9.5" font-weight="600" letter-spacing="1.4" class="mono">PAGE TYPES</text>
-    <text x="44" y="289" fill="#E4E4E7" font-size="12" class="mono">0x02 · 0x05 · 0x0A · 0x0D</text>
-
-    <line x1="296" y1="258" x2="296" y2="294" stroke="#1C1C20"/>
-    <text x="316" y="268" fill="#52525B" font-size="9.5" font-weight="600" letter-spacing="1.4" class="mono">CELL ENCODING</text>
-    <text x="316" y="289" fill="#E4E4E7" font-size="12" class="mono">Varint len + Rowid + Record</text>
-
-    <line x1="596" y1="258" x2="596" y2="294" stroke="#1C1C20"/>
-    <text x="616" y="268" fill="#52525B" font-size="9.5" font-weight="600" letter-spacing="1.4" class="mono">LARGE PAYLOADS</text>
-    <text x="616" y="289" fill="#E4E4E7" font-size="12" class="mono">4-byte overflow page chain</text>
-
-    <line x1="876" y1="258" x2="876" y2="294" stroke="#1C1C20"/>
-    <text x="896" y="268" fill="#52525B" font-size="9.5" font-weight="600" letter-spacing="1.4" class="mono">MUTATION SAFETY</text>
-    <text x="896" y="289" fill="#E54D2E" font-size="12" font-weight="600" class="mono">Checked bounds · 0 unsafe</text>
-  </g>
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="285" viewBox="0 0 1120 285" role="img">
+  <title>A table leaf page</title>
+  <rect width="1120" height="285" rx="18" fill="#111115"/>
+  <rect x="34" y="28" width="5" height="26" rx="2" fill="#ff7654"/>
+  <text x="53" y="50" font-family="Arial, sans-serif" font-size="25" font-weight="700" fill="#f8f8fa" text-anchor="start">A table leaf page</text>
+  <text x="1086" y="49" font-family="Consolas, monospace" font-size="17" font-weight="700" fill="#bcbcc7" text-anchor="end">FORMAT 3  /  4,096 BYTES</text>
+  <rect x="34" y="74" width="1052" height="1" rx="0" fill="#393940"/>
+  <text x="35" y="116" font-family="Consolas, monospace" font-size="17" font-weight="400" fill="#bcbcc7" text-anchor="start">0</text>
+  <text x="178" y="116" font-family="Consolas, monospace" font-size="17" font-weight="400" fill="#bcbcc7" text-anchor="start">100</text>
+  <text x="286" y="116" font-family="Consolas, monospace" font-size="17" font-weight="400" fill="#bcbcc7" text-anchor="start">108</text>
+  <text x="456" y="116" font-family="Consolas, monospace" font-size="17" font-weight="400" fill="#bcbcc7" text-anchor="start">116</text>
+  <text x="787" y="116" font-family="Consolas, monospace" font-size="17" font-weight="400" fill="#bcbcc7" text-anchor="start">Cell content</text>
+  <text x="1024" y="116" font-family="Consolas, monospace" font-size="17" font-weight="400" fill="#bcbcc7" text-anchor="start">4,096</text>
+  <rect x="35" y="132" width="139" height="58" rx="4" fill="#ff7654"/>
+  <text x="50" y="168" font-family="Arial, sans-serif" font-size="19" font-weight="700" fill="#111115" text-anchor="start">File header</text>
+  <rect x="178" y="132" width="104" height="58" rx="4" fill="#ff7654"/>
+  <text x="193" y="168" font-family="Arial, sans-serif" font-size="19" font-weight="700" fill="#111115" text-anchor="start">Leaf</text>
+  <rect x="286" y="132" width="166" height="58" rx="4" fill="#bcbcc7"/>
+  <text x="301" y="168" font-family="Arial, sans-serif" font-size="19" font-weight="700" fill="#111115" text-anchor="start">4 pointers</text>
+  <rect x="456" y="132" width="327" height="58" rx="4" fill="#27272f"/>
+  <text x="471" y="168" font-family="Arial, sans-serif" font-size="19" font-weight="700" fill="#f8f8fa" text-anchor="start">Free space</text>
+  <rect x="787" y="132" width="298" height="58" rx="4" fill="#65dec0"/>
+  <text x="802" y="168" font-family="Arial, sans-serif" font-size="19" font-weight="700" fill="#111115" text-anchor="start">Cell 4     3     2     1</text>
+  <text x="35" y="229" font-family="Arial, sans-serif" font-size="18" font-weight="700" fill="#ff7654" text-anchor="start">Page 1 only</text>
+  <text x="167" y="229" font-family="Arial, sans-serif" font-size="18" font-weight="400" fill="#f8f8fa" text-anchor="start">The 100-byte database header precedes the 8-byte leaf header.</text>
+  <text x="35" y="260" font-family="Arial, sans-serif" font-size="18" font-weight="400" fill="#bcbcc7" text-anchor="start">Byte offsets are illustrative. Pointers follow key order. Cells can appear in any physical order.</text>
 </svg>

@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="360" viewBox="0 0 1120 360" role="img">
+  <title>How latency changed</title>
+  <rect width="1120" height="360" rx="18" fill="#111115"/>
+  <rect x="34" y="28" width="5" height="26" rx="2" fill="#ff7654"/>
+  <text x="53" y="50" font-family="Arial, sans-serif" font-size="25" font-weight="700" fill="#f8f8fa" text-anchor="start">How latency changed</text>
+  <text x="1086" y="49" font-family="Consolas, monospace" font-size="17" font-weight="700" fill="#bcbcc7" text-anchor="end">WINDOWS x86-64  /  WAL + NORMAL</text>
+  <rect x="34" y="74" width="1052" height="1" rx="0" fill="#393940"/>
+  <rect x="35" y="97" width="15" height="15" rx="3" fill="#bcbcc7"/>
+  <text x="59" y="112" font-family="Arial, sans-serif" font-size="18" font-weight="400" fill="#bcbcc7" text-anchor="start">v0.8.0 baseline</text>
+  <rect x="240" y="97" width="15" height="15" rx="3" fill="#65dec0"/>
+  <text x="264" y="112" font-family="Arial, sans-serif" font-size="18" font-weight="400" fill="#65dec0" text-anchor="start">v0.9.0 baseline</text>
+  <text x="1085" y="112" font-family="Arial, sans-serif" font-size="18" font-weight="400" fill="#bcbcc7" text-anchor="end">Elapsed time (ms) / Speedup</text>
+  <text x="35" y="164" font-family="Arial, sans-serif" font-size="19" font-weight="700" fill="#f8f8fa" text-anchor="start">200 autocommit reads</text>
+  <rect x="350" y="139" width="552.3" height="13" rx="3" fill="#bcbcc7"/>
+  <text x="914.3" y="152" font-family="Consolas, monospace" font-size="17" font-weight="700" fill="#bcbcc7" text-anchor="start">19.044</text>
+  <rect x="350" y="161" width="83.5" height="13" rx="3" fill="#65dec0"/>
+  <text x="445.5" y="174" font-family="Consolas, monospace" font-size="17" font-weight="700" fill="#65dec0" text-anchor="start">2.880</text>
+  <text x="1085" y="166" font-family="Consolas, monospace" font-size="23" font-weight="700" fill="#65dec0" text-anchor="end">6.61×</text>
+  <text x="35" y="234" font-family="Arial, sans-serif" font-size="19" font-weight="700" fill="#f8f8fa" text-anchor="start">2,000 inserts · no indexes</text>
+  <rect x="350" y="209" width="220.8" height="13" rx="3" fill="#bcbcc7"/>
+  <text x="582.8" y="222" font-family="Consolas, monospace" font-size="17" font-weight="700" fill="#bcbcc7" text-anchor="start">7.613</text>
+  <rect x="350" y="231" width="41.6" height="13" rx="3" fill="#65dec0"/>
+  <text x="403.6" y="244" font-family="Consolas, monospace" font-size="17" font-weight="700" fill="#65dec0" text-anchor="start">1.436</text>
+  <text x="1085" y="236" font-family="Consolas, monospace" font-size="23" font-weight="700" fill="#65dec0" text-anchor="end">5.30×</text>
+  <text x="35" y="304" font-family="Arial, sans-serif" font-size="19" font-weight="700" fill="#f8f8fa" text-anchor="start">1,000 reads in one transaction</text>
+  <rect x="350" y="279" width="59.3" height="13" rx="3" fill="#bcbcc7"/>
+  <text x="421.3" y="292" font-family="Consolas, monospace" font-size="17" font-weight="700" fill="#bcbcc7" text-anchor="start">2.044</text>
+  <rect x="350" y="301" width="30.1" height="13" rx="3" fill="#65dec0"/>
+  <text x="392.1" y="314" font-family="Consolas, monospace" font-size="17" font-weight="700" fill="#65dec0" text-anchor="start">1.039</text>
+  <text x="1085" y="306" font-family="Consolas, monospace" font-size="23" font-weight="700" fill="#65dec0" text-anchor="end">1.97×</text>
+</svg>
