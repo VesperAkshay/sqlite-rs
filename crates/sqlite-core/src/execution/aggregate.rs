@@ -166,6 +166,11 @@ pub(crate) enum Accumulator {
         is_max: bool,
         best: Option<Value>,
     },
+    Json {
+        object: bool,
+        buf: String,
+        distinct_seen: Option<DistinctSet>,
+    },
     GroupConcat {
         buf: Option<String>,
         distinct_seen: Option<DistinctSet>,
@@ -254,6 +259,11 @@ impl Accumulator {
                 is_max: true,
                 best: None,
             }),
+            "JSON_GROUP_ARRAY" | "JSON_GROUP_OBJECT" => Ok(Self::Json {
+                object: name.eq_ignore_ascii_case("JSON_GROUP_OBJECT"),
+                buf: String::new(),
+                distinct_seen,
+            }),
             "GROUP_CONCAT" => Ok(Self::GroupConcat {
                 buf: None,
                 distinct_seen,
@@ -297,6 +307,45 @@ impl Accumulator {
         }
         if let Self::CountAll(n) = self {
             *n = n.saturating_add(1);
+            return Ok(false);
+        }
+        if let Self::Json {
+            object,
+            buf,
+            distinct_seen,
+        } = self
+        {
+            let Expr::Function { args, .. } = expr else {
+                unreachable!()
+            };
+            let key = if *object {
+                let key = eval_bound_expr_ref(&args[0], row_columns, row, &[], &[], params)?;
+                if matches!(key.as_ref(), ValueRef::Null) {
+                    return Ok(false);
+                }
+                Some(super::json::quoted(&value_to_text_cow(key.as_ref())))
+            } else {
+                None
+            };
+            let val = eval_bound_expr_ref(
+                &args[usize::from(*object)],
+                row_columns,
+                row,
+                &[],
+                &[],
+                params,
+            )?;
+            if is_seen_distinct(distinct_seen.as_mut(), val.as_ref(), owned_allocs) {
+                return Ok(false);
+            }
+            if !buf.is_empty() {
+                buf.push(',');
+            }
+            if let Some(k) = key {
+                buf.push_str(&k);
+                buf.push(':');
+            }
+            buf.push_str(&super::json::argument(&val)?);
             return Ok(false);
         }
         if let Self::GroupConcat { buf, distinct_seen } = self {
@@ -483,7 +532,7 @@ impl Accumulator {
                     replace
                 }
             },
-            Self::GroupConcat { .. } => unreachable!("handled in step_fast"),
+            Self::Json { .. } | Self::GroupConcat { .. } => unreachable!("handled in step_fast"),
         }
     }
 
@@ -539,6 +588,11 @@ impl Accumulator {
                 }
             }
             Self::MinMax { best, .. } => Ok(best.unwrap_or(Value::Null)),
+            Self::Json { object, buf, .. } => Ok(Value::Text(if object {
+                format!("{{{buf}}}")
+            } else {
+                format!("[{buf}]")
+            })),
             Self::GroupConcat { buf, .. } => Ok(buf.map_or(Value::Null, Value::Text)),
         }
     }
@@ -676,7 +730,10 @@ fn resolve_agg_sources(
             ..
         } = expr
         {
-            if name.eq_ignore_ascii_case("GROUP_CONCAT") {
+            if name.eq_ignore_ascii_case("GROUP_CONCAT")
+                || name.eq_ignore_ascii_case("JSON_GROUP_OBJECT")
+                || name.eq_ignore_ascii_case("JSON_GROUP_ARRAY")
+            {
                 sources.push(ArgSource::General);
             } else if let Some(idx) = resolve_expr_col(&args[0], row_columns)? {
                 sources.push(ArgSource::Column(idx));
@@ -708,7 +765,7 @@ fn collect_non_agg_cols(
     match expr {
         Expr::Literal(_) | Expr::Parameter { .. } | Expr::Raise(_) => Ok(()),
         Expr::Function { name, args, .. } => {
-            if !is_aggregate_function_name(name) {
+            if !is_aggregate_function_name(name, args.len()) {
                 for arg in args {
                     collect_non_agg_cols(arg, row_columns, aliases, needed)?;
                 }

@@ -235,12 +235,23 @@ macro_rules! build_stream_body {
                 on,
             } => {
                 let left_stream = $recurse(left, $ctx, $outer, batch_cap)?;
-                let right_stream = $recurse(right, $ctx, $outer, DEFAULT_BATCH_CAP)?;
+                let (function, right_stream) = if let PhysicalOperator::Rows(src) = right.as_ref()
+                    && !join_type.preserves_right()
+                {
+                    (Some(src.clone()), None)
+                } else {
+                    (
+                        None,
+                        Some($recurse(right, $ctx, $outer, DEFAULT_BATCH_CAP)?),
+                    )
+                };
                 let mut joined_cols = left_columns.clone();
                 joined_cols.extend(right_columns.iter().cloned());
                 Ok(Box::new(NestedLoopJoinStream {
                     left: left_stream,
-                    right_stream: Some(right_stream),
+                    right_stream,
+                    function,
+                    cursor: None,
                     right_rows: Vec::new(),
                     right_matches: RightMatches::default(),
                     join_type: *join_type,
@@ -336,6 +347,9 @@ macro_rules! build_stream_body {
             }
             PhysicalOperator::SubqueryScan { input, .. } => {
                 $recurse(input, $ctx, $outer, batch_cap)
+            }
+            PhysicalOperator::Rows(src) => {
+                Ok(Box::new(FunctionStream(src.open(&[], &[], $ctx.params)?)))
             }
             PhysicalOperator::CteScan { cte_name, .. } => {
                 let rows = $ctx
@@ -920,7 +934,19 @@ impl RightMatches {
     }
 }
 
+struct FunctionStream(super::tvf::Cursor);
+impl<R: QueryReader> RowStream<R> for FunctionStream {
+    fn next_row(
+        &mut self,
+        _ctx: &mut ExecutorSubqueryContext<'_, R>,
+    ) -> Result<Option<Vec<Value>>, EngineError> {
+        crate::runtime::tick()?;
+        self.0.next().transpose()
+    }
+}
 struct NestedLoopJoinStream<'op, R: QueryReader> {
+    function: Option<super::tvf::Source>,
+    cursor: Option<super::tvf::Cursor>,
     left: Box<dyn RowStream<R> + 'op>,
     right_stream: Option<Box<dyn RowStream<R> + 'op>>,
     right_rows: Vec<Vec<Value>>,
@@ -958,14 +984,29 @@ impl<R: QueryReader> RowStream<R> for NestedLoopJoinStream<'_, R> {
                         self.joined_cols.len() - self.right_col_count,
                     ));
                 };
+                if let Some(src) = &self.function {
+                    self.cursor = Some(src.open(
+                        &self.joined_cols[..self.joined_cols.len() - self.right_col_count],
+                        &lrow,
+                        ctx.params,
+                    )?);
+                }
                 self.current_left = Some(lrow);
                 self.right_idx = 0;
                 self.matched = false;
             }
 
             let lrow = self.current_left.as_ref().expect("current_left set above");
-            if self.right_idx < self.right_rows.len() {
-                let rrow = &self.right_rows[self.right_idx];
+            let dynamic = if let Some(cursor) = &mut self.cursor {
+                crate::runtime::tick()?;
+                cursor.next().transpose()?
+            } else {
+                None
+            };
+            if let Some(rrow) = dynamic
+                .as_ref()
+                .or_else(|| self.right_rows.get(self.right_idx))
+            {
                 self.right_idx += 1;
 
                 let mut combined = Vec::with_capacity(lrow.len() + rrow.len());

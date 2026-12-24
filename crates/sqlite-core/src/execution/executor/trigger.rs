@@ -641,6 +641,18 @@ fn substitute_table_ref(
     new_row: Option<(i64, &[Value])>,
 ) -> Result<TableRef, EngineError> {
     match t {
+        TableRef::Rows { name, rows, alias } => Ok(TableRef::Rows {
+            name: name.clone(),
+            alias: alias.clone(),
+            rows: rows
+                .iter()
+                .map(|r| {
+                    r.iter()
+                        .map(|expr| substitute_expr(expr, table, old_row, new_row))
+                        .collect()
+                })
+                .collect::<Result<_, EngineError>>()?,
+        }),
         TableRef::Table { .. } => Ok(t.clone()),
         TableRef::Subquery { query, alias } => Ok(TableRef::Subquery {
             query: Box::new(substitute_query(query, table, old_row, new_row)?),

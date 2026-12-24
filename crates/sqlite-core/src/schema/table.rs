@@ -159,6 +159,8 @@ impl ColumnSchema {
 /// Column binding pairing a [`ColumnSchema`] with its active table/alias qualifier.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BoundColumn {
+    /// TVF value whose following type field distinguishes JSON containers from strings.
+    pub(crate) json_value: bool,
     /// Active table qualifier (`FROM` / `JOIN` alias, or base table name if unaliased).
     pub qualifier: String,
     /// Underlying table column metadata.
@@ -174,6 +176,7 @@ impl BoundColumn {
             .iter()
             .cloned()
             .map(|column| Self {
+                json_value: false,
                 qualifier: qualifier.to_owned(),
                 column,
             })
@@ -534,8 +537,8 @@ pub(crate) fn compute_generated_eval_order(
             Expr::Window(_) => Err(SchemaError::InvalidTableDefinition(
                 "window functions are not allowed in generated column expressions".to_owned(),
             )),
-            Expr::Function { name, .. }
-                if crate::planner::plan::is_aggregate_function_name(name) =>
+            Expr::Function { name, args, .. }
+                if crate::planner::plan::is_aggregate_function_name(name, args.len()) =>
             {
                 Err(SchemaError::InvalidTableDefinition(format!(
                     "misuse of aggregate: {name}()"
@@ -1003,7 +1006,9 @@ fn validate_index_key_expr(expr: &Expr, table: &TableSchema) -> Result<(), Schem
         Expr::Window(_) => Err(SchemaError::InvalidIndexDefinition(
             "window functions are not allowed in index expressions".to_owned(),
         )),
-        Expr::Function { name, .. } if crate::planner::plan::is_aggregate_function_name(name) => {
+        Expr::Function { name, args, .. }
+            if crate::planner::plan::is_aggregate_function_name(name, args.len()) =>
+        {
             Err(SchemaError::InvalidIndexDefinition(format!(
                 "misuse of aggregate: {name}()"
             )))

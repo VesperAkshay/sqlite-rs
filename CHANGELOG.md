@@ -2,6 +2,12 @@
 
 All notable changes to `sqlite-rs` are documented in this file.
 
+## [Unreleased]
+
+- Query text JSON with `json_each` and `json_tree`, including correlated joins. Read nested fields with `->` and `->>`, edit documents, apply merge patches, and aggregate rows with `json_group_array` and `json_group_object`. JSON5 input is accepted. Use `json_valid(x, 2)` to validate it explicitly.
+- Create populated tables with `CREATE TABLE AS SELECT`, use `VALUES` as a query or a derived table, and compare nullable expressions with `IS [NOT] DISTINCT FROM`.
+- Added `quote()`, multi-argument scalar `min` and `max`, and `sqlite_version()`. The latter reports the SQL compatibility target `3.54.1`. Use Cargo metadata for the Rust package version.
+
 ## [0.10.0] - 2026-12-24
 
 ### Upgrade / API Notes

@@ -21,6 +21,15 @@ use crate::sql::{
 #[derive(Debug, Clone, PartialEq)]
 pub enum LogicalPlan {
     /// Create a new table and register it in `sqlite_schema`.
+    CreateTableAs {
+        /// Table name.
+        name: String,
+        /// Stored schema SQL.
+        ddl: String,
+        /// Source query.
+        query: Option<Box<LogicalPlan>>,
+    },
+    /// Create a table with explicit column definitions.
     CreateTable {
         /// Whether `IF NOT EXISTS` was specified.
         if_not_exists: bool,
@@ -477,6 +486,8 @@ pub struct DeletePlan {
 /// Source kind for a [`TableBinding`] or [`SelectPlan`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum TableSource {
+    /// Parameterized table function or VALUES relation.
+    Rows(crate::execution::tvf::Source),
     /// Catalog base table (or `sqlite_schema`).
     BaseTable,
     /// Derived table `(SELECT ...)`.
@@ -650,6 +661,34 @@ pub struct WithQueryPlan {
 /// Converts parsed AST statements into validated [`LogicalPlan`] nodes.
 pub struct PlanBuilder;
 
+// Persist a plain CREATE statement. The source query may contain parameters
+// and may refer to tables that no longer exist when the file is reopened.
+fn ctas_sql(name: &str, columns: Vec<ColumnSchema>) -> String {
+    let quote = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+    let mut seen = std::collections::HashSet::new();
+    let definitions = columns
+        .into_iter()
+        .map(|col| {
+            let mut label = col.name.clone();
+            let mut suffix = 0;
+            while !seen.insert(label.to_ascii_lowercase()) {
+                suffix += 1;
+                label = format!("{}:{suffix}", col.name);
+            }
+            let ty = match col.affinity {
+                Affinity::Blob => "",
+                Affinity::Real => " REAL",
+                Affinity::Integer => " INT",
+                Affinity::Text => " TEXT",
+                Affinity::Numeric => " NUM",
+            };
+            format!("{}{ty}", quote(&label))
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("CREATE TABLE {}({definitions})", quote(name))
+}
+
 impl PlanBuilder {
     /// Plans a single parsed [`Statement`] against the current [`Catalog`].
     ///
@@ -659,6 +698,28 @@ impl PlanBuilder {
     #[allow(clippy::too_many_lines)]
     pub fn build(statement: Statement, catalog: &Catalog) -> Result<LogicalPlan, PlanError> {
         match statement {
+            Statement::CreateTableAs {
+                if_not_exists,
+                name,
+                query,
+            } => {
+                if if_not_exists
+                    && (catalog.get_table(&name).is_some() || catalog.get_view(&name).is_some())
+                {
+                    return Ok(LogicalPlan::CreateTableAs {
+                        name,
+                        ddl: String::new(),
+                        query: None,
+                    });
+                }
+                let source = Self::build(Statement::Select(query), catalog)?;
+                let ddl = ctas_sql(&name, logical_plan_output_columns(&source));
+                Ok(LogicalPlan::CreateTableAs {
+                    name,
+                    ddl,
+                    query: Some(Box::new(source)),
+                })
+            }
             Statement::CreateTable {
                 if_not_exists,
                 name,
@@ -1461,6 +1522,7 @@ impl PlanBuilder {
         };
         let (from_schema, from_indexes, from_qualifier, from_source) =
             resolve_table_ref(from_ref, 0, catalog, cte_scope)?;
+        validate_row_source(&from_source, &[])?;
 
         let mut seen_qualifiers = vec![from_qualifier.clone()];
         let mut rowid_qualifiers =
@@ -1469,7 +1531,7 @@ impl PlanBuilder {
             } else {
                 Vec::new()
             };
-        let mut output_columns = BoundColumn::from_table(&from_qualifier, &from_schema);
+        let mut output_columns = source_columns(&from_qualifier, &from_schema, &from_source);
         let mut joins = Vec::with_capacity(stmt.joins.len());
         let mut dummy_aggs = Vec::new();
 
@@ -1484,6 +1546,7 @@ impl PlanBuilder {
         for (join_idx, mut join) in std::mem::take(&mut stmt.joins).into_iter().enumerate() {
             let (join_schema, join_indexes, qualifier, join_source) =
                 resolve_table_ref(join.table, join_idx + 1, catalog, cte_scope)?;
+            validate_row_source(&join_source, &output_columns)?;
             if seen_qualifiers
                 .iter()
                 .any(|existing| existing.eq_ignore_ascii_case(&qualifier))
@@ -1494,7 +1557,7 @@ impl PlanBuilder {
             if matches!(join_source, TableSource::BaseTable) && !join_schema.without_rowid {
                 rowid_qualifiers.push(qualifier.clone());
             }
-            let right = BoundColumn::from_table(&qualifier, &join_schema);
+            let right = source_columns(&qualifier, &join_schema, &join_source);
             if let Some(scope) = &mut scope {
                 if let Some(columns) = &join.columns {
                     join.on = scope.join(join.join_type, columns, &right)?;
@@ -2084,9 +2147,31 @@ fn select_contains_parameter(sel: &SelectStatement) -> bool {
 
 fn table_ref_contains_parameter(tr: &TableRef) -> bool {
     match tr {
+        TableRef::Rows { rows, .. } => rows.iter().flatten().any(contains_parameter),
         TableRef::Table { .. } => false,
         TableRef::Subquery { query, .. } => query_contains_parameter(query),
     }
+}
+
+// A lateral source can see only tables to its left. Bind before any scan,
+// including when the preceding input is empty.
+fn validate_row_source(source: &TableSource, columns: &[BoundColumn]) -> Result<(), PlanError> {
+    if let TableSource::Rows(src) = source {
+        for expr in src.rows.iter().flatten() {
+            validate_select_expr(expr, columns, &[], false, &mut Vec::new(), None)?;
+        }
+    }
+    Ok(())
+}
+fn source_columns(qualifier: &str, schema: &TableSchema, source: &TableSource) -> Vec<BoundColumn> {
+    let mut cols = BoundColumn::from_table(qualifier, schema);
+    if let TableSource::Rows(src) = source
+        && let Some(f) = src.name.as_deref().and_then(crate::execution::tvf::lookup)
+        && let Some(i) = f.json_value_column()
+    {
+        cols[i].json_value = true;
+    }
+    cols
 }
 
 fn resolve_table_ref(
@@ -2096,6 +2181,41 @@ fn resolve_table_ref(
     cte_scope: &[CteScopeEntry],
 ) -> Result<(TableSchema, Vec<IndexSchema>, String, TableSource), PlanError> {
     match table_ref {
+        TableRef::Rows { name, rows, alias } => {
+            let qualifier = alias
+                .or_else(|| name.clone())
+                .unwrap_or_else(|| format!("__values_{subquery_idx}"));
+            let names: Vec<String> = if let Some(ref n) = name {
+                let f = crate::execution::tvf::lookup(n)
+                    .ok_or_else(|| PlanError::TableNotFound(n.clone()))?;
+                if !f.accepts(rows[0].len()) {
+                    return Err(PlanError::InvalidQuery(format!(
+                        "wrong number of arguments to {n}()"
+                    )));
+                }
+                f.columns().iter().map(|s| (*s).into()).collect()
+            } else {
+                (1..=rows[0].len()).map(|i| format!("column{i}")).collect()
+            };
+            let cols = names
+                .into_iter()
+                .map(|name| {
+                    infer_projected_column_schema(
+                        &ProjectedColumn {
+                            name,
+                            expr: Expr::Literal(Literal::Null),
+                        },
+                        &[],
+                    )
+                })
+                .collect();
+            Ok((
+                synthesized_table_schema(&qualifier, cols),
+                Vec::new(),
+                qualifier,
+                TableSource::Rows(crate::execution::tvf::Source { name, rows }),
+            ))
+        }
         TableRef::Table { name, alias } => {
             if let Some(cte) = cte_scope
                 .iter()
@@ -2220,7 +2340,7 @@ fn table_source_touches_table(
     match source {
         TableSource::BaseTable => schema.root_page == target_root,
         TableSource::Subquery(sub_plan) => logical_plan_touches_table(sub_plan, target_root),
-        TableSource::Cte(_) => false,
+        TableSource::Rows(_) | TableSource::Cte(_) => false,
     }
 }
 
@@ -2349,6 +2469,7 @@ fn count_table_refs_in_select(stmt: &SelectStatement, target: &str) -> usize {
 
 fn count_table_refs_in_table_ref(table_ref: &TableRef, target: &str) -> usize {
     match table_ref {
+        TableRef::Rows { .. } => 0,
         TableRef::Table { name, .. } => usize::from(name.eq_ignore_ascii_case(target)),
         TableRef::Subquery { query, .. } => count_table_refs_in_query(query, target),
     }
@@ -2696,7 +2817,7 @@ fn ensure_no_column_refs(expr: &Expr) -> Result<(), PlanError> {
             if let Some(pred) = filter {
                 ensure_no_column_refs(pred)?;
             }
-            if is_aggregate_function_name(name) {
+            if is_aggregate_function_name(name, args.len()) {
                 return Err(PlanError::AggregateNotAllowed(format!(
                     "aggregate function {name} is not allowed here"
                 )));
@@ -3688,10 +3809,21 @@ fn validate_column_ref(
     }
 }
 
-pub(crate) fn is_aggregate_function_name(name: &str) -> bool {
+pub(crate) fn is_aggregate_function_name(name: &str, argc: usize) -> bool {
+    if argc > 1 && (name.eq_ignore_ascii_case("min") || name.eq_ignore_ascii_case("max")) {
+        return false;
+    }
     matches!(
         name.to_ascii_uppercase().as_str(),
-        "COUNT" | "SUM" | "TOTAL" | "AVG" | "MIN" | "MAX" | "GROUP_CONCAT"
+        "COUNT"
+            | "SUM"
+            | "TOTAL"
+            | "AVG"
+            | "MIN"
+            | "MAX"
+            | "GROUP_CONCAT"
+            | "JSON_GROUP_ARRAY"
+            | "JSON_GROUP_OBJECT"
     )
 }
 
@@ -3714,7 +3846,7 @@ fn validate_function_expr(
     };
     let distinct = matches!(full_expr, Expr::Function { distinct: true, .. });
 
-    if is_aggregate_function_name(&upper) {
+    if is_aggregate_function_name(&upper, args.len()) {
         if !allow_aggregates {
             return Err(PlanError::AggregateNotAllowed(format!(
                 "{upper} is not allowed in this clause or nested inside an aggregate"
@@ -3725,6 +3857,13 @@ fn validate_function_expr(
                 return Err(PlanError::InvalidFunctionArgs {
                     name: name.to_owned(),
                     message: "'*' is only valid with COUNT(*)".to_owned(),
+                });
+            }
+        } else if upper == "JSON_GROUP_OBJECT" {
+            if args.len() != 2 || distinct {
+                return Err(PlanError::InvalidFunctionArgs {
+                    name: name.into(),
+                    message: "expected two arguments without DISTINCT".into(),
                 });
             }
         } else if upper == "GROUP_CONCAT" {
@@ -3787,7 +3926,7 @@ fn validate_window_call(
             message: "DISTINCT is not supported for window functions".to_owned(),
         });
     }
-    if is_aggregate_function_name(&upper) {
+    if is_aggregate_function_name(&upper, call.args.len()) {
         if call.wildcard {
             if upper != "COUNT" {
                 return Err(PlanError::InvalidFunctionArgs {
@@ -4156,6 +4295,10 @@ fn validate_scalar_function_signature(
         arg_count >= min && max.is_none_or(|m| arg_count <= m)
     } else {
         match upper {
+            "MIN" | "MAX" => arg_count >= 2,
+            "SQLITE_VERSION" => arg_count == 0,
+            "QUOTE" | "SUBTYPE" => arg_count == 1,
+            _ if crate::execution::json::arity(upper, arg_count) => true,
             "COALESCE" => arg_count > 0,
             "IFNULL" | "NULLIF" | "INSTR" => arg_count == 2,
             "REPLACE" => arg_count == 3,
@@ -4195,6 +4338,7 @@ fn validate_add_column_checks(
         .iter()
         .cloned()
         .map(|col| BoundColumn {
+            json_value: false,
             qualifier: tbl.name.clone(),
             column: col,
         })
@@ -4202,6 +4346,7 @@ fn validate_add_column_checks(
     let _ = parse_collation_name(column.collation.as_deref(), Collation::Binary)
         .map_err(|e| PlanError::InvalidConstraint(e.to_string()))?;
     check_cols.push(BoundColumn {
+        json_value: false,
         qualifier: tbl.name.clone(),
         column: ColumnSchema::from_def(column.clone()),
     });
@@ -4226,6 +4371,7 @@ fn validate_create_table_checks(
         let _ = parse_collation_name(col.collation.as_deref(), Collation::Binary)
             .map_err(|e| PlanError::InvalidConstraint(e.to_string()))?;
         check_cols.push(BoundColumn {
+            json_value: false,
             qualifier: table_name.to_owned(),
             column: ColumnSchema::from_def(col.clone()),
         });
@@ -4486,7 +4632,7 @@ fn validate_upsert_expr_inner(
                     "aggregate FILTER is not allowed in DO UPDATE".to_owned(),
                 ));
             }
-            if is_aggregate_function_name(name) {
+            if is_aggregate_function_name(name, args.len()) {
                 return Err(PlanError::AggregateNotAllowed(format!(
                     "aggregate function {name} is not allowed in DO UPDATE"
                 )));
@@ -4571,8 +4717,8 @@ fn resolve_returning_items(
                 }
                 let mut has_agg = false;
                 let _ = try_visit_expr(&expr, &mut |node| {
-                    if let Expr::Function { name, .. } = node
-                        && is_aggregate_function_name(name)
+                    if let Expr::Function { name, args, .. } = node
+                        && is_aggregate_function_name(name, args.len())
                     {
                         has_agg = true;
                     }

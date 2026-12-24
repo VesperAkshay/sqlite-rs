@@ -306,6 +306,8 @@ pub enum TokenKind {
     Plus,
     /// `-`
     Minus,
+    /// JSON extraction, true for SQL scalar output.
+    Arrow(bool),
     /// `*`
     Star,
     /// `/`
@@ -450,6 +452,10 @@ fn scan_punctuation(bytes: &[u8], pos: usize) -> Option<(TokenKind, usize)> {
         b';' => TokenKind::Semicolon,
         b'.' => TokenKind::Dot,
         b'+' => TokenKind::Plus,
+        b'-' if bytes.get(pos + 1) == Some(&b'>') => {
+            let scalar = bytes.get(pos + 2) == Some(&b'>');
+            return Some((TokenKind::Arrow(scalar), pos + 2 + usize::from(scalar)));
+        }
         b'-' => TokenKind::Minus,
         b'*' => TokenKind::Star,
         b'/' => TokenKind::Slash,

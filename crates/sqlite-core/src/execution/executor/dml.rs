@@ -328,6 +328,7 @@ fn append_pseudo_rowid_bound_cols(
     for rname in ["rowid", "_rowid_", "oid"] {
         if schema.column_index(rname).is_none() {
             cols.push(BoundColumn {
+                json_value: false,
                 qualifier: qualifier.to_owned(),
                 column: ColumnSchema {
                     name: rname.to_owned(),

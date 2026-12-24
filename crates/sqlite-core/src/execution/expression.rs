@@ -37,6 +37,8 @@ pub(crate) fn with_session_counters<R>(
 pub(crate) enum EvalVal<'a> {
     Borrowed(ValueRef<'a>),
     Owned(Value),
+    /// Ephemeral SQLite subtype J. Materializing a Value clears the tag.
+    Json(Value),
 }
 
 impl EvalVal<'_> {
@@ -44,7 +46,7 @@ impl EvalVal<'_> {
     pub(crate) fn as_ref(&self) -> ValueRef<'_> {
         match self {
             Self::Borrowed(v) => *v,
-            Self::Owned(v) => v.as_ref(),
+            Self::Json(v) | Self::Owned(v) => v.as_ref(),
         }
     }
 
@@ -52,7 +54,7 @@ impl EvalVal<'_> {
     pub(crate) fn into_owned(self) -> Value {
         match self {
             Self::Borrowed(v) => v.to_owned(),
-            Self::Owned(v) => v,
+            Self::Json(v) | Self::Owned(v) => v,
         }
     }
 
@@ -65,7 +67,7 @@ impl EvalVal<'_> {
                 }
                 v.to_owned()
             }
-            Self::Owned(v) => {
+            Self::Json(v) | Self::Owned(v) => {
                 if matches!(v, Value::Text(_) | Value::Blob(_)) {
                     *owned_allocs = owned_allocs.saturating_add(1);
                 }
@@ -601,6 +603,11 @@ fn eval_expr_in_scope<'a, R: BorrowedRowAccess<'a>>(
         } => {
             for binding in aggregates {
                 if binding.expr == expr {
+                    if name.eq_ignore_ascii_case("json_group_array")
+                        || name.eq_ignore_ascii_case("json_group_object")
+                    {
+                        return Ok(EvalVal::Json(binding.value.clone()));
+                    }
                     return Ok(EvalVal::Borrowed(binding.value.as_ref()));
                 }
             }
@@ -711,6 +718,9 @@ fn eval_expr_in_scope<'a, R: BorrowedRowAccess<'a>>(
         ),
         Expr::Cast { expr, type_name } => {
             let val = eval_expr_in_scope(expr, columns, row, aliases, aggregates, params, sq)?;
+            if matches!(val, EvalVal::Json(_)) && type_name.eq_ignore_ascii_case("TEXT") {
+                return Ok(val);
+            }
             Ok(EvalVal::Owned(eval_cast_value(val.as_ref(), type_name)))
         }
         Expr::Like {
@@ -814,7 +824,16 @@ fn resolve_column_ref<'a, R: BorrowedRowAccess<'a>>(
             }
         }
         ColumnScope::Bound(cols) => match resolve_bound_column_index(table, name, cols) {
-            Ok(idx) => return Ok(EvalVal::Borrowed(row.col_ref(idx)?)),
+            Ok(idx) => {
+                let v = row.col_ref(idx)?;
+                if cols[idx].json_value
+                    && matches!(row.col_ref(idx + 1)?, ValueRef::Text("array" | "object"))
+                    && let ValueRef::Text(t) = v
+                {
+                    return Ok(EvalVal::Json(Value::Text(t.to_owned())));
+                }
+                return Ok(EvalVal::Borrowed(v));
+            }
             Err(err) => {
                 if let Some(env) = sq {
                     for frame in env.outer.iter().rev() {
@@ -1809,7 +1828,7 @@ fn apply_comparison_affinity_ref<'a>(
 
 fn apply_value_affinity_ref(affinity: Affinity, value: EvalVal<'_>) -> EvalVal<'_> {
     match value {
-        EvalVal::Owned(v) => EvalVal::Owned(apply_value_affinity(affinity, v)),
+        EvalVal::Json(v) | EvalVal::Owned(v) => EvalVal::Owned(apply_value_affinity(affinity, v)),
         EvalVal::Borrowed(vr) => match (affinity, vr) {
             (Affinity::Integer | Affinity::Numeric, ValueRef::Real(num)) => EvalVal::Borrowed(
                 real_to_exact_i64(num).map_or(ValueRef::Real(num), ValueRef::Integer),
@@ -2204,7 +2223,7 @@ pub(crate) fn value_to_text_cow(val: ValueRef<'_>) -> Cow<'_, str> {
 }
 
 #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
-fn cast_to_i64(val: ValueRef<'_>) -> i64 {
+pub(crate) fn cast_to_i64(val: ValueRef<'_>) -> i64 {
     match val {
         ValueRef::Null => 0,
         ValueRef::Integer(i) => i,
@@ -2593,6 +2612,63 @@ fn eval_scalar_function<'a, R: BorrowedRowAccess<'a>>(
     mut sq: Option<SubqueryEnv<'_, '_>>,
 ) -> Result<EvalVal<'a>, EngineError> {
     let upper = name.to_ascii_uppercase();
+    if upper == "SQLITE_VERSION" && args.is_empty() {
+        return Ok(EvalVal::Owned(Value::Text("3.54.1".into())));
+    }
+    if matches!(upper.as_str(), "MIN" | "MAX") && args.len() >= 2 {
+        let mut collation = None;
+        for arg in args {
+            collation =
+                explicit_expr_collation(arg)?.or_else(|| column_expr_collation(arg, columns));
+            if collation.is_some() {
+                break;
+            }
+        }
+        let mut best = None::<EvalVal>;
+        for arg in args {
+            let v = eval_expr_in_scope(
+                arg,
+                columns,
+                row,
+                aliases,
+                aggregates,
+                params,
+                sq.as_mut().map(SubqueryEnv::reborrow),
+            )?;
+            if matches!(v.as_ref(), ValueRef::Null) {
+                return Ok(v);
+            }
+            if best.as_ref().is_none_or(|b| {
+                v.as_ref()
+                    .sqlite_cmp_collation(
+                        b.as_ref(),
+                        collation.unwrap_or(sqlite_types::Collation::Binary),
+                    )
+                    .is_gt()
+                    == (upper == "MAX")
+            }) {
+                best = Some(v);
+            }
+        }
+        return Ok(best.expect("at least two arguments"));
+    }
+    if crate::execution::json::arity(&upper, args.len())
+        || matches!(upper.as_str(), "QUOTE" | "SUBTYPE") && args.len() == 1
+    {
+        let mut values = Vec::with_capacity(args.len());
+        for arg in args {
+            values.push(eval_expr_in_scope(
+                arg,
+                columns,
+                row,
+                aliases,
+                aggregates,
+                params,
+                sq.as_mut().map(SubqueryEnv::reborrow),
+            )?);
+        }
+        return crate::execution::json::eval(&upper, &values);
+    }
     if crate::execution::datetime::is_datetime_function(&upper) {
         let mut eval_args = Vec::with_capacity(args.len());
         for arg in args {

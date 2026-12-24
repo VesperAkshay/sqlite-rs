@@ -394,6 +394,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> DeferredSession<'_, 
                     Statement::Insert { .. }
                         | Statement::Update { .. }
                         | Statement::Delete { .. }
+                        | Statement::CreateTableAs { .. }
                         | Statement::CreateTable { .. }
                         | Statement::CreateIndex { .. }
                         | Statement::CreateView { .. }

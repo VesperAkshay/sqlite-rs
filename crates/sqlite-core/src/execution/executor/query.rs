@@ -311,6 +311,7 @@ pub(in crate::execution) fn eval_physical_query_with_ctx<R: QueryReader>(
         | PhysicalOperator::HashJoin { .. }
         | PhysicalOperator::Filter { .. }
         | PhysicalOperator::SubqueryScan { .. }
+        | PhysicalOperator::Rows(_)
         | PhysicalOperator::CteScan { .. } => {
             unreachable!(
                 "scan, join, and filter operators always feed Projection, Sort, or Aggregate"

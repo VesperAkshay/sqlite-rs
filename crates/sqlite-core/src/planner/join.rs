@@ -45,7 +45,12 @@ pub(crate) fn plan_join_pipeline(
     let inner_prefix_joins = select
         .joins
         .iter()
-        .take_while(|j| !preserve_right && !j.ordered && j.join_type == JoinType::Inner)
+        .take_while(|j| {
+            !preserve_right
+                && !matches!(j.table.source, TableSource::Rows(_))
+                && !j.ordered
+                && j.join_type == JoinType::Inner
+        })
         .count();
 
     let mut inner_tables = Vec::with_capacity(1 + inner_prefix_joins);
@@ -446,17 +451,22 @@ fn build_join_step_from_ref(
             stats,
         )
     };
-    let hashed = try_hash_join(
-        left,
-        right,
-        &right_cols,
-        &combined_cols,
-        join_type,
-        on_conjuncts,
-        right_pushed_where,
-        select,
-        stats,
-    );
+    // A lateral source must be opened after binding each preceding row.
+    let hashed = if matches!(right.source, TableSource::Rows(_)) {
+        None
+    } else {
+        try_hash_join(
+            left,
+            right,
+            &right_cols,
+            &combined_cols,
+            join_type,
+            on_conjuncts,
+            right_pushed_where,
+            select,
+            stats,
+        )
+    };
 
     match (indexed, hashed) {
         (Some(idx), Some(hsh)) => {

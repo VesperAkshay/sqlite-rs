@@ -41,6 +41,7 @@ pub fn parse_statements(sql: &str) -> Result<Vec<Statement>, SqlError> {
         sql,
         tokens: &tokens,
         pos: 0,
+        ctas: false,
         param_count: 0,
         named_slots: Vec::new(),
     };
@@ -82,6 +83,7 @@ pub fn parse_statement_for_prepare(sql: &str) -> Result<PreparedParseResult, Sql
         sql,
         tokens: &tokens,
         pos: 0,
+        ctas: false,
         param_count: 0,
         named_slots: Vec::new(),
     };
@@ -124,6 +126,7 @@ struct Parser<'a> {
     sql: &'a str,
     tokens: &'a [Token],
     pos: usize,
+    ctas: bool,
     param_count: usize,
     named_slots: Vec<(String, usize)>,
 }
@@ -241,7 +244,7 @@ impl Parser<'_> {
             self.parse_pragma()
         } else if self.consume_keyword(Keyword::With) {
             let with = self.parse_with_clause()?;
-            if self.consume_keyword(Keyword::Select) {
+            if self.consume_keyword(Keyword::Select) || self.peek_keyword(Keyword::Values) {
                 Ok(Statement::Select(Box::new(
                     self.parse_query_expr(Some(with))?,
                 )))
@@ -264,7 +267,7 @@ impl Parser<'_> {
             self.parse_update(None)
         } else if self.consume_keyword(Keyword::Delete) {
             self.parse_delete(None)
-        } else if self.consume_keyword(Keyword::Select) {
+        } else if self.consume_keyword(Keyword::Select) || self.peek_keyword(Keyword::Values) {
             Ok(Statement::Select(Box::new(self.parse_query_expr(None)?)))
         } else if self.consume_keyword(Keyword::Begin) {
             let mode = if self.consume_keyword(Keyword::Immediate) {
@@ -614,6 +617,16 @@ impl Parser<'_> {
             false
         };
         let name = self.expect_identifier()?;
+        if self.consume_keyword(Keyword::As) {
+            self.ctas = true;
+            let query = Box::new(self.parse_subquery_expr()?);
+            self.ctas = false;
+            return Ok(Statement::CreateTableAs {
+                if_not_exists,
+                name,
+                query,
+            });
+        }
         self.expect_kind(&TokenKind::LParen)?;
 
         let mut columns: Vec<ColumnDef> = Vec::new();
@@ -973,7 +986,9 @@ impl Parser<'_> {
         } else {
             None
         };
-        self.expect_keyword(Keyword::Select)?;
+        if !self.peek_keyword(Keyword::Values) {
+            self.expect_keyword(Keyword::Select)?;
+        }
         let query = Box::new(self.parse_query_expr(with)?);
         let end_byte = self
             .pos
@@ -1286,8 +1301,13 @@ impl Parser<'_> {
                     table: Some(qualifier),
                 });
             } else {
+                let start = self.current_offset();
                 let expr = self.parse_expr()?;
-                let alias = self.parse_optional_alias()?;
+                let end = self.tokens[self.pos - 1].end;
+                let alias = self.parse_optional_alias()?.or_else(|| {
+                    (self.ctas && !matches!(expr, Expr::Column { .. }))
+                        .then(|| self.sql[start..end].to_owned())
+                });
                 columns.push(SelectItem::Expr { expr, alias });
             }
 
@@ -1498,7 +1518,9 @@ impl Parser<'_> {
         } else {
             None
         };
-        self.expect_keyword(Keyword::Select)?;
+        if !self.peek_keyword(Keyword::Values) {
+            self.expect_keyword(Keyword::Select)?;
+        }
         self.parse_query_expr(with)
     }
 
@@ -1534,7 +1556,9 @@ impl Parser<'_> {
                     "ORDER BY and LIMIT clauses must follow the final compound SELECT arm",
                 ));
             }
-            self.expect_keyword(Keyword::Select)?;
+            if !self.peek_keyword(Keyword::Values) {
+                self.expect_keyword(Keyword::Select)?;
+            }
             let next = self.parse_select_arm()?;
             body = QueryBody::Compound {
                 left: Box::new(body),
@@ -1561,7 +1585,57 @@ impl Parser<'_> {
         })
     }
 
+    fn parse_row_args(&mut self) -> Result<Vec<Expr>, SqlError> {
+        self.expect_kind(&TokenKind::LParen)?;
+        let mut args = vec![];
+        if !self.consume_kind(&TokenKind::RParen) {
+            loop {
+                args.push(self.parse_expr()?);
+                if !self.consume_kind(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            self.expect_kind(&TokenKind::RParen)?;
+        }
+        Ok(args)
+    }
+    fn parse_values_arm(&mut self) -> Result<SelectStatement, SqlError> {
+        let mut rows: Vec<Vec<Expr>> = vec![];
+        loop {
+            let row = self.parse_row_args()?;
+            if row.is_empty() || rows.first().is_some_and(|r| r.len() != row.len()) {
+                return Err(
+                    self.error_here("all VALUES must have the same nonzero number of terms")
+                );
+            }
+            rows.push(row);
+            if !self.consume_kind(&TokenKind::Comma) {
+                break;
+            }
+        }
+        Ok(SelectStatement {
+            distinct: false,
+            columns: vec![SelectItem::Wildcard { table: None }],
+            from: Some(TableRef::Rows {
+                name: None,
+                rows,
+                alias: None,
+            }),
+            joins: vec![],
+            filter: None,
+            group_by: vec![],
+            having: None,
+            windows: vec![],
+            order_by: vec![],
+            limit: None,
+            offset: None,
+        })
+    }
+
     fn parse_select_arm(&mut self) -> Result<SelectStatement, SqlError> {
+        if self.consume_keyword(Keyword::Values) {
+            return self.parse_values_arm();
+        }
         let distinct = self.consume_keyword(Keyword::Distinct);
         let columns = self.parse_select_item_list()?;
 
@@ -1684,7 +1758,9 @@ impl Parser<'_> {
         while matches!(self.peek().map(|t| &t.kind), Some(TokenKind::LParen))
             && !matches!(
                 self.tokens.get(self.pos + 1).map(|t| &t.kind),
-                Some(TokenKind::Keyword(Keyword::Select | Keyword::With))
+                Some(TokenKind::Keyword(
+                    Keyword::Select | Keyword::With | Keyword::Values
+                ))
             )
         {
             self.advance();
@@ -1853,6 +1929,14 @@ impl Parser<'_> {
             })
         } else {
             let name = self.expect_identifier()?;
+            if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::LParen)) {
+                let args = self.parse_row_args()?;
+                return Ok(TableRef::Rows {
+                    name: Some(name),
+                    rows: vec![args],
+                    alias: self.parse_optional_alias()?,
+                });
+            }
             let alias = self.parse_optional_alias()?;
             Ok(TableRef::Table { name, alias })
         }
@@ -1989,7 +2073,11 @@ impl Parser<'_> {
         let mut expr = self.parse_bitwise()?;
 
         if self.consume_keyword(Keyword::Is) {
-            let negated = self.consume_keyword(Keyword::Not);
+            let mut negated = self.consume_keyword(Keyword::Not);
+            if self.consume_keyword(Keyword::Distinct) {
+                self.expect_keyword(Keyword::From)?;
+                negated = !negated;
+            }
             let right = self.parse_bitwise()?;
             return Ok(if matches!(right, Expr::Literal(Literal::Null)) {
                 Expr::Unary {
@@ -2027,7 +2115,10 @@ impl Parser<'_> {
         }
         if self.consume_keyword(Keyword::In) {
             self.expect_kind(&TokenKind::LParen)?;
-            if self.peek_keyword(Keyword::Select) || self.peek_keyword(Keyword::With) {
+            if self.peek_keyword(Keyword::Select)
+                || self.peek_keyword(Keyword::With)
+                || self.peek_keyword(Keyword::Values)
+            {
                 let query = self.parse_subquery_expr()?;
                 self.expect_kind(&TokenKind::RParen)?;
                 expr = Expr::InSubquery {
@@ -2163,7 +2254,22 @@ impl Parser<'_> {
 
     fn parse_concat(&mut self) -> Result<Expr, SqlError> {
         let mut expr = self.parse_unary()?;
-        while self.consume_kind(&TokenKind::Concat) {
+        loop {
+            if let Some(TokenKind::Arrow(scalar)) = self.peek().map(|t| &t.kind) {
+                let name = if *scalar { "->>" } else { "->" }.to_owned();
+                self.advance();
+                expr = Expr::Function {
+                    name,
+                    args: vec![expr, self.parse_unary()?],
+                    wildcard: false,
+                    distinct: false,
+                    filter: None,
+                };
+                continue;
+            }
+            if !self.consume_kind(&TokenKind::Concat) {
+                break;
+            }
             let right = self.parse_unary()?;
             expr = Expr::Binary {
                 left: Box::new(expr),
@@ -2300,7 +2406,10 @@ impl Parser<'_> {
                 })
             }
             Some(TokenKind::LParen) => {
-                if self.peek_keyword(Keyword::Select) || self.peek_keyword(Keyword::With) {
+                if self.peek_keyword(Keyword::Select)
+                    || self.peek_keyword(Keyword::With)
+                    || self.peek_keyword(Keyword::Values)
+                {
                     let query = self.parse_subquery_expr()?;
                     self.expect_kind(&TokenKind::RParen)?;
                     Ok(Expr::ScalarSubquery(Box::new(query)))

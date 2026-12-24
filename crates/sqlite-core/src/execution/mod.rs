@@ -4,6 +4,7 @@ pub mod aggregate;
 pub(crate) mod datetime;
 pub mod executor;
 pub mod expression;
+pub(crate) mod json;
 pub mod pragma;
 pub mod prepared;
 pub(crate) mod row_value;
@@ -11,6 +12,7 @@ pub(crate) mod scalars;
 pub mod scan;
 pub(crate) mod spill;
 mod stream;
+pub(crate) mod tvf;
 pub mod vacuum;
 pub mod window;
 

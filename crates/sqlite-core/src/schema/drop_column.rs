@@ -629,7 +629,7 @@ fn collect_table_aliases<'a>(table_ref: &'a TableRef, table_name: &str, out: &mu
                 }
             }
         }
-        TableRef::Subquery { .. } => {}
+        TableRef::Rows { .. } | TableRef::Subquery { .. } => {}
     }
 }
 

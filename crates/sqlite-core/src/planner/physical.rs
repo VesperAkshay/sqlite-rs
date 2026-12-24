@@ -130,6 +130,15 @@ pub struct PhysicalInsertPlan {
 #[derive(Debug, Clone, PartialEq)]
 pub enum PhysicalPlan {
     /// Create a new table and register it in `sqlite_schema`.
+    CreateTableAs {
+        /// Table name.
+        name: String,
+        /// Stored schema SQL.
+        ddl: String,
+        /// Source query.
+        query: Option<Box<PhysicalOperator>>,
+    },
+    /// Create a table with explicit column definitions.
     CreateTable {
         /// Whether `IF NOT EXISTS` was specified.
         if_not_exists: bool,
@@ -266,6 +275,8 @@ pub enum PhysicalPlan {
 /// Composable physical query-execution operators.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PhysicalOperator {
+    /// A VALUES list or a table function evaluated at scan time.
+    Rows(crate::execution::tvf::Source),
     /// Emits a single empty row for tableless `SELECT <expr>, ...` queries.
     ConstantRow,
     /// Full in-order B-tree table scan over `schema.root_page`.
@@ -534,6 +545,11 @@ impl PhysicalPlanner {
     #[allow(clippy::too_many_lines)]
     pub fn plan_with_stats(logical: LogicalPlan, stats: &DatabaseStats) -> PhysicalPlan {
         match logical {
+            LogicalPlan::CreateTableAs { name, ddl, query } => PhysicalPlan::CreateTableAs {
+                name,
+                ddl,
+                query: query.map(|q| Box::new(Self::plan_query_op(*q, stats))),
+            },
             LogicalPlan::CreateTable {
                 if_not_exists,
                 name,
@@ -997,7 +1013,9 @@ pub fn explain_physical_plan(plan: &PhysicalPlan) -> Vec<Vec<Value>> {
             lines.push("EXPLAIN QUERY PLAN".to_owned());
             return explain_physical_plan(inner);
         }
-        PhysicalPlan::CreateTable { name, .. } => lines.push(format!("CREATE TABLE {name}")),
+        PhysicalPlan::CreateTableAs { name, .. } | PhysicalPlan::CreateTable { name, .. } => {
+            lines.push(format!("CREATE TABLE {name}"));
+        }
         PhysicalPlan::CreateIndex { name, table, .. } => {
             lines.push(format!("CREATE INDEX {name} ON {table}"));
         }
@@ -1249,6 +1267,9 @@ fn collect_op_lines(op: &PhysicalOperator, out: &mut Vec<String>) {
             collect_op_lines(input, out);
             out.push(format!("SubqueryScan {qualifier}"));
         }
+        PhysicalOperator::Rows(src) => {
+            out.push(format!("SCAN {}", src.name.as_deref().unwrap_or("VALUES")));
+        }
         PhysicalOperator::CteScan { cte_name, .. } => {
             out.push(format!("CteScan {cte_name}"));
         }
@@ -1429,6 +1450,17 @@ pub(crate) fn plan_table_source_costed(
 ) -> (PhysicalOperator, f64, f64, bool) {
     let table_cols = BoundColumn::from_table(&table.qualifier, &table.schema);
     match &table.source {
+        TableSource::Rows(src) => {
+            let mut op = PhysicalOperator::Rows(src.clone());
+            if let Some(predicate) = combine_conjuncts(conjuncts) {
+                op = PhysicalOperator::Filter {
+                    input: Box::new(op),
+                    row_columns: table_cols,
+                    predicate,
+                };
+            }
+            return (op, 100.0, 100.0, false);
+        }
         TableSource::Subquery(sub_plan) => {
             let sub_op = PhysicalPlanner::plan_query_op((**sub_plan).clone(), stats);
             let (mut est_rows, est_cost) = estimate_physical_op_cardinality(&sub_op, stats);

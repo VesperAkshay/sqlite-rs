@@ -257,6 +257,10 @@ fn check_with_for_qualifier(with: Option<&WithClause>, forbidden: &str) -> Resul
 
 fn check_table_ref_for_qualifier(table_ref: &TableRef, forbidden: &str) -> Result<(), EngineError> {
     match table_ref {
+        TableRef::Rows { rows, .. } => rows
+            .iter()
+            .flatten()
+            .try_for_each(|expr| check_expr_for_qualifier(expr, forbidden)),
         TableRef::Table { .. } => Ok(()),
         TableRef::Subquery { query, .. } => check_query_for_qualifier(query, forbidden),
     }

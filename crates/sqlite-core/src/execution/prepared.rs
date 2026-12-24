@@ -721,6 +721,7 @@ pub(crate) fn validate_preparable_statement(stmt: &Statement) -> Result<(), Engi
             Ok(())
         }
         Statement::ExplainQueryPlan(inner) => validate_preparable_statement(inner),
+ Statement::CreateTableAs{..} |
         Statement::Insert { .. }
         | Statement::Update { .. }
         | Statement::Delete { .. }
@@ -859,7 +860,9 @@ fn statement_contains_parameter(stmt: &Statement) -> bool {
                     crate::sql::SelectItem::Wildcard { .. } => false,
                 })
         }
-        Statement::Select(query) => query_contains_param(query),
+        Statement::CreateTableAs { query, .. } | Statement::Select(query) => {
+            query_contains_param(query)
+        }
     }
 }
 
@@ -885,6 +888,7 @@ fn query_body_contains_param(body: &crate::sql::QueryBody) -> bool {
 
 fn table_ref_contains_param(t: &crate::sql::TableRef) -> bool {
     match t {
+        crate::sql::TableRef::Rows { rows, .. } => rows.iter().flatten().any(expr_contains_param),
         crate::sql::TableRef::Table { .. } => false,
         crate::sql::TableRef::Subquery { query, .. } => query_contains_param(query),
     }

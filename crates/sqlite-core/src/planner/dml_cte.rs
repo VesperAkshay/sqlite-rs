@@ -285,6 +285,7 @@ fn select_references_any_name(sel: &SelectStatement, target_names: &[&str]) -> b
 
 fn table_ref_references_any_name(table_ref: &TableRef, target_names: &[&str]) -> bool {
     match table_ref {
+        TableRef::Rows { .. } => false,
         TableRef::Table { name, .. } => target_names.iter().any(|t| t.eq_ignore_ascii_case(name)),
         TableRef::Subquery { query, .. } => query_references_any_name(query, target_names),
     }

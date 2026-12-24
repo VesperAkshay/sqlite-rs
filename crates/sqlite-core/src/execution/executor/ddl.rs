@@ -18,6 +18,54 @@ pub(super) fn execute_in_tx_ref<S: LockableStore + WritablePageStore, J: Journal
     foreign_keys_enabled: bool,
 ) -> Result<ExecutionResult, EngineError> {
     match plan {
+        PhysicalPlan::CreateTableAs { name, ddl, query } => {
+            let Some(op) = query else {
+                return Ok(ExecutionResult::Ok);
+            };
+            let crate::sql::Statement::CreateTable { columns, .. } =
+                crate::sql::parse_statement(ddl)?
+            else {
+                unreachable!()
+            };
+            let (result, stats) =
+                with_session_counters(session_counters.0, session_counters.1, || {
+                    run_query_with_metrics(op, &mut &*tx, params)
+                })?;
+            *exec_stats = stats;
+            let prev = schema.catalog.clone();
+            let sp = tx.begin_savepoint_undo();
+            let outcome = (|| -> Result<(), EngineError> {
+                schema.catalog.create_table_with_options(
+                    tx,
+                    name.clone(),
+                    columns,
+                    vec![],
+                    false,
+                    false,
+                    ddl.clone(),
+                )?;
+                let root_page = schema.catalog.get_table(name).expect("new table").root_page;
+                let ops = result
+                    .rows
+                    .into_iter()
+                    .zip(1_i64..)
+                    .map(|(values, rowid)| BtreeMutation::TableInsert {
+                        root_page,
+                        rowid,
+                        values,
+                    })
+                    .collect::<Vec<_>>();
+                tx.execute_mutations(&ops)?;
+                Ok(())
+            })();
+            if outcome.is_err() {
+                tx.rollback_to_savepoint_undo(sp);
+                schema.catalog = prev;
+            }
+            tx.release_savepoint_undo(sp);
+            schema.bump_generation();
+            outcome.map(|()| ExecutionResult::Ok)
+        }
         PhysicalPlan::CreateTable {
             if_not_exists,
             name,

@@ -333,7 +333,9 @@ fn eval_row_stream_with_outer<R: QueryReader>(
             reader,
             stats,
         ),
-        PhysicalOperator::NestedLoopJoin { .. } | PhysicalOperator::HashJoin { .. } => {
+        PhysicalOperator::Rows(_)
+        | PhysicalOperator::NestedLoopJoin { .. }
+        | PhysicalOperator::HashJoin { .. } => {
             let mut ctx = ExecutorSubqueryContext {
                 reader,
                 params,

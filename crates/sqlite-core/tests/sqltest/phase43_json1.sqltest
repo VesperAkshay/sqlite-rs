@@ -1,0 +1,281 @@
+setup base {
+CREATE TABLE docs(id INTEGER PRIMARY KEY, body TEXT CHECK(json_valid(body)), k INT GENERATED ALWAYS AS (body ->> 'k') STORED, v INT GENERATED ALWAYS AS (json_extract(body,'$.k')) VIRTUAL);
+CREATE INDEX ix_k ON docs(json_extract(body,'$.k'));
+CREATE INDEX ix_active ON docs(body ->> 'k') WHERE k>0;
+INSERT INTO docs(id,body) VALUES(1,'{"k":3,"a":[2,4]}'),(2,'{"k":1,"a":[]}'),(3,'{"k":3}');
+CREATE TABLE wr(k TEXT PRIMARY KEY, x TEXT CHECK(json_valid(x))) WITHOUT ROWID;
+INSERT INTO wr VALUES('x','[1]');
+CREATE VIEW jview AS SELECT id,body ->> 'k' AS x FROM docs;
+CREATE TABLE history(x TEXT);
+CREATE TRIGGER hist AFTER UPDATE ON wr BEGIN INSERT INTO history VALUES(json_extract(new.x,'$[0]')); END;
+UPDATE wr SET x=json_set(x,'$[0]',7);
+DELETE FROM wr WHERE x ->> 0=7;
+}
+
+test canonical {
+    SELECT json(' { "k": 1, "k": 2, "other" : [ true, null ] } ');
+} expect {
+    {"k":1,"k":2,"other":[true,null]}
+}
+
+test relaxed {
+    SELECT json('/* hi */ {foo:''abc'',n:+1,x:0x1f,z:[.5,5.,Infinity,-Inf,NaN,],}');
+} expect {
+    {"foo":"abc","n":1,"x":31,"z":[0.5,5.0,9e999,-9e999,null]}
+}
+
+test continuation {
+    SELECT json('[''a\'||char(10)||'b''] //end');
+} expect {
+    ["ab"]
+}
+
+test escapes {
+    SELECT hex(json_extract('"\ud83d\ude00"','$')),json_valid('"'||char(1)||'"');
+} expect {
+    F09F9880|0
+}
+
+test flags {
+    SELECT json_valid('{foo:1}'),json_valid('{foo:1}',2),json_valid('[]',4),json_valid('[]',8),json_valid('[]',15),json_valid(NULL);
+} expect {
+    0|1|0|0|1|NULL
+}
+
+test position {
+    SELECT json_error_position('{x:}'),json_error_position('['),json_error_position('[1 2]'),json_error_position('[1,]'),json_error_position('');
+} expect {
+    4|2|4|0|1
+}
+
+test pretty {
+    SELECT replace(json_pretty('{"a":[1,2]}','..'),char(10),'~');
+} expect {
+    {~.."a": [~....1,~....2~..]~}
+}
+
+test chain {
+    SELECT '{"a":[{"b":3}]}' -> 'a' -> 0 ->> 'b','[2,3]' ->> -1,'[1]' -> NULL,'{"0":9}' ->> '0';
+} expect {
+    3|3|NULL|9
+}
+
+test path {
+    SELECT '{"a.b":1,"a":{"b":2}}' -> 'a.b','{"a.b":1,"a":{"b":2}}' -> '$.a.b',json_extract('{"a.b":[3,4]}','$."a.b"[#-2]');
+} expect {
+    1|2|3
+}
+
+test precedence {
+    SELECT '[3]' ->> 0+2,'[3]' ->> 0*4,'[3]' ->> 0<<1,'[3]' ->> 0=3,'[3]' ->> 0||'x','[3]' ->> ~0,'[3]' ->> 0 COLLATE binary;
+} expect {
+    5|12|6|1|3x|3|3
+}
+
+test types {
+    SELECT json_type('null'),json_type('true'),json_array_length('[1,2]'),json_array_length('{}','$.x'),json_extract('[1,true,null]','$[2]','$[1]','$[3]');
+} expect {
+    null|true|2|NULL|[null,true,null]
+}
+
+test create {
+    SELECT json_object('a',json_array(1,'a',NULL),'b',json_quote('b')),json_quote('a"b');
+} expect {
+    {"a":[1,"a",null],"b":"b"}|"a\"b"
+}
+
+test mutate {
+    SELECT json_insert('[1]','$[0]',8,'$[#]',2),json_replace('[1]','$[0]',9,'$[1]',2),json_set('{}','$.x[0].y',1),json_remove('[1,2,3]','$[0]','$[0]');
+} expect {
+    [1,2]|[9]|{"x":[{"y":1}]}|[3]
+}
+
+test splice {
+    SELECT json_array_insert('[1,2]','$[1]',8,'$[#]',4),json_array_insert('{}','$.a[0]',2);
+} expect {
+    [1,8,2,4]|{"a":[2]}
+}
+
+test patch {
+    SELECT json_patch('{"a":1,"b":{"x":2}}','{"a":null,"b":{"y":3},"c":[2]}');
+} expect {
+    {"b":{"x":2,"y":3},"c":[2]}
+}
+
+test tags {
+    SELECT json_array(json('[]'),json_extract('{"a":[]}','$.a'),json_extract('["[]"]','$[0]'),'[[]]' -> 0,'[[]]' ->> 0,json('[]')||'',CAST(json('[]') AS TEXT),json_pretty('[]'));
+} expect {
+    [[],[],"[]",[],"[]","[]",[],"[]"]
+}
+
+test flow {
+    SELECT json_array(coalesce(NULL,json('[]')),ifnull(NULL,json('{}')),iif(1,json('[]'),0),case when 1 then json('{}') end);
+} expect {
+    [[],{},[],{}]
+}
+
+test storage {
+    SELECT json_array(body),k,v FROM docs WHERE json_extract(body,'$.k')=1;
+} expect {
+    ["{\"k\":1,\"a\":[]}"]|1|1
+}
+
+test groups {
+    SELECT k,json_group_array(json(body)) FILTER (WHERE id<3),json_group_object(CAST(id AS TEXT),json_array(k)) FROM docs GROUP BY k HAVING count(*)>0 ORDER BY k;
+} expect {
+    1|[{"k":1,"a":[]}]|{"2":[1]}
+    3|[{"k":3,"a":[2,4]}]|{"1":[3],"3":[3]}
+}
+
+test distinct_values {
+    SELECT json_group_array(DISTINCT k),subtype(json_group_array(k)),subtype(json_group_object('x',k)) FROM docs;
+} expect {
+    [3,1]|74|74
+}
+
+test empty {
+    SELECT json_group_array(k),json_group_object('a',k) FROM docs WHERE id<0;
+} expect {
+    []|{}
+}
+
+test each {
+    SELECT * FROM json_each('{"a.b":[1,2],"d":true,"foo":null}');
+} expect {
+    a.b|[1,2]|array|NULL|2|NULL|$."a.b"|$
+    d|1|true|1|11|NULL|$.d|$
+    foo|NULL|null|NULL|14|NULL|$.foo|$
+}
+
+test tree {
+    SELECT * FROM json_tree('{"a.b":[1,2],"d":true,"foo":null}');
+} expect {
+    NULL|{"a.b":[1,2],"d":true,"foo":null}|object|NULL|0|NULL|$|$
+    a.b|[1,2]|array|NULL|2|0|$."a.b"|$
+    0|1|integer|1|7|2|$."a.b"[0]|$."a.b"
+    1|2|integer|2|9|2|$."a.b"[1]|$."a.b"
+    d|1|true|1|11|0|$.d|$
+    foo|NULL|null|NULL|14|0|$.foo|$
+}
+
+test tvf_tags {
+    SELECT json_group_array(value) FROM json_each('[[],{},"[]",1]');
+} expect {
+    [[],{},"[]",1]
+}
+
+test quoted_root {
+    SELECT * FROM json_tree('{"a.b":{"a_b":1,"ab":4,"0":3}}','$."a.b"');
+} expect {
+    a.b|{"a_b":1,"ab":4,"0":3}|object|NULL|2|NULL|$."a.b"|$
+    a_b|1|integer|1|8|2|$."a.b"."a_b"|$."a.b"
+    ab|4|integer|4|14|2|$."a.b".ab|$."a.b"
+    0|3|integer|3|19|2|$."a.b"."0"|$."a.b"
+}
+
+test subroot {
+    SELECT * FROM json_tree('{"a":[1,[2]]}','$.a[1]');
+} expect {
+    a[1]|[2]|array|NULL|6|NULL|$.a[1]|$
+    0|2|integer|2|7|6|$.a[1][0]|$.a[1]
+}
+
+test scalar {
+    SELECT * FROM json_each('42');
+} expect {
+    NULL|42|integer|42|0|NULL|$|$
+}
+
+test absent {
+    SELECT count(*) FROM json_each('{}','$.none');
+} expect {
+    0
+}
+
+test nulls {
+    SELECT count(*) FROM json_tree(NULL);
+} expect {
+    0
+}
+
+test comma_join {
+    SELECT d.id,j.key,j.value FROM docs d,json_each(d.body,'$.a') j ORDER BY d.id,j.key;
+} expect {
+    1|0|2
+    1|1|4
+}
+
+test inner_join {
+    SELECT d.id,j.value FROM docs d INNER JOIN json_each(d.body -> 'a') AS j ON j.value>2;
+} expect {
+    1|4
+}
+
+test cross_join {
+    SELECT d.id,j.value FROM docs d CROSS JOIN json_each(d.body,'$.a') j ORDER BY d.id,j.key;
+} expect {
+    1|2
+    1|4
+}
+
+test outer_join {
+    SELECT d.id,j.value FROM docs d LEFT JOIN json_each(d.body,'$.a') j ON j.value>2 ORDER BY d.id;
+} expect {
+    1|4
+    2|NULL
+    3|NULL
+}
+
+test view_cte {
+    WITH x AS (SELECT * FROM jview) SELECT * FROM x ORDER BY id;
+} expect {
+    1|3
+    2|1
+    3|3
+}
+
+test trigger {
+    SELECT x,(SELECT count(*) FROM wr) FROM history;
+} expect {
+    7|0
+}
+
+test check_constraint {
+    INSERT INTO docs(id,body) VALUES(4,'invalid');
+} expect error
+
+test bad_doc {
+    SELECT json('[');
+} expect error
+
+test bad_path {
+    SELECT json_extract('[]','bad');
+} expect error
+
+test bad_each {
+    SELECT * FROM json_each('[');
+} expect error
+
+test bad_tree {
+    SELECT * FROM json_tree('bad');
+} expect error
+
+test bad_flags {
+    SELECT json_valid('1',16);
+} expect error
+
+test bad_arity {
+    SELECT json_object('k');
+} expect error
+
+test bad_key {
+    SELECT json_object(NULL,1);
+} expect error
+
+test bad_blob {
+    SELECT json_array(x'ff');
+} expect error
+
+test too_deep {
+    SELECT json(replace(hex(zeroblob(1001)),'00','[')||replace(hex(zeroblob(1001)),'00',']'));
+} expect error

@@ -1,0 +1,122 @@
+setup base {
+CREATE TABLE src(i INTEGER,s TEXT,r REAL,n NUMERIC,b BLOB);
+INSERT INTO src VALUES(1,'2',3,4,NULL),(2,'1',2,5,NULL);
+CREATE TABLE copy AS SELECT *,CAST(s AS INTEGER) AS num,1,1 FROM src ORDER BY i;
+CREATE TABLE IF NOT EXISTS copy AS SELECT * FROM missing;
+CREATE TABLE pairs AS VALUES(1,2),(3,4);
+}
+
+test columns {
+    PRAGMA table_info(copy);
+} expect {
+    0|i|INT|0|NULL|0
+    1|s|TEXT|0|NULL|0
+    2|r|REAL|0|NULL|0
+    3|n|NUM|0|NULL|0
+    4|b||0|NULL|0
+    5|num|INT|0|NULL|0
+    6|1||0|NULL|0
+    7|1:1||0|NULL|0
+}
+
+test data {
+    SELECT i,s,n,num,"1","1:1" FROM copy ORDER BY rowid;
+} expect {
+    1|2|4|2|1|1
+    2|1|5|1|1|1
+}
+
+test pairs {
+    SELECT column1,column2 FROM pairs ORDER BY column1;
+} expect {
+    1|2
+    3|4
+}
+
+test standalone {
+    VALUES (1,'x'),(2,NULL);
+} expect {
+    1|x
+    2|NULL
+}
+
+test derived {
+    SELECT v.column2 FROM (VALUES (1,2),(2,3)) AS v ORDER BY column1 DESC LIMIT 1;
+} expect {
+    3
+}
+
+test cte {
+    WITH x(i) AS (VALUES(2),(1)) SELECT i FROM x ORDER BY i;
+} expect {
+    1
+    2
+}
+
+test compound {
+    VALUES(2),(1) UNION SELECT 3 ORDER BY 1 LIMIT 2;
+} expect {
+    1
+    2
+}
+
+test except {
+    SELECT 2 EXCEPT VALUES(1);
+} expect {
+    2
+}
+
+test intersect {
+    VALUES(2),(1) INTERSECT VALUES(1),(3);
+} expect {
+    1
+}
+
+test nulls {
+    SELECT NULL IS DISTINCT FROM NULL,1 IS NOT DISTINCT FROM NULL,NULL IS DISTINCT FROM 0,1 IS NOT DISTINCT FROM 1.0;
+} expect {
+    0|0|1|1
+}
+
+test affinity {
+    SELECT i IS DISTINCT FROM '1',s IS NOT DISTINCT FROM 2 FROM src ORDER BY i;
+} expect {
+    0|1
+    1|0
+}
+
+test quote {
+    SELECT quote(NULL),quote('it''s'),quote(X'00AF'),quote(0.1),quote(1/3.0),quote('x'||char(0)||'z');
+} expect {
+    NULL|'it''s'|X'00AF'|0.1|0.33333333333333332|'x'
+}
+
+test entropy {
+    SELECT typeof(randomblob(9)),length(randomblob(7)),length(randomblob(-2)),length(randomblob(0)),length(randomblob(NULL));
+} expect {
+    blob|7|1|1|1
+}
+
+test version {
+    SELECT sqlite_version();
+} expect {
+    3.54.1
+}
+
+test extrema {
+    SELECT min(2,3,1),max(NULL,1),min(1,NULL),max(1,'2',3),min('z' COLLATE nocase,'A'),min(i),max(i) FROM src;
+} expect {
+    1|NULL|NULL|2|A|1|2
+}
+
+test arity {
+    VALUES(1),(2,3);
+} expect error
+
+test order {
+    VALUES(1),(2) ORDER BY 1;
+} expect error
+
+test limit {
+    VALUES(1) LIMIT 1;
+} expect error

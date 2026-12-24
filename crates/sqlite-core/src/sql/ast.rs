@@ -17,6 +17,15 @@ pub enum TransactionMode {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Statement {
     /// `CREATE TABLE [IF NOT EXISTS] <name> (<columns...>, [<constraints...>])`
+    CreateTableAs {
+        /// Skip existing targets.
+        if_not_exists: bool,
+        /// Table name.
+        name: String,
+        /// Source query.
+        query: Box<QueryExpr>,
+    },
+    /// Create a table with explicit column definitions.
     CreateTable {
         /// Whether `IF NOT EXISTS` was specified.
         if_not_exists: bool,
@@ -617,6 +626,15 @@ pub struct SelectStatement {
 /// Table or derived-table reference with optional alias in a `FROM` or `JOIN` clause.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TableRef {
+    /// A named table function with one argument list, or anonymous VALUES rows.
+    Rows {
+        /// Registered function, absent for VALUES.
+        name: Option<String>,
+        /// Expressions in source order.
+        rows: Vec<Vec<Expr>>,
+        /// Optional range variable.
+        alias: Option<String>,
+    },
     /// Named catalog table or CTE.
     Table {
         /// Catalog table or CTE name.
