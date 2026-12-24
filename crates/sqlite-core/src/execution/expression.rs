@@ -2082,134 +2082,6 @@ fn float_arith_ref(op: BinaryOp, x: f64, y: f64) -> ValueRef<'static> {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use sqlite_types::{Affinity, Value};
-
-    use super::{eval_expr, is_truthy};
-    use crate::schema::ColumnSchema;
-    use crate::sql::{BinaryOp, Expr, Literal, UnaryOp};
-
-    fn sample_cols() -> Vec<ColumnSchema> {
-        vec![
-            ColumnSchema {
-                name: "age".to_owned(),
-                data_type: "INTEGER".to_owned(),
-                affinity: Affinity::Integer,
-                primary_key: false,
-                pk_ordinal: 0,
-                not_null: false,
-                unique: false,
-                is_rowid_alias: false,
-                default_value: Value::Null,
-                default_expr: None,
-                default_sql: None,
-                collation: sqlite_types::Collation::Binary,
-                generated: None,
-            },
-            ColumnSchema {
-                name: "note".to_owned(),
-                data_type: "TEXT".to_owned(),
-                affinity: Affinity::Text,
-                primary_key: false,
-                pk_ordinal: 0,
-                not_null: false,
-                unique: false,
-                is_rowid_alias: false,
-                default_value: Value::Null,
-                default_expr: None,
-                default_sql: None,
-                collation: sqlite_types::Collation::Binary,
-                generated: None,
-            },
-        ]
-    }
-
-    #[test]
-    fn three_valued_boolean_logic_matches_sqlite() {
-        let cols = sample_cols();
-        let row = [Value::Integer(1), Value::Null];
-
-        let null_col = Expr::Column {
-            table: None,
-            name: "note".to_owned(),
-        };
-        let one = Expr::Literal(Literal::Integer(1));
-        let zero = Expr::Literal(Literal::Integer(0));
-
-        // NULL AND 0 -> 0
-        let null_and_zero = Expr::Binary {
-            left: Box::new(null_col.clone()),
-            op: BinaryOp::And,
-            right: Box::new(zero.clone()),
-        };
-        assert_eq!(
-            eval_expr(&null_and_zero, &cols, &row, &[]).expect("eval"),
-            Value::Integer(0)
-        );
-
-        // NULL AND 1 -> NULL
-        let null_and_one = Expr::Binary {
-            left: Box::new(null_col.clone()),
-            op: BinaryOp::And,
-            right: Box::new(one.clone()),
-        };
-        let val = eval_expr(&null_and_one, &cols, &row, &[]).expect("eval");
-        assert_eq!(val, Value::Null);
-        assert!(!is_truthy(&val));
-
-        // NULL OR 1 -> 1
-        let null_or_one = Expr::Binary {
-            left: Box::new(null_col.clone()),
-            op: BinaryOp::Or,
-            right: Box::new(one),
-        };
-        assert_eq!(
-            eval_expr(&null_or_one, &cols, &row, &[]).expect("eval"),
-            Value::Integer(1)
-        );
-
-        // NOT NULL -> NULL; NULL IS NULL -> 1; NULL IS NOT NULL -> 0
-        let not_null = Expr::Unary {
-            op: UnaryOp::Not,
-            expr: Box::new(null_col.clone()),
-        };
-        assert_eq!(
-            eval_expr(&not_null, &cols, &row, &[]).expect("eval"),
-            Value::Null
-        );
-
-        let is_null = Expr::Unary {
-            op: UnaryOp::IsNull,
-            expr: Box::new(null_col.clone()),
-        };
-        assert_eq!(
-            eval_expr(&is_null, &cols, &row, &[]).expect("eval"),
-            Value::Integer(1)
-        );
-
-        let is_not_null = Expr::Unary {
-            op: UnaryOp::IsNotNull,
-            expr: Box::new(null_col),
-        };
-        assert_eq!(
-            eval_expr(&is_not_null, &cols, &row, &[]).expect("eval"),
-            Value::Integer(0)
-        );
-
-        // Division by zero produces NULL in SQLite.
-        let div_zero = Expr::Binary {
-            left: Box::new(Expr::Literal(Literal::Integer(5))),
-            op: BinaryOp::Div,
-            right: Box::new(zero),
-        };
-        assert_eq!(
-            eval_expr(&div_zero, &cols, &row, &[]).expect("eval"),
-            Value::Null
-        );
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn eval_case<'a, R: BorrowedRowAccess<'a>>(
     operand: Option<&'a Expr>,
@@ -3266,7 +3138,7 @@ fn eval_sqlite_printf(fmt: &str, args: &[Value]) -> String {
             b'o' => {
                 let _ = write!(out, "{:o}", cast_to_i64(val.as_ref()).cast_unsigned());
             }
-            b'f' | b'e' | b'g' => {
+            b'e'..=b'g' => {
                 let f = cast_to_f64(val.as_ref());
                 if let Some(p) = prec {
                     let _ = write!(out, "{f:.p$}");
@@ -3301,4 +3173,132 @@ fn eval_sqlite_printf(fmt: &str, args: &[Value]) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use sqlite_types::{Affinity, Value};
+
+    use super::{eval_expr, is_truthy};
+    use crate::schema::ColumnSchema;
+    use crate::sql::{BinaryOp, Expr, Literal, UnaryOp};
+
+    fn sample_cols() -> Vec<ColumnSchema> {
+        vec![
+            ColumnSchema {
+                name: "age".to_owned(),
+                data_type: "INTEGER".to_owned(),
+                affinity: Affinity::Integer,
+                primary_key: false,
+                pk_ordinal: 0,
+                not_null: false,
+                unique: false,
+                is_rowid_alias: false,
+                default_value: Value::Null,
+                default_expr: None,
+                default_sql: None,
+                collation: sqlite_types::Collation::Binary,
+                generated: None,
+            },
+            ColumnSchema {
+                name: "note".to_owned(),
+                data_type: "TEXT".to_owned(),
+                affinity: Affinity::Text,
+                primary_key: false,
+                pk_ordinal: 0,
+                not_null: false,
+                unique: false,
+                is_rowid_alias: false,
+                default_value: Value::Null,
+                default_expr: None,
+                default_sql: None,
+                collation: sqlite_types::Collation::Binary,
+                generated: None,
+            },
+        ]
+    }
+
+    #[test]
+    fn three_valued_boolean_logic_matches_sqlite() {
+        let cols = sample_cols();
+        let row = [Value::Integer(1), Value::Null];
+
+        let null_col = Expr::Column {
+            table: None,
+            name: "note".to_owned(),
+        };
+        let one = Expr::Literal(Literal::Integer(1));
+        let zero = Expr::Literal(Literal::Integer(0));
+
+        // NULL AND 0 -> 0
+        let null_and_zero = Expr::Binary {
+            left: Box::new(null_col.clone()),
+            op: BinaryOp::And,
+            right: Box::new(zero.clone()),
+        };
+        assert_eq!(
+            eval_expr(&null_and_zero, &cols, &row, &[]).expect("eval"),
+            Value::Integer(0)
+        );
+
+        // NULL AND 1 -> NULL
+        let null_and_one = Expr::Binary {
+            left: Box::new(null_col.clone()),
+            op: BinaryOp::And,
+            right: Box::new(one.clone()),
+        };
+        let val = eval_expr(&null_and_one, &cols, &row, &[]).expect("eval");
+        assert_eq!(val, Value::Null);
+        assert!(!is_truthy(&val));
+
+        // NULL OR 1 -> 1
+        let null_or_one = Expr::Binary {
+            left: Box::new(null_col.clone()),
+            op: BinaryOp::Or,
+            right: Box::new(one),
+        };
+        assert_eq!(
+            eval_expr(&null_or_one, &cols, &row, &[]).expect("eval"),
+            Value::Integer(1)
+        );
+
+        // NOT NULL -> NULL; NULL IS NULL -> 1; NULL IS NOT NULL -> 0
+        let not_null = Expr::Unary {
+            op: UnaryOp::Not,
+            expr: Box::new(null_col.clone()),
+        };
+        assert_eq!(
+            eval_expr(&not_null, &cols, &row, &[]).expect("eval"),
+            Value::Null
+        );
+
+        let is_null = Expr::Unary {
+            op: UnaryOp::IsNull,
+            expr: Box::new(null_col.clone()),
+        };
+        assert_eq!(
+            eval_expr(&is_null, &cols, &row, &[]).expect("eval"),
+            Value::Integer(1)
+        );
+
+        let is_not_null = Expr::Unary {
+            op: UnaryOp::IsNotNull,
+            expr: Box::new(null_col),
+        };
+        assert_eq!(
+            eval_expr(&is_not_null, &cols, &row, &[]).expect("eval"),
+            Value::Integer(0)
+        );
+
+        // Division by zero produces NULL in SQLite.
+        let div_zero = Expr::Binary {
+            left: Box::new(Expr::Literal(Literal::Integer(5))),
+            op: BinaryOp::Div,
+            right: Box::new(zero),
+        };
+        assert_eq!(
+            eval_expr(&div_zero, &cols, &row, &[]).expect("eval"),
+            Value::Null
+        );
+    }
 }

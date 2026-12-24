@@ -900,10 +900,10 @@ impl PhysicalPlanner {
             (Some(rc), Some(idx)) => {
                 if rc.eq_expr.is_some() {
                     !idx.covering || idx.eq_prefix.is_empty()
-                } else if rc.range_lower.is_some() || rc.range_upper.is_some() {
-                    !idx.covering && idx.eq_prefix.is_empty()
                 } else {
-                    false
+                    (rc.range_lower.is_some() || rc.range_upper.is_some())
+                        && !idx.covering
+                        && idx.eq_prefix.is_empty()
                 }
             }
             (Some(_), None) => true,
