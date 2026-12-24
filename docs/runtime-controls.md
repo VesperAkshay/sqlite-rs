@@ -67,3 +67,45 @@ These budgets do not provide an OS memory sandbox. Page growth is checked at com
 ## Bare WebAssembly
 
 Build with `cargo check --locked --offline --target wasm32-unknown-unknown -p sqlite-rs-core`. File-based constructors are native-only. Use an in-memory database or a custom virtual filesystem. Bare WASM has no blocking busy wait. Supply `PlatformHooks` for UTC milliseconds and entropy. Without hooks the bare WASM clock starts at the Unix epoch and the built-in random source is unsuitable for secrets.
+
+## Borrowing prepared rows
+
+Use `query_each_ref` inside `with_transaction` when the caller consumes a row immediately.
+Bind the parameters first. The callback sees a `RowRef` with zero-based columns in
+projection order. Copy only the values you need after the callback returns.
+
+```rust
+use sqlite_core::{Database, Error, ValueRef};
+use std::ops::ControlFlow;
+
+fn main() -> Result<(), Error> {
+    let mut db = Database::open_in_memory()?;
+    db.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER, name TEXT);
+                CREATE INDEX names ON t(k, name);
+                INSERT INTO t VALUES(1, 7, 'Ada')")?;
+    let mut stmt = db.prepare("SELECT name FROM t WHERE k = ?1")?;
+    stmt.bind(1, 7)?;
+    db.with_transaction(|tx| {
+        stmt.query_each_ref(tx, |row| {
+            if let ValueRef::Text(name) = row.get(0)? {
+                println!("{name}");
+            }
+            Ok(ControlFlow::Continue(()))
+        })
+    })
+}
+```
+
+Return `ControlFlow::Break(())` to stop visiting rows or return an error to propagate
+it to the caller. An empty result makes no callbacks. Column names are available
+through `row.columns()`. The statement must belong to the same database as the transaction.
+
+A simple equality seek on a covering index reuses the compiled header and record
+scratch space. With a warm cache and small local integer keys the callback can read
+the page without allocating result vectors or copying strings and blobs. Overflow
+assembly, complex keys, wide trees and cold caches can still require allocation.
+Other SELECTs materialize their result before iteration, so early exit there saves
+callback work only. The owned query API remains available for retaining entire rows.
+
+Set `SQLITE_RS_BENCH_LENDING=1` for the lending version of the release scorecard's
+`prepared_point_x1000_in_tx` workload. Unset it for the owned comparison.

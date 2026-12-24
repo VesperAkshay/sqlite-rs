@@ -27,7 +27,7 @@ use crate::sql::SqlError;
 use crate::transaction::TransactionError;
 
 pub use executor::{
-    Database, DeferredSession, MappedRows, OpenOptions, ReadSession, Rows, Savepoint,
+    Database, DeferredSession, MappedRows, OpenOptions, ReadSession, RowRef, Rows, Savepoint,
     TransactionSession,
 };
 pub use prepared::{FromSql, Params, PreparedStatement, Row, ToSql};

@@ -920,6 +920,12 @@ impl<'db, S: LockableStore + WritablePageStore, J: JournalStore> TransactionSess
                 .execute(&mut &*tx, params, self.last_execution_stats)
                 .map(ExecutionResult::Query)
         } else if let Some(result) = compiled
+            .write
+            .as_mut()
+            .and_then(|w| w.execute(tx, plan, params, self.session_counters))
+        {
+            result
+        } else if let Some(result) = compiled
             .insert
             .as_mut()
             .and_then(|i| i.execute(tx, params, self.session_counters))
@@ -1379,5 +1385,51 @@ impl<'db, S: LockableStore + WritablePageStore, J: JournalStore> TransactionSess
         F: FnMut(&Row<'_>) -> Result<T, EngineError>,
     {
         self.query_rows_prepared(stmt, params)?.mapped(f).collect()
+    }
+}
+
+impl PreparedStatement {
+    /// Visits SELECT rows using the current bindings in an open transaction.
+    /// Return [`std::ops::ControlFlow::Break`] to stop. Simple covering equality
+    /// seeks lend index records directly, reusing projection and decode storage.
+    /// Other SELECTs materialize a query result before visiting its rows.
+    ///
+    /// # Errors
+    /// Returns planning, session, execution and callback errors unchanged.
+    pub fn query_each_ref<S: LockableStore + WritablePageStore, J: JournalStore>(
+        &mut self,
+        session: &mut TransactionSession<'_, S, J>,
+        mut callback: impl FnMut(super::RowRef<'_>) -> Result<std::ops::ControlFlow<()>, EngineError>,
+    ) -> Result<(), EngineError> {
+        if self.db_id != session.db_id || !matches!(self.statement, Statement::Select(_)) {
+            return Err(EngineError::Execution(
+                "query_each_ref requires a SELECT from this database".to_owned(),
+            ));
+        }
+        let tx = session
+            .tx
+            .as_ref()
+            .ok_or_else(|| EngineError::Execution("transaction already closed".to_owned()))?;
+        let compiled = ensure_compiled_parts(
+            &self.statement,
+            &mut self.cached,
+            session.schema,
+            Some(&mut session.insert_cache),
+        )?;
+        if let Some(point) = compiled.point.as_mut() {
+            return point.each(
+                &mut &*tx,
+                &self.params,
+                session.last_execution_stats,
+                callback,
+            );
+        }
+        let result = session.query_prepared(self)?;
+        for row in &result.rows {
+            if callback(super::RowRef::owned(&result.columns, row))?.is_break() {
+                break;
+            }
+        }
+        Ok(())
     }
 }

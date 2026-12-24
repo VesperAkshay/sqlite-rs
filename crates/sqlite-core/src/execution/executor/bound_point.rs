@@ -88,27 +88,41 @@ impl BoundPoint {
         params: &[Value],
         last: &mut ExecutionStats,
     ) -> Result<QueryResult, EngineError> {
-        let (result, stats) =
-            super::reader::measure_query(reader, |reader, stats| self.seek(reader, params, stats))?;
-        *last = stats;
-        Ok(result)
+        let mut rows = Vec::new();
+        let mut owned = 0;
+        self.each(reader, params, last, |row| {
+            let mut values = Vec::with_capacity(row.len());
+            for i in 0..row.len() {
+                values.push(EvalVal::Borrowed(row.get(i)?).into_owned_counted(&mut owned));
+            }
+            rows.push(values);
+            Ok(ControlFlow::Continue(()))
+        })?;
+        last.owned_values_allocated += owned;
+        Ok(QueryResult {
+            columns: self.headers.clone(),
+            rows,
+        })
     }
 
-    fn seek<R: QueryReader>(
+    pub(super) fn each<R: QueryReader>(
         &mut self,
         reader: &mut R,
         params: &[Value],
-        stats: &mut ExecutionStats,
-    ) -> Result<QueryResult, EngineError> {
+        last: &mut ExecutionStats,
+        mut callback: impl FnMut(RowRef<'_>) -> Result<ControlFlow<()>, EngineError>,
+    ) -> Result<(), EngineError> {
+        let before = reader.cache_stats();
+        let mut stats = ExecutionStats::default();
+        let mut count = 0;
         #[cfg(feature = "write-profile")]
         sqlite_types::write_profile::with_write_profile_mut(|p| p.covering_lookups += 1);
-        let mut output = QueryResult {
-            columns: self.headers.clone(),
-            rows: Vec::new(),
-        };
         let coerced;
         let key = match params.get(self.parameter) {
-            None | Some(Value::Null) => return Ok(output),
+            None | Some(Value::Null) => {
+                *last = stats;
+                return Ok(());
+            }
             Some(value @ Value::Blob(_)) => value,
             Some(value @ Value::Text(_))
                 if matches!(self.affinity, Affinity::Text | Affinity::Blob) =>
@@ -120,9 +134,10 @@ impl BoundPoint {
                 &coerced
             }
         };
-        let mut owned = 0;
+
         #[cfg(feature = "write-profile")]
         let index_at = std::time::Instant::now();
+        let mut poll = crate::runtime::Poll::new();
         reader.visit_index_range_stream_with_metrics(
             IndexSeekRequest {
                 root_page: self.root_page,
@@ -132,8 +147,9 @@ impl BoundPoint {
                 range_upper: None,
                 reverse: self.reverse,
             },
-            stats,
+            &mut stats,
             &mut |payload| {
+                poll.check()?;
                 #[cfg(feature = "write-profile")]
                 let decode_at = std::time::Instant::now();
                 let record = self
@@ -146,32 +162,85 @@ impl BoundPoint {
                 });
                 #[cfg(feature = "write-profile")]
                 let output_at = std::time::Instant::now();
-                let mut row = Vec::with_capacity(self.positions.len());
-                for &pos in &self.positions {
-                    let v = record
-                        .get_column(pos)
-                        .map_err(|e| {
-                            EngineError::Execution(format!("corrupt index record {pos}: {e}"))
-                        })?
-                        .unwrap_or(ValueRef::Null);
-                    row.push(EvalVal::Borrowed(v).into_owned_counted(&mut owned));
-                }
-                output.rows.push(row);
+                count += 1;
+                let flow = callback(RowRef {
+                    columns: &self.headers,
+                    source: Source::Index(record, &self.positions),
+                })?;
                 #[cfg(feature = "write-profile")]
                 sqlite_types::write_profile::with_write_profile_mut(|p| {
                     p.read_path.output_ns += output_at.elapsed().as_nanos();
                 });
-                Ok(ScanControl::Continue)
+                Ok(if flow.is_break() {
+                    ScanControl::Stop
+                } else {
+                    ScanControl::Continue
+                })
             },
         )?;
         #[cfg(feature = "write-profile")]
         sqlite_types::write_profile::with_write_profile_mut(|p| {
             p.read_path.index_ns += index_at.elapsed().as_nanos();
         });
-        stats.values_decoded = stats
-            .values_decoded
-            .saturating_add(output.rows.len().saturating_mul(self.positions.len()) as u64);
-        stats.owned_values_allocated = stats.owned_values_allocated.saturating_add(owned);
-        Ok(output)
+        stats.rows_returned = count;
+        stats.values_decoded = count.saturating_mul(self.positions.len() as u64);
+        let after = reader.cache_stats();
+        stats.cache_hits = after.hits.saturating_sub(before.hits);
+        stats.cache_misses = after.misses.saturating_sub(before.misses);
+        crate::execution::flush_spill_stats(&mut stats);
+        *last = stats;
+        Ok(())
+    }
+}
+
+use std::ops::ControlFlow;
+
+/// One projected row, valid only for the duration of a lending callback.
+pub struct RowRef<'a> {
+    columns: &'a [String],
+    source: Source<'a>,
+}
+enum Source<'a> {
+    Index(sqlite_types::BorrowedRecord<'a, 'a>, &'a [usize]),
+    Owned(&'a [Value]),
+}
+impl<'a> RowRef<'a> {
+    pub(super) fn owned(columns: &'a [String], values: &'a [Value]) -> Self {
+        Self {
+            columns,
+            source: Source::Owned(values),
+        }
+    }
+    /// Projection names in SQL order.
+    #[must_use]
+    pub fn columns(&self) -> &'a [String] {
+        self.columns
+    }
+    /// Number of projected values.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.columns.len()
+    }
+    /// Whether the projection is empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.columns.is_empty()
+    }
+    /// Borrows a zero-based column without copying text or binary data.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid index or malformed record.
+    pub fn get(&self, index: usize) -> Result<ValueRef<'a>, EngineError> {
+        let bounds = || EngineError::ColumnOutOfBounds {
+            index,
+            len: self.len(),
+        };
+        match &self.source {
+            Source::Owned(values) => values.get(index).map(Value::as_ref).ok_or_else(bounds),
+            Source::Index(record, positions) => Ok(record
+                .get_column(*positions.get(index).ok_or_else(bounds)?)
+                .map_err(|e| EngineError::Execution(format!("corrupt index record: {e}")))?
+                .unwrap_or(ValueRef::Null)),
+        }
     }
 }

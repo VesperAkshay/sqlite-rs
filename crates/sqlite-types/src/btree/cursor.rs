@@ -1544,6 +1544,25 @@ where
     F: FnMut(u32) -> Result<P, BtreeError>,
 {
     let cell_bytes = view.cell_slice(idx)?;
+    // At 480 usable bytes maxLocal is 94 and only increases with page size.
+    // A short one-byte size therefore guarantees an entirely local payload.
+    let offset = if is_interior { 4 } else { 0 };
+    if usable_size >= 480
+        && let Some(&size @ 0..=94) = cell_bytes.get(offset)
+        && let Some(payload) = cell_bytes.get(offset + 1..offset + 1 + usize::from(size))
+    {
+        let child = if is_interior {
+            Some(u32::from_be_bytes([
+                cell_bytes[0],
+                cell_bytes[1],
+                cell_bytes[2],
+                cell_bytes[3],
+            ]))
+        } else {
+            None
+        };
+        return Ok((payload, child, &mut scratch.record));
+    }
     let (raw, _) = decode_raw_index_cell(cell_bytes, is_interior, Some(usable_size))?;
 
     let payload = match raw.first_overflow_page {
@@ -1579,11 +1598,30 @@ where
     Ok((payload, raw.left_child, &mut scratch.record))
 }
 
-struct InteriorStreamPlan {
-    separators: Vec<(u32, Vec<u8>)>,
-    last_child: u32,
+// One matching interior key is common for equality probes. Keep small
+// separators inline so the parent page can still be unpinned before descent.
+#[derive(Default)]
+struct Separators {
+    single: Option<(u32, [u8; 32], usize)>,
+    many: Vec<(u32, Vec<u8>)>,
+}
+impl Separators {
+    fn iter(&self) -> impl DoubleEndedIterator<Item = (u32, &[u8])> {
+        self.single
+            .iter()
+            .map(|(child, bytes, len)| (*child, &bytes[..*len]))
+            .chain(
+                self.many
+                    .iter()
+                    .map(|(child, bytes)| (*child, bytes.as_slice())),
+            )
+    }
 }
 
+struct InteriorStreamPlan {
+    separators: Separators,
+    last_child: u32,
+}
 #[allow(clippy::too_many_arguments)]
 fn visit_index_range_page_stream<P, F, E, C>(
     page_number: u32,
@@ -1639,7 +1677,7 @@ where
             .map_err(StreamScanError::Btree)?;
             drop(page);
             execute_interior_stream_plan(
-                plan,
+                &plan,
                 usable_size,
                 comparator,
                 reverse,
@@ -1676,7 +1714,7 @@ where
         .ok_or(BtreeError::InvalidPageHeader)?;
     if n == 0 {
         return Ok(InteriorStreamPlan {
-            separators: Vec::new(),
+            separators: Separators::default(),
             last_child: rightmost,
         });
     }
@@ -1723,12 +1761,15 @@ where
     };
     if lower == upper {
         return Ok(InteriorStreamPlan {
-            separators: Vec::new(),
+            separators: Separators::default(),
             last_child,
         });
     }
 
-    let mut separators = Vec::with_capacity(upper - lower);
+    let mut separators = Separators::default();
+    if upper - lower > 1 {
+        separators.many.reserve(upper - lower);
+    }
     for idx in lower..upper {
         let (payload, left_child, _) = read_index_cell_payload_at(
             view,
@@ -1741,7 +1782,13 @@ where
             metrics,
         )?;
         let child = left_child.ok_or(BtreeError::InvalidPageHeader)?;
-        separators.push((child, payload.to_vec()));
+        if upper - lower == 1 && payload.len() <= 32 {
+            let mut bytes = [0; 32];
+            bytes[..payload.len()].copy_from_slice(payload);
+            separators.single = Some((child, bytes, payload.len()));
+        } else {
+            separators.many.push((child, payload.to_vec()));
+        }
     }
     Ok(InteriorStreamPlan {
         separators,
@@ -1751,7 +1798,7 @@ where
 
 #[allow(clippy::too_many_arguments)]
 fn execute_interior_stream_plan<P, F, E, C>(
-    plan: InteriorStreamPlan,
+    plan: &InteriorStreamPlan,
     usable_size: usize,
     comparator: &IndexSeekComparator<'_>,
     reverse: bool,
@@ -1781,9 +1828,9 @@ where
         {
             return Ok(ScanControl::Stop);
         }
-        for (child, payload) in plan.separators.into_iter().rev() {
+        for (child, payload) in plan.separators.iter().rev() {
             metrics.rows_examined += 1;
-            if on_entry(&payload).map_err(StreamScanError::Callback)? == ScanControl::Stop {
+            if on_entry(payload).map_err(StreamScanError::Callback)? == ScanControl::Stop {
                 return Ok(ScanControl::Stop);
             }
             if visit_index_range_page_stream(
@@ -1802,7 +1849,7 @@ where
             }
         }
     } else {
-        for (child, payload) in plan.separators {
+        for (child, payload) in plan.separators.iter() {
             if visit_index_range_page_stream(
                 child,
                 usable_size,
@@ -1818,7 +1865,7 @@ where
                 return Ok(ScanControl::Stop);
             }
             metrics.rows_examined += 1;
-            if on_entry(&payload).map_err(StreamScanError::Callback)? == ScanControl::Stop {
+            if on_entry(payload).map_err(StreamScanError::Callback)? == ScanControl::Stop {
                 return Ok(ScanControl::Stop);
             }
         }

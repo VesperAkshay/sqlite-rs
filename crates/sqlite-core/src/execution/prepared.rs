@@ -150,6 +150,7 @@ pub(crate) struct CompiledPreparedPlan {
     pub(crate) stamp: PlanSchemaStamp,
     pub(crate) physical: PhysicalPlan,
     pub(crate) insert: Option<Box<super::executor::BoundInsert>>,
+    pub(crate) write: Option<Box<super::executor::BoundWrite>>,
     pub(crate) point: Option<Box<super::executor::BoundPoint>>,
 }
 
@@ -306,6 +307,9 @@ impl PreparedStatement {
     /// Resets all parameter slots to `NULL`.
     pub fn clear_bindings(&mut self) {
         self.params.fill(Value::Null);
+        if let Some(w) = self.cached.as_mut().and_then(|p| p.write.as_mut()) {
+            w.clear_values();
+        }
         if let Some(insert) = self.cached.as_mut().and_then(|plan| plan.insert.as_mut()) {
             insert.clear_values();
         }

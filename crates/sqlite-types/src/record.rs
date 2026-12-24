@@ -113,6 +113,9 @@ pub fn decode_varint(input: &[u8]) -> Result<(u64, usize), RecordError> {
         return Err(RecordError::UnexpectedEof);
     }
 
+    if input[0] < 128 {
+        return Ok((u64::from(input[0]), 1));
+    }
     let mut value = 0_u64;
 
     for index in 0..8 {
@@ -590,6 +593,7 @@ impl<'a> IndexSeekComparator<'a> {
     /// # Errors
     /// Returns [`RecordError`] if the record header, serial types, payload bounds, or inspected
     /// UTF-8 text slices are malformed.
+    #[inline]
     pub fn classify_record(
         &self,
         record_bytes: &[u8],
@@ -611,6 +615,7 @@ impl<'a> IndexSeekComparator<'a> {
         Ok(pos)
     }
 
+    #[inline]
     fn classify_base_range(
         &self,
         record_bytes: &[u8],
@@ -743,6 +748,7 @@ fn leading_integer(bytes: &[u8]) -> Option<i64> {
     })
 }
 
+#[inline]
 fn compare_record_prefix(
     target: &[Value],
     bytes: &[u8],
@@ -996,10 +1002,33 @@ impl RecordScratch {
 ///
 /// # Errors
 /// Returns [`RecordError`] if header varints, serial types, payload bounds, or UTF-8 text are malformed.
+#[inline]
 pub fn read_single_column_ref(
     input: &[u8],
     col_idx: usize,
 ) -> Result<Option<ValueRef<'_>>, RecordError> {
+    // Most numeric scans have a short header of single-byte serial types.
+    // Validate the data prefix and fall through for any other representation.
+    if let Some(&size @ 1..=127) = input.first()
+        && let Some(header) = input.get(1..usize::from(size))
+        && let Some(&serial @ 0..=9) = header.get(col_idx)
+    {
+        const WIDTH: [usize; 10] = [0, 1, 2, 3, 4, 6, 8, 8, 0, 0];
+        let mut cursor = usize::from(size);
+        for &ty in &header[..col_idx] {
+            let Some(width) = WIDTH.get(usize::from(ty)) else {
+                return read_general_column(input, col_idx);
+            };
+            cursor += width;
+        }
+        if cursor + WIDTH[usize::from(serial)] > input.len() {
+            return Err(RecordError::UnexpectedEof);
+        }
+        return decode_value_ref(u64::from(serial), input, &mut cursor).map(Some);
+    }
+    read_general_column(input, col_idx)
+}
+fn read_general_column(input: &[u8], col_idx: usize) -> Result<Option<ValueRef<'_>>, RecordError> {
     let (header_size, header_varint_size) = decode_varint(input)?;
     let header_size = usize::try_from(header_size).map_err(|_| RecordError::LengthOverflow)?;
     if header_size < header_varint_size || header_size > input.len() {

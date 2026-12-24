@@ -142,3 +142,39 @@ impl CursorRuntime {
         result
     }
 }
+
+/// A stream-local poll budget. Keep exact progress callback intervals when
+/// installed. Otherwise only a handle issued before the scan can signal it.
+pub(crate) struct Poll {
+    mask: u8,
+    step: u8,
+    enabled: bool,
+}
+impl Poll {
+    pub fn new() -> Self {
+        ACTIVE.with_borrow(|active| {
+            let rt = active.as_ref().map(|v| &v.0);
+            let progress = rt.is_some_and(|r| r.progress.is_some());
+            Self {
+                mask: if progress { 0 } else { 63 },
+                step: 0,
+                enabled: progress
+                    || rt.is_some_and(|r| {
+                        Arc::strong_count(&r.interrupt.0) > 2
+                            || r.interrupt.0.load(Ordering::Relaxed)
+                    }),
+            }
+        })
+    }
+    #[inline]
+    pub fn check(&mut self) -> Result<(), EngineError> {
+        if self.enabled {
+            let n = self.step;
+            self.step = n.wrapping_add(1);
+            if n & self.mask == 0 {
+                return tick();
+            }
+        }
+        Ok(())
+    }
+}

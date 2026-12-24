@@ -69,8 +69,9 @@ pub(super) fn eval_streaming_projection<R: QueryReader>(
             .transpose()?
     };
 
+    let mut poll = crate::runtime::Poll::new();
     let mut on_row = |rowid: i64, payload: &[u8]| -> Result<ScanControl, EngineError> {
-        crate::runtime::tick()?;
+        poll.check()?;
         let Some(record) = parse_filtered_record(
             &mut scratch,
             payload,
@@ -316,8 +317,9 @@ pub(super) fn eval_streaming_sort<R: QueryReader>(
             .transpose()?
     };
 
+    let mut poll = crate::runtime::Poll::new();
     let mut on_row = |rowid: i64, payload: &[u8]| -> Result<ScanControl, EngineError> {
-        crate::runtime::tick()?;
+        poll.check()?;
         let Some(record) = parse_filtered_record(
             &mut scratch,
             payload,
@@ -477,8 +479,9 @@ pub(super) fn eval_streaming_aggregate<R: QueryReader>(
             });
         let mut decoded_count = 0_u64;
         let filter_ref = compiled_filter.as_ref();
+        let mut poll = crate::runtime::Poll::new();
         let mut on_row = |rowid: i64, payload: &[u8]| -> Result<ScanControl, EngineError> {
-            crate::runtime::tick()?;
+            poll.check()?;
             let val = if rowid_alias == Some(agg_col) {
                 sqlite_types::ValueRef::Integer(rowid)
             } else {
@@ -504,8 +507,9 @@ pub(super) fn eval_streaming_aggregate<R: QueryReader>(
         return aggregator.finalize(having, projections, order_by, params, stats);
     }
 
+    let mut poll = crate::runtime::Poll::new();
     let mut on_row = |rowid: i64, payload: &[u8]| -> Result<ScanControl, EngineError> {
-        crate::runtime::tick()?;
+        poll.check()?;
         let Some(record) = parse_filtered_record(
             &mut scratch,
             payload,
@@ -595,8 +599,9 @@ pub(super) fn eval_streaming_index_join_aggregate<R: QueryReader>(
             }
             match (right_index, specs.as_deref()) {
                 (Some(index), Some(specs)) => {
+                    let mut poll = crate::runtime::Poll::new();
                     let mut on_entry = |_payload: &[u8]| -> Result<ScanControl, EngineError> {
-                        crate::runtime::tick()?;
+                        poll.check()?;
                         total = total.saturating_add(1);
                         Ok(ScanControl::Continue)
                     };
@@ -749,8 +754,9 @@ where
                 let need_sq_defer = residual_on.is_some() && ctx.has_active_scope(outer);
                 if need_sq_defer {
                     let mut collected_rrows: Vec<Vec<Value>> = Vec::new();
+                    let mut poll = crate::runtime::Poll::new();
                     let mut on_entry = |payload: &[u8]| -> Result<ScanControl, EngineError> {
-                        crate::runtime::tick()?;
+                        poll.check()?;
                         let rec = index_scratch.parse(payload, None).map_err(|e| {
                             EngineError::Execution(format!("corrupt index record: {e}"))
                         })?;
@@ -818,8 +824,9 @@ where
                     }
                 } else {
                     let params = ctx.params;
+                    let mut poll = crate::runtime::Poll::new();
                     let mut on_entry = |payload: &[u8]| -> Result<ScanControl, EngineError> {
-                        crate::runtime::tick()?;
+                        poll.check()?;
                         let rec = index_scratch.parse(payload, None).map_err(|e| {
                             EngineError::Execution(format!("corrupt index record: {e}"))
                         })?;
@@ -879,8 +886,9 @@ where
             (Some(index), Some(specs)) => {
                 matched_rowids.clear();
                 let rowid_pos = index.columns.len();
+                let mut poll = crate::runtime::Poll::new();
                 let mut on_entry = |payload: &[u8]| -> Result<ScanControl, EngineError> {
-                    crate::runtime::tick()?;
+                    poll.check()?;
                     let rec = index_scratch.parse(payload, None).map_err(|e| {
                         EngineError::Execution(format!("corrupt index record: {e}"))
                     })?;

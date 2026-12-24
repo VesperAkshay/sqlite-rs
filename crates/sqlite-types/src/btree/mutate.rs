@@ -517,6 +517,10 @@ pub(super) fn read_last_table_leaf_rowid(
     if view.page_type() != BtreePageType::LeafTable {
         return Err(BtreeError::UnexpectedPageType(view.page_type()));
     }
+    last_rowid(&view)
+}
+
+fn last_rowid(view: &BtreePageView<'_>) -> Result<Option<i64>, BtreeError> {
     let count = view.cell_count();
     if count == 0 {
         return Ok(None);
@@ -549,10 +553,15 @@ fn insert_in_staged(
         && view.page_type() == BtreePageType::LeafTable
     {
         let cell_count = view.cell_count();
+        // Encoding can allocate overflow pages, but leaves this leaf untouched.
+        // The commit routine rechecks the layout before mutating the page.
+        let available = view
+            .effective_content_start()
+            .saturating_sub(view.pointer_end() + 2);
         let valid_rightmost_tail = if cell_count == 0 {
             hint.leaf_page == root_page
         } else {
-            read_last_table_leaf_rowid(page_bytes, hint.leaf_page, usable_size)
+            last_rowid(&view)
                 .ok()
                 .flatten()
                 .is_some_and(|last_r| last_r < rowid)
@@ -573,14 +582,7 @@ fn insert_in_staged(
                 return Err(err);
             }
 
-            let fits_inplace = can_insert_leaf_cell_in_place(
-                staged.current_page(hint.leaf_page)?,
-                hint.leaf_page,
-                usable_size,
-                BtreePageType::LeafTable,
-                new_cell.len(),
-            )?;
-            if fits_inplace {
+            if new_cell.len() <= available {
                 let res = apply_leaf_cell_insert_in_place(
                     staged,
                     hint.leaf_page,
@@ -1389,8 +1391,18 @@ pub(super) fn try_replace_table_leaf_cell_in_place(
         if end > usable_size || end > page.len() {
             return Err(BtreeError::PayloadLengthOverflow);
         }
-        recorder.save_range(page, old_start, old_len);
-        page[old_start..end].copy_from_slice(new_bytes);
+        // Skip unchanged size and rowid varints when both headers agree.
+        // For noncanonical headers keep the exact full-cell replacement.
+        let (_, size) = decode_varint(new_bytes)?;
+        let (_, id) = decode_varint(&new_bytes[size..])?;
+        let header = size + id;
+        let skip = if page[old_start..old_start + header] == new_bytes[..header] {
+            header
+        } else {
+            0
+        };
+        recorder.save_range(page, old_start + skip, old_len - skip);
+        page[old_start + skip..end].copy_from_slice(&new_bytes[skip..]);
         return Ok(true);
     }
 

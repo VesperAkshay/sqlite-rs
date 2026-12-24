@@ -360,8 +360,9 @@ pub(super) fn eval_streaming_rowid_projection<R: QueryReader>(
                     .transpose()?
             };
 
+            let mut poll = crate::runtime::Poll::new();
             let mut on_row = |rowid: i64, payload: &[u8]| -> Result<ScanControl, EngineError> {
-                crate::runtime::tick()?;
+                poll.check()?;
                 if !rowid_matches_extra_bounds(rowid, extra_lower.as_ref(), extra_upper.as_ref()) {
                     return Ok(ScanControl::Continue);
                 }
@@ -462,8 +463,9 @@ pub(super) fn eval_rowid_scan<R: QueryReader>(
             extra_upper,
         } => {
             let mut rows = Vec::new();
+            let mut poll = crate::runtime::Poll::new();
             let mut on_row = |rowid: i64, payload: &[u8]| -> Result<ScanControl, EngineError> {
-                crate::runtime::tick()?;
+                poll.check()?;
                 if !rowid_matches_extra_bounds(rowid, extra_lower.as_ref(), extra_upper.as_ref()) {
                     return Ok(ScanControl::Continue);
                 }
@@ -640,8 +642,9 @@ pub(super) fn stream_index_scan_with_in_list<R: QueryReader>(
         for key in probe_keys {
             eq_buf.push(key);
             let mut stopped = false;
+            let mut poll = crate::runtime::Poll::new();
             let mut wrapped = |payload: &[u8]| -> Result<ScanControl, EngineError> {
-                crate::runtime::tick()?;
+                poll.check()?;
                 let ctrl = on_entry(payload)?;
                 if ctrl == ScanControl::Stop {
                     stopped = true;
@@ -745,14 +748,30 @@ pub(super) fn eval_streaming_index_projection<R: QueryReader>(
         let all_idx_max =
             max_index_cols_needed(&all_needed, &col_to_index_pos, rowid_alias, rowid_pos);
 
+        let positions = columns
+            .iter()
+            .map(|proj| {
+                let Expr::Column { table, name } = &proj.expr else {
+                    return None;
+                };
+                let col =
+                    super::resolve_bound_column_index(table.as_deref(), name, row_columns).ok()?;
+                if Some(col) == rowid_alias {
+                    Some(rowid_pos)
+                } else {
+                    *col_to_index_pos.get(col)?
+                }
+            })
+            .collect::<Option<Vec<_>>>();
         let mut rows = Vec::new();
         let mut skipped = 0_usize;
         let mut scratch = RecordScratch::new();
         let decoded_cell = Cell::new(0_u64);
         let mut owned_allocs = 0_u64;
 
+        let mut poll = crate::runtime::Poll::new();
         let mut on_entry = |payload: &[u8]| -> Result<ScanControl, EngineError> {
-            crate::runtime::tick()?;
+            poll.check()?;
             #[cfg(feature = "write-profile")]
             let decode_at = std::time::Instant::now();
             let mut record = scratch
@@ -789,13 +808,6 @@ pub(super) fn eval_streaming_index_projection<R: QueryReader>(
                 skipped += 1;
                 return Ok(ScanControl::Continue);
             }
-            let lazy = LazyIndexRow::new(
-                record,
-                &col_to_index_pos,
-                rowid_alias,
-                rowid_pos,
-                &decoded_cell,
-            );
             #[cfg(feature = "write-profile")]
             sqlite_types::write_profile::with_write_profile_mut(|p| {
                 p.read_path.decode_ns += decode_at.elapsed().as_nanos();
@@ -803,9 +815,31 @@ pub(super) fn eval_streaming_index_projection<R: QueryReader>(
             #[cfg(feature = "write-profile")]
             let output_at = std::time::Instant::now();
             let mut projected = Vec::with_capacity(columns.len());
-            for proj in columns {
-                let val = eval_bound_expr_ref(&proj.expr, row_columns, &lazy, &[], &[], params)?;
-                projected.push(val.into_owned_counted(&mut owned_allocs));
+            if let Some(positions) = &positions {
+                for &pos in positions {
+                    let v = record
+                        .get_column(pos)
+                        .map_err(|e| EngineError::Execution(format!("corrupt index record: {e}")))?
+                        .unwrap_or(sqlite_types::ValueRef::Null);
+                    projected.push(
+                        crate::execution::expression::EvalVal::Borrowed(v)
+                            .into_owned_counted(&mut owned_allocs),
+                    );
+                }
+                decoded_cell.set(decoded_cell.get() + positions.len() as u64);
+            } else {
+                let lazy = LazyIndexRow::new(
+                    record,
+                    &col_to_index_pos,
+                    rowid_alias,
+                    rowid_pos,
+                    &decoded_cell,
+                );
+                for proj in columns {
+                    let val =
+                        eval_bound_expr_ref(&proj.expr, row_columns, &lazy, &[], &[], params)?;
+                    projected.push(val.into_owned_counted(&mut owned_allocs));
+                }
             }
             rows.push(projected);
             #[cfg(feature = "write-profile")]
@@ -850,8 +884,9 @@ pub(super) fn eval_streaming_index_projection<R: QueryReader>(
         None
     };
     let mut scratch = RecordScratch::new();
+    let mut poll = crate::runtime::Poll::new();
     let mut on_entry = |payload: &[u8]| -> Result<ScanControl, EngineError> {
-        crate::runtime::tick()?;
+        poll.check()?;
         let record = scratch
             .parse(payload, Some(rowid_pos + 1))
             .map_err(|err| EngineError::Execution(format!("corrupt index record: {err}")))?;
@@ -982,8 +1017,9 @@ pub(super) fn eval_streaming_index_aggregate<R: QueryReader>(
     let decoded_cell = Cell::new(0_u64);
     let mut owned_allocs = 0_u64;
 
+    let mut poll = crate::runtime::Poll::new();
     let mut on_entry = |payload: &[u8]| -> Result<ScanControl, EngineError> {
-        crate::runtime::tick()?;
+        poll.check()?;
         let mut record = scratch
             .parse(
                 payload,

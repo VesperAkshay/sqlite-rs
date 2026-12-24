@@ -554,18 +554,25 @@ fn compare_workspace_index_cell(
 fn binary_search_index_page(
     staged: &mut dyn BtreeWorkspace,
     page_number: u32,
-    cell_count: usize,
     target: IndexSearchKey<'_>,
     cfg: ProbeCfg<'_>,
     probe: &mut IndexProbeScratch,
 ) -> Result<Result<usize, usize>, BtreeError> {
     let usable_size = cfg.usable_size;
     let mut low = 0_usize;
-    let mut high = cell_count;
     let (mut page_bytes, mut trusted) = staged.current_page_with_trust(page_number)?;
     let mut view =
         BtreePageView::parse_with_usable_trusted(page_bytes, page_number, usable_size, trusted)?;
 
+    let expected = if cfg.is_interior {
+        BtreePageType::InteriorIndex
+    } else {
+        BtreePageType::LeafIndex
+    };
+    if view.page_type() != expected {
+        return Err(BtreeError::UnexpectedPageType(view.page_type()));
+    }
+    let mut high = view.cell_count();
     while low < high {
         let mid = low + (high - low) / 2;
         let ptr = view.cell_pointer(mid)?;
@@ -631,24 +638,16 @@ pub(super) fn search_index_leaf(
     let usable_size = staged.usable_size();
     let check_unique = unique && target.key_has_no_nulls(specs.len(), &mut probe.key_rec)?;
 
-    let cell_count = with_trusted_view(staged, page_number, |view| {
-        if view.page_type() != BtreePageType::LeafIndex {
-            return Err(BtreeError::UnexpectedPageType(view.page_type()));
-        }
-        Ok(view.cell_count())
-    })?;
-
     let full_cfg = ProbeCfg {
         usable_size,
         is_interior: false,
         specs,
         prefix_only: false,
     };
-    let low =
-        match binary_search_index_page(staged, page_number, cell_count, target, full_cfg, probe)? {
-            Ok(idx) => idx,
-            Err(idx) => return Ok(Err(idx)),
-        };
+    let low = match binary_search_index_page(staged, page_number, target, full_cfg, probe)? {
+        Ok(idx) => idx,
+        Err(idx) => return Ok(Err(idx)),
+    };
 
     if check_unique {
         let prefix_cfg = ProbeCfg {
@@ -663,7 +662,7 @@ pub(super) fn search_index_leaf(
                 return Err(BtreeError::UniqueConstraintFailed);
             }
         }
-        if low < cell_count {
+        if with_trusted_view(staged, page_number, |view| Ok(low < view.cell_count()))? {
             let ptr = with_trusted_view(staged, page_number, |view| view.cell_pointer(low))?;
             if compare_workspace_index_cell(staged, page_number, ptr, target, prefix_cfg, probe)?
                 == Ordering::Equal
@@ -708,7 +707,6 @@ pub(super) fn descend_index_to_leaf(
                 let Ok(low) = binary_search_index_page(
                     staged,
                     current_page,
-                    cell_count,
                     target,
                     ProbeCfg {
                         usable_size,
@@ -1087,7 +1085,6 @@ fn delete_in_index_staged(
                 let pos = binary_search_index_page(
                     staged,
                     current_page,
-                    cell_count,
                     target,
                     ProbeCfg {
                         usable_size,

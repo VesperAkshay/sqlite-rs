@@ -80,7 +80,7 @@ pub mod __internal {
 pub use execution::{
     ConstraintKind, Database, DeferredSession, EngineError, ExecutionResult, ExecutionStats,
     FromSql, MappedRows, OpenOptions, Params, PreparedStatement, QueryResult, ReadSession, Row,
-    Rows, Savepoint, TempStore, ToSql, TransactionSession,
+    RowRef, Rows, Savepoint, TempStore, ToSql, TransactionSession,
 };
 pub use execution::{EngineError as Error, TransactionSession as Transaction};
 pub use planner::PlanError;

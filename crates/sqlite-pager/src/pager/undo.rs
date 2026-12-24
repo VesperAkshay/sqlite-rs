@@ -329,6 +329,7 @@ pub(super) struct PagerBatchWorkspace<'a, S: WritablePageStore> {
     pub(super) next_free: u32,
     pub(super) first_trunk: u32,
     pub(super) total_free: u32,
+    pub(super) full_pages: Vec<PageId>,
     pub(super) undo: Vec<BatchUndoOp>,
     pub(super) undo_ranges: Vec<UndoByteRange>,
     pub(super) undo_arena: Vec<u8>,
@@ -430,14 +431,9 @@ impl<S: WritablePageStore> PagerBatchWorkspace<'_, S> {
     }
 
     fn has_full_undo(&self, page_id: PageId) -> bool {
-        self.undo.iter().any(|op| {
-            matches!(
-                op,
-                BatchUndoOp::FullPage { page_id: id, .. }
-                    | BatchUndoOp::SpilledFullPage { page_id: id, .. }
-                    if *id == page_id
-            )
-        })
+        // A batch can have thousands of patches but few full preimages.
+        // Spilling changes their backing store, never their membership.
+        self.full_pages.contains(&page_id)
     }
 
     fn record_undo_if_needed(&mut self, page_id: PageId) -> Result<(), PagerError> {
@@ -454,6 +450,7 @@ impl<S: WritablePageStore> PagerBatchWorkspace<'_, S> {
         });
         let mut prev_bytes = self.cache.alloc_buffer(self.page_len);
         prev_bytes.copy_from_slice(self.cache.batch_frame_slice(page_id, clean_key)?);
+        self.full_pages.push(page_id);
         self.undo.push(BatchUndoOp::FullPage {
             page_id,
             was_dirty,
@@ -529,10 +526,14 @@ impl<S: WritablePageStore> BtreeWorkspace for PagerBatchWorkspace<'_, S> {
         page_num: u32,
         f: &mut dyn FnMut(&mut [u8], &mut dyn LeafPatchRecorder) -> Result<bool, BtreeError>,
     ) -> Result<bool, BtreeError> {
-        let page_id = match self.ensure_loaded(page_num) {
-            Ok(id) => id,
-            Err(err) => return Err(map_ws_err(&mut self.deferred_error, page_num, err)),
+        // Only try the fast path on resident pages. The caller takes the
+        // normal loading and full-undo path on a miss, pin or shared frame.
+        let Ok(page_id) = PageId::new(page_num) else {
+            return Ok(false);
         };
+        if page_num >= self.next_free {
+            return Ok(false);
+        }
 
         if self.allocated.contains(&page_id) || self.has_full_undo(page_id) {
             let Some(slice) = self

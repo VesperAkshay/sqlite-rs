@@ -64,7 +64,10 @@ use crate::transaction::{ReadTransaction, TransactionManager, WriteTransaction};
 
 mod bound_insert;
 mod bound_point;
+mod bound_write;
 pub(crate) use bound_point::BoundPoint;
+pub use bound_point::RowRef;
+pub(crate) use bound_write::BoundWrite;
 mod database;
 pub(crate) use bound_insert::BoundInsert;
 mod ddl;

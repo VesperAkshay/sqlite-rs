@@ -266,6 +266,7 @@ impl<S: WritablePageStore> Pager<S> {
         let mut index_cursors = std::mem::take(&mut self.index_write_cursors);
 
         let mut ws = PagerBatchWorkspace {
+            full_pages: Vec::new(),
             store: &mut self.store,
             wal_overlay: self.wal_overlay.as_ref(),
             spilled_wal_frames: &self.spilled_wal_frames,
@@ -1002,6 +1003,7 @@ impl<S: WritablePageStore> Pager<S> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut ws = PagerBatchWorkspace {
+            full_pages: Vec::new(),
             store: &mut self.store,
             wal_overlay: self.wal_overlay.as_ref(),
             spilled_wal_frames: &self.spilled_wal_frames,

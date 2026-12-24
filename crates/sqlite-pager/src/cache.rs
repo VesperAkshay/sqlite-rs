@@ -432,11 +432,7 @@ impl PageCache {
         clean_key: CacheKey,
         usable_size: usize,
     ) -> Result<(&[u8], bool), PagerError> {
-        if self.dirty.contains_key(&page_id) {
-            let frame = self
-                .dirty
-                .get_mut(&page_id)
-                .ok_or(PagerError::PageOutOfRange(page_id))?;
+        if let Some(frame) = self.dirty.get_mut(&page_id) {
             if frame.write_locked {
                 return Err(PagerError::PageBusy(page_id));
             }

@@ -17,6 +17,8 @@ jobs:
         with:
           components: rustfmt
       - run: cargo fmt --all -- --check
+      - run: rustup target add wasm32-unknown-unknown
+      - run: cargo check --locked --offline --target wasm32-unknown-unknown -p sqlite-rs-types -p sqlite-rs-storage -p sqlite-rs-journal -p sqlite-rs-pager -p sqlite-rs-core
 
   msrv:
     name: MSRV check (1.89)

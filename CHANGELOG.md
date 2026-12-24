@@ -4,6 +4,13 @@ All notable changes to `sqlite-rs` are documented in this file.
 
 ## [Unreleased]
 
+### 0.10.0-dev · Prepared statements and scans
+
+- Added `PreparedStatement::query_each_ref` and `RowRef` for transaction-scoped SELECT callbacks. Covering equality seeks borrow projected values directly. Other SELECTs use the existing owned result.
+- Prepared updates and deletes with a bound integer primary key upper limit reuse mutation buffers on eligible tables. Changes to the schema invalidate the compiled plan. Statement rollback still records undo even without a named savepoint.
+- Reduced repeated page lookups on append and index mutation, reused projection positions on covering scans, and batched interrupt checks while keeping progress callback intervals.
+- Added a WebAssembly compilation check for all five library crates on pushes and pull requests.
+
 ### 0.10.0-dev · Storage and runtime
 
 - Added named virtual files through `OpenOptions::vfs`, `MemoryVfs`, `StdFsVfs` and synchronous `Vfs` / `VfsFile` traits. Native opens keep the cached file, lock and WAL paths. The core library builds for `wasm32-unknown-unknown` and supports in-memory SQL on that target.

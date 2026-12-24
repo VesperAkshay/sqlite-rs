@@ -699,10 +699,27 @@ fn run_read_workload(db: &mut BenchDb, kind: WorkloadKind) -> Vec<RunSample> {
                 }
             }
             WorkloadKind::PreparedPointX1000InTx => {
+                let lending = std::env::var_os("SQLITE_RS_BENCH_LENDING").is_some();
                 db.with_transaction(|tx| {
                     for i in 0..1000_i64 {
                         let k = (i * 17) % 1000;
                         stmt.bind(1, k)?;
+                        if lending {
+                            stmt.query_each_ref(tx, |row| {
+                                let (
+                                    sqlite_core::ValueRef::Integer(id),
+                                    sqlite_core::ValueRef::Integer(key),
+                                ) = (row.get(0)?, row.get(1)?)
+                                else {
+                                    panic!("expected integer pair")
+                                };
+                                row_cnt += 1;
+                                chk_a += id;
+                                chk_b += key;
+                                Ok(std::ops::ControlFlow::Continue(()))
+                            })?;
+                            continue;
+                        }
                         let qr = tx.query_prepared(&mut stmt)?;
                         #[cfg(feature = "write-profile")]
                         let mark = std::time::Instant::now();
@@ -888,6 +905,9 @@ fn parse_args() -> BenchConfig {
 
 #[allow(clippy::too_many_lines)]
 fn main() {
+    if std::env::var_os("SQLITE_RS_BENCH_LENDING").is_some() {
+        println!("prepared_point_x1000_in_tx uses query_each_ref");
+    }
     let cfg = parse_args();
     let mode = if cfg!(feature = "write-profile") {
         "instrumented (write-profile)"
@@ -971,6 +991,9 @@ fn main() {
                     | WorkloadKind::InnerJoinIndexed
                     | WorkloadKind::PreparedUpdate500Indexed
                     | WorkloadKind::PreparedDelete500Indexed
+                    | WorkloadKind::PreparedInsert2000_0Idx
+                    | WorkloadKind::IndexedRangeBetween
+                    | WorkloadKind::TableScanCount
             )
         {
             continue;
