@@ -140,7 +140,7 @@ fn mp_worker_entrypoint() {
             println!("READY1");
             std::io::stdout().flush().unwrap();
 
-            let mut stdin = BufReader::new(std::io::stdin());
+            let mut stdin = std::io::stdin().lock();
             let mut line = String::new();
             stdin.read_line(&mut line).unwrap();
 
