@@ -55,16 +55,16 @@ pub(super) fn session<S: LockableStore + WritablePageStore, J: JournalStore>(
         .and_then(|p| p.to_str()?.strip_suffix("-journal"))
         .map(PathBuf::from)
         .map(|p| {
-            let absolute = std::path::absolute(&p).unwrap_or(p);
-            #[cfg(windows)]
-            if let Some(local) = absolute
-                .to_str()
-                .and_then(|s| s.strip_prefix(r"\?"))
-                .filter(|s| s.as_bytes().get(1) == Some(&b':'))
+            // SQLite's pager_delsuper compares journal names byte for byte.
+            // Resolve directory aliases (notably /var on macOS) while retaining
+            // the actual journal basename used by this connection.
+            #[cfg(unix)]
+            if let (Some(parent), Some(name)) = (p.parent(), p.file_name())
+                && let Ok(dir) = parent.canonicalize()
             {
-                return PathBuf::from(local);
+                return dir.join(name);
             }
-            absolute
+            std::path::absolute(&p).unwrap_or(p)
         });
     #[cfg(not(target_arch = "wasm32"))]
     let native = native.filter(|_| db.attached.scratch.is_none());

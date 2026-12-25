@@ -184,7 +184,16 @@ fn crash_boundary() {
     for after in [false, true] {
         for oracle in [false, true] {
             let dir = Scratch::new("crash_é");
-            let paths = [dir.0.join("main.db"), dir.0.join("aux.db")];
+            // Exercise a directory alias, including SQLite's bytewise child lookup.
+            #[cfg(unix)]
+            let root = {
+                let alias = dir.0.join("alias");
+                std::os::unix::fs::symlink(".", &alias).unwrap();
+                alias
+            };
+            #[cfg(not(unix))]
+            let root = dir.0.clone();
+            let paths = [root.join("main.db"), root.join("aux.db")];
             for p in &paths {
                 OpenOptions::new()
                     .open(p)
@@ -194,7 +203,7 @@ fn crash_boundary() {
             }
             let mut cmd = Command::new(std::env::current_exe().unwrap());
             cmd.args(["--exact", "crash_boundary"])
-                .env("SQLITE_RS_P44_CHILD", &dir.0)
+                .env("SQLITE_RS_P44_CHILD", &root)
                 .env_remove("SQLITE_RS_AFTER");
             if after {
                 cmd.env("SQLITE_RS_AFTER", "1");
