@@ -180,6 +180,16 @@ pub(crate) fn execute_read_pragma<R: PragmaStoreReader>(
     validate_pragma_schema(schema)?;
     let lower = name.to_ascii_lowercase();
     match lower.as_str() {
+        "secure_delete"
+        | "case_sensitive_like"
+        | "ignore_check_constraints"
+        | "cache_spill"
+        | "trusted_schema"
+        | "mmap_size"
+            if arg.is_some() =>
+        {
+            Err(EngineError::Execution(format!("unsupported PRAGMA {name}")))
+        }
         "page_size" => read_page_size_pragma(reader, arg),
         "page_count" => read_page_count_pragma(reader, arg),
         "freelist_count" => read_freelist_count_pragma(reader, arg),

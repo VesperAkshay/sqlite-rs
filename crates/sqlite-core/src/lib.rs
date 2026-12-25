@@ -77,6 +77,8 @@ pub mod __internal {
     pub use sqlite_types::write_profile;
 }
 
+pub use execution::executor::backup::{Backup, BackupStep};
+pub use execution::executor::blob::Blob;
 pub use execution::{
     ConstraintKind, Database, DeferredSession, EngineError, ExecutionResult, ExecutionStats,
     FromSql, MappedRows, OpenOptions, Params, PreparedStatement, QueryResult, ReadSession, Row,

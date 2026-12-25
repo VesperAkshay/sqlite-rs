@@ -264,6 +264,7 @@ pub(crate) fn datetime_function_arity(name: &str) -> Option<(usize, Option<usize
 ///
 /// Returns [`EngineError`] if the function name is unsupported or receives invalid argument counts.
 pub(crate) fn eval_datetime_function(name: &str, args: &[Value]) -> Result<Value, EngineError> {
+    validate_schema_time(name, args)?;
     let upper = name.to_ascii_uppercase();
     match upper.as_str() {
         "CURRENT_DATE" => {
@@ -1449,4 +1450,40 @@ mod tests {
         assert_eq!(dt.len(), 19);
         assert_eq!(&dt[10..11], " ");
     }
+}
+
+thread_local! {static SCHEMA_EXPR:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};}
+pub(crate) fn schema_eval<T>(f: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            SCHEMA_EXPR.set(self.0);
+        }
+    }
+    let _reset = Reset(SCHEMA_EXPR.replace(true));
+    f()
+}
+
+fn validate_schema_time(name: &str, args: &[Value]) -> Result<(), EngineError> {
+    if SCHEMA_EXPR.get() && !name.to_ascii_lowercase().starts_with("current_") {
+        let time_args = if name.eq_ignore_ascii_case("strftime") {
+            args.get(1..).unwrap_or_default()
+        } else {
+            args
+        };
+        let volatile = time_args.iter().enumerate().any(|(i, arg)| {
+            let Value::Text(s) = arg else { return false };
+            match s.to_ascii_lowercase().as_str() {
+                "now" | "localtime" | "utc" => true,
+                "subsec" | "subsecond" => i == 0,
+                _ => false,
+            }
+        });
+        if time_args.is_empty() || volatile {
+            return Err(EngineError::Execution(format!(
+                "non-deterministic use of {name}() in schema expression"
+            )));
+        }
+    }
+    Ok(())
 }

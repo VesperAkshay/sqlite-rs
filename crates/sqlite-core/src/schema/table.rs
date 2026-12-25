@@ -525,6 +525,7 @@ pub(crate) fn compute_generated_eval_order(
                 col.name
             )));
         }
+        deterministic(&gen_def.expr, "generated columns")?;
         crate::sql::try_visit_expr(&gen_def.expr, &mut |e| match e {
             Expr::Parameter { .. } => Err(SchemaError::InvalidTableDefinition(
                 "parameters are not allowed in generated column expressions".to_owned(),
@@ -993,6 +994,36 @@ pub struct IndexColumnSchema {
 
 /// Validates an expression-index key expression (no parameters, subqueries, aggregates,
 /// window functions, or unknown columns).
+fn deterministic(expr: &Expr, context: &str) -> Result<(), SchemaError> {
+    crate::sql::try_visit_expr(expr, &mut |node| {
+        if let Expr::Function { name, .. } = node
+            && matches!(
+                name.to_ascii_lowercase().as_str(),
+                "random"
+                    | "randomblob"
+                    | "changes"
+                    | "total_changes"
+                    | "last_insert_rowid"
+                    | "sqlite_version"
+                    | "sqlite_source_id"
+                    | "sqlite_compileoption_get"
+                    | "sqlite_compileoption_used"
+                    | "current_timestamp"
+                    | "current_time"
+                    | "current_date"
+            )
+        {
+            let msg = format!("non-deterministic functions prohibited in {context}");
+            return Err(if context == "generated columns" {
+                SchemaError::InvalidTableDefinition(msg)
+            } else {
+                SchemaError::InvalidIndexDefinition(msg)
+            });
+        }
+        Ok(true)
+    })
+}
+
 fn validate_index_key_expr(expr: &Expr, table: &TableSchema) -> Result<(), SchemaError> {
     crate::sql::try_visit_expr(expr, &mut |e| match e {
         Expr::Parameter { .. } => Err(SchemaError::InvalidIndexDefinition(
@@ -1114,6 +1145,7 @@ impl IndexSchema {
         let mut resolved = Vec::with_capacity(columns.len());
         for col_def in columns {
             if let Some(expr) = col_def.expr {
+                deterministic(&expr, "index expressions")?;
                 validate_index_key_expr(&expr, table)?;
                 let collation =
                     parse_collation_name(col_def.collation.as_deref(), Collation::Binary)?;
@@ -1146,6 +1178,7 @@ impl IndexSchema {
         }
 
         if let Some(ref pred) = where_clause {
+            deterministic(pred, "partial index WHERE clauses")?;
             validate_partial_index_where(pred, table)?;
         }
 

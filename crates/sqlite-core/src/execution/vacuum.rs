@@ -34,12 +34,13 @@ pub(crate) fn build_vacuum_shadow_pages<S: PageStore>(
     pager: &Pager<S>,
     target_catalog: &Catalog,
 ) -> Result<Option<Vec<Vec<u8>>>, EngineError> {
-    build_vacuum_shadow_pages_with_mode(pager, target_catalog, None)
+    build_vacuum_shadow_pages_with_mode(pager, target_catalog, None, None)
 }
 
 pub(crate) fn build_vacuum_shadow_pages_with_mode<S: PageStore>(
     pager: &Pager<S>,
     target_catalog: &Catalog,
+    size: Option<sqlite_storage::PageSize>,
     target_mode: Option<sqlite_types::AutoVacuumMode>,
 ) -> Result<Option<Vec<Vec<u8>>>, EngineError> {
     let old_page_count = pager.page_count();
@@ -58,7 +59,7 @@ pub(crate) fn build_vacuum_shadow_pages_with_mode<S: PageStore>(
 
     let effective_mode = target_mode.unwrap_or_else(|| pager.auto_vacuum_mode());
 
-    let page_size = pager.page_size();
+    let page_size = size.unwrap_or_else(|| pager.page_size());
     let reserved_bytes_per_page = target_page_one[20];
     let shadow_store =
         MemoryPageStore::new_empty_with_reserved(page_size, reserved_bytes_per_page)?;
@@ -136,7 +137,7 @@ fn patch_compacted_page_one_header(shadow_hdr: &mut [u8], target_hdr: &[u8], new
     let next_change = old_change.wrapping_add(1);
     let next_schema_cookie = old_schema_cookie.wrapping_add(1);
 
-    // Preserve `[16..24]` format/page-size/reserve bytes and `[44..92]` DB metadata,
+    // Preserve `[18..24]` format/page-size/reserve bytes and `[44..92]` DB metadata,
     // while keeping `[52..56)` (`largest_root_btree_page`) and `[64..68)` (`incremental_vacuum`)
     // from `shadow_hdr` so VACUUM mode transitions persist cleanly.
     let shadow_largest = [
@@ -151,7 +152,7 @@ fn patch_compacted_page_one_header(shadow_hdr: &mut [u8], target_hdr: &[u8], new
         shadow_hdr[66],
         shadow_hdr[67],
     ];
-    shadow_hdr[16..24].copy_from_slice(&target_hdr[16..24]);
+    shadow_hdr[18..24].copy_from_slice(&target_hdr[18..24]);
     shadow_hdr[44..92].copy_from_slice(&target_hdr[44..92]);
     shadow_hdr[52..56].copy_from_slice(&shadow_largest);
     shadow_hdr[64..68].copy_from_slice(&shadow_incr);
@@ -389,4 +390,46 @@ fn parse_autoindex_ordinal(name: &str) -> Option<usize> {
     let suffix = name.rsplit('_').next()?;
     let n = suffix.parse::<usize>().ok()?;
     (n >= 1).then_some(n)
+}
+
+pub(crate) fn export(
+    fs: &dyn sqlite_storage::Vfs,
+    path: &std::path::Path,
+    pages: &[Vec<u8>],
+) -> std::io::Result<()> {
+    use sqlite_storage::LockLevel;
+    use std::io::Error;
+    if path == std::path::Path::new(":memory:") || path.as_os_str().is_empty() {
+        return Ok(());
+    }
+    let exists = fs.exists(path)?;
+    let file = fs.open(path, true)?;
+    for level in [
+        LockLevel::Shared,
+        LockLevel::Reserved,
+        LockLevel::Pending,
+        LockLevel::Exclusive,
+    ] {
+        file.lock(level).map_err(Error::other)?;
+    }
+    if !file.is_empty()? {
+        return Err(Error::other("output file already exists"));
+    }
+    let result = (|| {
+        let mut pos = 0;
+        for page in pages {
+            file.write_at(pos, page)?;
+            pos += page.len() as u64;
+        }
+        file.sync()?;
+        fs.sync_dir(path)
+    })();
+    if result.is_err() {
+        let _ = file.set_len(0);
+        drop(file);
+        if !exists {
+            let _ = fs.remove(path);
+        }
+    }
+    result
 }

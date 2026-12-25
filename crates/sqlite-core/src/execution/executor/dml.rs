@@ -1793,7 +1793,9 @@ pub(super) fn validate_check_constraints(
         row
     };
     for expr in &schema.checks {
-        let val = eval_expr_with_params(expr, &schema.columns, eval_slice, &[], &[])?;
+        let val = crate::execution::datetime::schema_eval(|| {
+            eval_expr_with_params(expr, &schema.columns, eval_slice, &[], &[])
+        })?;
         if !check_constraint_passes(val.as_ref()) {
             return Err(EngineError::Constraint {
                 kind: super::ConstraintKind::Check,
@@ -1832,7 +1834,9 @@ pub(super) fn row_matches_partial_index(
     } else {
         row
     };
-    let val = eval_expr_with_params(pred, &schema.columns, eval_slice, &[], &[])?;
+    let val = crate::execution::datetime::schema_eval(|| {
+        eval_expr_with_params(pred, &schema.columns, eval_slice, &[], &[])
+    })?;
     Ok(super::is_truthy(&val))
 }
 
@@ -1951,13 +1955,9 @@ pub(super) fn build_index_entry_for_row(
             } else {
                 table_values
             };
-            entry.push(eval_expr_with_params(
-                expr,
-                &schema.columns,
-                eval_slice,
-                &[],
-                &[],
-            )?);
+            entry.push(crate::execution::datetime::schema_eval(|| {
+                eval_expr_with_params(expr, &schema.columns, eval_slice, &[], &[])
+            })?);
         } else {
             entry.push(Value::Null);
         }

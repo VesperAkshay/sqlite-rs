@@ -88,6 +88,31 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> WriteTransaction<'_,
         Ok(self.manager.pager.read_page_one_bytes()?)
     }
 
+    pub(crate) fn patch_blob(
+        &mut self,
+        parts: &[(PageId, usize, usize)],
+        data: &[u8],
+    ) -> Result<(), TransactionError> {
+        self.begin_statement_undo()?;
+        let result = (|| {
+            let mut pos = 0;
+            for &(id, start, n) in parts {
+                self.maybe_spill_dirty_pages()?;
+                self.snapshot_pre_image(id, self.page_size().as_usize())?;
+                self.manager
+                    .pager
+                    .patch_payload(id, start, &data[pos..pos + n])?;
+                pos += n;
+            }
+            Ok(())
+        })();
+        if result.is_ok() {
+            self.commit_statement_undo();
+        } else {
+            self.rollback_statement_undo();
+        }
+        result
+    }
     pub(crate) fn with_page<R>(
         &self,
         page_id: PageId,

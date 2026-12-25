@@ -29,7 +29,14 @@ This matrix reflects capabilities verified in the `sqlite-rs` development tree. 
 | `ATTACH`, `DETACH`, `PRAGMA database_list` | SQL batches | Main uses slot 0, initialized temp uses 1, and attachments start at 2. The default limit is 10. A transaction may attach a database or detach an unused database. Active readers and writers block detach. See `phase44a_temp_attach.sqltest`. |
 | Cross-schema reads and writes | Partial | Use `Database::execute` with a complete SQL transaction, `query` or database-level prepared statements. Foreign inputs are materialized in memory before planning the local query. Separate Rust transaction and read-session APIs remain single-schema. |
 | Atomic commit across files | Native DELETE mode | Two or more modified rollback databases share a super-journal. WAL files and virtual stores commit independently. See `phase44a_attach_superjournal.rs`. |
-| `VACUUM INTO`, Rust UDFs/collations | Not yet implemented | Outside the current scope. |
+| `VACUUM [schema] INTO expr` | Implemented | Accepts a text expression or bound parameter. Reads a committed snapshot, including WAL, and accepts a missing or empty target on the connection VFS. Refuses a nonempty target or an open transaction. |
+| Online backup | Rust API | `source.backup_to(&mut destination)` copies main to main. Call `step(n)` until `BackupStep::Done` or `step(-1)` for all pages. The final step installs the staged image. A WAL destination requires the same page size. |
+| Incremental BLOB I/O | Rust API | `db.open_blob(schema, table, column, rowid, read_only)` opens TEXT and BLOB fields in rowid tables. `Transaction::open_blob` uses main. See [storage details](storage-format.md#incremental-record-access). |
+| `cache_size`, `page_size` | Connection settings | `cache_size` reports the signed setting (default -2000). Positive values are pages, negative values are KiB. The cache reserves at least 16 frames for pinned operations. `page_size` accepts powers of two from 512 through 65536. Set it before schema creation or rebuild a disk database with `VACUUM` in rollback mode. WAL and populated in-memory databases retain their size. |
+| `secure_delete`, `case_sensitive_like`, `ignore_check_constraints`, `cache_spill`, `trusted_schema`, `mmap_size` | Unsupported | Getters return no rows and assignments report an error. These switches cannot configure the engine. |
+| `INSTEAD OF` with `RETURNING` | SQL batches | A view returns proposed NEW values on INSERT and UPDATE and OLD values on DELETE. |
+| Volatile schema expressions | Checked | Generated columns, index keys and partial predicates reject `random()`, `randomblob()`, current time constants and connection-dependent functions at definition time. CHECK permits `random()`. Clock-dependent date/time calls such as `date('now')` fail at evaluation in all four contexts. |
+| Rust UDFs/collations | Not yet implemented | Outside the current scope. |
 
 ## Query Execution, Prepared Statements & Optimization
 

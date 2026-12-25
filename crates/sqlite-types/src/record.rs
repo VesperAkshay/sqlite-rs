@@ -1118,7 +1118,10 @@ impl<'buf> BorrowedRecord<'buf, '_> {
     }
 }
 
-fn serial_value_len(serial: u64) -> Result<usize, RecordError> {
+/// Byte length of a record field, excluding its serial type.
+/// # Errors
+/// Returns an error for reserved types or lengths that cannot fit in memory.
+pub fn serial_value_len(serial: u64) -> Result<usize, RecordError> {
     match serial {
         0 | 8 | 9 => Ok(0),
         1 => Ok(1),

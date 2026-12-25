@@ -112,6 +112,7 @@ pub(super) fn bump_page_one_change_counter(page_one: &mut [u8]) {
             u32::from_be_bytes([page_one[24], page_one[25], page_one[26], page_one[27]]);
         let next = change_counter.wrapping_add(1);
         page_one[24..28].copy_from_slice(&next.to_be_bytes());
+        page_one[96..100].copy_from_slice(&3_054_001u32.to_be_bytes());
         page_one[92..96].copy_from_slice(&next.to_be_bytes());
     }
 }

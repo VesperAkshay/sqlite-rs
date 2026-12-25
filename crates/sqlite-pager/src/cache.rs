@@ -287,6 +287,12 @@ impl PageCache {
         self.in_memory = in_memory;
     }
 
+    pub(crate) fn resize(&mut self, pages: usize) {
+        self.capacity = pages.max(1);
+        while self.clean.len() > self.capacity && self.evict_one_clean_lru() {}
+        self.free_buffers.truncate(self.capacity);
+        self.max_dirty_pages = self.max_dirty_pages.max(self.capacity);
+    }
     pub(crate) fn set_max_dirty_pages(&mut self, max_dirty_pages: usize) {
         self.max_dirty_pages = max_dirty_pages.max(self.capacity);
     }

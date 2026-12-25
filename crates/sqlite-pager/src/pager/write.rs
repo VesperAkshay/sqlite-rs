@@ -899,6 +899,40 @@ impl<S: WritablePageStore> Pager<S> {
         Ok(())
     }
 
+    /// Patch a record fragment while preserving savepoint preimages.
+    /// # Errors
+    /// Returns page, cache, or bounds errors.
+    pub fn patch_payload(
+        &mut self,
+        id: PageId,
+        offset: usize,
+        data: &[u8],
+    ) -> Result<(), PagerError> {
+        if !self.store.is_writable() {
+            return Err(PagerError::Storage(StorageError::ReadOnly));
+        }
+        let end = offset.saturating_add(data.len());
+        if end > self.usable_size() {
+            return Err(PagerError::Btree(BtreeError::InvalidPageHeader));
+        }
+        let mut buf = self.acquire(id)?.as_slice().to_vec();
+        let page_len = buf.len();
+        buf[offset..end].copy_from_slice(data);
+        let old_count = self.page_count();
+        let new_count = old_count;
+        let batch = vec![(id, buf)];
+        let pre_images = self.capture_preimages_for_active_undo(&batch, old_count)?;
+        let mut guard = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.apply_dirty_batch(batch, new_count)?;
+        let max_undo_bytes = guard.max_dirty_pages().saturating_mul(page_len);
+        drop(guard);
+        self.push_captured_preimages_to_active_undo(pre_images, max_undo_bytes);
+        Ok(())
+    }
+
     /// Sets Page 1's `largest_root_btree_page` (`[52..56]`) and `incremental_vacuum` (`[64..68]`)
     /// header fields, allocating Page 2 as the initial pointer-map page when enabling auto-vacuum
     /// on an empty database (`page_count <= 1`).

@@ -77,3 +77,17 @@ Only native rollback journals participate. TEMP and in-memory databases have con
 - `sqlite_schema`: Stores `CREATE TABLE`, `CREATE INDEX`, `CREATE VIEW`, `CREATE TRIGGER`, and `sql IS NULL` `sqlite_autoindex_*` definitions at root page 1.
 - `sqlite_sequence`: Stores `(name, seq)` counters for `INTEGER PRIMARY KEY AUTOINCREMENT` tables.
 - `sqlite_stat1`: Populated by `ANALYZE` with space-separated equality/distinct estimate strings `(tbl, idx, stat)` and kept synchronized across `DROP`, `ALTER TABLE RENAME`, and `VACUUM`.
+
+## Snapshot copies and resizing
+
+The writer stores `3054001` (`00 2e 99 b1`) at offsets `96..100` in big-endian order. A rollback-mode page-size change journals the old image before installing the new geometry. Recovery of a different page size requires every original page, in order, with valid journal checksums.
+
+`VACUUM INTO` rebuilds a compact shadow database in memory, sets both file format mode bytes to 1, then writes the result through the VFS under an exclusive destination lock. The source stays in a read transaction. The destination file and parent directory are synced. A write or sync failure triggers best-effort truncation and removal of a newly created output.
+
+`Backup` preserves the source page layout. Each step checks page one, page count and the committed WAL read mark. A change discards staged pages and restarts the copy. The staging buffer can grow to the full database size. The last step uses the destination's journal or WAL commit path and advances its change counter and schema cookie. Dropping an incomplete copy leaves the destination untouched.
+
+## Incremental record access
+
+`Blob` reads a rowid table leaf and the record header to locate a field. Inline bytes are followed by overflow fragments with four-byte next-page pointers. The first seek to a distant offset must follow preceding links. The handle caches page numbers so later seeks can reuse the path. Record payloads are never assembled into a single buffer. The pager still caches pages and maintains transaction preimages.
+
+Writes preserve field length and serial type. Views, WITHOUT ROWID tables, tables with generated columns, missing rows and non-string values cannot be opened. Writable handles reject indexed fields, expression indexes and enforced child foreign keys. Like SQLite, these byte patches bypass CHECK and trigger execution. A standalone handle commits on normal drop. Call `close()` to receive errors. Handles opened inside `with_transaction` share its commit and rollback.

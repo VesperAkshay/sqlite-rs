@@ -1,0 +1,89 @@
+test cache_default {
+    PRAGMA cache_size;
+} expect {
+    -2000
+}
+test cache_zero {
+    PRAGMA cache_size=0;
+    PRAGMA cache_size;
+} expect {
+    0
+}
+test cache_positive {
+    PRAGMA cache_size=64;
+    PRAGMA cache_size;
+} expect {
+    64
+}
+test cache_negative {
+    PRAGMA cache_size=-1024;
+    PRAGMA cache_size;
+} expect {
+    -1024
+}
+test geometry {
+    PRAGMA page_size=4096;
+    VACUUM;
+    PRAGMA page_size;
+} expect {
+    4096
+}
+test returning {
+    CREATE TABLE base44(k,v);
+    CREATE VIEW v44 AS SELECT k,v FROM base44;
+    CREATE TRIGGER vi44 INSTEAD OF INSERT ON v44 BEGIN INSERT INTO base44 VALUES(new.k,new.v); END;
+    CREATE TRIGGER vu44 INSTEAD OF UPDATE ON v44 BEGIN UPDATE base44 SET v=new.v WHERE k=old.k; END;
+    CREATE TRIGGER vd44 INSTEAD OF DELETE ON v44 BEGIN DELETE FROM base44 WHERE k=old.k; END;
+    INSERT INTO v44 VALUES(2,3) RETURNING *;
+} expect {
+    2|3
+}
+test view_update {
+    UPDATE v44 SET v=5 RETURNING *;
+} expect {
+    2|5
+}
+test view_delete {
+    DELETE FROM v44 RETURNING *;
+} expect {
+    2|5
+}
+test generated {
+    CREATE TABLE gen44(a,b GENERATED ALWAYS AS(random()));
+} expect error
+test expression {
+    CREATE INDEX expr44 ON base44(randomblob(4));
+} expect error
+test partial {
+    CREATE INDEX part44 ON base44(k) WHERE random()>0;
+} expect error
+test clock {
+    CREATE TABLE clock44(a,b GENERATED ALWAYS AS(CURRENT_TIMESTAMP));
+} expect error
+test check_ok {
+    CREATE TABLE ok44(x CHECK(random() IS NOT NULL));
+    INSERT INTO ok44 VALUES(1);
+    SELECT x FROM ok44;
+} expect {
+    1
+}
+test date_eval {
+    CREATE TABLE dt44(x,y GENERATED ALWAYS AS(date('now')));
+    INSERT INTO dt44(x) VALUES(1);
+} expect error
+test bad_filename {
+    VACUUM INTO NULL;
+} expect error
+test date_index {
+    INSERT INTO base44 VALUES(1,2);
+    CREATE INDEX clockidx ON base44(date('now'));
+} expect error
+test date_check {
+    CREATE TABLE dc44(x CHECK(date('now') IS NOT NULL));
+    INSERT INTO dc44 VALUES(1);
+} expect error
+test tx {
+    BEGIN;
+    VACUUM INTO ':memory:';
+    COMMIT;
+} expect error

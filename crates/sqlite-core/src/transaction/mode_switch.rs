@@ -329,6 +329,7 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
                 p1_buf[19] = 2;
                 p1_buf[28..32].copy_from_slice(&committed_db_pages.to_be_bytes());
                 let cc = [p1_buf[24], p1_buf[25], p1_buf[26], p1_buf[27]];
+                p1_buf[96..100].copy_from_slice(&3_054_001u32.to_be_bytes());
                 p1_buf[92..96].copy_from_slice(&cc);
 
                 let store_pages = self.pager.store().page_count();

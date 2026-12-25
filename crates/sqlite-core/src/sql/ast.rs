@@ -206,6 +206,8 @@ pub enum Statement {
     },
     /// `VACUUM [schema]`
     Vacuum {
+        /// Optional output path expression.
+        into: Option<Expr>,
         /// Optional target schema qualifier (`main`).
         schema: Option<String>,
     },

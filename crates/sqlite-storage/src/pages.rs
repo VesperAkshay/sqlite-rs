@@ -153,6 +153,24 @@ impl LockableStore for VfsPages {
     }
 }
 impl WritablePageStore for VfsPages {
+    fn replace_image(&mut self, pages: &[Vec<u8>]) -> Result<(), StorageError> {
+        if !self.is_writable() {
+            return Err(StorageError::ReadOnly);
+        }
+        let (header, usable, size) = crate::file::image_header(pages)?;
+        let len = u64::from(header.page_count) * u64::from(size.get());
+        let mut pos = 0;
+        for page in pages {
+            self.file.write_at(pos, page)?;
+            pos += u64::from(size.get());
+        }
+        self.file.set_len(len)?;
+        self.header = header;
+        self.size = size;
+        self.usable = usable;
+        Ok(())
+    }
+
     fn is_writable(&self) -> bool {
         self.writable && !self.header.forces_read_only()
     }

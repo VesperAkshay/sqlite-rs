@@ -4,6 +4,12 @@ All notable changes to `sqlite-rs` are documented in this file.
 
 ## [Unreleased]
 
+- Export compact snapshots with `VACUUM [schema] INTO expr`, including bound filenames and read-only WAL sources. Copy committed pages between connections with `Database::backup_to` and `Backup::step`.
+- Read and patch fixed-size TEXT and BLOB fields with `open_blob`. Explicit transaction handles support rollback. Call `Blob::close` to observe standalone commit errors.
+- Added signed `cache_size` round trips and `page_size` changes on new databases and rollback-mode rebuilds. Format 3 headers now identify SQLite 3.54.1.
+- View `RETURNING` uses proposed values for inserts and updates and original values for deletes. Generated columns and index definitions reject volatile functions. Date/time checks run when the expression is evaluated.
+
+
 - Added connection-local `TEMP` objects, `ATTACH` and `DETACH`, qualified names, and schema-specific PRAGMAs. The default attachment limit is ten. Set `Limits::max_attached` to change it.
 - SQL transactions and savepoints can span databases. Transactions that modify multiple native rollback-journal files use a SQLite-compatible super-journal. WAL commits remain independent across files. See [storage format](docs/storage-format.md#multi-file-commits).
 

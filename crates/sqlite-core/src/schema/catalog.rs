@@ -616,13 +616,15 @@ impl Catalog {
                                    rowid_opt: Option<i64>|
          -> Result<Option<Vec<Value>>, SchemaError> {
             if let Some(ref pred) = preview_schema.where_clause {
-                let val = crate::execution::expression::eval_expr_with_params(
-                    pred,
-                    &table.columns,
-                    &full_row,
-                    &[],
-                    &[],
-                )
+                let val = crate::execution::datetime::schema_eval(|| {
+                    crate::execution::expression::eval_expr_with_params(
+                        pred,
+                        &table.columns,
+                        &full_row,
+                        &[],
+                        &[],
+                    )
+                })
                 .map_err(|e| SchemaError::InvalidIndexDefinition(e.to_string()))?;
                 if !crate::execution::expression::is_truthy(&val) {
                     return Ok(None);
@@ -640,13 +642,15 @@ impl Catalog {
                 if let Some(col_idx) = col_schema.column_index {
                     entry.push(full_row.get(col_idx).cloned().unwrap_or(Value::Null));
                 } else if let Some(ref expr) = col_schema.expr {
-                    let val = crate::execution::expression::eval_expr_with_params(
-                        expr,
-                        &table.columns,
-                        &full_row,
-                        &[],
-                        &[],
-                    )
+                    let val = crate::execution::datetime::schema_eval(|| {
+                        crate::execution::expression::eval_expr_with_params(
+                            expr,
+                            &table.columns,
+                            &full_row,
+                            &[],
+                            &[],
+                        )
+                    })
                     .map_err(|e| SchemaError::InvalidIndexDefinition(e.to_string()))?;
                     entry.push(val);
                 } else {

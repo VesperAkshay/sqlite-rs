@@ -44,7 +44,7 @@ pub use record::{
     compare_index_values_to_record, compare_index_values_to_record_prefix, decode_record,
     decode_value_ref, decode_varint, encode_record, encode_record_into, encode_record_refs_into,
     encode_varint, encode_varint_into, encoded_record_refs_size, encoded_record_size,
-    read_single_column_ref, record_has_null_prefix, serial_type, varint_len,
+    read_single_column_ref, record_has_null_prefix, serial_type, serial_value_len, varint_len,
 };
 
 pub use value::{Affinity, Collation, IndexColumnSpec, Value, ValueRef, compare_index_keys};

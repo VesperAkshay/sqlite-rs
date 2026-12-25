@@ -807,7 +807,7 @@ impl PlanBuilder {
             Statement::Pragma { schema, name, arg } => {
                 Ok(LogicalPlan::Pragma { schema, name, arg })
             }
-            Statement::Vacuum { schema } => Ok(LogicalPlan::Vacuum { schema }),
+            Statement::Vacuum { schema, .. } => Ok(LogicalPlan::Vacuum { schema }),
             Statement::Insert {
                 with: _,
                 conflict_action,
@@ -4673,7 +4673,7 @@ fn validate_upsert_expr_inner(
     })
 }
 
-fn resolve_returning_items(
+pub(crate) fn resolve_returning_items(
     schema: &TableSchema,
     alias: Option<&str>,
     returning: Vec<SelectItem>,

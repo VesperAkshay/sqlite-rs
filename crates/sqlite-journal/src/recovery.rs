@@ -186,6 +186,35 @@ fn read_super_journal_trailer_stream(
     Ok(read_super_journal_trailer(&tail))
 }
 
+fn restore_resized<S: WritablePageStore>(
+    store: &mut S,
+    reader: &mut dyn JournalReader,
+    state: &mut PlaybackState,
+    record_buf: &mut Vec<u8>,
+    header: &crate::JournalHeader,
+) -> Result<(), JournalError> {
+    let len = header.page_size as usize;
+    let mut pos = u64::from(header.sector_size);
+    let mut pages = Vec::new();
+    record_buf.resize(len + 8, 0);
+    for id in 1..=header.record_count {
+        if !read_exact_at(reader, pos, record_buf)? {
+            return Err(JournalError::InvalidHeader);
+        }
+        let (page, data, _) = decode_journal_record_ref(record_buf, len, header.nonce)?;
+        if page.get() != id {
+            return Err(JournalError::InvalidHeader);
+        }
+        pages.push(data.to_vec());
+        state.restored_pages.insert(page);
+        pos += record_buf.len() as u64;
+    }
+    store.replace_image(&pages)?;
+    state.pages_restored = pages.len();
+    state.headers_replayed += 1;
+    Ok(())
+}
+
 fn replay_segment<S: WritablePageStore>(
     store: &mut S,
     reader: &mut dyn JournalReader,
@@ -222,6 +251,15 @@ fn replay_segment<S: WritablePageStore>(
     };
 
     if header.page_size != db_page_size {
+        // A resizing VACUUM journals every old page, in order. Verify the
+        // complete image before changing the store's geometry on recovery.
+        if state.cursor == 0
+            && header.record_count == header.initial_db_pages
+            && header.record_count > 0
+        {
+            restore_resized(store, reader, state, record_buf, &header)?;
+            return Ok(false);
+        }
         return Err(JournalError::PageSizeMismatch {
             journal_page_size: header.page_size,
             database_page_size: db_page_size,
@@ -310,6 +348,44 @@ mod tests {
         MemoryPageStore::from_bytes(std::fs::read(path).unwrap()).unwrap()
     }
 
+    #[test]
+    fn replay_complete_image_after_page_size_change() {
+        let src = base_store();
+        let mut image = encode_journal_header(&JournalHeader {
+            record_count: 2,
+            nonce: 7,
+            initial_db_pages: 2,
+            sector_size: DEFAULT_SECTOR_SIZE,
+            page_size: 512,
+        })
+        .unwrap();
+        for n in 1..=2 {
+            let id = PageId::new(n).unwrap();
+            let mut page = [0; 512];
+            src.read_page(id, &mut page).unwrap();
+            image.extend_from_slice(&encode_journal_record(id, &page, 7));
+        }
+        let mut dst =
+            MemoryPageStore::new_empty(sqlite_storage::PageSize::new(4096).unwrap()).unwrap();
+        let mut journal = MemoryJournalStore::new();
+        journal
+            .create_with_header(&image[..image.len() - 1])
+            .unwrap();
+        assert!(recover_hot_journal(&mut dst, &mut journal).is_err());
+        assert_eq!(dst.page_size().get(), 4096);
+        journal.create_with_header(&image).unwrap();
+        let report = recover_hot_journal(&mut dst, &mut journal).unwrap();
+        assert_eq!(report.pages_restored, 2);
+        assert_eq!(dst.page_size().get(), 512);
+        for n in 1..=2 {
+            let id = PageId::new(n).unwrap();
+            let mut old = [0; 512];
+            let mut new = [0; 512];
+            src.read_page(id, &mut old).unwrap();
+            dst.read_page(id, &mut new).unwrap();
+            assert_eq!(old, new);
+        }
+    }
     #[test]
     fn replays_multi_header_journal_and_sentinel_record_count() {
         let mut store = base_store();

@@ -698,6 +698,7 @@ pub(super) fn patch_header_bytes(
     bump_schema_cookie: bool,
 ) {
     if page_one.len() >= 100 {
+        page_one[96..100].copy_from_slice(&3_054_001u32.to_be_bytes());
         if bump_change_counter {
             let change_counter =
                 u32::from_be_bytes([page_one[24], page_one[25], page_one[26], page_one[27]]);

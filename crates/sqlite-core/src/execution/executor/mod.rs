@@ -68,6 +68,10 @@ mod bound_write;
 pub(crate) use bound_point::BoundPoint;
 pub use bound_point::RowRef;
 pub(crate) use bound_write::BoundWrite;
+#[path = "../../backup.rs"]
+pub mod backup;
+#[path = "../../blob.rs"]
+pub mod blob;
 mod database;
 pub(crate) use bound_insert::BoundInsert;
 mod attached;

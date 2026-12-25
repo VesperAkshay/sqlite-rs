@@ -346,6 +346,16 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
         sync_files: bool,
     ) -> Result<(), TransactionError> {
         let store = self.pager.store_mut();
+        if compacted_pages[0].len() != store.page_size().as_usize() {
+            store.replace_image(compacted_pages)?;
+            if sync_files {
+                store.sync()?;
+                self.io_stats.db_syncs += 1;
+            }
+            self.io_stats.db_pages_written += u64::from(new_page_count);
+            self.io_stats.commits += 1;
+            return Ok(());
+        }
         if new_page_count > old_page_count {
             store.allocate_pages(new_page_count - old_page_count)?;
         }

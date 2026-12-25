@@ -329,7 +329,12 @@ impl Parser<'_> {
                 }) if kw.is_non_reserved_ident() => Some(self.expect_identifier()?),
                 _ => None,
             };
-            Ok(Statement::Vacuum { schema })
+            let into = if self.consume_keyword(Keyword::Into) {
+                Some(self.parse_expr()?)
+            } else {
+                None
+            };
+            Ok(Statement::Vacuum { schema, into })
         } else if self.consume_ident_eq("REINDEX") {
             let target = match self.peek() {
                 Some(Token {

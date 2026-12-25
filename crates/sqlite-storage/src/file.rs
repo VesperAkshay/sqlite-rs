@@ -202,6 +202,12 @@ pub trait LockableStore: PageStore {
 
 /// Writable extension of [`PageStore`] for mutating and flushing database pages.
 pub trait WritablePageStore: PageStore {
+    /// Replace a complete journal-protected image with a different page size.
+    /// # Errors
+    /// Returns an error for unsupported stores, malformed images or failed writes.
+    fn replace_image(&mut self, _pages: &[Vec<u8>]) -> Result<(), StorageError> {
+        Err(std::io::Error::other("page resize unsupported").into())
+    }
     /// Returns `true` if this handle allows writes.
     fn is_writable(&self) -> bool;
 
@@ -653,6 +659,23 @@ fn validate_contiguous_range(
     Ok((expected, end_page))
 }
 
+pub(crate) fn image_header(
+    pages: &[Vec<u8>],
+) -> Result<(DatabaseHeader, usize, PageSize), StorageError> {
+    let invalid = || StorageError::InvalidDatabase(sqlite_types::DatabaseError::InvalidFileSize);
+    let first = pages.first().ok_or_else(invalid)?;
+    let size = PageSize::new(u32::try_from(first.len()).map_err(|_| invalid())?)?;
+    if pages.iter().any(|p| p.len() != first.len()) {
+        return Err(invalid());
+    }
+    let (header, usable) = validate_page_one_candidate(
+        first,
+        size,
+        u32::try_from(pages.len()).map_err(|_| invalid())?,
+    )?;
+    Ok((header, usable, size))
+}
+
 fn validate_page_one_candidate(
     page_one: &[u8],
     expected_page_size: PageSize,
@@ -936,6 +959,29 @@ impl LockableStore for DatabaseFile {
 }
 
 impl WritablePageStore for DatabaseFile {
+    fn replace_image(&mut self, pages: &[Vec<u8>]) -> Result<(), StorageError> {
+        if !self.is_writable() {
+            return Err(StorageError::ReadOnly);
+        }
+        let (header, usable, size) = crate::file::image_header(pages)?;
+        let len = u64::from(header.page_count) * u64::from(size.get());
+        let mut file = self
+            .file
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        file.seek(SeekFrom::Start(0))?;
+        for page in pages {
+            file.write_all(page)?;
+        }
+        file.set_len(len)?;
+        self.cached_version_window = None;
+        self.cached_modified = None;
+        self.header = header;
+        self.page_size = size;
+        self.usable_size = usable;
+        Ok(())
+    }
+
     fn is_writable(&self) -> bool {
         self.writable
     }
@@ -1165,7 +1211,7 @@ pub fn init_empty_database_page_one(page1: &mut [u8], page_size: PageSize) {
     page1[44..48].copy_from_slice(&4_u32.to_be_bytes()); // schema format 4
     page1[56..60].copy_from_slice(&1_u32.to_be_bytes()); // UTF-8 text encoding
     page1[92..96].copy_from_slice(&1_u32.to_be_bytes()); // version-valid-for
-    page1[96..100].copy_from_slice(&3_046_000_u32.to_be_bytes());
+    page1[96..100].copy_from_slice(&3_054_001_u32.to_be_bytes());
 
     // Initialize empty LeafTable (0x0D) B-tree header at offset 100 for sqlite_schema.
     page1[100] = 0x0D;
@@ -1470,6 +1516,25 @@ impl LockableStore for MemoryPageStore {
 }
 
 impl WritablePageStore for MemoryPageStore {
+    fn replace_image(&mut self, pages: &[Vec<u8>]) -> Result<(), StorageError> {
+        if !self.is_writable() {
+            return Err(StorageError::ReadOnly);
+        }
+        let (header, usable, size) = crate::file::image_header(pages)?;
+        let mut bytes = self
+            .bytes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        bytes.clear();
+        for page in pages {
+            bytes.extend_from_slice(page);
+        }
+        self.header = header;
+        self.page_size = size;
+        self.usable_size = usable;
+        Ok(())
+    }
+
     fn is_writable(&self) -> bool {
         true
     }

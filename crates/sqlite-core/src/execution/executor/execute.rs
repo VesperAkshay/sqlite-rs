@@ -60,6 +60,15 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
                 .pop()
                 .ok_or_else(|| EngineError::Execution("empty statement".into()));
         }
+        if let Statement::Pragma { name, .. } = &stmt.statement
+            && (name.eq_ignore_ascii_case("cache_size") || name.eq_ignore_ascii_case("page_size"))
+            && let Some(sql) = stmt.original_sql.as_deref()
+        {
+            return self
+                .local_batch(sql)?
+                .pop()
+                .ok_or_else(|| EngineError::Execution("missing pragma".into()));
+        }
         if let Statement::Pragma { schema, name, arg } = &stmt.statement
             && name.eq_ignore_ascii_case("locking_mode")
         {
@@ -75,7 +84,13 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
         if is_read_only {
             return self.execute_prepared_read(stmt).and_then(check_output);
         }
-        if let Statement::Vacuum { schema } = &stmt.statement {
+        if let Statement::Vacuum { schema, into } = &stmt.statement {
+            if let Some(expr) = into {
+                return self.vacuum_into(schema.as_deref(), expr, &stmt.params);
+            }
+            if self.query_only {
+                return Err(sqlite_storage::StorageError::ReadOnly.into());
+            }
             let db_schema = schema.clone();
             return self.execute_vacuum(db_schema.as_deref());
         }
@@ -435,37 +450,39 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
                 } if name.eq_ignore_ascii_case("cache_size") => {
                     crate::execution::pragma::validate_pragma_schema(schema.as_deref())?;
                     if let Some(arg) = arg {
-                        let pages = match arg {
-                            crate::sql::PragmaArg::Integer(n) => match (*n).cmp(&0) {
-                                std::cmp::Ordering::Greater => {
-                                    usize::try_from(*n).unwrap_or(usize::MAX)
-                                }
-                                std::cmp::Ordering::Less => {
-                                    let kib = n.unsigned_abs();
-                                    let ps = u64::from(self.tx_manager.pager().page_size().get());
-                                    usize::try_from((kib.saturating_mul(1024)) / ps.max(1))
-                                        .unwrap_or(usize::MAX)
-                                        .max(1)
-                                }
-                                std::cmp::Ordering::Equal => 4_096,
-                            },
-                            _ => {
-                                return Err(EngineError::Execution(
-                                    "cache_size must be an integer".to_owned(),
-                                ));
-                            }
-                        };
-                        self.tx_manager.set_max_dirty_pages(pages);
+                        if let crate::sql::PragmaArg::Integer(n) = arg {
+                            self.cache_setting = i32::try_from(*n).unwrap_or(0);
+                            self.apply_cache_setting();
+                        }
                         results.push(ExecutionResult::Ok);
                     } else {
-                        let cap = self.tx_manager.pager().stats().capacity;
                         results.push(ExecutionResult::Query(QueryResult {
-                            columns: vec!["cache_size".to_owned()],
-                            rows: vec![vec![super::Value::Integer(
-                                i64::try_from(cap).unwrap_or(i64::MAX),
-                            )]],
+                            columns: vec!["cache_size".into()],
+                            rows: vec![vec![super::Value::Integer(i64::from(self.cache_setting))]],
                         }));
                     }
+                }
+                Statement::Pragma {
+                    ref schema,
+                    ref name,
+                    arg: Some(ref arg),
+                } if name.eq_ignore_ascii_case("page_size") => {
+                    crate::execution::pragma::validate_pragma_schema(schema.as_deref())?;
+                    if let crate::sql::PragmaArg::Integer(n) = arg
+                        && let Ok(n) = u32::try_from(*n)
+                        && let Ok(size) = sqlite_storage::PageSize::new(n)
+                        && !self.tx_manager.is_wal_mode()
+                    {
+                        self.pending_size = Some(size);
+                        if self.tx_manager.pager().page_count() == 1
+                            && self.schema.catalog.tables().is_empty()
+                            && !self.query_only
+                            && self.tx_manager.pager().store().is_writable()
+                        {
+                            self.execute_vacuum(None)?;
+                        }
+                    }
+                    results.push(ExecutionResult::Ok);
                 }
                 Statement::Pragma {
                     ref schema,
@@ -617,7 +634,11 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
                 } if name.eq_ignore_ascii_case("synchronous") => {
                     results.push(self.execute_synchronous_pragma(schema.as_deref(), arg)?);
                 }
-                Statement::Vacuum { schema } => {
+                Statement::Vacuum {
+                    schema,
+                    into: Some(expr),
+                } => results.push(self.vacuum_into(schema.as_deref(), &expr, &[])?),
+                Statement::Vacuum { schema, .. } => {
                     if self.query_only {
                         return Err(EngineError::Execution(
                             "attempt to write a readonly database".to_owned(),
@@ -977,6 +998,12 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
             }
 
             for inner_stmt in iter {
+                if matches!(inner_stmt, Statement::Vacuum { .. }) {
+                    end = BlockEnd::Failed(EngineError::Execution(
+                        "cannot VACUUM from within a transaction".into(),
+                    ));
+                    break;
+                }
                 if let Err(err) =
                     ActiveDeferredTx::access(&mut active, &mut self.schema, &inner_stmt)
                 {
@@ -1742,6 +1769,26 @@ pub(super) fn try_execute_view_dml_on_tx<S: LockableStore + WritablePageStore, J
         };
         let view_cols = eval_view_select(tx, schema, probe_query)?.columns;
 
+        let (Statement::Insert {
+            returning: items, ..
+        }
+        | Statement::Update {
+            returning: items, ..
+        }
+        | Statement::Delete {
+            returning: items, ..
+        }) = stmt
+        else {
+            unreachable!()
+        };
+        let target = super::trigger::view_schema(&view.name, &view_cols);
+        let projection = crate::planner::plan::resolve_returning_items(
+            &target,
+            None,
+            items.clone(),
+            &schema.catalog,
+        )?;
+        let mut returned = Vec::new();
         let mut affected = 0_usize;
         let owns_stmt_undo = !tx.is_statement_undo_active();
         if owns_stmt_undo {
@@ -1828,6 +1875,16 @@ pub(super) fn try_execute_view_dml_on_tx<S: LockableStore + WritablePageStore, J
                             Some(&new_row),
                         )?;
                         if outcome != super::trigger::TriggerOutcome::IgnoreRow {
+                            if !projection.is_empty() {
+                                returned.push(super::dml::eval_returning_row(
+                                    &projection,
+                                    &target,
+                                    None,
+                                    -1,
+                                    &new_row,
+                                    &[],
+                                )?);
+                            }
                             affected += 1;
                         }
                     }
@@ -1869,6 +1926,16 @@ pub(super) fn try_execute_view_dml_on_tx<S: LockableStore + WritablePageStore, J
                             None,
                         )?;
                         if outcome != super::trigger::TriggerOutcome::IgnoreRow {
+                            if !projection.is_empty() {
+                                returned.push(super::dml::eval_returning_row(
+                                    &projection,
+                                    &target,
+                                    None,
+                                    -1,
+                                    &old_row,
+                                    &[],
+                                )?);
+                            }
                             affected += 1;
                         }
                     }
@@ -1957,6 +2024,16 @@ pub(super) fn try_execute_view_dml_on_tx<S: LockableStore + WritablePageStore, J
                             Some(&new_row),
                         )?;
                         if outcome != super::trigger::TriggerOutcome::IgnoreRow {
+                            if !projection.is_empty() {
+                                returned.push(super::dml::eval_returning_row(
+                                    &projection,
+                                    &target,
+                                    None,
+                                    -1,
+                                    &new_row,
+                                    &[],
+                                )?);
+                            }
                             affected += 1;
                         }
                     }
@@ -1972,7 +2049,14 @@ pub(super) fn try_execute_view_dml_on_tx<S: LockableStore + WritablePageStore, J
                     tx.commit_statement_undo();
                 }
                 counters.1 = affected;
-                Ok(ExecutionResult::RowsAffected(affected))
+                if projection.is_empty() {
+                    Ok(ExecutionResult::RowsAffected(affected))
+                } else {
+                    Ok(ExecutionResult::Query(QueryResult {
+                        columns: projection.into_iter().map(|p| p.name).collect(),
+                        rows: returned,
+                    }))
+                }
             }
             Err(err) => {
                 if owns_stmt_undo {

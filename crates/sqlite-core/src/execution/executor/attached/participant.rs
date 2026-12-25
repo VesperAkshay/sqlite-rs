@@ -13,6 +13,15 @@ pub(super) trait Connection: Send {
         mode: TransactionMode,
         runtime: &crate::runtime::Runtime,
     ) -> Result<Box<dyn Participant + '_>>;
+    fn blob(
+        &mut self,
+        table: &str,
+        col: &str,
+        row: i64,
+        ro: bool,
+        fk: bool,
+    ) -> Result<crate::Blob<'_>>;
+    fn export(&mut self, expr: &crate::sql::Expr, params: &[Value]) -> Result<ExecutionResult>;
     fn direct(&mut self, sql: &str) -> Result<Vec<ExecutionResult>>;
     fn query_only(&mut self, flag: bool);
     fn path(&self) -> Option<PathBuf>;
@@ -27,6 +36,20 @@ impl<S: LockableStore + WritablePageStore + Send, J: JournalStore + Send> Connec
     ) -> Result<Box<dyn Participant + '_>> {
         self.runtime = runtime.clone();
         session(self, mode)
+    }
+    fn export(&mut self, expr: &crate::sql::Expr, params: &[Value]) -> Result<ExecutionResult> {
+        self.vacuum_into(None, expr, params)
+    }
+    fn blob(
+        &mut self,
+        table: &str,
+        col: &str,
+        row: i64,
+        ro: bool,
+        fk: bool,
+    ) -> Result<crate::Blob<'_>> {
+        self.foreign_keys_enabled = fk;
+        self.open_blob("main", table, col, row, ro)
     }
     fn direct(&mut self, sql: &str) -> Result<Vec<ExecutionResult>> {
         self.local_batch(sql)

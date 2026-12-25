@@ -330,8 +330,9 @@ pub(super) fn execute_in_tx_ref<S: LockableStore + WritablePageStore, J: Journal
                     for mut row_vals in rows_to_check {
                         row_vals.push(new_col.default_value.clone());
                         for check_expr in &column.checks {
-                            let val =
-                                eval_expr_with_params(check_expr, &cols, &row_vals, &[], &[])?;
+                            let val = crate::execution::datetime::schema_eval(|| {
+                                eval_expr_with_params(check_expr, &cols, &row_vals, &[], &[])
+                            })?;
                             if !check_constraint_passes(val.as_ref()) {
                                 return Err(EngineError::Constraint {
                                     kind: super::ConstraintKind::Check,
@@ -443,7 +444,9 @@ fn rebuild_index<S: LockableStore + WritablePageStore, J: JournalStore>(
     let build_entry_for_row =
         |full_row: Vec<Value>, rowid_opt: Option<i64>| -> Result<Option<Vec<Value>>, EngineError> {
             if let Some(ref pred) = index.where_clause {
-                let val = eval_expr_with_params(pred, &table.columns, &full_row, &[], &[])?;
+                let val = crate::execution::datetime::schema_eval(|| {
+                    eval_expr_with_params(pred, &table.columns, &full_row, &[], &[])
+                })?;
                 if !crate::execution::expression::is_truthy(&val) {
                     return Ok(None);
                 }
@@ -460,7 +463,9 @@ fn rebuild_index<S: LockableStore + WritablePageStore, J: JournalStore>(
                 if let Some(col_idx) = col_schema.column_index {
                     entry.push(full_row.get(col_idx).cloned().unwrap_or(Value::Null));
                 } else if let Some(ref expr) = col_schema.expr {
-                    let val = eval_expr_with_params(expr, &table.columns, &full_row, &[], &[])?;
+                    let val = crate::execution::datetime::schema_eval(|| {
+                        eval_expr_with_params(expr, &table.columns, &full_row, &[], &[])
+                    })?;
                     entry.push(val);
                 } else {
                     entry.push(Value::Null);
@@ -520,6 +525,61 @@ fn rebuild_index<S: LockableStore + WritablePageStore, J: JournalStore>(
 }
 
 impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
+    pub(super) fn apply_cache_setting(&self) {
+        let pager = self.tx_manager.pager();
+        let n = self.cache_setting;
+        let budget = if n < 0 {
+            u64::from(n.unsigned_abs()) * 1024 / u64::from(pager.page_size().get())
+        } else {
+            u64::from(n.unsigned_abs())
+        };
+        let budget = usize::try_from(budget).unwrap_or(usize::MAX).max(1);
+        // A mutation can pin several b-tree and metadata budget at once.
+        pager.resize_cache(budget.max(16));
+        self.tx_manager.set_max_dirty_pages(budget);
+    }
+    pub(super) fn vacuum_into(
+        &mut self,
+        schema: Option<&str>,
+        expr: &crate::sql::Expr,
+        params: &[super::Value],
+    ) -> Result<ExecutionResult, EngineError> {
+        crate::execution::pragma::validate_pragma_schema(schema)?;
+        let super::Value::Text(path) =
+            crate::execution::expression::eval_expr_with_params(expr, &[], &[], &[], params)?
+        else {
+            return Err(EngineError::Execution("non-text filename".into()));
+        };
+        if path.contains('\0') {
+            return Err(EngineError::Execution("invalid filename".into()));
+        }
+        let fs = self.attached.vfs.clone();
+        #[cfg(not(target_arch = "wasm32"))]
+        let fs = fs.or_else(|| {
+            Some(std::sync::Arc::new(sqlite_storage::StdFsVfs)
+                as std::sync::Arc<dyn sqlite_storage::Vfs>)
+        });
+        let fs = fs.ok_or_else(|| EngineError::Execution("requires VFS".into()))?;
+        let size = if self.tx_manager.is_wal_mode() {
+            None
+        } else {
+            self.pending_size
+        };
+        let tx = self.tx_manager.begin_read()?;
+        let pager = tx.pager();
+        let catalog = super::Catalog::load_from_pager(pager)?;
+        let mut image = crate::execution::vacuum::build_vacuum_shadow_pages_with_mode(
+            pager,
+            &catalog,
+            size,
+            self.pending_auto_vacuum,
+        )?
+        .ok_or_else(|| EngineError::Execution("missing database header".into()))?;
+        image[0][18..20].fill(1);
+        crate::execution::vacuum::export(fs.as_ref(), std::path::Path::new(&path), &image)
+            .map_err(|err| EngineError::Execution(err.to_string()))?;
+        Ok(ExecutionResult::Ok)
+    }
     pub(super) fn execute_vacuum(
         &mut self,
         schema_name: Option<&str>,
@@ -531,6 +591,13 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
         }
 
         let pending_mode = self.pending_auto_vacuum;
+        let size = if self.tx_manager.is_wal_mode()
+            || self.tx_manager.pager().is_in_memory() && !self.schema.catalog.tables().is_empty()
+        {
+            None
+        } else {
+            self.pending_size
+        };
         let schema = &mut self.schema;
         let result = self.tx_manager.run_vacuum(|pager, validation_cookie| {
             schema.loaded_schema_cookie = None;
@@ -538,11 +605,15 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
             crate::execution::vacuum::build_vacuum_shadow_pages_with_mode(
                 pager,
                 &schema.catalog,
+                size,
                 pending_mode,
             )
         });
         if result.is_ok() {
             self.pending_auto_vacuum = None;
+            if self.pending_size.take().is_some() {
+                self.apply_cache_setting();
+            }
         }
         match result {
             Ok(()) => {

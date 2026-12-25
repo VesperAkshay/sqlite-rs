@@ -11,6 +11,13 @@ impl<S: PageStore> Pager<S> {
         self.hooks = Some(hooks);
     }
 
+    /// Change the clean cache budget without invalidating pinned pages.
+    pub fn resize_cache(&self, pages: usize) {
+        self.cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .resize(pages);
+    }
     /// Creates a new [`Pager`] backed by `store` with a bounded cache of `capacity` pages.
     ///
     /// # Errors

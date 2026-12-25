@@ -96,6 +96,18 @@ use crate::sql::{Statement, parse_statement};
 use resolve::Block;
 
 impl Registry {
+    pub(super) fn blob(
+        &mut self,
+        name: &str,
+        table: &str,
+        col: &str,
+        row: i64,
+        ro: bool,
+        fk: bool,
+    ) -> Result<crate::Blob<'_>> {
+        let i = self.index(name).ok_or_else(|| error("unknown database"))?;
+        self.entries[i].1.blob(table, col, row, ro, fk)
+    }
     fn index(&self, name: &str) -> Option<usize> {
         self.entries
             .iter()
@@ -253,9 +265,22 @@ impl Registry {
             }
             if !explicit && input.w(0) == "vacuum" {
                 match parse_statement(sql)? {
-                    Statement::Vacuum { schema: Some(name) }
-                        if !name.eq_ignore_ascii_case("main") =>
-                    {
+                    Statement::Vacuum {
+                        schema,
+                        into: Some(expr),
+                    } => {
+                        if let Some(name) = schema.filter(|n| !n.eq_ignore_ascii_case("main")) {
+                            let id = self
+                                .index(&name)
+                                .ok_or_else(|| error(format!("unknown database {name}")))?;
+                            out.push(self.entries[id].1.export(&expr, params)?);
+                        } else {
+                            out.push(db.vacuum_into(None, &expr, params)?);
+                        }
+                    }
+                    Statement::Vacuum {
+                        schema: Some(name), ..
+                    } if !name.eq_ignore_ascii_case("main") => {
                         let id = self
                             .index(&name)
                             .ok_or_else(|| error(format!("unknown database {name}")))?;

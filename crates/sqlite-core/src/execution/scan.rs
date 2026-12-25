@@ -26,7 +26,9 @@ pub fn populate_generated_columns(
         if only_virtual && !col.is_virtual_generated() {
             continue;
         }
-        let val = eval_expr_with_params(&gen_def.expr, &schema.columns, row, &[], &[])?;
+        let val = crate::execution::datetime::schema_eval(|| {
+            eval_expr_with_params(&gen_def.expr, &schema.columns, row, &[], &[])
+        })?;
         row[idx] = col.apply_affinity(val);
     }
     Ok(())

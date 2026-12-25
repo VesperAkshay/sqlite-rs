@@ -235,36 +235,7 @@ pub(super) fn fire_instead_of_triggers<S: LockableStore + WritablePageStore, J: 
 
     // Build a synthetic TableSchema matching view column names so `substitute_stmt`
     // and `WHEN` evaluation reuse the exact table trigger machinery.
-    let synthetic = TableSchema {
-        name: view_name.to_owned(),
-        root_page: sqlite_storage::PageId::new(1).expect("page 1 is valid"),
-        columns: view_cols
-            .iter()
-            .map(|col_name| crate::schema::ColumnSchema {
-                name: col_name.clone(),
-                data_type: String::new(),
-                affinity: sqlite_types::Affinity::Blob,
-                primary_key: false,
-                pk_ordinal: 0,
-                not_null: false,
-                unique: false,
-                default_value: Value::Null,
-                default_expr: None,
-                default_sql: None,
-                collation: sqlite_types::Collation::Binary,
-                is_rowid_alias: false,
-                generated: None,
-            })
-            .collect(),
-        checks: Vec::new(),
-        foreign_keys: Vec::new(),
-        strict: false,
-        without_rowid: false,
-        autoincrement: false,
-        without_rowid_layout: None,
-        gen_eval_order: Vec::new(),
-        raw_sql: String::new(),
-    };
+    let synthetic = view_schema(view_name, view_cols);
 
     for tr in matches {
         let lower_name = tr.def.name.to_ascii_lowercase();
@@ -827,5 +798,38 @@ fn substitute_stmt(
             q, table, old_row, new_row,
         )?))),
         _ => Ok(stmt.clone()),
+    }
+}
+
+pub(super) fn view_schema(view_name: &str, view_cols: &[String]) -> TableSchema {
+    TableSchema {
+        name: view_name.to_owned(),
+        root_page: sqlite_storage::PageId::new(1).expect("page 1 is valid"),
+        columns: view_cols
+            .iter()
+            .map(|col_name| crate::schema::ColumnSchema {
+                name: col_name.clone(),
+                data_type: String::new(),
+                affinity: sqlite_types::Affinity::Blob,
+                primary_key: false,
+                pk_ordinal: 0,
+                not_null: false,
+                unique: false,
+                default_value: Value::Null,
+                default_expr: None,
+                default_sql: None,
+                collation: sqlite_types::Collation::Binary,
+                is_rowid_alias: false,
+                generated: None,
+            })
+            .collect(),
+        checks: Vec::new(),
+        foreign_keys: Vec::new(),
+        strict: false,
+        without_rowid: false,
+        autoincrement: false,
+        without_rowid_layout: None,
+        gen_eval_order: Vec::new(),
+        raw_sql: String::new(),
     }
 }
