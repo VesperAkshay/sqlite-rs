@@ -40,6 +40,18 @@ Freed table B-tree, index B-tree, and overflow pages (from `DELETE`, `DROP TABLE
 - During commit, `Pager::execute_mutations` and `VACUUM` write and sync all pre-images to the rollback journal before modifying or truncating the database file, removing the journal only after database pages are flushed and synced.
 - **Post-truncation recovery**: If a crash occurs after a shrinking `VACUUM` truncates the file, `recover_hot_journal` inspects `initial_db_pages` in the journal header, grows the store back to `initial_db_pages` via `allocate_pages` before replaying records, and restores Page 1 last.
 
+## Multi-file commits
+
+When a SQL transaction changes at least two native `DELETE` databases, the coordinator creates a unique decision file beside the first participant. Its name ends in `-mjHHHHHH9HH`, with hexadecimal digits in place of `H`. It contains the absolute UTF-8 rollback journal filenames, each terminated by a zero byte. A single modified file follows the normal commit path.
+
+1. Create the super-journal before recording a reference to it. Sync the file and parent directory when synchronization is enabled.
+2. Append the reserved page number `0x40000000 / page_size + 1` to each child journal, followed by the UTF-8 super-journal name, its big-endian 32-bit byte length, a big-endian 32-bit wrapping sum of C `char` values and the eight journal magic bytes. Readers accept signed and unsigned byte sums. Finalize the child journal and flush that database under its synchronous policy. Keep all writer locks through the decision.
+3. Unlink the super-journal to commit the group. `EXTRA` also requests a directory sync after unlink. Cleanup of the individual journals is best effort because the decision has already been made.
+
+Recovery replays a valid child journal while its referenced decision file exists. The last recovering participant can remove that file once all listed journals are gone. If the decision file is absent, recovery discards the stale child journal and keeps the new pages. Failure to check existence propagates as an I/O error.
+
+Only native rollback journals participate. TEMP and in-memory databases have connection-local state. WAL and virtual filesystem commits are independent, so a crash during a mixed commit can leave different files at different commit boundaries. `synchronous=OFF` weakens power-loss protection. The `crash_boundary` test terminates a subprocess immediately before and after unlink, then checks the files with both engines.
+
 ## Write-Ahead Log (`WAL` Mode)
 
 - WAL path: `<db_path>-wal` (plus sidecar lock `<db_path>-wal-lck` for pure-Rust `std` coordination without `unsafe` `-shm` mmap).

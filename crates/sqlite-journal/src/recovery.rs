@@ -60,8 +60,9 @@ pub fn recover_hot_journal<S: WritablePageStore, J: JournalStore>(
     };
 
     // Check optional super-journal reference at the tail of the journal.
-    if let Some(super_name) = read_super_journal_trailer_stream(&mut *reader, total_len)?
-        && !Path::new(&super_name).exists()
+    let group = read_super_journal_trailer_stream(&mut *reader, total_len)?;
+    if let Some(super_name) = &group
+        && !Path::new(super_name).try_exists()?
     {
         // Super-journal was deleted -> multi-DB transaction already committed.
         drop(reader);
@@ -118,6 +119,9 @@ pub fn recover_hot_journal<S: WritablePageStore, J: JournalStore>(
         store.sync()?;
     }
     journal.remove()?;
+    if let (Some(name), Some(child)) = (group, journal.native_path()) {
+        super::group::cleanup(Path::new(&name), child);
+    }
 
     Ok(RecoveryReport {
         journal_present: true,

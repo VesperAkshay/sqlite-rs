@@ -20,6 +20,7 @@ pub(super) enum LockMode {
 }
 /// Embedded SQL database engine owning storage, journaling, transaction, and schema state.
 pub struct Database<S: LockableStore, J> {
+    pub(super) attached: super::attached::Registry,
     pub(super) default_mode: LockMode,
     pub(super) runtime: crate::runtime::Runtime,
     pub(super) db_id: u64,
@@ -196,7 +197,7 @@ impl VfsOptions {
         )?;
         let journal =
             sqlite_journal::VfsLog::new(fs.clone(), sqlite_journal::journal_path_for(path));
-        let wal = sqlite_journal::VfsLog::new(fs, sqlite_journal::wal_path_for(path));
+        let wal = sqlite_journal::VfsLog::new(fs.clone(), sqlite_journal::wal_path_for(path));
         let mut db = Database::open_with_wal(pages, journal, Box::new(wal), opts.cache_capacity)?;
         db.set_busy_timeout(opts.busy_timeout);
         db.set_temp_store(crate::execution::TempStore::Memory);
@@ -208,6 +209,7 @@ impl VfsOptions {
             db.set_platform_hooks(hooks);
         }
         db.db_path = Some(path.into());
+        db.attached.vfs = Some(fs);
         Ok(db)
     }
 }
@@ -478,6 +480,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
             pending_auto_vacuum: None,
             query_only: false,
             db_path: None,
+            attached: super::attached::Registry::default(),
         })
     }
 
@@ -624,7 +627,18 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
         let prepare_started = std::time::Instant::now();
         #[cfg(feature = "write-profile")]
         let parse_started = std::time::Instant::now();
-        let parsed = parse_statement_for_prepare(sql)?;
+        let routed = self.attached.active() || super::attached::special(sql);
+        let parsed = if routed {
+            let input = crate::sql::namespace::Input::new(sql)?;
+            match input.command()? {
+                crate::sql::namespace::Command::Attach(expr, _) => {
+                    parse_statement_for_prepare(&format!("SELECT {expr}"))?
+                }
+                _ => parse_statement_for_prepare(&input.normalized()?)?,
+            }
+        } else {
+            parse_statement_for_prepare(sql)?
+        };
         #[cfg(feature = "write-profile")]
         {
             let parse_ns = parse_started.elapsed().as_nanos();
@@ -641,6 +655,11 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
             parsed.named_slots,
             None,
         );
+        stmt.original_sql = Some(sql.to_owned());
+        stmt.routed = routed;
+        if routed {
+            return Ok(stmt);
+        }
         let schema = &mut self.schema;
         let tx_manager = &mut self.tx_manager;
         tx_manager.with_shared_read_validated(|pager, validation| {
@@ -873,6 +892,22 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
             return Err(EngineError::Execution(
                 "prepared statement belongs to a different Database instance".to_owned(),
             ));
+        }
+        if self.attached.active() || stmt.routed {
+            if !is_returning_dml_stmt(&stmt.statement) {
+                validate_query_statement(&stmt.statement)?;
+            }
+            params.bind_to(stmt)?;
+            return match self.execute_prepared(stmt)? {
+                ExecutionResult::Query(qr) => Ok(Rows::from_query_result(
+                    qr,
+                    self.session_counters,
+                    Some(&mut self.last_execution_stats),
+                )),
+                _ => Err(EngineError::Execution(
+                    "statement did not produce rows".into(),
+                )),
+            };
         }
         if is_returning_dml_stmt(&stmt.statement) {
             params.bind_to(stmt)?;

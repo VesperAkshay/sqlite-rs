@@ -10,6 +10,8 @@ use std::{
 /// Per-connection execution budgets. Lengths are measured in bytes.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
+    /// Maximum number of attached databases, excluding main and temp.
+    pub max_attached: usize,
     /// Maximum nested expression depth, subject to the parser stack guard.
     pub max_expr_depth: usize,
     /// Maximum recursive common table expression iterations.
@@ -26,6 +28,7 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
+            max_attached: 10,
             max_expr_depth: 1000,
             max_cte_depth: 10000,
             max_trigger_depth: 64,

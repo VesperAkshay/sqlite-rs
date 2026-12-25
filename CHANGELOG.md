@@ -4,6 +4,9 @@ All notable changes to `sqlite-rs` are documented in this file.
 
 ## [Unreleased]
 
+- Added connection-local `TEMP` objects, `ATTACH` and `DETACH`, qualified names, and schema-specific PRAGMAs. The default attachment limit is ten. Set `Limits::max_attached` to change it.
+- SQL transactions and savepoints can span databases. Transactions that modify multiple native rollback-journal files use a SQLite-compatible super-journal. WAL commits remain independent across files. See [storage format](docs/storage-format.md#multi-file-commits).
+
 - Query text JSON with `json_each` and `json_tree`, including correlated joins. Read nested fields with `->` and `->>`, edit documents, apply merge patches, and aggregate rows with `json_group_array` and `json_group_object`. JSON5 input is accepted. Use `json_valid(x, 2)` to validate it explicitly.
 - Create populated tables with `CREATE TABLE AS SELECT`, use `VALUES` as a query or a derived table, and compare nullable expressions with `IS [NOT] DISTINCT FROM`.
 - Added `quote()`, multi-argument scalar `min` and `max`, and `sqlite_version()`. The latter reports the SQL compatibility target `3.54.1`. Use Cargo metadata for the Rust package version.

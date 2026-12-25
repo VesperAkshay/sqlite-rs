@@ -52,6 +52,14 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
             ));
         }
 
+        if let Some(sql) = stmt.original_sql.as_deref()
+            && (self.attached.active() || stmt.routed)
+        {
+            return self
+                .run_attached(sql, &stmt.params)?
+                .pop()
+                .ok_or_else(|| EngineError::Execution("empty statement".into()));
+        }
         if let Statement::Pragma { schema, name, arg } = &stmt.statement
             && name.eq_ignore_ascii_case("locking_mode")
         {
@@ -307,6 +315,13 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
     #[allow(clippy::too_many_lines)]
     pub fn execute(&mut self, sql: &str) -> Result<Vec<ExecutionResult>, EngineError> {
         let _scope = self.runtime.start(sql)?;
+        if self.attached.active() || super::attached::special(sql) {
+            return self.run_attached(sql, &[]);
+        }
+        self.local_batch(sql)
+    }
+    #[allow(clippy::too_many_lines)]
+    pub(super) fn local_batch(&mut self, sql: &str) -> Result<Vec<ExecutionResult>, EngineError> {
         #[cfg(feature = "write-profile")]
         let parse_started = std::time::Instant::now();
         let statements = parse_statements(sql)?;

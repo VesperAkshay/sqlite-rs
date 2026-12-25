@@ -347,13 +347,35 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> DeferredSession<'_, 
     /// upgrading a stale WAL snapshot on write.
     #[allow(clippy::too_many_lines)]
     pub fn execute(&mut self, sql: &str) -> Result<Vec<ExecutionResult>, EngineError> {
+        self.local_sql(sql, &[], &[])
+    }
+
+    pub(super) fn local_sql(
+        &mut self,
+        sql: &str,
+        params: &[Value],
+        inputs: &[super::attached::InputRows],
+    ) -> Result<Vec<ExecutionResult>, EngineError> {
         let _scope = self.runtime.start(sql)?;
         if !self.is_active() {
             return Err(EngineError::Execution(
                 "transaction already closed".to_owned(),
             ));
         }
-        let statements = parse_statements(sql)?;
+        let statements = if params.is_empty() {
+            parse_statements(sql)?
+        } else {
+            vec![crate::sql::parse_statement_for_prepare(sql)?.statement]
+        };
+        self.local_statements(statements, params, inputs)
+    }
+    #[allow(clippy::too_many_lines)]
+    pub(super) fn local_statements(
+        &mut self,
+        statements: Vec<Statement>,
+        params: &[Value],
+        inputs: &[super::attached::InputRows],
+    ) -> Result<Vec<ExecutionResult>, EngineError> {
         let mut results = Vec::with_capacity(statements.len());
         for stmt in statements {
             if !self.is_active() {
@@ -414,16 +436,17 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> DeferredSession<'_, 
                 ));
             }
             ActiveDeferredTx::access(&mut self.tx, self.schema, &stmt)?;
-            if let Statement::Insert {
-                with: None,
-                conflict_action: ConflictAction::Abort,
-                table,
-                alias: None,
-                columns,
-                source: InsertSource::Values(values),
-                on_conflict,
-                returning,
-            } = &stmt
+            if params.is_empty()
+                && let Statement::Insert {
+                    with: None,
+                    conflict_action: ConflictAction::Abort,
+                    table,
+                    alias: None,
+                    columns,
+                    source: InsertSource::Values(values),
+                    on_conflict,
+                    returning,
+                } = &stmt
                 && !self.foreign_keys_enabled
                 && !self.schema.catalog.has_triggers_on_table(table)
                 && on_conflict.is_empty()
@@ -485,7 +508,13 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> DeferredSession<'_, 
                 continue;
             }
 
-            let logical = PlanBuilder::build(stmt, &self.schema.catalog)?;
+            let logical = if inputs.is_empty() {
+                PlanBuilder::build(stmt, &self.schema.catalog)?
+            } else {
+                let mut catalog = self.schema.catalog.clone();
+                catalog.inputs = inputs.to_vec();
+                PlanBuilder::build(stmt, &catalog)?
+            };
             let physical = PhysicalPlanner::plan_with_stats(logical, &self.schema.stats);
             let outcome = match physical {
                 PhysicalPlan::TransactionControl(TxControlOp::Begin) => {
@@ -543,7 +572,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> DeferredSession<'_, 
                     self.session_counters,
                     &other,
                     &mut self.insert_ops,
-                    &[],
+                    params,
                     self.foreign_keys_enabled,
                 ) {
                     Ok(res) => res,

@@ -160,6 +160,8 @@ pub(crate) struct CompiledPreparedPlan {
 /// to prepare and hold multiple statements simultaneously across transactions and DDL boundaries.
 #[derive(Debug, Clone)]
 pub struct PreparedStatement {
+    pub(crate) original_sql: Option<String>,
+    pub(crate) routed: bool,
     pub(crate) db_id: u64,
     pub(crate) statement: Statement,
     pub(crate) params: Vec<Value>,
@@ -176,6 +178,8 @@ impl PreparedStatement {
         cached: Option<CompiledPreparedPlan>,
     ) -> Self {
         Self {
+            original_sql: None,
+            routed: false,
             db_id,
             statement,
             params: vec![Value::Null; parameter_count],

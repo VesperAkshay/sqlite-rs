@@ -19,7 +19,14 @@ pub(crate) fn lookup(name: &str) -> Option<&'static dyn TableValuedFn> {
         .find(|f| f.name().eq_ignore_ascii_case(name))
 }
 #[derive(Clone, Debug, PartialEq)]
+pub(crate) struct InputRows {
+    pub name: String,
+    pub columns: Vec<crate::schema::ColumnSchema>,
+    pub rows: std::sync::Arc<Vec<Vec<Value>>>,
+}
+#[derive(Clone, Debug, PartialEq)]
 pub struct Source {
+    pub(crate) data: Option<std::sync::Arc<Vec<Vec<Value>>>>,
     pub(crate) name: Option<String>,
     pub(crate) rows: Vec<Vec<Expr>>,
 }
@@ -30,6 +37,10 @@ impl Source {
         row: &[Value],
         params: &[Value],
     ) -> Result<Cursor, EngineError> {
+        if let Some(data) = &self.data {
+            let data = data.clone();
+            return Ok(Box::new((0..data.len()).map(move |i| Ok(data[i].clone()))));
+        }
         let eval = |expr: &Expr| eval_bound_expr_with_params(expr, cols, row, &[], &[], params);
         if let Some(name) = &self.name {
             let args = self.rows[0]

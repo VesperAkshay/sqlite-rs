@@ -24,6 +24,24 @@ pub type JournalReaderStream = (Box<dyn JournalReader>, u64);
 
 /// Persistence abstraction for a rollback journal.
 pub trait JournalStore {
+    /// Atomically unlink a prepared native group. Implementations must never
+    /// report failure after a successful unlink.
+    ///
+    /// # Errors
+    /// Fails if the group could not be committed.
+    fn commit_group(
+        &mut self,
+        marker: crate::SuperJournal,
+        extra: bool,
+    ) -> Result<(), JournalError> {
+        marker.commit(extra)?;
+        Ok(())
+    }
+    /// Native journal path when this store participates in file group commits.
+    fn native_path(&self) -> Option<&Path> {
+        None
+    }
+
     /// Returns `true` if a journal currently exists.
     ///
     /// # Errors
@@ -138,6 +156,9 @@ impl FileJournalStore {
 }
 
 impl JournalStore for FileJournalStore {
+    fn native_path(&self) -> Option<&Path> {
+        Some(self.path())
+    }
     fn exists(&self) -> Result<bool, JournalError> {
         Ok(self.path.exists())
     }

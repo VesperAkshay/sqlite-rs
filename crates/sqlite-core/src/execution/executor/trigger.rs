@@ -170,6 +170,10 @@ pub(super) fn fire_triggers<S: LockableStore + WritablePageStore, J: JournalStor
 
         for body_stmt in &tr.def.body {
             let substituted = substitute_stmt(body_stmt, table, old_row, new_row)?;
+            if catalog.connection_triggers.contains(&tr) {
+                catalog.pending_actions.borrow_mut().push(substituted);
+                continue;
+            }
             let logical = PlanBuilder::build(substituted, catalog)?;
             let physical = PhysicalPlanner::plan_with_stats(logical, &DatabaseStats::default());
             let mut body_ops: Vec<BtreeMutation> = Vec::new();

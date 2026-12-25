@@ -70,6 +70,7 @@ pub use bound_point::RowRef;
 pub(crate) use bound_write::BoundWrite;
 mod database;
 pub(crate) use bound_insert::BoundInsert;
+mod attached;
 mod ddl;
 mod dml;
 mod execute;

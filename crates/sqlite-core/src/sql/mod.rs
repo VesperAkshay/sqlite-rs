@@ -3,6 +3,7 @@
 pub mod ast;
 pub mod error;
 pub mod lexer;
+pub(crate) mod namespace;
 pub mod parser;
 
 pub use ast::{

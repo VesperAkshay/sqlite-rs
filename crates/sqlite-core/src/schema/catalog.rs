@@ -31,10 +31,13 @@ type RenameColumnOps = (
 /// Catalog of user tables and indexes stored in `sqlite_schema` (rooted at page 1).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Catalog {
+    pub(crate) inputs: Vec<crate::execution::tvf::InputRows>,
     tables: Vec<TableSchema>,
     indexes: Vec<IndexSchema>,
     views: Vec<ViewSchema>,
     triggers: Vec<TriggerSchema>,
+    pub(crate) connection_triggers: Vec<TriggerSchema>,
+    pub(crate) pending_actions: std::cell::RefCell<Vec<crate::sql::Statement>>,
     next_schema_rowid: i64,
     version: u64,
 }
@@ -220,10 +223,13 @@ impl Catalog {
         })?;
 
         Ok(Self {
+            inputs: Vec::new(),
             tables,
             indexes,
             views,
             triggers,
+            connection_triggers: Vec::new(),
+            pending_actions: std::cell::RefCell::default(),
             next_schema_rowid,
             version: 0,
         })
@@ -2217,6 +2223,7 @@ impl Catalog {
     ) -> Vec<&TriggerSchema> {
         self.triggers
             .iter()
+            .chain(&self.connection_triggers)
             .rev()
             .filter(|t| t.def.table.eq_ignore_ascii_case(table) && t.def.timing == timing)
             .collect()
@@ -2227,6 +2234,7 @@ impl Catalog {
     pub fn has_triggers_on_table(&self, table: &str) -> bool {
         self.triggers
             .iter()
+            .chain(&self.connection_triggers)
             .any(|t| t.def.table.eq_ignore_ascii_case(table))
     }
 

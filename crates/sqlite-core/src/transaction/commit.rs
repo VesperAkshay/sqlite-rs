@@ -19,11 +19,50 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> WriteTransaction<'_,
     /// Returns [`TransactionError`] on lock contention (`StorageError::Busy`),
     /// journal failure, or storage failure.
     pub fn commit(mut self) -> Result<TransactionState, TransactionError> {
-        self.commit_inner()
+        self.commit_inner(None)
+    }
+
+    pub(crate) fn rollback_participant(&self) -> bool {
+        !self.is_wal_mode
+            && (self.hot_journal_active
+                || !self.journaled_pages.is_empty()
+                || self.manager.pager.page_count() > self.initial_db_pages
+                || !self.manager.pager.dirty_pages().is_empty())
+    }
+    pub(crate) fn prepare_group(&mut self, path: &str) -> Result<(), TransactionError> {
+        self.commit_inner(Some(path))?;
+        Ok(())
+    }
+    // Past the group commit point, a failed child unlink must never let
+    // Drop roll back an already committed database.
+    pub(crate) fn unlink_group(
+        &mut self,
+        marker: sqlite_journal::SuperJournal,
+        extra: bool,
+    ) -> Result<(), TransactionError> {
+        self.manager.journal.commit_group(marker, extra)?;
+        Ok(())
+    }
+    pub(crate) fn finish_group(&mut self) {
+        self.state = TransactionState::Committed;
+        self.commit_phase = CommitPhase::Committed;
+        self.hot_journal_active = false;
+        if self.manager.journal.remove().is_err()
+            || self.manager.pager.record_committed_snapshot().is_err()
+        {
+            self.manager.pager.mark_unvalidated();
+        }
+        if self.manager.sync_mode.sync_dir_after_journal_delete() {
+            let _ = self.manager.journal.sync_dir();
+        }
+        let _ = self.manager.pager.store_mut().release_lock();
     }
 
     #[allow(clippy::too_many_lines)]
-    fn commit_inner(&mut self) -> Result<TransactionState, TransactionError> {
+    fn commit_inner(
+        &mut self,
+        super_path: Option<&str>,
+    ) -> Result<TransactionState, TransactionError> {
         if self.state != TransactionState::Active {
             return Err(TransactionError::NotActive(self.state));
         }
@@ -293,6 +332,13 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> WriteTransaction<'_,
         #[cfg(feature = "write-profile")]
         let jwrite1_ns = jwrite1_started.elapsed().as_nanos();
 
+        if let Some(path) = super_path {
+            let sentinel = 0x4000_0000_u32 / page_size + 1;
+            self.manager.journal.append(&sentinel.to_be_bytes())?;
+            self.manager
+                .journal
+                .append(&sqlite_journal::encode_super_journal_trailer(path))?;
+        }
         let sync_mode = self.manager.sync_mode;
         let sync_files = sync_mode.sync_files();
         #[cfg(feature = "write-profile")]
@@ -367,6 +413,9 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> WriteTransaction<'_,
         self.manager.io_stats.commits += 1;
         self.commit_phase = CommitPhase::DatabaseDurable;
 
+        if super_path.is_some() {
+            return Ok(self.state);
+        }
         // Phase 4: Delete rollback journal (commit complete), mark Committed BEFORE post-commit bookkeeping.
         #[cfg(feature = "write-profile")]
         let remove_started = Instant::now();

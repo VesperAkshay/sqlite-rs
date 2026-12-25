@@ -117,14 +117,19 @@ pub fn is_valid_super_journal_name(name: &str) -> bool {
         && bytes[n - 9..].iter().all(u8::is_ascii_hexdigit)
 }
 
+// SQLite adds plain C chars to an unsigned 32-bit accumulator. Use
+// the local ABI for writing, and accept either signedness on recovery.
+fn path_checksum(bytes: &[u8]) -> u32 {
+    bytes.iter().fold(0_u32, |acc, &b| {
+        acc.wrapping_add_signed(i32::from(std::ffi::c_char::from_ne_bytes([b])))
+    })
+}
 /// Encodes a SQLite super-journal trailer (`name || len: u32 || cksum: u32 || JOURNAL_MAGIC`).
 #[must_use]
 pub fn encode_super_journal_trailer(super_journal_name: &str) -> Vec<u8> {
     let name_bytes = super_journal_name.as_bytes();
     let len = u32::try_from(name_bytes.len()).unwrap_or(u32::MAX);
-    let cksum: u32 = name_bytes
-        .iter()
-        .fold(0_u32, |acc, &b| acc.wrapping_add(u32::from(b)));
+    let cksum = path_checksum(name_bytes);
 
     let mut out = Vec::with_capacity(name_bytes.len() + 16);
     out.extend_from_slice(name_bytes);
@@ -165,7 +170,11 @@ pub fn read_super_journal_trailer(journal_bytes: &[u8]) -> Option<String> {
     let actual_cksum: u32 = name_bytes
         .iter()
         .fold(0_u32, |acc, &b| acc.wrapping_add(u32::from(b)));
-    if actual_cksum != expected_cksum {
+    if actual_cksum != expected_cksum
+        && name_bytes.iter().fold(0_u32, |acc, &b| {
+            acc.wrapping_add_signed(i32::from(i8::from_ne_bytes([b])))
+        }) != expected_cksum
+    {
         return None;
     }
     let name = std::str::from_utf8(name_bytes).ok()?;

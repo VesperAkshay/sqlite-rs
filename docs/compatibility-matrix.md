@@ -25,7 +25,11 @@ This matrix reflects capabilities verified in the `sqlite-rs` development tree. 
 | JSON rows and groups | Implemented | `json_each` and `json_tree` expose eight result columns and accept a root path. Table functions can reference earlier tables. JSON aggregates support filtering and disk-backed grouping. JSON results nest directly in constructors. Concatenation and storage strip the JSON subtype. Use `json(text)` to restore it. See `phase43_json1.sqltest` and `phase43_json1.rs`. |
 | `CREATE TABLE AS SELECT`, `VALUES`, `IS [NOT] DISTINCT FROM` | Implemented | CTAS stores a plain table definition and copies query results in one transaction. VALUES columns are named `column1`, `column2`, etc. Wrap a final VALUES arm in a SELECT to sort or limit it. See `phase43_day1_sql.sqltest`. |
 | `quote`, `randomblob`, `sqlite_version`, scalar `min` and `max` | Implemented | Version reports the compatibility target `3.54.1`. Random bytes use platform entropy and respect `max_row_bytes`. Multi-argument extrema propagate NULL. Single-argument extrema remain aggregates. |
-| `ATTACH DATABASE` / `TEMP`, `VACUUM INTO`, Rust UDFs/collations | Not yet implemented | Outside the current text JSON scope. |
+| `TEMP` tables, indexes, views and triggers | SQL batches | Names resolve in temp, main, then attachment order. Use `CREATE INDEX temp.ix ON t(x)`. The pinned CLI rejects `CREATE TEMP INDEX`. TEMP views and triggers can reference other schemas. Cross-schema trigger actions run after the originating statement, so row-by-row timing and recursive trigger chains can differ. |
+| `ATTACH`, `DETACH`, `PRAGMA database_list` | SQL batches | Main uses slot 0, initialized temp uses 1, and attachments start at 2. The default limit is 10. A transaction may attach a database or detach an unused database. Active readers and writers block detach. See `phase44a_temp_attach.sqltest`. |
+| Cross-schema reads and writes | Partial | Use `Database::execute` with a complete SQL transaction, `query` or database-level prepared statements. Foreign inputs are materialized in memory before planning the local query. Separate Rust transaction and read-session APIs remain single-schema. |
+| Atomic commit across files | Native DELETE mode | Two or more modified rollback databases share a super-journal. WAL files and virtual stores commit independently. See `phase44a_attach_superjournal.rs`. |
+| `VACUUM INTO`, Rust UDFs/collations | Not yet implemented | Outside the current scope. |
 
 ## Query Execution, Prepared Statements & Optimization
 

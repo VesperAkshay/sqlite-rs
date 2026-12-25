@@ -1,0 +1,148 @@
+# Each oracle case gets a fresh connection. Use distinct names for TEMP objects.
+setup persistent {
+    CREATE TABLE sample(n INTEGER);
+    INSERT INTO sample VALUES(1);
+}
+
+test list_connections {
+    ATTACH ':memory:' AS second;
+    CREATE TEMP TABLE init_temp(x);
+    SELECT seq,name FROM pragma_database_list ORDER BY seq;
+} expect {
+    0|main
+    1|temp
+    2|second
+}
+test shadow {
+    CREATE TEMP TABLE sample(x TEXT);
+    INSERT INTO sample VALUES('shadow');
+    SELECT sample.x, m.n FROM sample JOIN main.sample m ON 1;
+} expect {
+    shadow|1
+}
+test table_info {
+    CREATE TEMPORARY TABLE info(x INTEGER);
+    PRAGMA temp.table_info(info);
+} expect {
+    0|x|INTEGER|0|NULL|0
+}
+test catalog {
+    CREATE TABLE temp.entries(id INT);
+    CREATE INDEX temp.entries_idx ON entries(id);
+    CREATE TEMP VIEW listed AS SELECT * FROM entries;
+    SELECT type,name FROM sqlite_temp_master WHERE name IN ('entries','entries_idx','listed') ORDER BY name;
+} expect {
+    table|entries
+    index|entries_idx
+    view|listed
+}
+test temp_trigger {
+    CREATE TEMP TABLE audit(n);
+    CREATE TEMP TRIGGER tr AFTER INSERT ON main.sample BEGIN INSERT INTO audit VALUES(NEW.n); END;
+    INSERT INTO main.sample VALUES(6);
+    SELECT * FROM audit;
+} expect {
+    6
+}
+test temp_view {
+    ATTACH ':memory:' AS data;
+    CREATE TABLE data.numbers(x);
+    INSERT INTO data.numbers VALUES(4);
+    CREATE TEMP VIEW all_data AS SELECT n,x FROM main.sample JOIN data.numbers ON n=1;
+    SELECT * FROM all_data;
+} expect {
+    1|4
+}
+test cross_dml {
+    ATTACH DATABASE ':memory:' AS aux;
+    CREATE TABLE aux.t(x);
+    INSERT INTO aux.t SELECT n FROM main.sample;
+    UPDATE aux.t SET x=x+1;
+    DELETE FROM aux.t WHERE x>3;
+    SELECT aux.t.x,main.sample.n FROM aux.t JOIN main.sample ON sample.n+1=t.x;
+} expect {
+    2|1
+}
+test rollback_all {
+    ATTACH '' AS other;
+    CREATE TABLE other.log(x);
+    CREATE TEMP TABLE tmp(x);
+    BEGIN;
+    SAVEPOINT s;
+    INSERT INTO other.log VALUES(3);
+    INSERT INTO main.sample VALUES(3);
+    INSERT INTO tmp VALUES(3);
+    ROLLBACK TO s;
+    RELEASE s;
+    COMMIT;
+    SELECT (SELECT count(*) FROM other.log),(SELECT count(*) FROM tmp),(SELECT count(*) FROM main.sample WHERE n=3);
+} expect {
+    0|0|0
+}
+test detach {
+    ATTACH ':memory:' AS remove_me;
+    DETACH DATABASE remove_me;
+    SELECT count(*) FROM main.sample;
+} expect {
+    2
+}
+test in_transaction {
+    BEGIN;
+    ATTACH ':memory:' AS transient;
+    DETACH transient;
+    COMMIT;
+    SELECT 1;
+} expect {
+    1
+}
+test duplicate {
+    ATTACH ':memory:' AS dup;
+    ATTACH ':memory:' AS DUP;
+} expect error
+test reserved {
+    ATTACH ':memory:' AS main;
+} expect error
+test reserved_temp {
+    ATTACH ':memory:' AS temp;
+} expect error
+test cannot_detach {
+    DETACH main;
+} expect error
+test missing {
+    DETACH missing;
+} expect error
+test bad_view {
+    ATTACH ':memory:' AS foreign_db;
+    CREATE VIEW main.invalid AS SELECT * FROM foreign_db.t;
+} expect error
+test bad_trigger {
+    CREATE TRIGGER main.invalid_tr AFTER INSERT ON main.sample BEGIN SELECT * FROM temp.sample; END;
+} expect error
+test bad_index {
+    CREATE TEMP INDEX bad ON sample(n);
+} expect error
+
+test same_name {
+    ATTACH ':memory:' AS joined;
+    CREATE TABLE joined.sample(n);
+    INSERT INTO joined.sample VALUES(11);
+    SELECT main.sample.n,joined.sample.n FROM main.sample JOIN joined.sample ON main.sample.n+10=joined.sample.n;
+} expect {
+    1|11
+}
+test cte {
+    ATTACH ':memory:' AS cte_db;
+    CREATE TABLE cte_db.numbers(n);
+    INSERT INTO cte_db.numbers VALUES(12);
+    WITH c AS (SELECT n FROM cte_db.numbers) SELECT c.n,m.n FROM c JOIN main.sample AS m ON m.n+11=c.n;
+} expect {
+    12|1
+}
+test locked_detach {
+    ATTACH ':memory:' AS busy;
+    CREATE TABLE busy.items(v);
+    BEGIN;
+    SELECT * FROM busy.items;
+    DETACH busy;
+    ROLLBACK;
+} expect error

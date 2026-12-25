@@ -2174,6 +2174,7 @@ fn source_columns(qualifier: &str, schema: &TableSchema, source: &TableSource) -
     cols
 }
 
+#[allow(clippy::too_many_lines)]
 fn resolve_table_ref(
     table_ref: TableRef,
     subquery_idx: usize,
@@ -2213,7 +2214,11 @@ fn resolve_table_ref(
                 synthesized_table_schema(&qualifier, cols),
                 Vec::new(),
                 qualifier,
-                TableSource::Rows(crate::execution::tvf::Source { name, rows }),
+                TableSource::Rows(crate::execution::tvf::Source {
+                    name,
+                    rows,
+                    data: None,
+                }),
             ))
         }
         TableRef::Table { name, alias } => {
@@ -2229,6 +2234,19 @@ fn resolve_table_ref(
                     Vec::new(),
                     qualifier,
                     TableSource::Cte(cte.name.clone()),
+                ));
+            }
+            if let Some(input) = catalog.inputs.iter().find(|v| v.name == name) {
+                let qualifier = alias.unwrap_or(name);
+                return Ok((
+                    synthesized_table_schema(&qualifier, input.columns.clone()),
+                    vec![],
+                    qualifier,
+                    TableSource::Rows(crate::execution::tvf::Source {
+                        name: None,
+                        rows: vec![],
+                        data: Some(input.rows.clone()),
+                    }),
                 ));
             }
             if let Ok(schema) = resolve_readable_table(&name, catalog) {
@@ -2266,7 +2284,7 @@ fn resolve_table_ref(
     }
 }
 
-fn infer_projected_column_schema(
+pub(crate) fn infer_projected_column_schema(
     proj: &ProjectedColumn,
     bound_columns: &[BoundColumn],
 ) -> ColumnSchema {

@@ -2,6 +2,8 @@
 #![forbid(unsafe_code)]
 
 mod error;
+mod group;
+pub use group::SuperJournal;
 mod header;
 mod journal;
 mod record;
