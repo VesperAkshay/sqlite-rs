@@ -2,20 +2,32 @@
 
 All notable changes to `sqlite-rs` are documented in this file.
 
-## [Unreleased]
+## [0.11.0] - 2026-12-25
 
-- Export compact snapshots with `VACUUM [schema] INTO expr`, including bound filenames and read-only WAL sources. Copy committed pages between connections with `Database::backup_to` and `Backup::step`.
-- Read and patch fixed-size TEXT and BLOB fields with `open_blob`. Explicit transaction handles support rollback. Call `Blob::close` to observe standalone commit errors.
-- Added signed `cache_size` round trips and `page_size` changes on new databases and rollback-mode rebuilds. Format 3 headers now identify SQLite 3.54.1.
-- View `RETURNING` uses proposed values for inserts and updates and original values for deletes. Generated columns and index definitions reject volatile functions. Date/time checks run when the expression is evaluated.
+### Upgrade / API Notes
 
+- Assignments to `secure_delete`, `case_sensitive_like`, `ignore_check_constraints`, `cache_spill`, `trusted_schema` and `mmap_size` now return an error. Earlier versions silently ignored these assignments. Their getters still return no rows. Review startup PRAGMAs before upgrading.
+- `Limits::max_attached` defaults to ten attached databases. Add this field to exhaustive `Limits` literals or use `..Limits::default()`.
+- `Database::backup_to` returns a `Backup`. Call `step(n)` until `BackupStep::Done`. Dropping an unfinished copy leaves the destination unchanged. Staging can use as much memory as the source database.
+- `Database::open_blob` and `Transaction::open_blob` return a fixed-length `Blob` for TEXT or BLOB data. Pass `true` for read-only access. Use `Blob::close` to catch standalone commit errors. Byte writes bypass CHECK constraints and triggers.
 
-- Added connection-local `TEMP` objects, `ATTACH` and `DETACH`, qualified names, and schema-specific PRAGMAs. The default attachment limit is ten. Set `Limits::max_attached` to change it.
-- SQL transactions and savepoints can span databases. Transactions that modify multiple native rollback-journal files use a SQLite-compatible super-journal. WAL commits remain independent across files. See [storage format](docs/storage-format.md#multi-file-commits).
+### JSON and everyday SQL (Phase 4.3)
 
-- Query text JSON with `json_each` and `json_tree`, including correlated joins. Read nested fields with `->` and `->>`, edit documents, apply merge patches, and aggregate rows with `json_group_array` and `json_group_object`. JSON5 input is accepted. Use `json_valid(x, 2)` to validate it explicitly.
-- Create populated tables with `CREATE TABLE AS SELECT`, use `VALUES` as a query or a derived table, and compare nullable expressions with `IS [NOT] DISTINCT FROM`.
-- Added `quote()`, multi-argument scalar `min` and `max`, and `sqlite_version()`. The latter reports the SQL compatibility target `3.54.1`. Use Cargo metadata for the Rust package version.
+- Query text JSON1 with `json_each` and `json_tree`, including correlated joins. Both use the internal `TableValuedFn` interface. Extract values with `->` and `->>`, edit and merge documents, and aggregate rows with `json_group_array` and `json_group_object`. JSON5 input is accepted. Use `json_valid(x, 2)` to validate it explicitly. Binary JSONB remains unsupported.
+- Create populated tables with `CREATE TABLE AS SELECT`, use `VALUES` as a query or derived table, and compare nullable expressions with `IS [NOT] DISTINCT FROM`.
+- Added `quote()`, multi-argument scalar `min` and `max`, and `sqlite_version()`. The latter reports the SQLite compatibility target `3.54.1`. Cargo metadata provides the Rust package version.
+
+### Temporary and attached databases (Phase 4.4a)
+
+- Create connection-local `TEMP` objects, use `ATTACH` and `DETACH`, qualify object names and run schema-specific PRAGMAs.
+- SQL transactions and savepoints can span databases. Multiple native rollback-journal files use a Format 3 [super-journal](docs/storage-format.md#multi-file-commits) for atomic commits. WAL commits remain independent across files.
+
+### Snapshots, incremental I/O and compatibility (Phase 4.4b)
+
+- Export compact snapshots with `VACUUM [schema] INTO expr`, including bound filenames and read-only WAL sources. Online backups read committed WAL frames and restart when the source changes.
+- Read and patch BLOB fragments across overflow pages, reopen a handle on another row and roll back changes in a Rust transaction.
+- `cache_size` preserves signed page and KiB settings. Change `page_size` before creating tables or during a rollback-mode disk rebuild. Header bytes 96–99 now record SQLite version number `3054001`.
+- On views with `INSTEAD OF` triggers, `RETURNING` uses proposed values for inserts and updates and original values for deletes. Generated columns and indexes reject volatile functions. Clock-dependent date/time calls fail when evaluated in schema expressions.
 
 ## [0.10.0] - 2026-12-24
 
@@ -45,7 +57,6 @@ All notable changes to `sqlite-rs` are documented in this file.
 - Reuse Windows lock and WAL handles with snapshot validation. Cache AUTOINCREMENT metadata and reuse prepared insert buffers.
 - Cache covering lookup projections, filter hash matches before copying rows, reuse indexed join scratch space and move UPDATE rows into the mutation batch.
 - In-transaction point reads took 1.02–1.04 µs per query in the [Windows benchmarks](benchmarks/baseline-v0.9.0.md).
-
 
 ### API and packaging
 

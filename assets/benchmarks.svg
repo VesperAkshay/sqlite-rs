@@ -1,57 +1,57 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 462" width="1120" height="462" role="img" aria-labelledby="title desc">
-  <title id="title">sqlite-rs v0.10.0 · WAL + NORMAL</title>
+  <title id="title">sqlite-rs v0.11.0 · WAL + NORMAL</title>
   <desc id="desc">Elapsed time relative to the SQLite 3.54.1 C API on Windows. Shorter bars are faster. The dashed line marks equal times.</desc>
   <g font-family="Arial, sans-serif" font-size="17" fill="#fafafa">
   <rect width="1120" height="462" fill="#101013" rx="16"/>
   <rect x="36" y="30" width="6" height="26" rx="3" fill="#fa6948"/>
-  <text x="56" y="51" font-size="24" font-weight="bold">sqlite-rs v0.10.0</text>
+  <text x="56" y="51" font-size="24" font-weight="bold">sqlite-rs v0.11.0</text>
   <text x="1082" y="49" text-anchor="end" font-family="Consolas, monospace" font-weight="bold">WAL + NORMAL  /  normal locking  /  Windows x86-64</text>
   <text x="36" y="85" font-size="15" fill="#b4b4bd">Elapsed time relative to the SQLite 3.54.1 C API · Lower is faster</text>
   <text x="1082" y="85" text-anchor="end" font-size="15" fill="#b4b4bd">Median of six runs</text>
-  <path stroke="#36363f" d="M36 105H1084 M36 412H1084 M340 126V401 M596 126V401 M724 126V401 M852 126V401 M980 126V401"/>
+  <path stroke="#36363f" d="M36 105H1084 M36 412H1084 M340 126V401 M500 126V401 M660 126V401 M820 126V401 M980 126V401"/>
   <g text-anchor="middle">
-    <text x="468" y="128" font-size="15" fill="#b4b4bd">1× parity</text>
-    <text x="596" y="128" font-size="15" fill="#b4b4bd">2×</text>
-    <text x="724" y="128" font-size="15" fill="#b4b4bd">3×</text>
-    <text x="852" y="128" font-size="15" fill="#b4b4bd">4×</text>
-    <text x="980" y="128" font-size="15" fill="#b4b4bd">5×</text>
+    <text x="420" y="128" font-size="15" fill="#b4b4bd">1× parity</text>
+    <text x="500" y="128" font-size="15" fill="#b4b4bd">2×</text>
+    <text x="660" y="128" font-size="15" fill="#b4b4bd">4×</text>
+    <text x="820" y="128" font-size="15" fill="#b4b4bd">6×</text>
+    <text x="980" y="128" font-size="15" fill="#b4b4bd">8×</text>
   </g>
   <g transform="translate(0 156)">
     <text x="36" y="6">GROUP BY</text>
-    <rect x="340" y="-8" width="73.1" height="16" rx="4" fill="#53cfac"/>
-    <text x="1082" y="6" text-anchor="end" font-family="Consolas, monospace" font-weight="bold">0.57×</text>
+    <rect x="340" y="-8" width="51.6" height="16" rx="4" fill="#53cfac"/>
+    <text x="1082" y="6" text-anchor="end" font-family="Consolas, monospace" font-weight="bold">0.64×</text>
   </g>
   <g transform="translate(0 194)">
     <text x="36" y="6">Insert 2,000 rows · no indexes</text>
-    <rect x="340" y="-8" width="158.1" height="16" rx="4" fill="#f66a47"/>
-    <text x="1082" y="6" text-anchor="end" font-family="Consolas, monospace" font-weight="bold">1.24×</text>
+    <rect x="340" y="-8" width="57.4" height="16" rx="4" fill="#53cfac"/>
+    <text x="1082" y="6" text-anchor="end" font-family="Consolas, monospace" font-weight="bold">0.72×</text>
   </g>
   <g transform="translate(0 232)">
     <text x="36" y="6">Point reads · lending</text>
-    <rect x="340" y="-8" width="183.9" height="16" rx="4" fill="#f66a47"/>
-    <text x="1082" y="6" text-anchor="end" font-family="Consolas, monospace" font-weight="bold">1.44×</text>
+    <rect x="340" y="-8" width="95.1" height="16" rx="4" fill="#f66a47"/>
+    <text x="1082" y="6" text-anchor="end" font-family="Consolas, monospace" font-weight="bold">1.19×</text>
   </g>
   <g transform="translate(0 270)">
     <text x="36" y="6">Point reads · owned</text>
-    <rect x="340" y="-8" width="236.8" height="16" rx="4" fill="#f66a47"/>
-    <text x="1082" y="6" text-anchor="end" font-family="Consolas, monospace" font-weight="bold">1.85×</text>
+    <rect x="340" y="-8" width="129.1" height="16" rx="4" fill="#f66a47"/>
+    <text x="1082" y="6" text-anchor="end" font-family="Consolas, monospace" font-weight="bold">1.61×</text>
   </g>
   <g transform="translate(0 308)">
     <text x="36" y="6">Indexed join</text>
-    <rect x="340" y="-8" width="512.0" height="16" rx="4" fill="#f66a47"/>
-    <text x="1082" y="6" text-anchor="end" font-family="Consolas, monospace" font-weight="bold">4.00×</text>
+    <rect x="340" y="-8" width="480.0" height="16" rx="4" fill="#f66a47"/>
+    <text x="1082" y="6" text-anchor="end" font-family="Consolas, monospace" font-weight="bold">6.00×</text>
   </g>
   <g transform="translate(0 346)">
     <text x="36" y="6">Update 500 rows · indexed</text>
-    <rect x="340" y="-8" width="350.1" height="16" rx="4" fill="#f66a47"/>
-    <text x="1082" y="6" text-anchor="end" font-family="Consolas, monospace" font-weight="bold">2.74×</text>
+    <rect x="340" y="-8" width="216.4" height="16" rx="4" fill="#f66a47"/>
+    <text x="1082" y="6" text-anchor="end" font-family="Consolas, monospace" font-weight="bold">2.70×</text>
   </g>
   <g transform="translate(0 384)">
     <text x="36" y="6">Point reads · autocommit</text>
-    <rect x="340" y="-8" width="537.6" height="16" rx="4" fill="#f66a47"/>
-    <text x="1082" y="6" text-anchor="end" font-family="Consolas, monospace" font-weight="bold">4.20×</text>
+    <rect x="340" y="-8" width="398.9" height="16" rx="4" fill="#f66a47"/>
+    <text x="1082" y="6" text-anchor="end" font-family="Consolas, monospace" font-weight="bold">4.99×</text>
   </g>
-  <path d="M468 137V401" stroke="#eeeef0" stroke-dasharray="4 4"/>
-  <text x="36" y="443" font-size="15" fill="#b4b4bd">1,000 reads in one transaction · 0.9010 ms owned · 0.6995 ms lending · 0.4870 ms SQLite C API. Autocommit uses 200 reads.</text>
+  <path d="M420 137V401" stroke="#eeeef0" stroke-dasharray="4 4"/>
+  <text x="36" y="443" font-size="15" fill="#b4b4bd">1,000 reads in one transaction · 0.7745 ms owned · 0.5705 ms lending · 0.4800 ms SQLite C API. Autocommit uses 200 reads.</text>
   </g>
 </svg>

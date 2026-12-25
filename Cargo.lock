@@ -4,14 +4,14 @@ version = 4
 
 [[package]]
 name = "sqlite-rs-cli"
-version = "0.11.0-dev"
+version = "0.11.0"
 dependencies = [
  "sqlite-rs-core",
 ]
 
 [[package]]
 name = "sqlite-rs-core"
-version = "0.11.0-dev"
+version = "0.11.0"
 dependencies = [
  "sqlite-rs-journal",
  "sqlite-rs-pager",
@@ -21,7 +21,7 @@ dependencies = [
 
 [[package]]
 name = "sqlite-rs-journal"
-version = "0.11.0-dev"
+version = "0.11.0"
 dependencies = [
  "sqlite-rs-storage",
  "sqlite-rs-types",
@@ -29,18 +29,8 @@ dependencies = [
 
 [[package]]
 name = "sqlite-rs-pager"
-version = "0.11.0-dev"
+version = "0.11.0"
 dependencies = [
- "sqlite-rs-journal",
- "sqlite-rs-storage",
- "sqlite-rs-types",
-]
-
-[[package]]
-name = "sqlite-sim"
-version = "0.11.0-dev"
-dependencies = [
- "sqlite-rs-core",
  "sqlite-rs-journal",
  "sqlite-rs-storage",
  "sqlite-rs-types",
@@ -48,11 +38,21 @@ dependencies = [
 
 [[package]]
 name = "sqlite-rs-storage"
-version = "0.11.0-dev"
+version = "0.11.0"
 dependencies = [
  "sqlite-rs-types",
 ]
 
 [[package]]
 name = "sqlite-rs-types"
-version = "0.11.0-dev"
+version = "0.11.0"
+
+[[package]]
+name = "sqlite-sim"
+version = "0.11.0"
+dependencies = [
+ "sqlite-rs-core",
+ "sqlite-rs-journal",
+ "sqlite-rs-storage",
+ "sqlite-rs-types",
+]

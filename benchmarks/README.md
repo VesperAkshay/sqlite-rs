@@ -2,7 +2,7 @@
 
 Reproducible performance suite comparing `sqlite-rs` against the SQLite 3.54.1 reference engine across writes, prepared statements, sequential scans, indexed lookups, joins, and aggregations under equivalent `DELETE` journal + `synchronous = FULL` durability semantics.
 
-See the [v0.9.0 Windows baseline](baseline-v0.9.0.md) for the three current scorecards against SQLite 3.54.1 and the synthetic TPC-H subset.
+See the [v0.11.0 Windows baseline](baseline-v0.11.0.md) for paired v0.10.0 and v0.11.0 measurements against SQLite 3.54.1, lending reads, exclusive locking and the synthetic TPC-H subset.
 
 ## Running the suite
 

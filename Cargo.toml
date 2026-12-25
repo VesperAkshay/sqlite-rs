@@ -11,7 +11,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.11.0-dev"
+version = "0.11.0"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT"
@@ -20,11 +20,11 @@ homepage = "https://github.com/VesperAkshay/sqlite-rs#readme"
 keywords = ["sqlite", "database", "sql", "btree", "embedded"]
 
 [workspace.dependencies]
-sqlite-types = { package = "sqlite-rs-types", version = "0.11.0-dev", path = "crates/sqlite-types" }
-sqlite-storage = { package = "sqlite-rs-storage", version = "0.11.0-dev", path = "crates/sqlite-storage" }
-sqlite-journal = { package = "sqlite-rs-journal", version = "0.11.0-dev", path = "crates/sqlite-journal" }
-sqlite-pager = { package = "sqlite-rs-pager", version = "0.11.0-dev", path = "crates/sqlite-pager" }
-sqlite-core = { package = "sqlite-rs-core", version = "0.11.0-dev", path = "crates/sqlite-core" }
+sqlite-types = { package = "sqlite-rs-types", version = "0.11.0", path = "crates/sqlite-types" }
+sqlite-storage = { package = "sqlite-rs-storage", version = "0.11.0", path = "crates/sqlite-storage" }
+sqlite-journal = { package = "sqlite-rs-journal", version = "0.11.0", path = "crates/sqlite-journal" }
+sqlite-pager = { package = "sqlite-rs-pager", version = "0.11.0", path = "crates/sqlite-pager" }
+sqlite-core = { package = "sqlite-rs-core", version = "0.11.0", path = "crates/sqlite-core" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
