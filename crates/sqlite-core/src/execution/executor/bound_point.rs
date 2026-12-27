@@ -123,6 +123,14 @@ impl BoundPoint {
                 *last = stats;
                 return Ok(());
             }
+            Some(value @ Value::Integer(_))
+                if matches!(
+                    self.affinity,
+                    Affinity::Integer | Affinity::Numeric | Affinity::Blob
+                ) =>
+            {
+                value
+            }
             Some(value @ Value::Blob(_)) => value,
             Some(value @ Value::Text(_))
                 if matches!(self.affinity, Affinity::Text | Affinity::Blob) =>

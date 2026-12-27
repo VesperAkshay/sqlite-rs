@@ -304,7 +304,7 @@ impl BoundWrite {
             }
         });
         if used > 0
-            && let Err(err) = tx.execute_mutations(&self.ops[..used])
+            && let Err(err) = tx.apply_bound_mutations(&self.ops[..used])
         {
             return Some(Err(err.into()));
         }

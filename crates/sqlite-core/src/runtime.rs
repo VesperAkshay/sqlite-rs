@@ -52,6 +52,12 @@ type Handler = Arc<Mutex<dyn FnMut() -> bool + Send>>;
 pub(crate) struct Runtime {
     pub limits: Limits,
     pub interrupt: InterruptHandle,
+    // One optional pointer for all callbacks, including on cursor capture.
+    pub callbacks: Option<Arc<Callbacks>>,
+}
+#[derive(Clone, Default)]
+pub(crate) struct Callbacks {
+    pub extensions: crate::udf::Extensions,
     pub hooks: Option<Arc<dyn sqlite_storage::PlatformHooks>>,
     pub progress: Option<(usize, Handler)>,
 }
@@ -65,6 +71,13 @@ impl Drop for Scope {
     }
 }
 impl Runtime {
+    pub fn callbacks_mut(&mut self) -> &mut Callbacks {
+        Arc::make_mut(self.callbacks.get_or_insert_with(Arc::default))
+    }
+    fn progress(&self) -> Option<&(usize, Handler)> {
+        self.callbacks.as_ref()?.progress.as_ref()
+    }
+
     pub fn enter(&self) -> Scope {
         Scope(ACTIVE.replace(Some((self.clone(), 0))))
     }
@@ -95,7 +108,7 @@ pub(crate) fn tick() -> Result<(), EngineError> {
         if rt.interrupt.0.load(Ordering::Relaxed) && rt.interrupt.0.swap(false, Ordering::AcqRel) {
             return Err(EngineError::Interrupt);
         }
-        if let Some((interval, callback)) = &rt.progress {
+        if let Some((interval, callback)) = rt.progress() {
             *n += 1;
             if *n >= *interval {
                 *n = 0;
@@ -126,7 +139,10 @@ pub(crate) fn row(values: &[Value]) -> Result<(), EngineError> {
     Ok(())
 }
 pub(crate) fn hooks<T>(f: impl FnOnce(&dyn sqlite_storage::PlatformHooks) -> T) -> T {
-    let hook = ACTIVE.with_borrow(|v| v.as_ref().and_then(|x| x.0.hooks.clone()));
+    let hook = ACTIVE.with_borrow(|v| {
+        v.as_ref()
+            .and_then(|x| x.0.callbacks.as_ref()?.hooks.clone())
+    });
     f(hook.as_deref().unwrap_or(&sqlite_storage::StdPlatformHooks))
 }
 
@@ -157,7 +173,7 @@ impl Poll {
     pub fn new() -> Self {
         ACTIVE.with_borrow(|active| {
             let rt = active.as_ref().map(|v| &v.0);
-            let progress = rt.is_some_and(|r| r.progress.is_some());
+            let progress = rt.is_some_and(|r| r.progress().is_some());
             Self {
                 mask: if progress { 0 } else { 63 },
                 step: 0,
@@ -180,4 +196,8 @@ impl Poll {
         }
         Ok(())
     }
+}
+
+pub(crate) fn extensions<T>(f: impl FnOnce(&crate::udf::Extensions) -> Option<T>) -> Option<T> {
+    ACTIVE.with_borrow(|v| f(&v.as_ref()?.0.callbacks.as_ref()?.extensions))
 }

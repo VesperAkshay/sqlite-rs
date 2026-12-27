@@ -73,6 +73,8 @@ pub mod backup;
 #[path = "../../blob.rs"]
 pub mod blob;
 mod database;
+#[path = "../../udf.rs"]
+pub mod udf;
 pub(crate) use bound_insert::BoundInsert;
 mod attached;
 mod ddl;

@@ -387,16 +387,31 @@ impl Catalog {
         if name.to_ascii_lowercase().starts_with("sqlite_") {
             return Err(SchemaError::ReservedTableName(name));
         }
-        self.create_table_inner(
-            tx,
-            name,
-            columns,
-            constraints,
-            strict,
-            without_rowid,
-            raw_sql,
-            true,
-        )
+        let pos = self.tables.len();
+        let autoincrement = self
+            .create_table_inner(
+                tx,
+                name,
+                columns,
+                constraints,
+                strict,
+                without_rowid,
+                raw_sql,
+                true,
+            )?
+            .has_autoincrement();
+        // SQLite creates the sequence table with the first AUTOINCREMENT table.
+        // It must be visible to later statements in this very transaction.
+        if autoincrement && self.get_table("sqlite_sequence").is_none() {
+            let sql = "CREATE TABLE sqlite_sequence(name,seq)";
+            let crate::sql::Statement::CreateTable { name, columns, .. } =
+                crate::sql::parse_statement(sql)?
+            else {
+                unreachable!()
+            };
+            self.create_table_inner(tx, name, columns, vec![], false, false, sql.into(), true)?;
+        }
+        Ok(&self.tables[pos])
     }
 
     /// Creates a table inside a shadow `VACUUM` rebuild database, preserving `sqlite_*`

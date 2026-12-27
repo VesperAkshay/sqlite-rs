@@ -378,7 +378,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
         n_steps: usize,
         callback: impl FnMut() -> bool + Send + 'static,
     ) {
-        self.runtime.progress = if n_steps == 0 {
+        self.runtime.callbacks_mut().progress = if n_steps == 0 {
             None
         } else {
             Some((
@@ -389,7 +389,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
     }
     /// Remove the progress callback.
     pub fn clear_progress_handler(&mut self) {
-        self.runtime.progress = None;
+        self.runtime.callbacks_mut().progress = None;
     }
     /// Read connection budgets.
     #[must_use]
@@ -404,7 +404,7 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
     /// Select connection time and random services.
     pub fn set_platform_hooks(&mut self, hooks: std::sync::Arc<dyn sqlite_storage::PlatformHooks>) {
         self.tx_manager.set_platform_hooks(hooks.clone());
-        self.runtime.hooks = Some(hooks);
+        self.runtime.callbacks_mut().hooks = Some(hooks);
     }
 
     /// Copies a single committed snapshot including pages visible in the WAL.
@@ -462,9 +462,19 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
     }
 
     fn from_tx_manager(mut tx_manager: TransactionManager<S, J>) -> Result<Self, EngineError> {
-        let catalog = Catalog::load(&mut tx_manager)?;
-        let stats = catalog.load_stats(&mut tx_manager)?;
-        let loaded_schema_cookie = tx_manager.pager().current_schema_cookie();
+        // Defer schema resolution until callers can register file-specific collations.
+        let (catalog, stats, loaded_schema_cookie) = match Catalog::load(&mut tx_manager) {
+            Ok(cat) => {
+                let stats = cat.load_stats(&mut tx_manager)?;
+                (cat, stats, tx_manager.pager().current_schema_cookie())
+            }
+            Err(crate::SchemaError::InvalidIndexDefinition(msg))
+                if msg.starts_with("no such collation sequence:") =>
+            {
+                (Catalog::default(), DatabaseStats::default(), None)
+            }
+            Err(e) => return Err(e.into()),
+        };
         Ok(Self {
             default_mode: LockMode::Normal,
             runtime: crate::runtime::Runtime::default(),

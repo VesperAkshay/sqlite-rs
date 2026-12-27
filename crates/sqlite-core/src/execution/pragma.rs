@@ -950,16 +950,17 @@ fn handle_index_info_pragma<R: PragmaStoreReader>(
                 };
                 if xinfo {
                     let coll_name = match col.collation {
-                        sqlite_types::Collation::Binary => "BINARY",
-                        sqlite_types::Collation::NoCase => "NOCASE",
-                        sqlite_types::Collation::Rtrim => "RTRIM",
+                        sqlite_types::Collation::Binary => "BINARY".to_owned(),
+                        sqlite_types::Collation::NoCase => "NOCASE".to_owned(),
+                        sqlite_types::Collation::Rtrim => "RTRIM".to_owned(),
+                        sqlite_types::Collation::Custom(id) => crate::udf::collation_name(id),
                     };
                     vec![
                         Value::Integer(i64::try_from(seqno).unwrap_or(i64::MAX)),
                         cid,
                         name,
                         Value::Integer(i64::from(u8::from(col.descending))),
-                        Value::Text(coll_name.to_owned()),
+                        Value::Text(coll_name),
                         Value::Integer(1),
                     ]
                 } else {
@@ -998,16 +999,17 @@ fn handle_index_info_pragma<R: PragmaStoreReader>(
                         .copied()
                         .unwrap_or(sqlite_types::Collation::Binary)
                     {
-                        sqlite_types::Collation::Binary => "BINARY",
-                        sqlite_types::Collation::NoCase => "NOCASE",
-                        sqlite_types::Collation::Rtrim => "RTRIM",
+                        sqlite_types::Collation::Binary => "BINARY".to_owned(),
+                        sqlite_types::Collation::NoCase => "NOCASE".to_owned(),
+                        sqlite_types::Collation::Rtrim => "RTRIM".to_owned(),
+                        sqlite_types::Collation::Custom(id) => crate::udf::collation_name(id),
                     };
                     rows.push(vec![
                         Value::Integer(i64::try_from(base_seq + offset).unwrap_or(i64::MAX)),
                         Value::Integer(i64::try_from(pk_col_idx).unwrap_or(i64::MAX)),
                         Value::Text(table.columns[pk_col_idx].name.clone()),
                         Value::Integer(desc),
-                        Value::Text(coll_name.to_owned()),
+                        Value::Text(coll_name),
                         Value::Integer(0),
                     ]);
                 }
@@ -1075,16 +1077,17 @@ fn handle_index_info_pragma<R: PragmaStoreReader>(
                     .copied()
                     .unwrap_or(col.collation)
                 {
-                    sqlite_types::Collation::Binary => "BINARY",
-                    sqlite_types::Collation::NoCase => "NOCASE",
-                    sqlite_types::Collation::Rtrim => "RTRIM",
+                    sqlite_types::Collation::Binary => "BINARY".to_owned(),
+                    sqlite_types::Collation::NoCase => "NOCASE".to_owned(),
+                    sqlite_types::Collation::Rtrim => "RTRIM".to_owned(),
+                    sqlite_types::Collation::Custom(id) => crate::udf::collation_name(id),
                 };
                 rows.push(vec![
                     Value::Integer(seqno),
                     Value::Integer(i64::try_from(pk_col_idx).unwrap_or(i64::MAX)),
                     Value::Text(col.name.clone()),
                     Value::Integer(desc),
-                    Value::Text(coll_name.to_owned()),
+                    Value::Text(coll_name),
                     Value::Integer(1),
                 ]);
             } else {
@@ -1102,16 +1105,17 @@ fn handle_index_info_pragma<R: PragmaStoreReader>(
                     continue;
                 }
                 let coll_name = match col.collation {
-                    sqlite_types::Collation::Binary => "BINARY",
-                    sqlite_types::Collation::NoCase => "NOCASE",
-                    sqlite_types::Collation::Rtrim => "RTRIM",
+                    sqlite_types::Collation::Binary => "BINARY".to_owned(),
+                    sqlite_types::Collation::NoCase => "NOCASE".to_owned(),
+                    sqlite_types::Collation::Rtrim => "RTRIM".to_owned(),
+                    sqlite_types::Collation::Custom(id) => crate::udf::collation_name(id),
                 };
                 rows.push(vec![
                     Value::Integer(seqno),
                     Value::Integer(i64::try_from(col_idx).unwrap_or(i64::MAX)),
                     Value::Text(col.name.clone()),
                     Value::Integer(0),
-                    Value::Text(coll_name.to_owned()),
+                    Value::Text(coll_name),
                     Value::Integer(0),
                 ]);
                 seqno += 1;

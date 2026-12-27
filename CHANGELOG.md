@@ -2,6 +2,20 @@
 
 All notable changes to `sqlite-rs` are documented in this file.
 
+## [Unreleased]
+
+### Rust extensions
+
+- Register connection-local scalar and aggregate functions with borrowed arguments. Exact arity takes priority over a variadic registration. Mark stable scalar functions with `FunctionFlags::DETERMINISTIC` to use them in generated columns and expression or partial indexes.
+- Register named text comparisons with `create_collation`. Register the same ordering on every connection before using a schema that depends on it. Rebuild affected indexes if comparison rules change. Function and collation changes invalidate prepared plans.
+- Observe rowid-table changes with `set_update_hook`. Use `set_commit_hook` to veto a write and `set_rollback_hook` to observe a full rollback. Update notifications can precede a rollback.
+- Creating an `AUTOINCREMENT` table now makes `sqlite_sequence` visible immediately, including inside a restore transaction.
+
+### Shell
+
+- Export SQL with `.dump [PATTERN]`, copy a live database with `.backup [SCHEMA] FILE` and load delimited records atomically with `.import [--csv|--ascii] [--skip N] FILE TABLE`.
+- Use `.separator` or `--separator` for custom field separators. Repeat `--cmd` for startup commands. Long options taking values accept both `--flag=value` and `--flag value`.
+
 ## [0.11.0] - 2026-12-25
 
 ### Upgrade / API Notes

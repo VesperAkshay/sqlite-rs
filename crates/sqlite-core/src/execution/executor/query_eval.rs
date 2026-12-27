@@ -445,6 +445,9 @@ pub(in crate::execution) fn hash_join_keys(keys: &[Value], specs: &[HashJoinKey]
             }
             Value::Text(s) => {
                 mix(&mut h, 3);
+                if matches!(spec.collation, sqlite_types::Collation::Custom(_)) {
+                    continue;
+                }
                 let bytes = match spec.collation {
                     sqlite_types::Collation::Rtrim => s.trim_end_matches(' ').as_bytes(),
                     _ => s.as_bytes(),
@@ -456,6 +459,7 @@ pub(in crate::execution) fn hash_join_keys(keys: &[Value], specs: &[HashJoinKey]
                             mix(&mut h, b.to_ascii_lowercase());
                         }
                     }
+                    sqlite_types::Collation::Custom(_) => {}
                     sqlite_types::Collation::Binary | sqlite_types::Collation::Rtrim => {
                         for &b in bytes {
                             mix(&mut h, b);

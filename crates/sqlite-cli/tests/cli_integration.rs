@@ -798,3 +798,166 @@ BEGIN EXCLUSIVE; ROLLBACK;
     assert!(err.is_empty(), "{err}");
     assert_eq!(out.trim(), "1");
 }
+
+fn oracle45(path: &Path, sql: &str) -> Option<String> {
+    let bin = std::env::var_os("SQLITE3_BIN").unwrap_or_else(|| "sqlite3".into());
+    let output = match Command::new(bin)
+        .arg("-batch")
+        .arg("-bail")
+        .arg(path)
+        .arg(sql)
+        .output()
+    {
+        Ok(o) => o,
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                && std::env::var_os("SQLITE_RS_REQUIRE_ORACLE").is_none() =>
+        {
+            return None;
+        }
+        Err(e) => panic!("{e}"),
+    };
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Some(normalize_newlines(
+        &String::from_utf8(output.stdout).unwrap(),
+    ))
+}
+#[test]
+fn dump_restore_and_wal_backup() {
+    let dir = TempDir::new("transfer");
+    let path = dir.child("live.db");
+    let backup = dir.child("backup.db");
+    let script = format!(
+        r#"PRAGMA journal_mode=WAL;
+CREATE TABLE items(id INTEGER PRIMARY KEY AUTOINCREMENT, s TEXT, b BLOB, v INT GENERATED ALWAYS AS (id+2) VIRTUAL, g INTEGER GENERATED ALWAYS AS (id*2) STORED) STRICT;
+CREATE TABLE tags(t TEXT PRIMARY KEY) WITHOUT ROWID;
+CREATE INDEX ix ON items(s);
+CREATE VIEW names AS SELECT s FROM items;
+CREATE TRIGGER log AFTER INSERT ON items BEGIN INSERT INTO tags VALUES(new.s); END;
+INSERT INTO items(s,b) VALUES('it''s
+here',X'00AB'),('other',NULL);
+DELETE FROM items WHERE id=2;
+.backup "{}"
+.dump
+"#,
+        backup.display()
+    );
+    let (code, out, err) = run_cli_piped(&[path.to_str().unwrap()], &script);
+    assert_eq!(code, 0, "{out} {err}");
+    let dump = &out[out.find("PRAGMA foreign_keys=OFF;").unwrap()..];
+    assert!(dump.trim_end().ends_with("COMMIT;"), "{dump}");
+    let verify = "SELECT id,s,hex(b),v,g FROM items;SELECT * FROM tags ORDER BY t;SELECT * FROM names;SELECT * FROM sqlite_sequence;PRAGMA integrity_check;";
+    let restored = dir.child("restored.db");
+    let (code, out, err) = run_cli_piped(
+        &["--mode=list", "--headers=off", restored.to_str().unwrap()],
+        &format!("{dump}\n{verify}\n"),
+    );
+    assert_eq!(code, 0, "{dump} {out} {err}");
+    let expected = "1|it's\nhere|00AB|3|2\nit's\nhere\nother\nit's\nhere\nitems|2\nok\n";
+    assert_eq!(normalize_newlines(&out), expected, "{dump}");
+    if let Some(result) = oracle45(&dir.child("oracle.db"), &format!("{dump}\n{verify}")) {
+        assert_eq!(result, expected);
+        assert_eq!(oracle45(&backup, verify).unwrap(), expected);
+        assert_eq!(oracle45(&restored, verify).unwrap(), expected);
+    }
+    let (code, out, err) = run_cli_piped(&[path.to_str().unwrap(), ".dump tag%"], "");
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("tags") && !out.contains("items"), "{out}");
+}
+#[test]
+fn atomic_import_and_flags() {
+    let dir = TempDir::new("import");
+    let db = dir.child("import.db");
+    let file = dir.child("rows.csv");
+    let script = dir.child("load.sql");
+    fs::write(
+        &file,
+        "ignored\r\nk,v\r\n1,\"a,b\"\r\n2,\"line\n\"\"two\"\"\"\r\n",
+    )
+    .unwrap();
+    fs::write(
+        &script,
+        format!(
+            ".import --csv --skip 1 \"{}\" data\nSELECT k,v,NULL FROM data ORDER BY k;\n",
+            file.display()
+        ),
+    )
+    .unwrap();
+    let (code, out, err) = run_cli_piped(
+        &[
+            "--cmd=.headers off",
+            "--separator=~",
+            "--nullvalue=NULL",
+            "--mode=list",
+            &format!("--file={}", script.display()),
+            db.to_str().unwrap(),
+        ],
+        "",
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        normalize_newlines(&out),
+        "1~a,b~NULL\n2~line\n\"two\"~NULL\n"
+    );
+    let db = db.to_str().unwrap();
+    fs::write(&file, "3;ok\n").unwrap();
+    let (code, _, err) = run_cli_piped(
+        &[db],
+        &format!(
+            ".separator \";\"\n.import \"{}\" data\nCREATE UNIQUE INDEX key_idx ON data(k);\n",
+            file.display()
+        ),
+    );
+    assert_eq!(code, 0, "{err}");
+    for bad in ["4,x\n5\n", "4,x\n3,y\n", "4,x\n5,\"oops\n"] {
+        fs::write(&file, bad).unwrap();
+        let (code, _, _) = run_cli_piped(
+            &[db],
+            &format!(".import --csv \"{}\" data\n", file.display()),
+        );
+        assert_ne!(code, 0);
+        let (_, out, _) = run_cli_piped(
+            &[
+                "--mode",
+                "list",
+                "--headers",
+                "off",
+                db,
+                "SELECT count(*) FROM data;",
+            ],
+            "",
+        );
+        assert_eq!(out.trim(), "3");
+    }
+    let (_, out, _) = run_cli_piped(&["--help"], "");
+    for arg in ["--nullvalue", "--cmd", "--separator", "--file", "--mode"] {
+        assert!(out.contains(arg));
+    }
+    let (_, out, _) = run_cli_piped(&[], ".help\n");
+    for cmd in [".backup", ".dump", ".separator", ".import"] {
+        assert!(out.contains(cmd));
+    }
+}
+
+#[test]
+fn named_backup_and_ascii_import() {
+    let dir = TempDir::new("named");
+    let file = dir.child("rows.txt");
+    let path = dir.child("attached.db");
+    fs::write(&file, b"a\x1fb\x1e1\x1f2\x1e3\x1f4\x1e").unwrap();
+    let script = format!(
+        ".import --ascii \"{}\" test\nSELECT * FROM test;\nATTACH ':memory:' AS aux;CREATE TABLE aux.t(x);INSERT INTO aux.t VALUES(5);\n.backup aux \"{}\"\n",
+        file.display(),
+        path.display()
+    );
+    let (code, out, err) = run_cli_piped(&["--mode=list", "--headers=off", ":memory:"], &script);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(normalize_newlines(&out), "1|2\n3|4\n");
+    if let Some(out) = oracle45(&path, "SELECT * FROM t;PRAGMA integrity_check;") {
+        assert_eq!(out, "5\nok\n");
+    }
+}

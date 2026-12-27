@@ -755,9 +755,18 @@ pub(super) fn ensure_compiled_parts<'a>(
                 p.plan_calls += 1;
             });
         }
-        let insert = super::BoundInsert::compile(&physical, &schema.catalog);
+        let observe_updates = crate::udf::has_update();
+        let insert = if observe_updates {
+            None
+        } else {
+            super::BoundInsert::compile(&physical, &schema.catalog)
+        };
         *cached = Some(CompiledPreparedPlan {
-            write: super::BoundWrite::compile(&physical, &schema.catalog),
+            write: if observe_updates {
+                None
+            } else {
+                super::BoundWrite::compile(&physical, &schema.catalog)
+            },
             point: super::BoundPoint::compile(&physical),
             stamp,
             physical,

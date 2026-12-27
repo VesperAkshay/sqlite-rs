@@ -12,6 +12,23 @@ use crate::format::{BlobMode, OutputMode, format_execution_stats};
 /// Parsed CLI dot command (lines starting with `.`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DotCommand {
+    /// Export SQL.
+    Dump(Option<String>),
+    /// Copy a database.
+    Backup(String, PathBuf),
+    /// Load delimited records.
+    Import {
+        /// Source file.
+        path: PathBuf,
+        /// Destination table.
+        table: String,
+        /// Input mode.
+        mode: Option<String>,
+        /// Records to skip.
+        skip: usize,
+    },
+    /// Set field separator.
+    Separator(String),
     /// `.help`
     Help,
     /// `.tables [pattern]`
@@ -48,6 +65,19 @@ pub fn parse_dot_command(line: &str) -> Result<DotCommand, String> {
         return Err("empty dot command".to_owned());
     };
     match cmd.to_ascii_lowercase().as_str() {
+        ".dump" => {
+            ensure_max_args(cmd, args, 1)?;
+            Ok(DotCommand::Dump(args.first().cloned()))
+        }
+        ".separator" if args.len() == 1 && !args[0].is_empty() => {
+            Ok(DotCommand::Separator(args[0].clone()))
+        }
+        ".backup" => match args {
+            [path] => Ok(DotCommand::Backup("main".into(), path.into())),
+            [schema, path] => Ok(DotCommand::Backup(schema.clone(), path.into())),
+            _ => Err("usage: .backup [SCHEMA] FILE".into()),
+        },
+        ".import" => parse_import(args),
         ".help" => {
             ensure_max_args(cmd, args, 0)?;
             Ok(DotCommand::Help)
@@ -123,6 +153,10 @@ pub fn parse_dot_command(line: &str) -> Result<DotCommand, String> {
 #[must_use]
 pub fn help_text() -> String {
     [
+        ".backup [SCHEMA] FILE  Copy the live database to FILE",
+        ".dump [PATTERN]        Export SQL, optionally filtered by LIKE pattern",
+        ".import [--csv|--ascii] [--skip N] FILE TABLE   Load records atomically",
+        ".separator STRING      Set list, CSV and import field delimiter",
         ".blobmode [MODE]       Set or show BLOB format (hex, base64, utf8, summary)",
         ".headers on|off        Turn display of column headers on or off",
         ".help                  Show this help message",
@@ -375,6 +409,7 @@ fn split_dot_args(line: &str) -> Result<Vec<String>, String> {
         if let Some(q) = quote {
             if ch == '\\'
                 && let Some(&next) = chars.peek()
+                && (next == q || next == '\\')
             {
                 current.push(next);
                 chars.next();
@@ -406,4 +441,35 @@ fn split_dot_args(line: &str) -> Result<Vec<String>, String> {
         args.push(current);
     }
     Ok(args)
+}
+
+fn parse_import(args: &[String]) -> Result<DotCommand, String> {
+    let mut rest = args;
+    let mut mode = None;
+    let mut skip = 0;
+    while let [opt, tail @ ..] = rest {
+        match opt.as_str() {
+            "--skip" => {
+                let Some((n, t)) = tail.split_first() else {
+                    return Err("missing --skip count".into());
+                };
+                skip = n.parse().map_err(|_| "invalid --skip count")?;
+                rest = t;
+            }
+            "--ascii" | "--csv" if mode.is_none() => {
+                mode = Some(opt.clone());
+                rest = tail;
+            }
+            _ => break,
+        }
+    }
+    let [path, table] = rest else {
+        return Err("usage: .import [--csv|--ascii] [--skip N] FILE TABLE".into());
+    };
+    Ok(DotCommand::Import {
+        path: path.into(),
+        table: table.clone(),
+        mode,
+        skip,
+    })
 }

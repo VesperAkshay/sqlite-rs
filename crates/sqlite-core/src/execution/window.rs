@@ -368,13 +368,8 @@ fn resolve_partition_collations(
         .iter()
         .map(|expr| match expr {
             Expr::Collate { collation, .. } => {
-                if collation.eq_ignore_ascii_case("NOCASE") {
-                    Collation::NoCase
-                } else if collation.eq_ignore_ascii_case("RTRIM") {
-                    Collation::Rtrim
-                } else {
-                    Collation::Binary
-                }
+                crate::schema::table::parse_collation_name(Some(collation), Collation::Binary)
+                    .unwrap_or_default()
             }
             Expr::Column { table, name } => {
                 crate::execution::expression::resolve_bound_column_index(

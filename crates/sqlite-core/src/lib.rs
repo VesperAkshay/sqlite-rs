@@ -79,6 +79,7 @@ pub mod __internal {
 
 pub use execution::executor::backup::{Backup, BackupStep};
 pub use execution::executor::blob::Blob;
+pub(crate) use execution::executor::udf;
 pub use execution::{
     ConstraintKind, Database, DeferredSession, EngineError, ExecutionResult, ExecutionStats,
     FromSql, MappedRows, OpenOptions, Params, PreparedStatement, QueryResult, ReadSession, Row,
@@ -95,6 +96,8 @@ pub use sqlite_pager::{
 pub use sqlite_storage::{PageSize, StorageError};
 pub use sqlite_types::{AutoVacuumMode, ErrorCode, Value, ValueRef};
 pub use transaction::{TransactionError, TransactionIoStats};
+pub use udf::UpdateAction;
+pub use udf::{AggregateFunction, FunctionFlags};
 pub use wal_coord::{CheckpointMode, CheckpointOutcome};
 
 /// Engine identity and current migration milestone.

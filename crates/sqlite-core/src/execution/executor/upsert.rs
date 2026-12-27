@@ -364,7 +364,7 @@ pub(super) fn execute_upsert_rows<S: LockableStore + WritablePageStore, J: Journ
                             }],
                             touches_rowid_alias,
                         )?;
-                        tx.execute_mutations(&update_ops)?;
+                        tx.mutate_rows(&update_ops, Some(crate::UpdateAction::Update))?;
                         if let Some((old_r, old_row, new_r, new_row)) = fk_tuple {
                             if !schema.foreign_keys.is_empty() {
                                 super::fk::check_child_fks_for_row(

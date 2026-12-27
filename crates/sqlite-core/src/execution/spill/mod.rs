@@ -685,6 +685,7 @@ pub(crate) fn hash_sqlite_value(val: &Value, collation: Collation, seed: u64) ->
         Value::Text(s) => {
             fnv_mix_byte(&mut h, 3);
             let bytes = match collation {
+                Collation::Custom(_) => &[][..],
                 Collation::Binary | Collation::NoCase => s.as_bytes(),
                 Collation::Rtrim => s.trim_end_matches(' ').as_bytes(),
             };

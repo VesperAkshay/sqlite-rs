@@ -2612,6 +2612,24 @@ fn eval_scalar_function<'a, R: BorrowedRowAccess<'a>>(
     mut sq: Option<SubqueryEnv<'_, '_>>,
 ) -> Result<EvalVal<'a>, EngineError> {
     let upper = name.to_ascii_uppercase();
+    if let Some((crate::udf::Function::Scalar(func), _)) = crate::udf::lookup(name, args.len()) {
+        let vals = args
+            .iter()
+            .map(|arg| {
+                eval_expr_in_scope(
+                    arg,
+                    columns,
+                    row,
+                    aliases,
+                    aggregates,
+                    params,
+                    sq.as_mut().map(SubqueryEnv::reborrow),
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let refs = vals.iter().map(EvalVal::as_ref).collect::<Vec<_>>();
+        return func(&refs).map(EvalVal::Owned);
+    }
     if upper == "SQLITE_VERSION" && args.is_empty() {
         return Ok(EvalVal::Owned(Value::Text("3.54.1".into())));
     }

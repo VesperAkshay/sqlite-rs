@@ -1395,13 +1395,13 @@ fn select_dml_access_plan(
     if let Some(pk_idx) = schema.rowid_alias_index() {
         let pk_name = &schema.columns[pk_idx].name;
         let used = vec![false; conjuncts.len()];
-        if let Some((_, expr)) = find_eq_conjunct(&conjuncts, &used, pk_name, None) {
+        if let Some((_, expr)) = find_eq_conjunct(&conjuncts, &used, pk_name, None, None) {
             return DmlAccessPlan::RowidEq { expr };
         }
         let mut lower = None;
         let mut upper = None;
         for conj in &conjuncts {
-            let _ = try_apply_range_conjunct(conj, pk_name, None, &mut lower, &mut upper);
+            let _ = try_apply_range_conjunct(conj, pk_name, None, None, &mut lower, &mut upper);
         }
         if lower.is_some() || upper.is_some() {
             return DmlAccessPlan::RowidRange { lower, upper };
@@ -1789,13 +1789,14 @@ fn select_rowid_candidate(select: &SelectPlan, conjuncts: &[Expr]) -> Option<Row
         table_qualifier: &select.from_qualifier,
     });
 
-    let eq_expr =
-        if let Some((c_idx, rhs)) = find_eq_conjunct(conjuncts, &used, pk_name, outer_scope) {
-            used[c_idx] = true;
-            Some(rhs)
-        } else {
-            None
-        };
+    let eq_expr = if let Some((c_idx, rhs)) =
+        find_eq_conjunct(conjuncts, &used, pk_name, outer_scope, None)
+    {
+        used[c_idx] = true;
+        Some(rhs)
+    } else {
+        None
+    };
 
     let mut range_lower = None;
     let mut range_upper = None;
@@ -1806,6 +1807,7 @@ fn select_rowid_candidate(select: &SelectPlan, conjuncts: &[Expr]) -> Option<Row
                     conj,
                     pk_name,
                     outer_scope,
+                    None,
                     &mut range_lower,
                     &mut range_upper,
                 )
@@ -2111,11 +2113,14 @@ fn evaluate_index_candidate(
 
     for idx_col in &index.columns {
         if let Some(col_idx) = idx_col.column_index {
-            if !col_is_index_compatible(&select.schema, col_idx, idx_col.collation) {
-                break;
-            }
+            let order = SeekOrder {
+                declared: select.schema.columns[col_idx].collation,
+                index: idx_col.collation,
+            };
             let col_name = &select.schema.columns[col_idx].name;
-            if let Some((c_idx, rhs)) = find_eq_conjunct(conjuncts, &used, col_name, outer_scope) {
+            if let Some((c_idx, rhs)) =
+                find_eq_conjunct(conjuncts, &used, col_name, outer_scope, Some(order))
+            {
                 used[c_idx] = true;
                 eq_prefix.push(rhs);
             } else {
@@ -2138,9 +2143,7 @@ fn evaluate_index_candidate(
     let mut in_list: Option<Vec<Expr>> = None;
     if eq_prefix.len() < index.columns.len() {
         let range_col = &index.columns[eq_prefix.len()];
-        if let Some(col_idx) = range_col.column_index
-            && col_is_index_compatible(&select.schema, col_idx, range_col.collation)
-        {
+        if let Some(col_idx) = range_col.column_index {
             let col_name = &select.schema.columns[col_idx].name;
             for (c_idx, conj) in conjuncts.iter().enumerate() {
                 if used[c_idx] {
@@ -2150,13 +2153,20 @@ fn evaluate_index_candidate(
                     conj,
                     col_name,
                     outer_scope,
+                    Some(SeekOrder {
+                        declared: select.schema.columns[col_idx].collation,
+                        index: range_col.collation,
+                    }),
                     &mut range_lower,
                     &mut range_upper,
                 ) {
                     used[c_idx] = true;
                 }
             }
-            if range_lower.is_none() && range_upper.is_none() {
+            if range_lower.is_none()
+                && range_upper.is_none()
+                && col_is_index_compatible(&select.schema, col_idx, range_col.collation)
+            {
                 for (c_idx, conj) in conjuncts.iter().enumerate() {
                     if used[c_idx] {
                         continue;
@@ -2440,11 +2450,40 @@ fn col_matches_target(
         }
 }
 
+// Explicit COLLATE on either operand overrides the declared column
+// collation. Strip it only after verifying the actual index ordering.
+#[derive(Clone, Copy)]
+struct SeekOrder {
+    declared: Collation,
+    index: Collation,
+}
+fn seek_operands<'a>(
+    lhs: &'a Expr,
+    rhs: &'a Expr,
+    order: Option<SeekOrder>,
+) -> Option<(&'a Expr, &'a Expr)> {
+    let Some(order) = order else {
+        return Some((lhs, rhs));
+    };
+    let strip = |expr: &'a Expr| match expr {
+        Expr::Collate { expr, collation } => (expr.as_ref(), Some(collation)),
+        _ => (expr, None),
+    };
+    let (l, lc) = strip(lhs);
+    let (r, rc) = strip(rhs);
+    let actual = match lc.or(rc) {
+        Some(c) => parse_collation_name(c)?,
+        None => order.declared,
+    };
+    (actual == order.index).then_some((l, r))
+}
+
 fn find_eq_conjunct(
     conjuncts: &[Expr],
     used: &[bool],
     col_name: &str,
     outer_scope: Option<OuterBoundScope<'_>>,
+    order: Option<SeekOrder>,
 ) -> Option<(usize, Expr)> {
     for (idx, expr) in conjuncts.iter().enumerate() {
         if used[idx] {
@@ -2456,7 +2495,10 @@ fn find_eq_conjunct(
             right,
         } = expr
         {
-            match (left.as_ref(), right.as_ref()) {
+            let Some(pair) = seek_operands(left, right, order) else {
+                continue;
+            };
+            match pair {
                 (Expr::Column { table, name }, val)
                     if col_matches_target(table.as_deref(), name, col_name, outer_scope)
                         && is_seek_bound_expr(val, outer_scope) =>
@@ -2475,6 +2517,7 @@ fn find_eq_conjunct(
             op: crate::sql::UnaryOp::IsNull,
             expr: inner,
         } = expr
+            && order.is_none_or(|o| o.index == o.declared)
             && let Expr::Column { table, name } = inner.as_ref()
             && col_matches_target(table.as_deref(), name, col_name, outer_scope)
         {
@@ -2494,6 +2537,7 @@ fn try_apply_range_conjunct(
     expr: &Expr,
     col_name: &str,
     outer_scope: Option<OuterBoundScope<'_>>,
+    order: Option<SeekOrder>,
     range_lower: &mut Option<RangeBoundExpr>,
     range_upper: &mut Option<RangeBoundExpr>,
 ) -> bool {
@@ -2503,6 +2547,9 @@ fn try_apply_range_conjunct(
         high,
         negated: false,
     } = expr
+        && order.is_none_or(|o| o.index == o.declared)
+        && !matches!(low.as_ref(), Expr::Collate { .. })
+        && !matches!(high.as_ref(), Expr::Collate { .. })
         && let Expr::Column { table, name } = sub.as_ref()
         && col_matches_target(table.as_deref(), name, col_name, outer_scope)
         && is_seek_bound_expr(low, outer_scope)
@@ -2525,7 +2572,10 @@ fn try_apply_range_conjunct(
         return false;
     };
 
-    let (bound_is_lower, inclusive, val_expr) = match (left.as_ref(), op, right.as_ref()) {
+    let Some((left, right)) = seek_operands(left, right, order) else {
+        return false;
+    };
+    let (bound_is_lower, inclusive, val_expr) = match (left, op, right) {
         (Expr::Column { table, name }, BinaryOp::Gt, val)
             if col_matches_target(table.as_deref(), name, col_name, outer_scope)
                 && is_seek_bound_expr(val, outer_scope) =>
@@ -2602,7 +2652,7 @@ fn parse_collation_name(name: &str) -> Option<Collation> {
     } else if name.eq_ignore_ascii_case("RTRIM") {
         Some(Collation::Rtrim)
     } else {
-        None
+        crate::udf::collation(name)
     }
 }
 
@@ -2703,7 +2753,9 @@ fn check_order_by_alignment(
     for (idx_col, (target, explicit_col, ord_desc)) in remaining_index.iter().zip(&suffix_terms) {
         let matches = match (target, idx_col.column_index, &idx_col.expr) {
             (OrderByTarget::Col(ord_col), Some(ic_idx), _) => {
-                *ord_col == ic_idx && col_is_index_compatible(schema, ic_idx, idx_col.collation)
+                *ord_col == ic_idx
+                    && (explicit_col.is_some()
+                        || col_is_index_compatible(schema, ic_idx, idx_col.collation))
             }
             (OrderByTarget::Expr(e), None, Some(ic_expr)) => expr_matches_index_key(e, ic_expr),
             _ => false,

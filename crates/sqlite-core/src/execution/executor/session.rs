@@ -156,7 +156,10 @@ impl<'tx, S: LockableStore + WritablePageStore, J: JournalStore> ActiveDeferredT
 
     pub(super) fn rollback(self) -> Result<(), EngineError> {
         match self {
-            Self::Pending(_) => Ok(()),
+            Self::Pending(m) => {
+                m.hooks.rolled_back();
+                Ok(())
+            }
             Self::Read(rtx) => {
                 rtx.rollback()?;
                 Ok(())

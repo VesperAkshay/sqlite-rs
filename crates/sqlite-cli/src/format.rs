@@ -132,12 +132,20 @@ pub fn format_query_result_with(
     mode: OutputMode,
     opts: &RenderOptions,
 ) -> String {
+    render_separated(result, mode, opts, None)
+}
+pub(crate) fn render_separated(
+    result: &QueryResult,
+    mode: OutputMode,
+    opts: &RenderOptions,
+    sep: Option<&str>,
+) -> String {
     match mode {
         OutputMode::Table => format_table(result, opts),
         OutputMode::Column => format_column(result, opts),
-        OutputMode::Csv => format_csv(result, opts),
+        OutputMode::Csv => format_csv(result, opts, sep.unwrap_or(",")),
         OutputMode::Json => format_json(result, opts),
-        OutputMode::List => format_list(result, opts),
+        OutputMode::List => format_list(result, opts, sep.unwrap_or("|")),
     }
 }
 
@@ -332,15 +340,15 @@ fn format_column(result: &QueryResult, opts: &RenderOptions) -> String {
     out
 }
 
-fn format_csv(result: &QueryResult, opts: &RenderOptions) -> String {
+fn format_csv(result: &QueryResult, opts: &RenderOptions, sep: &str) -> String {
     let mut out = String::new();
     let mut wrote_line = false;
     if opts.headers && !result.columns.is_empty() {
         for (idx, col) in result.columns.iter().enumerate() {
             if idx > 0 {
-                out.push(',');
+                out.push_str(sep);
             }
-            out.push_str(&csv_escape(col));
+            out.push_str(&csv_escape(col, sep));
         }
         wrote_line = true;
     }
@@ -351,18 +359,18 @@ fn format_csv(result: &QueryResult, opts: &RenderOptions) -> String {
         }
         for (idx, val) in row.iter().enumerate() {
             if idx > 0 {
-                out.push(',');
+                out.push_str(sep);
             }
             let text = display_cell(val, "", opts);
-            out.push_str(&csv_escape(&text));
+            out.push_str(&csv_escape(&text, sep));
         }
         wrote_line = true;
     }
     out
 }
 
-fn csv_escape(s: &str) -> String {
-    if s.contains([',', '"', '\n', '\r']) {
+fn csv_escape(s: &str, sep: &str) -> String {
+    if s.contains(sep) || s.contains(['"', '\n', '\r']) {
         let escaped = s.replace('"', "\"\"");
         format!("\"{escaped}\"")
     } else {
@@ -370,11 +378,11 @@ fn csv_escape(s: &str) -> String {
     }
 }
 
-fn format_list(result: &QueryResult, opts: &RenderOptions) -> String {
+fn format_list(result: &QueryResult, opts: &RenderOptions, sep: &str) -> String {
     let mut out = String::new();
     let mut wrote_line = false;
     if opts.headers && !result.columns.is_empty() {
-        out.push_str(&result.columns.join("|"));
+        out.push_str(&result.columns.join(sep));
         wrote_line = true;
     }
 
@@ -383,7 +391,7 @@ fn format_list(result: &QueryResult, opts: &RenderOptions) -> String {
             out.push('\n');
         }
         let cells: Vec<String> = row.iter().map(|v| display_cell(v, "", opts)).collect();
-        out.push_str(&cells.join("|"));
+        out.push_str(&cells.join(sep));
         wrote_line = true;
     }
     out

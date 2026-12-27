@@ -1445,7 +1445,7 @@ fn execute_insert_rows_with_policy<S: LockableStore + WritablePageStore, J: Jour
                 r
             });
             push_insert_row_ops(target, rowid, coerced, ops)?;
-            match tx.execute_mutations(ops) {
+            match tx.mutate_rows(ops, Some(crate::UpdateAction::Insert)) {
                 Ok(()) => {
                     ops.clear();
                     if has_triggers
@@ -2345,7 +2345,7 @@ pub(super) fn execute_update<S: LockableStore + WritablePageStore, J: JournalSto
         let upd_res = (|| -> Result<(), EngineError> {
             #[cfg(feature = "write-profile")]
             let mark = std::time::Instant::now();
-            tx.execute_mutations(&ops)
+            tx.mutate_rows(&ops, Some(crate::UpdateAction::Update))
                 .map_err(|err| map_unique_btree_err(err.into()))?;
             #[cfg(feature = "write-profile")]
             sqlite_types::write_profile::with_write_profile_mut(|p| {
@@ -2651,7 +2651,7 @@ pub(super) fn execute_update<S: LockableStore + WritablePageStore, J: JournalSto
                 }],
                 touches_rowid_alias,
             )?);
-            match tx.execute_mutations(&row_ops) {
+            match tx.mutate_rows(&row_ops, Some(crate::UpdateAction::Update)) {
                 Ok(()) => {
                     if let Some(tuple) = fk_update_tuple {
                         if !replaced_rows.is_empty() {

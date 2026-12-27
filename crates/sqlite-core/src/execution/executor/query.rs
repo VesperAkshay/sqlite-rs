@@ -295,7 +295,50 @@ pub(in crate::execution) fn eval_physical_query_with_ctx<R: QueryReader>(
         }
         PhysicalOperator::Distinct { input } => {
             let mut result = eval_physical_query_with_ctx(input, ctx, outer)?;
-            result.rows = if operator_preserves_order(input) {
+            let colls: Vec<_> = match input.as_ref() {
+                PhysicalOperator::Projection {
+                    columns: projections,
+                    row_columns,
+                    ..
+                }
+                | PhysicalOperator::Aggregate {
+                    projections,
+                    row_columns,
+                    ..
+                }
+                | PhysicalOperator::Sort {
+                    projections,
+                    row_columns,
+                    ..
+                } => projections
+                    .iter()
+                    .map(|p| crate::planner::plan::infer_expr_collation(&p.expr, row_columns))
+                    .collect(),
+                _ => Vec::new(),
+            };
+            result.rows = if colls.iter().any(|c| *c != sqlite_types::Collation::Binary) {
+                let rows = &result.rows;
+                crate::execution::check_operator_memory(
+                    "Distinct",
+                    rows.len().saturating_mul(2 * std::mem::size_of::<usize>()),
+                )?;
+                let mut ids: Vec<_> = (0..rows.len()).collect();
+                let cmp = |i: usize, j: usize| {
+                    rows[i]
+                        .iter()
+                        .zip(&rows[j])
+                        .zip(&colls)
+                        .map(|((x, y), c)| x.as_ref().sqlite_cmp_collation(y.as_ref(), *c))
+                        .find(|x| !x.is_eq())
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                };
+                ids.sort_by(|i, j| cmp(*i, *j));
+                ids.dedup_by(|i, j| cmp(*i, *j).is_eq());
+                ids.sort_unstable();
+                ids.into_iter()
+                    .map(|i| std::mem::take(&mut result.rows[i]))
+                    .collect()
+            } else if operator_preserves_order(input) {
                 deduplicate_rows_ordered(result.rows)?
             } else {
                 deduplicate_rows(result.rows)?

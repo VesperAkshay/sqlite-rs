@@ -76,6 +76,25 @@ pub(super) fn special(sql: &str) -> bool {
         })
 }
 impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
+    /// Copy a named live database to a file using the stepped backup API.
+    /// # Errors
+    /// Returns schema, file or backup failures.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn backup_schema_to_file(&mut self, schema: &str, path: &std::path::Path) -> Result<()> {
+        if schema.eq_ignore_ascii_case("main") {
+            let mut dst = Database::open_or_create(path, crate::PageSize::new(4096)?)?;
+            self.backup_to(&mut dst).step(-1)?;
+            Ok(())
+        } else {
+            self.attached
+                .entries
+                .iter_mut()
+                .find(|(name, _)| name.eq_ignore_ascii_case(schema))
+                .ok_or_else(|| error(format!("unknown database {schema}")))?
+                .1
+                .backup_file(path)
+        }
+    }
     pub(super) fn run_attached(
         &mut self,
         sql: &str,
@@ -181,7 +200,7 @@ impl Registry {
             names.push(name.clone());
             files.push(conn.path());
             conn.query_only(query_only);
-            txs.push(conn.start(mode, &runtime)?);
+            txs.push(conn.start(mode, &runtime, name)?);
         }
         Ok(Block {
             names,
@@ -376,8 +395,8 @@ impl Registry {
                         let conn = &mut slot.entries[0].1;
                         conn.query_only(query_only);
                         group.files.push(conn.path());
+                        let mut tx = conn.start(TransactionMode::Deferred, &runtime, &name)?;
                         group.names.push(name);
-                        let mut tx = conn.start(TransactionMode::Deferred, &runtime)?;
                         for (s, _) in &saves {
                             tx.exec(&format!("SAVEPOINT {}", ident(s)), &[], &[])?;
                         }

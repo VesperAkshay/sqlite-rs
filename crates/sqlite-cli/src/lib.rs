@@ -4,6 +4,7 @@
 pub mod dot;
 pub mod format;
 pub mod session;
+mod transfer;
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, Cursor, IsTerminal, Write};
@@ -19,6 +20,8 @@ pub use session::{CliConfig, CliDb, CliError, drain_complete_statements};
 /// Parsed command-line arguments for `sqlite-rs-cli`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CliArgs {
+    /// Startup commands, in order.
+    pub commands: Vec<String>,
     /// Target database path (`None` or `":memory:"` uses an in-memory database).
     pub database: Option<PathBuf>,
     /// Open existing database in read-only mode (`--readonly`).
@@ -48,7 +51,29 @@ where
     let mut iter = args.into_iter().map(|s| s.as_ref().to_owned());
 
     while let Some(arg) = iter.next() {
-        match arg.as_str() {
+        let (flag, inline) = arg
+            .split_once('=')
+            .filter(|(k, _)| {
+                matches!(
+                    *k,
+                    "--cmd"
+                        | "--separator"
+                        | "--file"
+                        | "--script"
+                        | "--mode"
+                        | "--headers"
+                        | "--blob-mode"
+                        | "--nullvalue"
+                )
+            })
+            .map_or((arg.as_str(), None), |(k, v)| (k, Some(v)));
+        let mut value = || {
+            inline
+                .map(str::to_owned)
+                .or_else(|| iter.next())
+                .ok_or_else(|| CliError::Usage(format!("missing value for {flag}")))
+        };
+        match flag {
             "-h" | "--help" => parsed.show_help = true,
             "-V" | "--version" | "-version" => parsed.show_version = true,
             "--readonly" | "-readonly" => parsed.readonly = true,
@@ -56,15 +81,11 @@ where
             "-header" => parsed.config.headers = true,
             "-noheader" => parsed.config.headers = false,
             "--mode" | "-mode" => {
-                let val = iter
-                    .next()
-                    .ok_or_else(|| CliError::Usage("missing value for --mode".to_owned()))?;
+                let val = value()?;
                 parsed.config.mode = OutputMode::parse(&val).map_err(CliError::Usage)?;
             }
             "--headers" => {
-                let val = iter
-                    .next()
-                    .ok_or_else(|| CliError::Usage("missing value for --headers".to_owned()))?;
+                let val = value()?;
                 parsed.config.headers = match val.to_ascii_lowercase().as_str() {
                     "on" | "1" | "true" => true,
                     "off" | "0" | "false" => false,
@@ -76,31 +97,19 @@ where
                 };
             }
             "--nullvalue" | "-nullvalue" => {
-                let val = iter
-                    .next()
-                    .ok_or_else(|| CliError::Usage("missing value for --nullvalue".to_owned()))?;
+                let val = value()?;
                 parsed.config.null_value = Some(val);
             }
             "--blob-mode" => {
-                let val = iter
-                    .next()
-                    .ok_or_else(|| CliError::Usage("missing value for --blob-mode".to_owned()))?;
+                let val = value()?;
                 parsed.config.blob_mode = BlobMode::parse(&val).map_err(CliError::Usage)?;
             }
             "-f" | "--file" | "--script" => {
-                let path = iter
-                    .next()
-                    .ok_or_else(|| CliError::Usage("missing path for --file".to_owned()))?;
+                let path = value()?;
                 parsed.script_file = Some(PathBuf::from(path));
             }
-            other if other.starts_with("--mode=") => {
-                let val = &other["--mode=".len()..];
-                parsed.config.mode = OutputMode::parse(val).map_err(CliError::Usage)?;
-            }
-            other if other.starts_with("--blob-mode=") => {
-                let val = &other["--blob-mode=".len()..];
-                parsed.config.blob_mode = BlobMode::parse(val).map_err(CliError::Usage)?;
-            }
+            "--cmd" | "-cmd" => parsed.commands.push(value()?),
+            "--separator" | "-separator" => parsed.config.separator = Some(value()?),
             other if other.starts_with('-') => {
                 return Err(CliError::Usage(format!("unknown option '{other}'")));
             }
@@ -124,6 +133,12 @@ pub fn cli_usage() -> String {
         "Usage: sqlite-rs [OPTIONS] [DATABASE] [SQL...]",
         "",
         "Options:",
+        "  Long options with values also accept --flag=value.",
+        "  --cmd <COMMAND>         Run SQL or a dot command before input (repeatable)",
+        "  --separator <STRING>    Set field delimiter for list, CSV and .import",
+        "  --script <FILE>         Alias for --file",
+        "  -header, -noheader      Enable or disable column headers",
+        "  Aliases: -cmd -separator -readonly -mode -nullvalue -stats -version",
         "  --readonly              Open existing DATABASE in read-only mode",
         "  --mode <MODE>           Output mode: table (default), column, csv, json, list",
         "  --headers <on|off>      Show or hide column headers (default: on)",
@@ -167,6 +182,19 @@ where
 
     let mut db = CliDb::open(parsed.database.as_deref(), parsed.readonly)?;
 
+    for command in parsed.commands {
+        if command.trim_start().starts_with('.') {
+            db.run_stream(
+                &mut Cursor::new(format!("{command}\n")),
+                out,
+                err,
+                &mut parsed.config,
+                false,
+            )?;
+        } else {
+            db.execute_sql(&command, &parsed.config, out)?;
+        }
+    }
     let has_script = parsed.script_file.is_some();
     if let Some(script_path) = parsed.script_file {
         let file = File::open(&script_path)?;

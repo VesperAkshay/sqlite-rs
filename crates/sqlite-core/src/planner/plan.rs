@@ -2322,7 +2322,7 @@ fn infer_expr_affinity(expr: &Expr, bound_columns: &[BoundColumn]) -> Affinity {
     }
 }
 
-fn infer_expr_collation(expr: &Expr, bound_columns: &[BoundColumn]) -> Collation {
+pub(crate) fn infer_expr_collation(expr: &Expr, bound_columns: &[BoundColumn]) -> Collation {
     match expr {
         Expr::Collate { collation, .. } => {
             parse_collation_name(Some(collation.as_str()), Collation::Binary)
@@ -2971,6 +2971,10 @@ fn validate_select_expr_with_windows(
     mut windows: Option<&mut Vec<Expr>>,
     mut sq_ctx: Option<&mut SubqueryPlanCtx<'_>>,
 ) -> Result<(), PlanError> {
+    if let Expr::Collate { collation, .. } = expr {
+        parse_collation_name(Some(collation), Collation::Binary)
+            .map_err(|err| PlanError::InvalidQuery(err.to_string()))?;
+    }
     match expr {
         Expr::Raise(_) if !crate::execution::executor::trigger_in_body() => Err(
             PlanError::InvalidQuery("RAISE() may only be used within a trigger-program".to_owned()),
@@ -3828,6 +3832,9 @@ fn validate_column_ref(
 }
 
 pub(crate) fn is_aggregate_function_name(name: &str, argc: usize) -> bool {
+    if let Some((body, _)) = crate::udf::lookup(name, argc) {
+        return matches!(body, crate::udf::Function::Aggregate(_));
+    }
     if argc > 1 && (name.eq_ignore_ascii_case("min") || name.eq_ignore_ascii_case("max")) {
         return false;
     }
@@ -3870,7 +3877,14 @@ fn validate_function_expr(
                 "{upper} is not allowed in this clause or nested inside an aggregate"
             )));
         }
-        if wildcard {
+        if crate::udf::lookup(name, args.len()).is_some() {
+            if distinct && args.len() != 1 {
+                return Err(PlanError::InvalidFunctionArgs {
+                    name: name.into(),
+                    message: "DISTINCT aggregates require one argument".into(),
+                });
+            }
+        } else if wildcard {
             if upper != "COUNT" {
                 return Err(PlanError::InvalidFunctionArgs {
                     name: name.to_owned(),
@@ -3930,6 +3944,7 @@ fn validate_function_expr(
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 fn validate_window_call(
     call: &WindowCall,
     columns: &[BoundColumn],
@@ -3938,6 +3953,12 @@ fn validate_window_call(
     mut sq_ctx: Option<&mut SubqueryPlanCtx<'_>>,
 ) -> Result<(), PlanError> {
     let upper = call.name.to_ascii_uppercase();
+    if crate::udf::lookup(&call.name, call.args.len()).is_some() {
+        return Err(PlanError::InvalidFunctionArgs {
+            name: call.name.clone(),
+            message: "custom window functions are unsupported".into(),
+        });
+    }
     if call.distinct {
         return Err(PlanError::InvalidFunctionArgs {
             name: call.name.clone(),
@@ -4306,6 +4327,9 @@ fn validate_scalar_function_signature(
         });
     }
 
+    if crate::udf::lookup(name, arg_count).is_some() {
+        return Ok(());
+    }
     let valid_arity = if let Some((min, max)) =
         crate::execution::datetime::datetime_function_arity(upper)
             .or_else(|| crate::execution::scalars::extra_scalar_arity(upper))

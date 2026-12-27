@@ -374,7 +374,7 @@ fn parse_collation_name(name: &str) -> Option<sqlite_types::Collation> {
     } else if name.eq_ignore_ascii_case("RTRIM") {
         Some(sqlite_types::Collation::Rtrim)
     } else {
-        None
+        crate::udf::collation(name)
     }
 }
 

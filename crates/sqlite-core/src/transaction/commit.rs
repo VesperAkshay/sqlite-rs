@@ -22,6 +22,13 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> WriteTransaction<'_,
         self.commit_inner(None)
     }
 
+    pub(crate) fn group_dirty(&self) -> bool {
+        self.hot_journal_active
+            || !self.journaled_pages.is_empty()
+            || self.manager.pager.page_count() > self.initial_db_pages
+            || !self.manager.pager.dirty_pages().is_empty()
+            || self.manager.pager.spill_stats().dirty_pages_spilled > 0
+    }
     pub(crate) fn rollback_participant(&self) -> bool {
         !self.is_wal_mode
             && (self.hot_journal_active
@@ -87,6 +94,9 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> WriteTransaction<'_,
             return Ok(TransactionState::Committed);
         }
 
+        if !self.group_checked {
+            self.manager.hooks.before_commit()?;
+        }
         if self.manager.pager.auto_vacuum_mode() == sqlite_types::AutoVacuumMode::Full {
             let initial_db_pages = self.initial_db_pages;
             let is_wal_mode = self.is_wal_mode;

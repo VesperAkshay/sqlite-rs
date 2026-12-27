@@ -721,6 +721,12 @@ fn try_secondary_index_join(
             right_col_name,
         ) {
             used[c_idx] = true;
+            if let Expr::Binary { left, right, .. } = &on_conjuncts[c_idx]
+                && binary_compare_collation_in_bound(left, right, combined_cols).ok()
+                    != Some(idx_col.collation)
+            {
+                break;
+            }
             lookup_keys.push((outer_expr, col_idx));
         } else {
             break;

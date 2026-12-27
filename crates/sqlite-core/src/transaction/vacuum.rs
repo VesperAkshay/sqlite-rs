@@ -139,7 +139,10 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
             }
         };
 
-        let copy_res = if is_wal {
+        let copy_res = if let Err(e) = self.hooks.before_commit() {
+            self.hooks.rolled_back();
+            Err(e)
+        } else if is_wal {
             self.commit_vacuum_wal(&compacted_pages)
         } else {
             self.commit_vacuum_copy_back(&compacted_pages)

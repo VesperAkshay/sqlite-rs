@@ -20,6 +20,8 @@ pub enum TransactionState {
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum TransactionError {
+    /// Commit vetoed by the connection.
+    CommitHook(String),
     /// Connection page budget exhausted.
     Full,
     /// Transaction is no longer in [`TransactionState::Active`].
@@ -39,7 +41,7 @@ pub enum TransactionError {
 impl std::fmt::Display for TransactionError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Full=>f.write_str("database or disk is full"),Self::NotActive(state) => write!(f, "transaction is not active (state={state:?})"),
+            Self::CommitHook(msg)=>write!(f,"commit hook rejected transaction: {msg}"),Self::Full=>f.write_str("database or disk is full"),Self::NotActive(state) => write!(f, "transaction is not active (state={state:?})"),
             Self::Pager(err) => err.fmt(f),
             Self::Journal(err) => err.fmt(f),
             Self::Wal(err) => err.fmt(f),
@@ -58,7 +60,7 @@ impl std::error::Error for TransactionError {
             Self::Journal(err) => Some(err),
             Self::Wal(err) => Some(err),
             Self::Storage(err) => Some(err),
-            Self::Full | Self::NotActive(_) | Self::BusySnapshot => None,
+            Self::CommitHook(_) | Self::Full | Self::NotActive(_) | Self::BusySnapshot => None,
         }
     }
 }

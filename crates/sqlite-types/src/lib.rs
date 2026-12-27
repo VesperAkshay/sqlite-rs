@@ -47,7 +47,9 @@ pub use record::{
     read_single_column_ref, record_has_null_prefix, serial_type, serial_value_len, varint_len,
 };
 
-pub use value::{Affinity, Collation, IndexColumnSpec, Value, ValueRef, compare_index_keys};
+pub use value::{
+    Affinity, Collation, CustomCollation, IndexColumnSpec, Value, ValueRef, compare_index_keys,
+};
 
 /// SQLite result/error code subset. Numeric values follow the public SQLite API.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

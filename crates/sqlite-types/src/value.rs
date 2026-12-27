@@ -149,6 +149,8 @@ pub enum Collation {
     NoCase,
     /// Trailing ASCII space-trimmed comparison (`RTRIM`).
     Rtrim,
+    /// Opaque key owned by a live custom collation registration.
+    Custom(u32),
 }
 
 /// Key-column ordering metadata for a SQLite index column.
@@ -179,8 +181,18 @@ pub fn compare_index_keys(a: &[Value], b: &[Value], specs: &[IndexColumnSpec]) -
     a.len().cmp(&b.len())
 }
 
+#[inline(never)]
+fn compare_custom(id: u32, a: &str, b: &str) -> Ordering {
+    let cmp = registry()
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&id)
+        .and_then(std::sync::Weak::upgrade);
+    cmp.map_or(Ordering::Equal, |c| (c.compare)(a, b))
+}
 fn compare_text(a: &str, b: &str, collation: Collation) -> Ordering {
     match collation {
+        Collation::Custom(id) => compare_custom(id, a, b),
         Collation::Binary => a.as_bytes().cmp(b.as_bytes()),
         Collation::NoCase => a
             .bytes()
@@ -264,6 +276,56 @@ fn compare_integer_real(integer: i64, real: f64) -> Ordering {
             }
         }
         other => other,
+    }
+}
+
+// IndexColumnSpec stays Copy. Names are resolved by the owning connection,
+// and a plan may only execute while its registration generation is current.
+type Comparator = dyn Fn(&str, &str) -> Ordering + Send + Sync;
+type Registry = std::sync::RwLock<std::collections::HashMap<u32, std::sync::Weak<CustomCollation>>>;
+fn registry() -> &'static Registry {
+    static ALL: std::sync::OnceLock<Registry> = std::sync::OnceLock::new();
+    ALL.get_or_init(Registry::default)
+}
+/// Lifetime token for a user-defined ordering.
+pub struct CustomCollation {
+    id: u32,
+    compare: Box<Comparator>,
+}
+impl CustomCollation {
+    /// Allocate an independent comparison key for one connection.
+    pub fn register(
+        compare: impl Fn(&str, &str) -> Ordering + Send + Sync + 'static,
+    ) -> std::sync::Arc<Self> {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let mut map = registry()
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let id = loop {
+            let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if !map.contains_key(&id) {
+                break id;
+            }
+        };
+        let token = std::sync::Arc::new(Self {
+            id,
+            compare: Box::new(compare),
+        });
+        map.insert(id, std::sync::Arc::downgrade(&token));
+        token
+    }
+    /// Key valid while this registration is held.
+    #[must_use]
+    pub const fn key(&self) -> Collation {
+        Collation::Custom(self.id)
+    }
+}
+impl Drop for CustomCollation {
+    fn drop(&mut self) {
+        registry()
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.id);
     }
 }
 

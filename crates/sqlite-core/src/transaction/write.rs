@@ -24,6 +24,7 @@ pub struct WriteTransaction<'a, S: WritablePageStore + LockableStore, J: Journal
     pub(super) hot_journal_active: bool,
     pub(super) schema_modified: bool,
     pub(super) commit_phase: CommitPhase,
+    pub(crate) group_checked: bool,
     pub(super) is_autocommit: bool,
 }
 
@@ -525,6 +526,60 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> WriteTransaction<'_,
     ///
     /// Returns [`TransactionError`] if the transaction is not active or any mutation in `ops` fails.
     pub fn execute_mutations(&mut self, ops: &[BtreeMutation]) -> Result<(), TransactionError> {
+        self.mutate_rows(ops, None)
+    }
+    pub(crate) fn mutate_rows(
+        &mut self,
+        ops: &[BtreeMutation],
+        action: Option<crate::UpdateAction>,
+    ) -> Result<(), TransactionError> {
+        self.apply_bound_mutations(ops)?;
+        if let Some(callback) = &self.manager.hooks.update {
+            let cat = crate::schema::Catalog::load_in_tx(self).map_err(|e| {
+                sqlite_storage::StorageError::Io(std::io::Error::other(e.to_string()))
+            })?;
+            let name = self.manager.hook_schema.as_deref().unwrap_or("main");
+            for op in ops {
+                use crate::UpdateAction::{Delete, Insert, Update};
+                let (root, id, kind) = match op {
+                    BtreeMutation::TableInsert {
+                        root_page, rowid, ..
+                    } => (*root_page, *rowid, action.unwrap_or(Insert)),
+                    BtreeMutation::TableDelete { root_page, rowid } if action.is_none() => {
+                        (*root_page, *rowid, Delete)
+                    }
+                    BtreeMutation::TableUpdate {
+                        root_page,
+                        new_rowid,
+                        ..
+                    } => (*root_page, *new_rowid, Update),
+                    _ => continue,
+                };
+                if let Some(table) = cat.tables().iter().find(|t| {
+                    t.root_page == root
+                        && !t.without_rowid
+                        && !t.name.to_ascii_lowercase().starts_with("sqlite_")
+                }) {
+                    callback
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)(
+                        kind,
+                        name,
+                        &table.name,
+                        id,
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // Bound writes are compiled only without an update hook. Installing one
+    // invalidates their generation, so their hot path needs no callback check.
+    pub(crate) fn apply_bound_mutations(
+        &mut self,
+        ops: &[BtreeMutation],
+    ) -> Result<(), TransactionError> {
         self.prepare_btree_mutation()?;
         for chunk in ops.chunks(16) {
             if self.manager.pager.needs_dirty_spill(8) {
@@ -1018,6 +1073,7 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> WriteTransaction<'_,
         let _ = self.manager.pager.store_mut().release_lock();
         let _ = self.manager.pager.store_mut().release_wal_writer_lock();
         self.state = TransactionState::RolledBack;
+        self.manager.hooks.rolled_back();
         Ok(TransactionState::RolledBack)
     }
 }

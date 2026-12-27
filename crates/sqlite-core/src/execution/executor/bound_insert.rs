@@ -154,7 +154,7 @@ impl BoundInsert {
         // preimages, patch undo, savepoint tracking and spill handling.
         counters.1 = 0;
         Some(
-            tx.execute_mutations(&self.ops)
+            tx.apply_bound_mutations(&self.ops)
                 .map(|()| {
                     *counters = (id, 1);
                     ExecutionResult::RowsAffected(1)

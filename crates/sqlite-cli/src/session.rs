@@ -20,13 +20,14 @@ use crate::dot::{
     parse_dot_command,
 };
 use crate::format::{
-    BlobMode, OutputMode, RenderOptions, format_execution_stats, format_query_result_with,
-    format_sql_diagnostic,
+    BlobMode, OutputMode, RenderOptions, format_execution_stats, format_sql_diagnostic,
 };
 
 /// Runtime display and execution configuration for `sqlite-cli`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CliConfig {
+    /// Custom field delimiter.
+    pub separator: Option<String>,
     /// Active query output formatting mode.
     pub mode: OutputMode,
     /// Whether column headers are displayed in tabular/CSV/list modes.
@@ -42,6 +43,7 @@ pub struct CliConfig {
 impl Default for CliConfig {
     fn default() -> Self {
         Self {
+            separator: None,
             mode: OutputMode::Table,
             headers: true,
             show_stats: false,
@@ -244,7 +246,8 @@ fn render_outcomes<W: Write>(
     let opts = config.render_options();
     for outcome in outcomes {
         if let ExecutionResult::Query(q) = outcome {
-            let rendered = format_query_result_with(q, config.mode, &opts);
+            let rendered =
+                crate::format::render_separated(q, config.mode, &opts, config.separator.as_deref());
             if !rendered.is_empty() {
                 writeln!(out, "{rendered}")?;
             }
@@ -384,18 +387,10 @@ fn run_statements_outer<
 ) -> Result<StepFlow, CliError> {
     while let Some(stmt_sql) = stmts.pop_front() {
         history.push(stmt_sql.clone());
-        let parsed = match parse_statements(&stmt_sql) {
-            Ok(p) => p,
-            Err(e) => {
-                let diag = format_sql_diagnostic(&stmt_sql, &EngineError::from(e));
-                if interactive {
-                    writeln!(err, "Error: {diag}")?;
-                    continue;
-                }
-                return Err(CliError::SqlDiagnostic(diag));
-            }
-        };
-        match parsed.first() {
+        // Only intercept transaction boundaries. The connection also handles
+        // namespace commands such as ATTACH outside the statement parser.
+        let parsed = parse_statements(&stmt_sql).ok();
+        match parsed.as_ref().and_then(|batch| batch.first()) {
             Some(Statement::Begin(mode)) => {
                 return Ok(StepFlow::EnterTransaction(stmts, Some(*mode)));
             }
@@ -547,6 +542,23 @@ fn run_dot_command<S: LockableStore + WritablePageStore, J: JournalStore, W: Wri
     history: &mut Vec<String>,
 ) -> Result<StepFlow, CliError> {
     match parse_dot_command(line) {
+        Ok(DotCommand::Dump(pattern)) => {
+            crate::transfer::dump(db, out, pattern.as_deref())?;
+            Ok(StepFlow::Continue)
+        }
+        Ok(DotCommand::Backup(schema, path)) => {
+            db.backup_schema_to_file(&schema, &path)?;
+            Ok(StepFlow::Continue)
+        }
+        Ok(DotCommand::Import {
+            path,
+            table,
+            mode,
+            skip,
+        }) => {
+            crate::transfer::import(db, &path, &table, mode.as_deref(), skip, config)?;
+            Ok(StepFlow::Continue)
+        }
         Ok(DotCommand::Read(path)) => {
             let file = File::open(&path)?;
             let mut file_reader = BufReader::new(file);
@@ -604,6 +616,10 @@ fn apply_simple_dot_command<T: CommandTarget, W: Write>(
     history: &[String],
 ) -> Result<StepFlow, CliError> {
     match cmd {
+        DotCommand::Separator(s) => config.separator = Some(s),
+        DotCommand::Dump(_) | DotCommand::Backup(..) | DotCommand::Import { .. } => {
+            return Err(CliError::Usage("file command inside transaction".into()));
+        }
         DotCommand::Help => writeln!(out, "{}", help_text())?,
         DotCommand::Tables(pat) => {
             let rendered = format_tables(target.catalog_ref(), pat.as_deref());

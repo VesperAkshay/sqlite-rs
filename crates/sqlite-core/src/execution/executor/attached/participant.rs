@@ -8,10 +8,13 @@ use crate::TransactionMode;
 use std::path::PathBuf;
 
 pub(super) trait Connection: Send {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn backup_file(&mut self, path: &std::path::Path) -> Result<()>;
     fn start(
         &mut self,
         mode: TransactionMode,
         runtime: &crate::runtime::Runtime,
+        name: &str,
     ) -> Result<Box<dyn Participant + '_>>;
     fn blob(
         &mut self,
@@ -29,12 +32,22 @@ pub(super) trait Connection: Send {
 impl<S: LockableStore + WritablePageStore + Send, J: JournalStore + Send> Connection
     for Database<S, J>
 {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn backup_file(&mut self, path: &std::path::Path) -> Result<()> {
+        self.backup_schema_to_file("main", path)
+    }
     fn start(
         &mut self,
         mode: TransactionMode,
         runtime: &crate::runtime::Runtime,
+        name: &str,
     ) -> Result<Box<dyn Participant + '_>> {
         self.runtime = runtime.clone();
+        self.tx_manager.hooks.update = runtime
+            .callbacks
+            .as_ref()
+            .and_then(|e| e.extensions.hooks.update.clone());
+        self.tx_manager.hook_schema = self.tx_manager.hooks.update.as_ref().map(|_| name.into());
         session(self, mode)
     }
     fn export(&mut self, expr: &crate::sql::Expr, params: &[Value]) -> Result<ExecutionResult> {
@@ -105,6 +118,7 @@ struct Member<'db, S: LockableStore + WritablePageStore, J: JournalStore> {
     extra: bool,
 }
 pub(super) trait Participant {
+    fn check_group(&mut self) -> bool;
     fn idle(&self) -> bool;
     fn catalog(&self) -> &Catalog;
     fn install(&mut self, triggers: Vec<crate::schema::TriggerSchema>);
@@ -133,6 +147,14 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Participant for Memb
     fn action(&mut self, stmt: crate::sql::Statement) -> Result<()> {
         self.tx.local_statements(vec![stmt], &[], &[])?;
         Ok(())
+    }
+    fn check_group(&mut self) -> bool {
+        if let Some(ActiveDeferredTx::Write(tx)) = &mut self.tx.tx {
+            tx.group_checked = true;
+            tx.group_dirty()
+        } else {
+            false
+        }
     }
     fn idle(&self) -> bool {
         matches!(self.tx.tx, Some(ActiveDeferredTx::Pending(_)))
@@ -186,7 +208,17 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Participant for Memb
 }
 
 pub(super) type Participants<'a> = Vec<Box<dyn Participant + 'a>>;
-pub(super) fn commit(members: Participants<'_>) -> Result<()> {
+pub(super) fn commit(mut members: Participants<'_>) -> Result<()> {
+    // Veto before any participant reaches its commit point.
+    if let Some(hooks) = crate::runtime::extensions(|ext| Some(ext.hooks.clone())) {
+        let mut writes = false;
+        for tx in &mut members {
+            writes |= tx.check_group();
+        }
+        if writes {
+            hooks.before_commit()?;
+        }
+    }
     let mut group = vec![];
     let mut files = vec![];
     let mut independent = vec![];

@@ -55,9 +55,9 @@ pub(crate) fn parse_collation_name(
         Some(c) if c.eq_ignore_ascii_case("BINARY") => Ok(Collation::Binary),
         Some(c) if c.eq_ignore_ascii_case("NOCASE") => Ok(Collation::NoCase),
         Some(c) if c.eq_ignore_ascii_case("RTRIM") => Ok(Collation::Rtrim),
-        Some(other) => Err(SchemaError::InvalidIndexDefinition(format!(
-            "no such collation sequence: {other}"
-        ))),
+        Some(other) => crate::udf::collation(other).ok_or_else(|| {
+            SchemaError::InvalidIndexDefinition(format!("no such collation sequence: {other}"))
+        }),
     }
 }
 
@@ -996,21 +996,29 @@ pub struct IndexColumnSchema {
 /// window functions, or unknown columns).
 fn deterministic(expr: &Expr, context: &str) -> Result<(), SchemaError> {
     crate::sql::try_visit_expr(expr, &mut |node| {
-        if let Expr::Function { name, .. } = node
-            && matches!(
-                name.to_ascii_lowercase().as_str(),
-                "random"
-                    | "randomblob"
-                    | "changes"
-                    | "total_changes"
-                    | "last_insert_rowid"
-                    | "sqlite_version"
-                    | "sqlite_source_id"
-                    | "sqlite_compileoption_get"
-                    | "sqlite_compileoption_used"
-                    | "current_timestamp"
-                    | "current_time"
-                    | "current_date"
+        if let Expr::Function { name, args, .. } = node
+            && crate::udf::lookup(name, args.len()).map_or_else(
+                || {
+                    matches!(
+                        name.to_ascii_lowercase().as_str(),
+                        "random"
+                            | "randomblob"
+                            | "changes"
+                            | "total_changes"
+                            | "last_insert_rowid"
+                            | "sqlite_version"
+                            | "sqlite_source_id"
+                            | "sqlite_compileoption_get"
+                            | "sqlite_compileoption_used"
+                            | "current_timestamp"
+                            | "current_time"
+                            | "current_date"
+                    )
+                },
+                |(body, flags)| {
+                    flags != crate::FunctionFlags::DETERMINISTIC
+                        || matches!(body, crate::udf::Function::Aggregate(_))
+                },
             )
         {
             let msg = format!("non-deterministic functions prohibited in {context}");

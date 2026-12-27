@@ -65,17 +65,21 @@ impl GroupKey {
         }
     }
 
-    fn matches_refs(&self, refs: &[EvalVal<'_>]) -> bool {
+    fn matches_refs(&self, refs: &[EvalVal<'_>], colls: &[Collation]) -> bool {
         let a_slice = self.as_slice();
         if a_slice.len() != refs.len() {
             return false;
         }
-        a_slice.iter().zip(refs).all(|(owned, candidate)| {
-            owned
-                .as_ref()
-                .sqlite_cmp_collation(candidate.as_ref(), sqlite_types::Collation::Binary)
-                == Ordering::Equal
-        })
+        a_slice
+            .iter()
+            .zip(refs)
+            .zip(colls)
+            .all(|((owned, candidate), coll)| {
+                owned
+                    .as_ref()
+                    .sqlite_cmp_collation(candidate.as_ref(), *coll)
+                    == Ordering::Equal
+            })
     }
 
     fn from_refs(refs: Vec<EvalVal<'_>>, owned_allocs: &mut u64) -> Self {
@@ -129,10 +133,17 @@ fn hash_value_ref(val: ValueRef<'_>, hasher: &mut impl Hasher) {
     }
 }
 
-fn hash_key_refs(refs: &[EvalVal<'_>]) -> u64 {
+fn hashable(val: ValueRef<'_>, coll: Collation) -> ValueRef<'_> {
+    if matches!(val, ValueRef::Text(_)) && coll != Collation::Binary {
+        ValueRef::Null
+    } else {
+        val
+    }
+}
+fn hash_key_refs(refs: &[EvalVal<'_>], colls: &[Collation]) -> u64 {
     let mut hasher = DefaultHasher::new();
-    for r in refs {
-        hash_value_ref(r.as_ref(), &mut hasher);
+    for (r, coll) in refs.iter().zip(colls) {
+        hash_value_ref(hashable(r.as_ref(), *coll), &mut hasher);
     }
     hasher.finish()
 }
@@ -145,6 +156,7 @@ enum ArgSource {
 }
 
 pub(crate) enum Accumulator {
+    Custom(Box<dyn crate::AggregateFunction>, Option<DistinctSet>),
     CountAll(u64),
     CountExpr {
         count: u64,
@@ -163,6 +175,7 @@ pub(crate) enum Accumulator {
         distinct_seen: Option<DistinctSet>,
     },
     MinMax {
+        collation: Collation,
         is_max: bool,
         best: Option<Value>,
     },
@@ -179,6 +192,7 @@ pub(crate) enum Accumulator {
 
 #[derive(Default)]
 pub(crate) struct DistinctSet {
+    collation: Collation,
     values: Vec<Value>,
     buckets: HashMap<u64, Vec<usize>>,
 }
@@ -196,6 +210,17 @@ impl Accumulator {
                 "expected aggregate function, found {expr:?}"
             )));
         };
+        if let Expr::Function { args, .. } = expr
+            && let Some((crate::udf::Function::Aggregate(factory), _)) =
+                crate::udf::lookup(name, args.len())
+        {
+            let state = factory();
+            super::check_operator_memory(
+                "custom aggregate",
+                std::mem::size_of_val(&*state).saturating_add(64),
+            )?;
+            return Ok(Self::Custom(state, distinct.then(DistinctSet::default)));
+        }
         Self::from_parts(name, *wildcard, *distinct)
     }
 
@@ -252,10 +277,12 @@ impl Accumulator {
                 distinct_seen,
             }),
             "MIN" => Ok(Self::MinMax {
+                collation: Collation::Binary,
                 is_max: false,
                 best: None,
             }),
             "MAX" => Ok(Self::MinMax {
+                collation: Collation::Binary,
                 is_max: true,
                 best: None,
             }),
@@ -287,6 +314,7 @@ impl Accumulator {
             .map(|_| ())
     }
 
+    #[allow(clippy::too_many_lines)]
     fn step_fast_tracked<'r, R: BorrowedRowAccess<'r>>(
         &mut self,
         expr: &'r Expr,
@@ -304,6 +332,28 @@ impl Accumulator {
             if !is_truthy_ref(cond.as_ref()) {
                 return Ok(false);
             }
+        }
+        if let Self::Custom(state, seen) = self
+            && let Expr::Function { args, .. } = expr
+        {
+            let values = args
+                .iter()
+                .map(|arg| eval_bound_expr_ref(arg, row_columns, row, &[], &[], params))
+                .collect::<Result<Vec<_>, _>>()?;
+            let refs = values.iter().map(EvalVal::as_ref).collect::<Vec<_>>();
+            if let Some(val) = refs.first()
+                && is_seen_distinct(seen.as_mut(), *val, owned_allocs)
+            {
+                return Ok(false);
+            }
+            state.step(&refs)?;
+            super::check_operator_memory(
+                "custom aggregate",
+                std::mem::size_of_val(&**state)
+                    .saturating_add(state.heap_bytes())
+                    .saturating_add(64),
+            )?;
+            return Ok(false);
         }
         if let Self::CountAll(n) = self {
             *n = n.saturating_add(1);
@@ -437,7 +487,7 @@ impl Accumulator {
         }
 
         match self {
-            Self::CountAll(_) => unreachable!("handled above"),
+            Self::Custom(..) | Self::CountAll(_) => unreachable!("handled above"),
             Self::CountExpr {
                 count,
                 distinct_seen,
@@ -507,7 +557,11 @@ impl Accumulator {
                 }
                 false
             }
-            Self::MinMax { is_max, best } => match best {
+            Self::MinMax {
+                is_max,
+                best,
+                collation,
+            } => match best {
                 None => {
                     if matches!(val, ValueRef::Text(_) | ValueRef::Blob(_)) {
                         *owned_allocs = owned_allocs.saturating_add(1);
@@ -516,8 +570,7 @@ impl Accumulator {
                     true
                 }
                 Some(curr) => {
-                    let cmp =
-                        val.sqlite_cmp_collation(curr.as_ref(), sqlite_types::Collation::Binary);
+                    let cmp = val.sqlite_cmp_collation(curr.as_ref(), *collation);
                     let replace = if *is_max {
                         cmp == Ordering::Greater
                     } else {
@@ -538,6 +591,7 @@ impl Accumulator {
 
     pub(crate) fn finalize(self) -> Result<Value, EngineError> {
         match self {
+            Self::Custom(state, _) => state.finalize(),
             Self::CountAll(n) | Self::CountExpr { count: n, .. } => {
                 Ok(Value::Integer(i64::try_from(n).unwrap_or(i64::MAX)))
             }
@@ -617,13 +671,13 @@ fn is_seen_distinct(
         return false;
     };
     let mut hasher = DefaultHasher::new();
-    hash_value_ref(val, &mut hasher);
+    hash_value_ref(hashable(val, set.collation), &mut hasher);
     let hash = hasher.finish();
     if let Some(indices) = set.buckets.get(&hash)
         && indices.iter().any(|&idx| {
             set.values[idx]
                 .as_ref()
-                .sqlite_cmp_collation(val, sqlite_types::Collation::Binary)
+                .sqlite_cmp_collation(val, set.collation)
                 == Ordering::Equal
         })
     {
@@ -672,7 +726,13 @@ impl BorrowedGroupTable {
         self.slots = new_slots;
     }
 
-    fn find(&self, buckets: &[GroupBucket], hash: u64, refs: &[EvalVal<'_>]) -> Option<usize> {
+    fn find(
+        &self,
+        buckets: &[GroupBucket],
+        hash: u64,
+        refs: &[EvalVal<'_>],
+        colls: &[Collation],
+    ) -> Option<usize> {
         if self.slots.is_empty() {
             return None;
         }
@@ -680,7 +740,7 @@ impl BorrowedGroupTable {
         let mut pos = usize::try_from(hash).unwrap_or(0) & mask;
         while let Some(bucket_idx) = self.slots[pos] {
             let bucket = &buckets[bucket_idx];
-            if bucket.hash == hash && bucket.key.matches_refs(refs) {
+            if bucket.hash == hash && bucket.key.matches_refs(refs, colls) {
                 return Some(bucket_idx);
             }
             pos = (pos + 1) & mask;
@@ -730,7 +790,8 @@ fn resolve_agg_sources(
             ..
         } = expr
         {
-            if name.eq_ignore_ascii_case("GROUP_CONCAT")
+            if crate::udf::lookup(name, args.len()).is_some()
+                || name.eq_ignore_ascii_case("GROUP_CONCAT")
                 || name.eq_ignore_ascii_case("JSON_GROUP_OBJECT")
                 || name.eq_ignore_ascii_case("JSON_GROUP_ARRAY")
             {
@@ -925,6 +986,7 @@ pub(crate) struct StreamingAggregator<'a> {
     group_by: &'a [Expr],
     aggregates: &'a [Expr],
     agg_sources: Vec<ArgSource>,
+    group_collations: Vec<Collation>,
     gb_cols: Vec<Option<usize>>,
     sample_cols: Vec<usize>,
     gb_sample_cols: Vec<usize>,
@@ -1003,7 +1065,7 @@ impl<'a> StreamingAggregator<'a> {
         };
 
         let scalar_accs = if group_by.is_empty() {
-            Some(init_accumulators(aggregates)?)
+            Some(init_accumulators(aggregates, row_columns)?)
         } else {
             None
         };
@@ -1022,6 +1084,10 @@ impl<'a> StreamingAggregator<'a> {
             group_by,
             aggregates,
             agg_sources,
+            group_collations: group_by
+                .iter()
+                .map(|x| crate::planner::plan::infer_expr_collation(x, row_columns))
+                .collect(),
             gb_cols,
             sample_cols,
             gb_sample_cols,
@@ -1119,78 +1185,80 @@ impl<'a> StreamingAggregator<'a> {
                 }
             };
             let key_slice = std::slice::from_ref(&val);
-            let hash = hash_key_refs(key_slice);
-            let bucket_idx =
-                if let Some(idx) = self.group_table.find(&self.buckets, hash, key_slice) {
-                    idx
-                } else {
-                    let next_bytes = self
-                        .buffered_bytes
-                        .saturating_add(std::mem::size_of::<GroupBucket>())
-                        .saturating_add(self.row_columns.len() * std::mem::size_of::<Value>())
-                        .saturating_add(64);
-                    if self.spill_partitioner.is_some()
-                        || super::current_spill_config()
-                            .check_or_should_spill("Aggregate", next_bytes)?
-                    {
-                        let partitioner = self.spill_partitioner.get_or_insert_with(|| {
-                            super::spill::group::SpillableGroupPartitioner::new(
-                                vec![Collation::Binary; self.group_by.len()],
-                                super::current_spill_config(),
-                                super::current_spill_tracker(),
-                            )
-                        });
-                        let owned_key = val.into_owned_counted(owned_allocs);
-                        let mut full_row = Vec::with_capacity(self.row_columns.len());
-                        for (idx, &needed) in self
-                            .needed_cols
-                            .iter()
-                            .enumerate()
-                            .take(self.row_columns.len())
-                        {
-                            if needed {
-                                full_row.push(
-                                    EvalVal::Borrowed(row.col_ref(idx)?)
-                                        .into_owned_counted(owned_allocs),
-                                );
-                            } else {
-                                full_row.push(Value::Null);
-                            }
-                        }
-                        partitioner.push_row(vec![owned_key], full_row)?;
-                        return Ok(());
-                    }
-                    let owned_key = GroupKey::Single(val.into_owned_counted(owned_allocs));
-                    let sample_row = if self.track_minmax_row {
-                        init_minmax_sample_row(
-                            row,
-                            self.row_columns.len(),
-                            &self.gb_sample_cols,
-                            owned_allocs,
-                        )?
-                    } else {
-                        materialize_sample_row(
-                            row,
-                            self.row_columns.len(),
-                            &self.sample_cols,
-                            owned_allocs,
-                        )?
-                    };
-                    self.buffered_bytes = self
-                        .buffered_bytes
-                        .saturating_add(std::mem::size_of::<GroupBucket>())
-                        .saturating_add(super::estimate_row_bytes(&sample_row))
-                        .saturating_add(64);
-                    let idx = self.buckets.len();
-                    self.buckets.push(GroupBucket {
-                        key: owned_key,
-                        hash,
-                        sample_row,
-                        accumulators: init_accumulators(self.aggregates)?,
+            let hash = hash_key_refs(key_slice, &self.group_collations);
+            let bucket_idx = if let Some(idx) =
+                self.group_table
+                    .find(&self.buckets, hash, key_slice, &self.group_collations)
+            {
+                idx
+            } else {
+                let next_bytes = self
+                    .buffered_bytes
+                    .saturating_add(std::mem::size_of::<GroupBucket>())
+                    .saturating_add(self.row_columns.len() * std::mem::size_of::<Value>())
+                    .saturating_add(64);
+                if self.spill_partitioner.is_some()
+                    || super::current_spill_config()
+                        .check_or_should_spill("Aggregate", next_bytes)?
+                {
+                    let partitioner = self.spill_partitioner.get_or_insert_with(|| {
+                        super::spill::group::SpillableGroupPartitioner::new(
+                            self.group_collations.clone(),
+                            super::current_spill_config(),
+                            super::current_spill_tracker(),
+                        )
                     });
-                    self.group_table.insert(&self.buckets, idx);
-                    idx
+                    let owned_key = val.into_owned_counted(owned_allocs);
+                    let mut full_row = Vec::with_capacity(self.row_columns.len());
+                    for (idx, &needed) in self
+                        .needed_cols
+                        .iter()
+                        .enumerate()
+                        .take(self.row_columns.len())
+                    {
+                        if needed {
+                            full_row.push(
+                                EvalVal::Borrowed(row.col_ref(idx)?)
+                                    .into_owned_counted(owned_allocs),
+                            );
+                        } else {
+                            full_row.push(Value::Null);
+                        }
+                    }
+                    partitioner.push_row(vec![owned_key], full_row)?;
+                    return Ok(());
+                }
+                let owned_key = GroupKey::Single(val.into_owned_counted(owned_allocs));
+                let sample_row = if self.track_minmax_row {
+                    init_minmax_sample_row(
+                        row,
+                        self.row_columns.len(),
+                        &self.gb_sample_cols,
+                        owned_allocs,
+                    )?
+                } else {
+                    materialize_sample_row(
+                        row,
+                        self.row_columns.len(),
+                        &self.sample_cols,
+                        owned_allocs,
+                    )?
                 };
+                self.buffered_bytes = self
+                    .buffered_bytes
+                    .saturating_add(std::mem::size_of::<GroupBucket>())
+                    .saturating_add(super::estimate_row_bytes(&sample_row))
+                    .saturating_add(64);
+                let idx = self.buckets.len();
+                self.buckets.push(GroupBucket {
+                    key: owned_key,
+                    hash,
+                    sample_row,
+                    accumulators: init_accumulators(self.aggregates, self.row_columns)?,
+                });
+                self.group_table.insert(&self.buckets, idx);
+                idx
+            };
             let bucket = &mut self.buckets[bucket_idx];
             if self.track_minmax_row {
                 let updated = bucket.accumulators[0].step_fast_tracked(
@@ -1230,8 +1298,11 @@ impl<'a> StreamingAggregator<'a> {
             };
             key_vals.push(val);
         }
-        let hash = hash_key_refs(&key_vals);
-        let bucket_idx = if let Some(idx) = self.group_table.find(&self.buckets, hash, &key_vals) {
+        let hash = hash_key_refs(&key_vals, &self.group_collations);
+        let bucket_idx = if let Some(idx) =
+            self.group_table
+                .find(&self.buckets, hash, &key_vals, &self.group_collations)
+        {
             idx
         } else {
             let next_bytes = self
@@ -1244,7 +1315,7 @@ impl<'a> StreamingAggregator<'a> {
             {
                 let partitioner = self.spill_partitioner.get_or_insert_with(|| {
                     super::spill::group::SpillableGroupPartitioner::new(
-                        vec![Collation::Binary; self.group_by.len()],
+                        self.group_collations.clone(),
                         super::current_spill_config(),
                         super::current_spill_tracker(),
                     )
@@ -1297,7 +1368,7 @@ impl<'a> StreamingAggregator<'a> {
                 key: owned_key,
                 hash,
                 sample_row,
-                accumulators: init_accumulators(self.aggregates)?,
+                accumulators: init_accumulators(self.aggregates, self.row_columns)?,
             });
             self.group_table.insert(&self.buckets, idx);
             idx
@@ -1475,8 +1546,10 @@ impl<'a> StreamingAggregator<'a> {
                         .iter()
                         .map(|v| EvalVal::Borrowed(v.as_ref()))
                         .collect();
-                    let hash = hash_key_refs(&key_refs);
-                    let b_idx = if let Some(idx) = part_table.find(&part_buckets, hash, &key_refs) {
+                    let hash = hash_key_refs(&key_refs, &self.group_collations);
+                    let b_idx = if let Some(idx) =
+                        part_table.find(&part_buckets, hash, &key_refs, &self.group_collations)
+                    {
                         idx
                     } else {
                         let owned_key = if gkeys.len() == 1 {
@@ -1505,7 +1578,7 @@ impl<'a> StreamingAggregator<'a> {
                             key: owned_key,
                             hash,
                             sample_row,
-                            accumulators: init_accumulators(aggregates)?,
+                            accumulators: init_accumulators(aggregates, row_columns)?,
                         });
                         part_table.insert(&part_buckets, idx);
                         idx
@@ -1645,8 +1718,10 @@ impl<'a> StreamingAggregator<'a> {
                         .iter()
                         .map(|v| EvalVal::Borrowed(v.as_ref()))
                         .collect();
-                    let hash = hash_key_refs(&key_refs);
-                    let b_idx = if let Some(idx) = part_table.find(&part_buckets, hash, &key_refs) {
+                    let hash = hash_key_refs(&key_refs, &self.group_collations);
+                    let b_idx = if let Some(idx) =
+                        part_table.find(&part_buckets, hash, &key_refs, &self.group_collations)
+                    {
                         idx
                     } else {
                         let owned_key = if gkeys.len() == 1 {
@@ -1675,7 +1750,7 @@ impl<'a> StreamingAggregator<'a> {
                             key: owned_key,
                             hash,
                             sample_row,
-                            accumulators: init_accumulators(aggregates)?,
+                            accumulators: init_accumulators(aggregates, row_columns)?,
                         });
                         part_table.insert(&part_buckets, idx);
                         idx
@@ -1755,8 +1830,45 @@ pub(crate) fn eval_aggregate_with_sq(
     agg.finalize_with_sq(having, projections, order_by, params, stats, sq)
 }
 
-fn init_accumulators(aggregates: &[Expr]) -> Result<Vec<Accumulator>, EngineError> {
-    aggregates.iter().map(Accumulator::from_expr).collect()
+fn init_accumulators(
+    aggregates: &[Expr],
+    row_columns: &[BoundColumn],
+) -> Result<Vec<Accumulator>, EngineError> {
+    aggregates
+        .iter()
+        .map(|expr| {
+            let mut acc = Accumulator::from_expr(expr)?;
+            if let Expr::Function { args, .. } = expr
+                && let Some(arg) = args.first()
+            {
+                let target = match &mut acc {
+                    Accumulator::MinMax { collation, .. } => Some(collation),
+                    Accumulator::Custom(_, Some(set))
+                    | Accumulator::CountExpr {
+                        distinct_seen: Some(set),
+                        ..
+                    }
+                    | Accumulator::SumOrAvg {
+                        distinct_seen: Some(set),
+                        ..
+                    }
+                    | Accumulator::GroupConcat {
+                        distinct_seen: Some(set),
+                        ..
+                    }
+                    | Accumulator::Json {
+                        distinct_seen: Some(set),
+                        ..
+                    } => Some(&mut set.collation),
+                    _ => None,
+                };
+                if let Some(c) = target {
+                    *c = crate::planner::plan::infer_expr_collation(arg, row_columns);
+                }
+            }
+            Ok(acc)
+        })
+        .collect()
 }
 
 pub(crate) fn resolve_order_by_collations(
@@ -1772,13 +1884,8 @@ pub(crate) fn resolve_order_by_collations(
     ) -> Collation {
         match expr {
             Expr::Collate { collation, .. } => {
-                if collation.eq_ignore_ascii_case("NOCASE") {
-                    Collation::NoCase
-                } else if collation.eq_ignore_ascii_case("RTRIM") {
-                    Collation::Rtrim
-                } else {
-                    Collation::Binary
-                }
+                crate::schema::table::parse_collation_name(Some(collation), Collation::Binary)
+                    .unwrap_or_default()
             }
             Expr::Column { table, name } => {
                 if allow_alias

@@ -597,6 +597,7 @@ impl<'a, S: WritablePageStore + LockableStore, J: JournalStore> ReadTransaction<
             hot_journal_active: false,
             schema_modified: false,
             commit_phase: CommitPhase::Active,
+            group_checked: false,
             is_autocommit: false,
         })
     }
@@ -622,6 +623,7 @@ impl<'a, S: WritablePageStore + LockableStore, J: JournalStore> ReadTransaction<
         if self.state != TransactionState::Active {
             return Err(TransactionError::NotActive(self.state));
         }
+        self.mgr()?.hooks.rolled_back();
         self.release_pin_and_lock();
         self.state = TransactionState::RolledBack;
         Ok(TransactionState::RolledBack)

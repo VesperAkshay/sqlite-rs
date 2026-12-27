@@ -11,6 +11,8 @@ use super::{
 /// Coordinates 5-state locked, crash-safe transactional reads and writes over a
 /// [`Pager`], [`JournalStore`], and [`WalStore`].
 pub struct TransactionManager<S, J> {
+    pub(crate) hooks: crate::udf::Hooks,
+    pub(crate) hook_schema: Option<String>,
     pub(super) pager: Pager<S>,
     pub(super) journal: J,
     pub(super) wal: Arc<Mutex<Box<dyn WalStore + Send>>>,
@@ -157,6 +159,8 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
         }
 
         Ok(Self {
+            hooks: crate::udf::Hooks::default(),
+            hook_schema: None,
             pager,
             journal,
             wal,
@@ -856,6 +860,7 @@ impl<S: WritablePageStore + LockableStore, J: JournalStore> TransactionManager<S
             hot_journal_active: false,
             schema_modified: false,
             commit_phase: CommitPhase::Active,
+            group_checked: false,
             is_autocommit: false,
         })
     }
