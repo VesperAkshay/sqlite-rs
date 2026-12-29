@@ -1,0 +1,305 @@
+# aggregate windows
+
+hash-threshold 8
+
+statement ok
+CREATE TABLE t(id INTEGER PRIMARY KEY,g INTEGER,x INTEGER)
+
+statement ok
+INSERT INTO t VALUES(1,1,2),(2,1,3),(3,1,3),(4,2,NULL),(5,2,7),(6,3,0)
+
+query I
+SELECT count(x) FROM t
+----
+5
+
+query I
+SELECT count(x) FROM t WHERE 0
+----
+0
+
+query I
+SELECT count(x) FROM t GROUP BY g ORDER BY g
+----
+3
+1
+1
+
+query I
+SELECT count(x) FROM t GROUP BY g HAVING count(*)>1 ORDER BY g
+----
+3
+1
+
+query I
+SELECT count(DISTINCT x) FROM t
+----
+4
+
+query I
+SELECT sum(x) FROM t
+----
+15
+
+query I
+SELECT sum(x) FROM t WHERE 0
+----
+NULL
+
+query I
+SELECT sum(x) FROM t GROUP BY g ORDER BY g
+----
+8
+7
+0
+
+query I
+SELECT sum(x) FROM t GROUP BY g HAVING count(*)>1 ORDER BY g
+----
+8
+7
+
+query I
+SELECT sum(DISTINCT x) FROM t
+----
+12
+
+query R
+SELECT total(x) FROM t
+----
+15.000
+
+query R
+SELECT total(x) FROM t WHERE 0
+----
+0.000
+
+query R
+SELECT total(x) FROM t GROUP BY g ORDER BY g
+----
+8.000
+7.000
+0.000
+
+query R
+SELECT total(x) FROM t GROUP BY g HAVING count(*)>1 ORDER BY g
+----
+8.000
+7.000
+
+query R
+SELECT total(DISTINCT x) FROM t
+----
+12.000
+
+query R
+SELECT avg(x) FROM t
+----
+3.000
+
+query R
+SELECT avg(x) FROM t WHERE 0
+----
+NULL
+
+query R
+SELECT avg(x) FROM t GROUP BY g ORDER BY g
+----
+2.667
+7.000
+0.000
+
+query R
+SELECT avg(x) FROM t GROUP BY g HAVING count(*)>1 ORDER BY g
+----
+2.667
+7.000
+
+query R
+SELECT avg(DISTINCT x) FROM t
+----
+3.000
+
+query I
+SELECT min(x) FROM t
+----
+0
+
+query I
+SELECT min(x) FROM t WHERE 0
+----
+NULL
+
+query I
+SELECT min(x) FROM t GROUP BY g ORDER BY g
+----
+2
+7
+0
+
+query I
+SELECT min(x) FROM t GROUP BY g HAVING count(*)>1 ORDER BY g
+----
+2
+7
+
+query I
+SELECT min(DISTINCT x) FROM t
+----
+0
+
+query I
+SELECT max(x) FROM t
+----
+7
+
+query I
+SELECT max(x) FROM t WHERE 0
+----
+NULL
+
+query I
+SELECT max(x) FROM t GROUP BY g ORDER BY g
+----
+3
+7
+0
+
+query I
+SELECT max(x) FROM t GROUP BY g HAVING count(*)>1 ORDER BY g
+----
+3
+7
+
+query I
+SELECT max(DISTINCT x) FROM t
+----
+7
+
+query T
+SELECT group_concat(x) FROM t
+----
+2,3,3,7,0
+
+query T
+SELECT group_concat(x) FROM t WHERE 0
+----
+NULL
+
+query T
+SELECT group_concat(x) FROM t GROUP BY g ORDER BY g
+----
+2,3,3
+7
+0
+
+query T
+SELECT group_concat(x) FROM t GROUP BY g HAVING count(*)>1 ORDER BY g
+----
+2,3,3
+7
+
+query T
+SELECT group_concat(DISTINCT x) FROM t
+----
+2,3,7,0
+
+query T
+SELECT json_group_array(x) FROM t
+----
+[2,3,3,null,7,0]
+
+query T
+SELECT json_group_array(x) FROM t WHERE 0
+----
+[]
+
+query T
+SELECT json_group_array(x) FROM t GROUP BY g ORDER BY g
+----
+[2,3,3]
+[null,7]
+[0]
+
+query T
+SELECT json_group_array(x) FROM t GROUP BY g HAVING count(*)>1 ORDER BY g
+----
+[2,3,3]
+[null,7]
+
+query T
+SELECT json_group_array(DISTINCT x) FROM t
+----
+[2,3,null,7,0]
+
+query II
+SELECT id,sum(x) OVER (PARTITION BY g ORDER BY x ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t ORDER BY id
+----
+12 values hashing to 24cffc55d7ba2ac04b05527029ecb831
+
+query II
+SELECT id,count(x) OVER (PARTITION BY g ORDER BY x ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t ORDER BY id
+----
+12 values hashing to 6b159e67c3f62af49a9a31305d717467
+
+query II
+SELECT id,min(x) OVER (PARTITION BY g ORDER BY x ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t ORDER BY id
+----
+12 values hashing to 48e706871c4183f174c2862f5e97d359
+
+query II
+SELECT id,max(x) OVER (PARTITION BY g ORDER BY x ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t ORDER BY id
+----
+12 values hashing to 341758d747239520b99207ed0f3ff2d3
+
+query II
+SELECT id,sum(x) OVER (PARTITION BY g ORDER BY x RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t ORDER BY id
+----
+12 values hashing to 330768263dfa54d624f19d3c8efb9512
+
+query II
+SELECT id,count(x) OVER (PARTITION BY g ORDER BY x RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t ORDER BY id
+----
+12 values hashing to d7349394cb772f49bdc2811625213e36
+
+query II
+SELECT id,min(x) OVER (PARTITION BY g ORDER BY x RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t ORDER BY id
+----
+12 values hashing to 4d9d068ec1df25d00d865cb961ecf779
+
+query II
+SELECT id,max(x) OVER (PARTITION BY g ORDER BY x RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t ORDER BY id
+----
+12 values hashing to 341758d747239520b99207ed0f3ff2d3
+
+query II
+SELECT id,sum(x) OVER (PARTITION BY g ORDER BY x GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t ORDER BY id
+----
+12 values hashing to 330768263dfa54d624f19d3c8efb9512
+
+query II
+SELECT id,count(x) OVER (PARTITION BY g ORDER BY x GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t ORDER BY id
+----
+12 values hashing to d7349394cb772f49bdc2811625213e36
+
+query II
+SELECT id,min(x) OVER (PARTITION BY g ORDER BY x GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t ORDER BY id
+----
+12 values hashing to 4d9d068ec1df25d00d865cb961ecf779
+
+query II
+SELECT id,max(x) OVER (PARTITION BY g ORDER BY x GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t ORDER BY id
+----
+12 values hashing to 341758d747239520b99207ed0f3ff2d3
+
+query T
+SELECT json_group_object(id,x) FROM t
+----
+{"1":2,"2":3,"3":3,"4":null,"5":7,"6":0}
+
+query I
+SELECT DISTINCT x FROM t ORDER BY x LIMIT 3 OFFSET 1
+----
+0
+2
+3

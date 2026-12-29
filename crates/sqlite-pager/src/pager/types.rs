@@ -91,13 +91,11 @@ pub enum WalSyncMode {
     /// sync on checkpoints/mode switches.
     Normal = 1,
     /// `PRAGMA synchronous = FULL (2)`: in `DELETE` mode, sync journal, parent directory
-    /// on journal creation, and `.db`; in `WAL` mode, sync `-wal` on every commit (and
+    /// on journal creation and removal, and `.db`; in `WAL` mode, sync `-wal` on every commit (and
     /// parent directory on initial `-wal` creation) plus checkpoints.
     #[default]
     Full = 2,
-    /// `PRAGMA synchronous = EXTRA (3)`: everything in `FULL`, plus in `DELETE` mode sync
-    /// the parent directory immediately after deleting `-journal` on commit. In `WAL` mode,
-    /// behaves identically to `FULL`.
+    /// EXTRA (3) uses the same directory barriers as FULL.
     Extra = 3,
 }
 
@@ -121,10 +119,10 @@ impl WalSyncMode {
     }
 
     /// Returns `true` if parent-directory `fsync` must run immediately after deleting
-    /// `-journal` on `DELETE`-mode commit (`PRAGMA synchronous = EXTRA`).
+    /// `-journal` on `DELETE`-mode commit (`PRAGMA synchronous = FULL or EXTRA`).
     #[must_use]
     pub const fn sync_dir_after_journal_delete(self) -> bool {
-        matches!(self, Self::Extra)
+        matches!(self, Self::Full | Self::Extra)
     }
 
     /// Returns the integer code reported by `PRAGMA synchronous`.

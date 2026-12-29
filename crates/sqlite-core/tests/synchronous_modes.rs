@@ -282,7 +282,7 @@ fn delete_mode_sync_counts_and_extra_post_unlink_ordering() {
     let modes = [
         (WalSyncMode::Off, 0, 0, 0),
         (WalSyncMode::Normal, 2, 1, 0),
-        (WalSyncMode::Full, 2, 1, 1),
+        (WalSyncMode::Full, 2, 1, 2),
         (WalSyncMode::Extra, 2, 1, 2),
     ];
 
@@ -338,14 +338,14 @@ fn delete_mode_sync_counts_and_extra_post_unlink_ordering() {
             usize::try_from(exp_dir_syncs).unwrap(),
             "mode={mode:?}: {log:?}"
         );
-        if mode == WalSyncMode::Extra {
+        if matches!(mode, WalSyncMode::Full | WalSyncMode::Extra) {
             let remove_pos = log.iter().position(|&e| e == "journal_remove").unwrap();
             let post_dir_sync = log[remove_pos + 1..]
                 .iter()
                 .position(|&e| e == "journal_dir_sync");
             assert!(
                 post_dir_sync.is_some(),
-                "DELETE+EXTRA must call sync_dir after journal_remove: {log:?}"
+                "DELETE+FULL/EXTRA must call sync_dir after journal_remove: {log:?}"
             );
         }
         cleanup(&db_path);
@@ -525,7 +525,7 @@ fn delete_dirty_spill_respects_synchronous_mode() {
     for (mode, exp_dir_syncs, exp_nonzero_jsyncs) in [
         (WalSyncMode::Off, 0, false),
         (WalSyncMode::Normal, 0, true),
-        (WalSyncMode::Full, 1, true),
+        (WalSyncMode::Full, 2, true),
         (WalSyncMode::Extra, 2, true),
     ] {
         let db_path = unique_db_path(&format!("spill_{}", mode.as_i64()));

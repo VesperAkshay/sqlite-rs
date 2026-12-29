@@ -1,0 +1,141 @@
+# joins
+
+hash-threshold 8
+
+statement ok
+CREATE TABLE a(k INTEGER,x TEXT)
+
+statement ok
+CREATE TABLE b(k INTEGER,y TEXT)
+
+statement ok
+INSERT INTO a VALUES(1,'a'),(2,'b'),(3,'c'),(NULL,'d')
+
+statement ok
+INSERT INTO b VALUES(2,'B'),(2,'E'),(4,'D'),(NULL,'N')
+
+query ITIT rowsort
+SELECT a.k,x,b.k,y FROM a INNER JOIN b ON a.k=b.k
+----
+2
+b
+2
+B
+2
+b
+2
+E
+
+query ITIT rowsort
+SELECT a.k,x,b.k,y FROM a INNER JOIN b USING(k)
+----
+2
+b
+2
+B
+2
+b
+2
+E
+
+query ITT rowsort
+SELECT k,x,y FROM a NATURAL INNER JOIN b
+----
+2
+b
+B
+2
+b
+E
+
+query ITIT rowsort
+SELECT a.k,x,b.k,y FROM a LEFT JOIN b ON a.k=b.k
+----
+20 values hashing to 04ca0a5deaaf68e76e4d14d7a76eb078
+
+query ITIT rowsort
+SELECT a.k,x,b.k,y FROM a LEFT JOIN b USING(k)
+----
+20 values hashing to 04ca0a5deaaf68e76e4d14d7a76eb078
+
+query ITT rowsort
+SELECT k,x,y FROM a NATURAL LEFT JOIN b
+----
+15 values hashing to 1c32a65971bb13b6f2e2201d3f98917f
+
+query ITIT rowsort
+SELECT a.k,x,b.k,y FROM a RIGHT JOIN b ON a.k=b.k
+----
+16 values hashing to ac7902ceecea8f4f657334bd55bbbd4d
+
+query ITIT rowsort
+SELECT a.k,x,b.k,y FROM a RIGHT JOIN b USING(k)
+----
+16 values hashing to ac7902ceecea8f4f657334bd55bbbd4d
+
+query ITT rowsort
+SELECT k,x,y FROM a NATURAL RIGHT JOIN b
+----
+12 values hashing to 1d4c1742590bbfdb438feab0dab351e9
+
+query ITIT rowsort
+SELECT a.k,x,b.k,y FROM a FULL JOIN b ON a.k=b.k
+----
+28 values hashing to b302fc33bbcf9999d46cbb041002bc11
+
+query ITIT rowsort
+SELECT a.k,x,b.k,y FROM a FULL JOIN b USING(k)
+----
+28 values hashing to b302fc33bbcf9999d46cbb041002bc11
+
+query ITT rowsort
+SELECT k,x,y FROM a NATURAL FULL JOIN b
+----
+21 values hashing to 32a5bf9453322360344fd81f7dd931bd
+
+query TT rowsort
+SELECT x,y FROM a CROSS JOIN b
+----
+32 values hashing to 2feb37ba076f22bda0d72ad88ac4d62b
+
+query TTT rowsort
+SELECT a.x,b.y,c.x FROM a LEFT JOIN b ON a.k=b.k LEFT JOIN a c ON c.k=b.k
+----
+15 values hashing to 1e21809352d982551de8e96293aec471
+
+query TT rowsort
+SELECT a.x,c.x FROM a JOIN a c ON a.k<c.k
+----
+a
+b
+a
+c
+b
+c
+
+query TI
+SELECT x,(SELECT count(*) FROM b WHERE b.k=a.k) FROM a ORDER BY x
+----
+a
+0
+b
+2
+c
+0
+d
+0
+
+query T rowsort
+SELECT x FROM a WHERE EXISTS(SELECT 1 FROM b WHERE b.k=a.k)
+----
+b
+
+query T rowsort
+SELECT x FROM a WHERE k IN(SELECT k FROM b WHERE b.k=a.k)
+----
+b
+
+query I
+SELECT count(*) FROM a HAVING count(*)>1
+----
+4

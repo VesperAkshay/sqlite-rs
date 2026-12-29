@@ -1,0 +1,523 @@
+# logic
+
+hash-threshold 8
+
+query I
+SELECT NULL AND NULL
+----
+NULL
+
+query I
+SELECT NULL OR NULL
+----
+NULL
+
+query I
+SELECT NULL IS DISTINCT FROM NULL
+----
+0
+
+query I
+SELECT NULL IS NOT DISTINCT FROM NULL
+----
+1
+
+query I
+SELECT NULL = NULL
+----
+NULL
+
+query I
+SELECT NULL <> NULL
+----
+NULL
+
+query I
+SELECT NULL AND 0
+----
+0
+
+query I
+SELECT NULL OR 0
+----
+NULL
+
+query I
+SELECT NULL IS DISTINCT FROM 0
+----
+1
+
+query I
+SELECT NULL IS NOT DISTINCT FROM 0
+----
+0
+
+query I
+SELECT NULL = 0
+----
+NULL
+
+query I
+SELECT NULL <> 0
+----
+NULL
+
+query I
+SELECT NULL AND 1
+----
+NULL
+
+query I
+SELECT NULL OR 1
+----
+1
+
+query I
+SELECT NULL IS DISTINCT FROM 1
+----
+1
+
+query I
+SELECT NULL IS NOT DISTINCT FROM 1
+----
+0
+
+query I
+SELECT NULL = 1
+----
+NULL
+
+query I
+SELECT NULL <> 1
+----
+NULL
+
+query I
+SELECT 0 AND NULL
+----
+0
+
+query I
+SELECT 0 OR NULL
+----
+NULL
+
+query I
+SELECT 0 IS DISTINCT FROM NULL
+----
+1
+
+query I
+SELECT 0 IS NOT DISTINCT FROM NULL
+----
+0
+
+query I
+SELECT 0 = NULL
+----
+NULL
+
+query I
+SELECT 0 <> NULL
+----
+NULL
+
+query I
+SELECT 0 AND 0
+----
+0
+
+query I
+SELECT 0 OR 0
+----
+0
+
+query I
+SELECT 0 IS DISTINCT FROM 0
+----
+0
+
+query I
+SELECT 0 IS NOT DISTINCT FROM 0
+----
+1
+
+query I
+SELECT 0 = 0
+----
+1
+
+query I
+SELECT 0 <> 0
+----
+0
+
+query I
+SELECT 0 AND 1
+----
+0
+
+query I
+SELECT 0 OR 1
+----
+1
+
+query I
+SELECT 0 IS DISTINCT FROM 1
+----
+1
+
+query I
+SELECT 0 IS NOT DISTINCT FROM 1
+----
+0
+
+query I
+SELECT 0 = 1
+----
+0
+
+query I
+SELECT 0 <> 1
+----
+1
+
+query I
+SELECT 1 AND NULL
+----
+NULL
+
+query I
+SELECT 1 OR NULL
+----
+1
+
+query I
+SELECT 1 IS DISTINCT FROM NULL
+----
+1
+
+query I
+SELECT 1 IS NOT DISTINCT FROM NULL
+----
+0
+
+query I
+SELECT 1 = NULL
+----
+NULL
+
+query I
+SELECT 1 <> NULL
+----
+NULL
+
+query I
+SELECT 1 AND 0
+----
+0
+
+query I
+SELECT 1 OR 0
+----
+1
+
+query I
+SELECT 1 IS DISTINCT FROM 0
+----
+1
+
+query I
+SELECT 1 IS NOT DISTINCT FROM 0
+----
+0
+
+query I
+SELECT 1 = 0
+----
+0
+
+query I
+SELECT 1 <> 0
+----
+1
+
+query I
+SELECT 1 AND 1
+----
+1
+
+query I
+SELECT 1 OR 1
+----
+1
+
+query I
+SELECT 1 IS DISTINCT FROM 1
+----
+0
+
+query I
+SELECT 1 IS NOT DISTINCT FROM 1
+----
+1
+
+query I
+SELECT 1 = 1
+----
+1
+
+query I
+SELECT 1 <> 1
+----
+0
+
+query I
+SELECT NOT (NULL)
+----
+NULL
+
+query I
+SELECT NULL IN (1,NULL)
+----
+NULL
+
+query I
+SELECT NULL NOT IN (1,NULL)
+----
+NULL
+
+query I
+SELECT NULL BETWEEN 1 AND 2
+----
+NULL
+
+query I
+SELECT IIF(NULL,1,0)
+----
+0
+
+query I
+SELECT NULL IS NULL
+----
+1
+
+query I
+SELECT CASE WHEN NULL THEN 1 ELSE 0 END
+----
+0
+
+query TT
+SELECT COALESCE(NULL,99),NULLIF(NULL,1)
+----
+99
+NULL
+
+query I
+SELECT NOT (0)
+----
+1
+
+query I
+SELECT 0 IN (1,NULL)
+----
+NULL
+
+query I
+SELECT 0 NOT IN (1,NULL)
+----
+NULL
+
+query I
+SELECT 0 BETWEEN 1 AND 2
+----
+0
+
+query I
+SELECT IIF(0,1,0)
+----
+0
+
+query I
+SELECT 0 IS NULL
+----
+0
+
+query I
+SELECT CASE WHEN 0 THEN 1 ELSE 0 END
+----
+0
+
+query TT
+SELECT COALESCE(0,99),NULLIF(0,1)
+----
+0
+0
+
+query I
+SELECT NOT (1)
+----
+0
+
+query I
+SELECT 1 IN (1,NULL)
+----
+1
+
+query I
+SELECT 1 NOT IN (1,NULL)
+----
+0
+
+query I
+SELECT 1 BETWEEN 1 AND 2
+----
+1
+
+query I
+SELECT IIF(1,1,0)
+----
+1
+
+query I
+SELECT 1 IS NULL
+----
+0
+
+query I
+SELECT CASE WHEN 1 THEN 1 ELSE 0 END
+----
+1
+
+query TT
+SELECT COALESCE(1,99),NULLIF(1,1)
+----
+1
+NULL
+
+query I
+SELECT NOT (2)
+----
+0
+
+query I
+SELECT 2 IN (1,NULL)
+----
+NULL
+
+query I
+SELECT 2 NOT IN (1,NULL)
+----
+NULL
+
+query I
+SELECT 2 BETWEEN 1 AND 2
+----
+1
+
+query I
+SELECT IIF(2,1,0)
+----
+1
+
+query I
+SELECT 2 IS NULL
+----
+0
+
+query I
+SELECT CASE WHEN 2 THEN 1 ELSE 0 END
+----
+1
+
+query TT
+SELECT COALESCE(2,99),NULLIF(2,1)
+----
+2
+2
+
+query I
+SELECT NOT ('')
+----
+1
+
+query I
+SELECT '' IN (1,NULL)
+----
+NULL
+
+query I
+SELECT '' NOT IN (1,NULL)
+----
+NULL
+
+query I
+SELECT '' BETWEEN 1 AND 2
+----
+0
+
+query I
+SELECT IIF('',1,0)
+----
+0
+
+query I
+SELECT '' IS NULL
+----
+0
+
+query I
+SELECT CASE WHEN '' THEN 1 ELSE 0 END
+----
+0
+
+query TT
+SELECT COALESCE('',99),NULLIF('',1)
+----
+(empty)
+(empty)
+
+query I
+SELECT NOT ('1')
+----
+0
+
+query I
+SELECT '1' IN (1,NULL)
+----
+NULL
+
+query I
+SELECT '1' NOT IN (1,NULL)
+----
+NULL
+
+query I
+SELECT '1' BETWEEN 1 AND 2
+----
+0
+
+query I
+SELECT IIF('1',1,0)
+----
+1
+
+query I
+SELECT '1' IS NULL
+----
+0
+
+query I
+SELECT CASE WHEN '1' THEN 1 ELSE 0 END
+----
+1
+
+query TT
+SELECT COALESCE('1',99),NULLIF('1',1)
+----
+1
+1
+
+onlyif sqlite
+statement error
+SELECT * FROM absent_table

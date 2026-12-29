@@ -205,8 +205,9 @@ fn ci_fault_multipage_indexed_commit_boundaries() {
                     };
                     let ok = run_fault_scenario(&ops, &cfg)
                         .unwrap_or_else(|e| panic!("failed {op_kind} {pos:?} {mode:?}: {e}"));
-                    let expected_post =
-                        op_kind == FaultOp::JournalRemove && pos == FaultPosition::After;
+                    let expected_post = mode == FaultMode::TransientIo
+                        && op_kind == FaultOp::JournalRemove
+                        && pos == FaultPosition::After;
                     assert_eq!(ok.committed_post_tx, expected_post);
                 }
             }
@@ -252,10 +253,7 @@ fn ci_fault_ddl_drop_alter_and_pragma() {
                 };
                 let ok = run_fault_scenario(&ops, &cfg)
                     .unwrap_or_else(|e| panic!("DDL/PRAGMA step={step} {} {pos:?}: {e}", ev.op));
-                assert_eq!(
-                    ok.committed_post_tx,
-                    ev.op == FaultOp::JournalRemove && pos == FaultPosition::After
-                );
+                assert!(!ok.committed_post_tx);
             }
         }
     }
@@ -308,8 +306,9 @@ fn ci_fault_vacuum_shrink_and_journal_remove_matrix() {
                 };
                 let ok = run_fault_scenario(&ops, &cfg)
                     .unwrap_or_else(|e| panic!("VACUUM {op_kind} {pos:?} {mode:?}: {e}"));
-                let expected_post =
-                    op_kind == FaultOp::JournalRemove && pos == FaultPosition::After;
+                let expected_post = mode == FaultMode::TransientIo
+                    && op_kind == FaultOp::JournalRemove
+                    && pos == FaultPosition::After;
                 assert_eq!(ok.committed_post_tx, expected_post);
             }
         }

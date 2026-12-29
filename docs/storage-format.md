@@ -46,7 +46,7 @@ When a SQL transaction changes at least two native `DELETE` databases, the coord
 
 1. Create the super-journal before recording a reference to it. Sync the file and parent directory when synchronization is enabled.
 2. Append the reserved page number `0x40000000 / page_size + 1` to each child journal, followed by the UTF-8 super-journal name, its big-endian 32-bit byte length, a big-endian 32-bit wrapping sum of C `char` values and the eight journal magic bytes. Readers accept signed and unsigned byte sums. Finalize the child journal and flush that database under its synchronous policy. Keep all writer locks through the decision.
-3. Unlink the super-journal to commit the group. `EXTRA` also requests a directory sync after unlink. Cleanup of the individual journals is best effort because the decision has already been made.
+3. Unlink the super-journal to commit the group. Both `FULL` and `EXTRA` request a directory sync after unlink. Cleanup of the individual journals is best effort because the decision has already been made.
 
 Recovery replays a valid child journal while its referenced decision file exists. The last recovering participant can remove that file once all listed journals are gone. If the decision file is absent, recovery discards the stale child journal and keeps the new pages. Failure to check existence propagates as an I/O error.
 
@@ -65,12 +65,12 @@ Only native rollback journals participate. TEMP and in-memory databases have con
 | --- | --- | --- |
 | `OFF` (`0`) | Skips journal/DB file syncs and parent-directory `fsync`. | Skips `-wal` commit syncs, dir syncs, and checkpoint syncs. |
 | `NORMAL` (`1`) | Syncs `-journal` and `.db`; skips parent-directory `fsync` on journal creation/deletion. | Skips per-commit `-wal` syncs and dir syncs; syncs `-wal` before checkpoint copy-back and `.db` after copy-back before WAL reset. |
-| `FULL` (`2`, default) | Syncs `-journal`, parent directory on journal creation, and `.db`; skips post-unlink dir sync. | Syncs `-wal` on every commit (plus parent directory once on initial `-wal` creation) and on checkpoints. |
-| `EXTRA` (`3`) | Everything in `FULL`, plus parent-directory `fsync` immediately after unlinking `-journal` on commit (non-fatal after the commit point). | Identical to `FULL`. |
+| `FULL` (`2`, default) | Syncs `-journal`, parent directory on journal creation, `.db`, and parent directory after unlink. | Syncs `-wal` on every commit (plus parent directory once on initial `-wal` creation) and on checkpoints. |
+| `EXTRA` (`3`) | Identical to `FULL`. | Identical to `FULL`. |
 
-- **Unix parent-directory `fsync`:** `sqlite_storage::sync_parent_dir` opens the parent directory (mapping `None` or empty `""` to `.`) and calls `sync_all()` on disk-backed databases (never on `:memory:`) at brand-new `.db` creation (`DatabaseFile::create`), new `-journal` creation (`FULL`/`EXTRA`), post-unlink `-journal` removal (`EXTRA`), and new `-wal` creation (`FULL`/`EXTRA`).
+- **Unix parent-directory `fsync`:** `sqlite_storage::sync_parent_dir` opens the parent directory (mapping `None` or empty `""` to `.`) and calls `sync_all()` on disk-backed databases (never on `:memory:`) at brand-new `.db` creation (`DatabaseFile::create`), new `-journal` creation (`FULL`/`EXTRA`), post-unlink `-journal` removal (`FULL`/`EXTRA`), and new `-wal` creation (`FULL`/`EXTRA`).
 - **Windows:** `sync_parent_dir` is an intentional no-op because Windows does not support `FlushFileBuffers` on directory handles and `File::open(dir)` returns `ERROR_ACCESS_DENIED`, matching SQLite's Windows VFS (`os_win.c`).
-- **Post-commit error rule:** Once the commit point has been crossed (`-journal` unlinked or WAL commit frame durably synced), post-commit cache/snapshot refresh failures (including `DELETE` + `EXTRA` post-unlink `sync_dir`) invalidate cached state without returning `Err` to the caller.
+- **Post-commit error rule:** Once the commit point has been crossed (`-journal` unlinked or WAL commit frame durably synced), post-commit cache/snapshot refresh failures (including `DELETE` + `FULL`/`EXTRA` post-unlink `sync_dir`) invalidate cached state without returning `Err` to the caller.
 
 ## System Tables
 

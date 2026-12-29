@@ -1,0 +1,52 @@
+name: Public API compatibility
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  semver:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        package: [sqlite-rs-types, sqlite-rs-storage, sqlite-rs-journal, sqlite-rs-pager, sqlite-rs-core]
+    name: API / ${{ matrix.package }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Resolve latest stable, non-yanked crates.io release
+        id: policy
+        env:
+          PACKAGE: ${{ matrix.package }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re, tomllib, urllib.request
+          from pathlib import Path
+          package = os.environ["PACKAGE"]
+          current = tomllib.loads(Path("Cargo.toml").read_text())["workspace"]["package"]["version"]
+          url = f"https://index.crates.io/sq/li/{package}"
+          req = urllib.request.Request(url, headers={"User-Agent": "sqlite-rs compatibility CI"})
+          with urllib.request.urlopen(req, timeout=30) as response:
+              entries = [json.loads(line) for line in response if line.strip()]
+          published = max(tuple(map(int, e["vers"].split("."))) for e in entries
+                          if not e["yanked"] and re.fullmatch(r"\d+\.\d+\.\d+", e["vers"]))
+          workspace = tuple(map(int, current.split("-")[0].split(".")))
+          audit = workspace[0] == published[0] == 0 and workspace[1] > published[1] and workspace[2] == 0
+          baseline = ".".join(map(str, published))
+          print(f"{package} {baseline} -> {current}, report only = {audit}")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              print(f"baseline={baseline}", file=out)
+              print(f"audit={str(audit).lower()}", file=out)
+          PY
+      - name: Compare APIs using patch compatibility rules
+        uses: obi1kenobi/cargo-semver-checks-action@v2
+        continue-on-error: ${{ steps.policy.outputs.audit == 'true' }}
+        with:
+          package: ${{ matrix.package }}
+          baseline-version: ${{ steps.policy.outputs.baseline }}
+          release-type: patch

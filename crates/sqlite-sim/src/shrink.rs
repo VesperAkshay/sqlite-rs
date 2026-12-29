@@ -46,6 +46,9 @@ pub fn shrink_failing_trace(
     best = binary_shrink_prefix(&best, config, target, &mut steps_tried);
     best = eliminate_tx_blocks(&best, config, target, &mut steps_tried);
     best = shrink_batch_inners(&best, config, target, &mut steps_tried);
+    best = ddmin(best, |ops| {
+        still_fails(ops, config, target, &mut steps_tried)
+    });
     best = backward_elimination(&best, config, target, &mut steps_tried);
 
     ShrinkResult {
@@ -82,6 +85,9 @@ pub fn shrink_fault_failure(failure: &FaultFailure, config: &FaultRunConfig) -> 
     // Pass 2: remove un-anchored `Begin..Commit/Rollback` spans.
     best = eliminate_unanchored_tx_blocks(&best, failure, target_sig, config, &mut steps_tried);
 
+    best = ddmin(best, |candidate| {
+        fault_candidate_matches(candidate, failure, target_sig, config, &mut steps_tried)
+    });
     // Pass 3: backward single-op elimination for all un-anchored entries.
     best = backward_fault_elimination(&best, failure, target_sig, config, &mut steps_tried);
 
@@ -123,6 +129,9 @@ fn fault_candidate_matches(
     };
     *tried += 1;
     let ops: Vec<SimOp> = candidate.iter().map(|(op, _)| op.clone()).collect();
+    if !balanced(&ops) {
+        return false;
+    }
     let mut spec = orig_failure.spec.clone();
     spec.target_occurrence = target_sig.relative_occurrence;
 
@@ -237,6 +246,9 @@ fn backward_fault_elimination(
 
 fn still_fails(candidate: &[SimOp], config: &SimConfig, target: &str, tried: &mut usize) -> bool {
     *tried += 1;
+    if !balanced(candidate) {
+        return false;
+    }
     let seq = SHRINK_SEQ.fetch_add(1, Ordering::Relaxed);
     let result = match config.mode {
         StoreMode::Memory => {
@@ -354,4 +366,129 @@ fn shrink_batch_inners(
         }
     }
     best
+}
+
+// Test complements of progressively smaller chunks. The replay predicate
+// retains the fault anchor and exact signature in the fault-injection path.
+fn ddmin<T: Clone>(mut trace: Vec<T>, mut reproduces: impl FnMut(&[T]) -> bool) -> Vec<T> {
+    let mut parts = 2;
+    while trace.len() > 1 {
+        let width = trace.len().div_ceil(parts);
+        let mut reduced = false;
+        for start in (0..trace.len()).step_by(width) {
+            let mut trial = trace.clone();
+            trial.drain(start..(start + width).min(trace.len()));
+            if reproduces(&trial) {
+                trace = trial;
+                parts = parts.saturating_sub(1).max(2);
+                reduced = true;
+                break;
+            }
+        }
+        if !reduced {
+            if parts >= trace.len() {
+                break;
+            }
+            parts = (parts * 2).min(trace.len());
+        }
+    }
+    trace
+}
+// Do not turn an anchored failure into a syntax or transaction-state error
+// by dropping just half of a transaction or savepoint.
+fn balanced(ops: &[SimOp]) -> bool {
+    let mut transaction = false;
+    let mut saves = Vec::new();
+    for op in ops {
+        match op {
+            SimOp::Begin => {
+                if transaction || !saves.is_empty() {
+                    return false;
+                }
+                transaction = true;
+            }
+            SimOp::Commit | SimOp::Rollback => {
+                if !transaction && saves.is_empty() {
+                    return false;
+                }
+                transaction = false;
+                saves.clear();
+            }
+            SimOp::ExecSql { sql, .. } => {
+                let upper = sql.trim().trim_end_matches(';').to_ascii_uppercase();
+                let words = upper.split_whitespace().collect::<Vec<_>>();
+                match words.as_slice() {
+                    ["SAVEPOINT", name] => saves.push((*name).to_owned()),
+                    ["RELEASE", name]
+                    | ["RELEASE", "SAVEPOINT", name]
+                    | ["ROLLBACK", "TO", name]
+                    | ["ROLLBACK", "TO", "SAVEPOINT", name] => {
+                        let Some(i) = saves.iter().rposition(|s| s == name) else {
+                            return false;
+                        };
+                        saves.truncate(i + usize::from(words[0] == "ROLLBACK"));
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    !transaction && saves.is_empty()
+}
+#[test]
+fn minimize_wal_savepoint_failure() {
+    use crate::op::ParityPolicy;
+    let sql = |s: &str| SimOp::ExecSql {
+        sql: s.into(),
+        policy: ParityPolicy::Strict,
+    };
+    let mut trace = vec![
+        sql("PRAGMA journal_mode=WAL"),
+        SimOp::Begin,
+        sql("SAVEPOINT outer"),
+    ];
+    for _ in 0..8 {
+        trace.extend([
+            sql("SAVEPOINT inner"),
+            sql("SELECT 1"),
+            sql("ROLLBACK TO inner"),
+            sql("RELEASE inner"),
+        ]);
+    }
+    trace.extend([
+        sql("SELECT 2"),
+        sql("SELECT 3"),
+        sql("SELECT 4"),
+        sql("RELEASE outer"),
+        SimOp::Commit,
+    ]);
+    assert_eq!(trace.len(), 40);
+    // Synthetic fault on committing a WAL transaction which released "outer".
+    let reproduce = |ops: &[SimOp]| {
+        if !balanced(ops) {
+            return None;
+        }
+        let mut wal = false;
+        let mut in_tx = false;
+        let mut released = false;
+        for op in ops {
+            match op {
+                SimOp::Begin => {
+                    in_tx = true;
+                    released = false;
+                }
+                SimOp::ExecSql { sql, .. } if sql == "PRAGMA journal_mode=WAL" => wal = true,
+                SimOp::ExecSql { sql, .. } if sql == "RELEASE outer" && in_tx => released = true,
+                SimOp::Commit if wal && released => return Some(("wal-sync", "outer", 1)),
+                SimOp::Commit | SimOp::Rollback => in_tx = false,
+                _ => {}
+            }
+        }
+        None
+    };
+    let signature = reproduce(&trace).unwrap();
+    let reduced = ddmin(trace, |ops| reproduce(ops) == Some(signature));
+    assert_eq!(reproduce(&reduced), Some(signature));
+    assert_eq!(reduced.len(), 5);
 }

@@ -804,7 +804,7 @@ fn verify_crash_image_recovery(
     let committed_post = if is_wal_db {
         recovered_snap.diff(post_snap).is_ok()
     } else {
-        crash_img.journal_remove_completed
+        crash_img.journal_remove_completed && !crash_img.hot_journal_present_with_records
     };
     let vacuum_committed = if is_wal_db {
         spec.op == FaultOp::WalSync && spec.position == FaultPosition::After

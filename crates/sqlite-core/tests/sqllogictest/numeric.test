@@ -1,0 +1,232 @@
+# numeric
+
+hash-threshold 8
+
+query I
+SELECT -9 << 2
+----
+-36
+
+query I
+SELECT -9 >> 2
+----
+-3
+
+query I
+SELECT -9 & 2
+----
+2
+
+query I
+SELECT -9 | 2
+----
+-9
+
+query I
+SELECT -9 % 2
+----
+-1
+
+query I
+SELECT -1 << 2
+----
+-4
+
+query I
+SELECT -1 >> 2
+----
+-1
+
+query I
+SELECT -1 & 2
+----
+2
+
+query I
+SELECT -1 | 2
+----
+-1
+
+query I
+SELECT -1 % 2
+----
+-1
+
+query I
+SELECT 0 << 2
+----
+0
+
+query I
+SELECT 0 >> 2
+----
+0
+
+query I
+SELECT 0 & 2
+----
+0
+
+query I
+SELECT 0 | 2
+----
+2
+
+query I
+SELECT 0 % 2
+----
+0
+
+query I
+SELECT 1 << 2
+----
+4
+
+query I
+SELECT 1 >> 2
+----
+0
+
+query I
+SELECT 1 & 2
+----
+0
+
+query I
+SELECT 1 | 2
+----
+3
+
+query I
+SELECT 1 % 2
+----
+1
+
+query I
+SELECT 3 << 2
+----
+12
+
+query I
+SELECT 3 >> 2
+----
+0
+
+query I
+SELECT 3 & 2
+----
+2
+
+query I
+SELECT 3 | 2
+----
+3
+
+query I
+SELECT 3 % 2
+----
+1
+
+query I
+SELECT 64 << 2
+----
+256
+
+query I
+SELECT 64 >> 2
+----
+16
+
+query I
+SELECT 64 & 2
+----
+0
+
+query I
+SELECT 64 | 2
+----
+66
+
+query I
+SELECT 64 % 2
+----
+0
+
+query I
+SELECT 127 << 2
+----
+508
+
+query I
+SELECT 127 >> 2
+----
+31
+
+query I
+SELECT 127 & 2
+----
+2
+
+query I
+SELECT 127 | 2
+----
+127
+
+query I
+SELECT 127 % 2
+----
+1
+
+query T
+SELECT CAST(0.1+0.2 AS TEXT)
+----
+0.30000000000000004
+
+query T
+SELECT CAST(-0.0 AS TEXT)
+----
+0.0
+
+query T
+SELECT CAST(1.0/0 AS TEXT)
+----
+NULL
+
+query T
+SELECT CAST(1e-30 AS TEXT)
+----
+1.0e-30
+
+query T
+SELECT CAST(1.5e20 AS TEXT)
+----
+1.5e+20
+
+query T
+SELECT CAST(9007199254740992.0 AS TEXT)
+----
+9007199254740992.0
+
+query T
+SELECT CAST(1.0/3.0 AS TEXT)
+----
+0.33333333333333332
+
+query TT
+SELECT hex(X'00FF'),typeof(X'00FF')
+----
+00FF
+blob
+
+query TTT
+SELECT 'embedded''quote', '', NULL
+----
+embedded'quote
+(empty)
+NULL
+
+query TT
+SELECT X'4142',X'4344'
+----
+AB
+CD

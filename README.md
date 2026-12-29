@@ -213,8 +213,8 @@ All ten synthetic TPC-H queries at scale factor 0.01 matched SQLite. Q1 took 0.3
 | Memory use | Streaming rows and a configurable `max_operator_memory` budget for operators that can spill to disk, including sorts, hash joins and grouping. |
 
 - **File sharing.** sqlite-rs uses whole-file and sidecar locks. Upstream SQLite uses a different locking scheme. Use one engine at a time, even for read-only inspection.
-- **Durability.** `FULL` is the default. Unix builds sync parent directories on file creation in `FULL` and `EXTRA` modes. Windows builds rely on file-handle flushes. See the [storage details](docs/storage-format.md).
-- **Porting an application.** UTF-16 databases are rejected. The SQLite C ABI is outside the project scope. Binary JSONB and Rust user-defined functions remain unsupported. Check the [SQL compatibility matrix](docs/compatibility-matrix.md) against your schema and queries.
+- **Durability.** `FULL` is the default. Unix builds sync parent directories on creation. The development branch also syncs rollback journal deletion in `FULL` and `EXTRA` modes. Windows builds rely on file-handle flushes. See the [storage details](docs/storage-format.md).
+- **Porting an application.** UTF-16 databases are rejected. The SQLite C ABI is outside the project scope. Binary JSONB remains unsupported. Rust user-defined functions are available on the development branch. Check the [SQL compatibility matrix](docs/compatibility-matrix.md) against your schema and queries.
 
 ## Verification
 
@@ -275,8 +275,8 @@ SQLite CLI on `PATH` or configured through `SQLITE3_BIN`.
 
 ## Roadmap
 
-Planned work includes Rust user-defined functions, collations, database hooks, CLI export and import, and broader SQL and recovery testing. See the [compatibility matrix](docs/compatibility-matrix.md) for the SQL supported today.
+The development branch adds Rust functions, collations, transaction hooks, shell transfers, and broader SQL and recovery checks. See the [compatibility matrix](docs/compatibility-matrix.md) for the SQL supported today.
 
 ## Documentation
 
-[API reference](https://docs.rs/sqlite-rs-core) · [CLI guide](docs/cli-reference.md) · [Architecture](docs/architecture.md) · [SQL support](docs/compatibility-matrix.md) · [Benchmarks](benchmarks/README.md) · [Changelog](CHANGELOG.md) · [MIT license](LICENSE) · [Notices](NOTICE.md)
+[Stability and release gates](docs/stability.md) · [API reference](https://docs.rs/sqlite-rs-core) · [CLI guide](docs/cli-reference.md) · [Architecture](docs/architecture.md) · [SQL support](docs/compatibility-matrix.md) · [Benchmarks](benchmarks/README.md) · [Changelog](CHANGELOG.md) · [MIT license](LICENSE) · [Notices](NOTICE.md)

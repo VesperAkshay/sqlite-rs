@@ -226,7 +226,7 @@ impl<W: WalStore> WalStore for TracingWal<W> {
 }
 
 #[test]
-fn delete_mode_syncs_dir_before_db_writes_and_skips_post_unlink_sync_under_full() {
+fn delete_mode_syncs_dir_before_db_writes_and_performs_post_unlink_sync_under_full() {
     let db_path = unique_db_path("delete_order");
     let ps = PageSize::new(4096).unwrap();
     {
@@ -254,7 +254,7 @@ fn delete_mode_syncs_dir_before_db_writes_and_skips_post_unlink_sync_under_full(
     .unwrap();
     tx.commit().unwrap();
 
-    assert_eq!(tm.io_stats().dir_syncs, 1);
+    assert_eq!(tm.io_stats().dir_syncs, 2);
 
     let log = events.lock().unwrap().clone();
     let j_create = log.iter().position(|&e| e == "journal_create").unwrap();
@@ -284,12 +284,12 @@ fn delete_mode_syncs_dir_before_db_writes_and_skips_post_unlink_sync_under_full(
 
     assert_eq!(
         log.iter().filter(|&&e| e == "journal_dir_sync").count(),
-        1,
-        "DELETE + FULL must sync dir once on journal creation and NOT after unlink: {log:?}"
+        2,
+        "DELETE + FULL must sync dir on journal creation and after unlink: {log:?}"
     );
     assert!(
-        !log[j_remove..].contains(&"journal_dir_sync"),
-        "DELETE + FULL must not sync dir after unlinking journal: {log:?}"
+        log[j_remove..].contains(&"journal_dir_sync"),
+        "DELETE + FULL must sync dir after unlinking journal: {log:?}"
     );
 
     cleanup(&db_path);

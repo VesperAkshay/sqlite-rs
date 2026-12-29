@@ -1,0 +1,842 @@
+# affinity
+
+hash-threshold 8
+
+statement ok
+CREATE TABLE vals(id INTEGER PRIMARY KEY,i INTEGER,n NUMERIC,b BLOB,s TEXT)
+
+statement ok
+INSERT INTO vals VALUES(1,NULL,NULL,NULL,NULL)
+
+statement ok
+INSERT INTO vals VALUES(2,0,0,0,0)
+
+statement ok
+INSERT INTO vals VALUES(3,1,1,1,1)
+
+statement ok
+INSERT INTO vals VALUES(4,'01','01','01','01')
+
+statement ok
+INSERT INTO vals VALUES(5,2.5,2.5,2.5,2.5)
+
+statement ok
+INSERT INTO vals VALUES(6,'x','x','x','x')
+
+statement ok
+INSERT INTO vals VALUES(7,X'31',X'31',X'31',X'31')
+
+query I
+SELECT id FROM vals WHERE i = '1' ORDER BY id
+----
+3
+4
+
+query I
+SELECT id FROM vals WHERE i < '1' ORDER BY id
+----
+2
+
+query I
+SELECT id FROM vals WHERE i >= '1' ORDER BY id
+----
+3
+4
+5
+6
+7
+
+query I
+SELECT id FROM vals WHERE i IN ('1', NULL) ORDER BY id
+----
+3
+4
+
+query I
+SELECT id FROM vals WHERE i = '01' ORDER BY id
+----
+3
+4
+
+query I
+SELECT id FROM vals WHERE i < '01' ORDER BY id
+----
+2
+
+query I
+SELECT id FROM vals WHERE i >= '01' ORDER BY id
+----
+3
+4
+5
+6
+7
+
+query I
+SELECT id FROM vals WHERE i IN ('01', NULL) ORDER BY id
+----
+3
+4
+
+query I
+SELECT id FROM vals WHERE i = 1 ORDER BY id
+----
+3
+4
+
+query I
+SELECT id FROM vals WHERE i < 1 ORDER BY id
+----
+2
+
+query I
+SELECT id FROM vals WHERE i >= 1 ORDER BY id
+----
+3
+4
+5
+6
+7
+
+query I
+SELECT id FROM vals WHERE i IN (1, NULL) ORDER BY id
+----
+3
+4
+
+query I
+SELECT id FROM vals WHERE i = 2.5 ORDER BY id
+----
+5
+
+query I
+SELECT id FROM vals WHERE i < 2.5 ORDER BY id
+----
+2
+3
+4
+
+query I
+SELECT id FROM vals WHERE i >= 2.5 ORDER BY id
+----
+5
+6
+7
+
+query I
+SELECT id FROM vals WHERE i IN (2.5, NULL) ORDER BY id
+----
+5
+
+query I
+SELECT id FROM vals WHERE i = X'31' ORDER BY id
+----
+7
+
+query I
+SELECT id FROM vals WHERE i < X'31' ORDER BY id
+----
+2
+3
+4
+5
+6
+
+query I
+SELECT id FROM vals WHERE i >= X'31' ORDER BY id
+----
+7
+
+query I
+SELECT id FROM vals WHERE i IN (X'31', NULL) ORDER BY id
+----
+7
+
+query I
+SELECT id FROM vals WHERE i = NULL ORDER BY id
+----
+
+query I
+SELECT id FROM vals WHERE i < NULL ORDER BY id
+----
+
+query I
+SELECT id FROM vals WHERE i >= NULL ORDER BY id
+----
+
+query I
+SELECT id FROM vals WHERE i IN (NULL, NULL) ORDER BY id
+----
+
+query IT
+SELECT id,typeof(i) FROM vals ORDER BY i,id
+----
+14 values hashing to 9040db66b09e4d9b603b7def8dcfc729
+
+query TI rowsort
+SELECT typeof(i),count(*) FROM vals GROUP BY typeof(i)
+----
+10 values hashing to d9aba25848b6802ee3cc708a3039fdc1
+
+query I
+SELECT id FROM vals WHERE i BETWEEN '0' AND '9' ORDER BY id
+----
+2
+3
+4
+5
+
+query I
+SELECT id FROM vals WHERE n = '1' ORDER BY id
+----
+3
+4
+
+query I
+SELECT id FROM vals WHERE n < '1' ORDER BY id
+----
+2
+
+query I
+SELECT id FROM vals WHERE n >= '1' ORDER BY id
+----
+3
+4
+5
+6
+7
+
+query I
+SELECT id FROM vals WHERE n IN ('1', NULL) ORDER BY id
+----
+3
+4
+
+query I
+SELECT id FROM vals WHERE n = '01' ORDER BY id
+----
+3
+4
+
+query I
+SELECT id FROM vals WHERE n < '01' ORDER BY id
+----
+2
+
+query I
+SELECT id FROM vals WHERE n >= '01' ORDER BY id
+----
+3
+4
+5
+6
+7
+
+query I
+SELECT id FROM vals WHERE n IN ('01', NULL) ORDER BY id
+----
+3
+4
+
+query I
+SELECT id FROM vals WHERE n = 1 ORDER BY id
+----
+3
+4
+
+query I
+SELECT id FROM vals WHERE n < 1 ORDER BY id
+----
+2
+
+query I
+SELECT id FROM vals WHERE n >= 1 ORDER BY id
+----
+3
+4
+5
+6
+7
+
+query I
+SELECT id FROM vals WHERE n IN (1, NULL) ORDER BY id
+----
+3
+4
+
+query I
+SELECT id FROM vals WHERE n = 2.5 ORDER BY id
+----
+5
+
+query I
+SELECT id FROM vals WHERE n < 2.5 ORDER BY id
+----
+2
+3
+4
+
+query I
+SELECT id FROM vals WHERE n >= 2.5 ORDER BY id
+----
+5
+6
+7
+
+query I
+SELECT id FROM vals WHERE n IN (2.5, NULL) ORDER BY id
+----
+5
+
+query I
+SELECT id FROM vals WHERE n = X'31' ORDER BY id
+----
+7
+
+query I
+SELECT id FROM vals WHERE n < X'31' ORDER BY id
+----
+2
+3
+4
+5
+6
+
+query I
+SELECT id FROM vals WHERE n >= X'31' ORDER BY id
+----
+7
+
+query I
+SELECT id FROM vals WHERE n IN (X'31', NULL) ORDER BY id
+----
+7
+
+query I
+SELECT id FROM vals WHERE n = NULL ORDER BY id
+----
+
+query I
+SELECT id FROM vals WHERE n < NULL ORDER BY id
+----
+
+query I
+SELECT id FROM vals WHERE n >= NULL ORDER BY id
+----
+
+query I
+SELECT id FROM vals WHERE n IN (NULL, NULL) ORDER BY id
+----
+
+query IT
+SELECT id,typeof(n) FROM vals ORDER BY n,id
+----
+14 values hashing to 9040db66b09e4d9b603b7def8dcfc729
+
+query TI rowsort
+SELECT typeof(n),count(*) FROM vals GROUP BY typeof(n)
+----
+10 values hashing to d9aba25848b6802ee3cc708a3039fdc1
+
+query I
+SELECT id FROM vals WHERE n BETWEEN '0' AND '9' ORDER BY id
+----
+2
+3
+4
+5
+
+query I
+SELECT id FROM vals WHERE b = '1' ORDER BY id
+----
+
+query I
+SELECT id FROM vals WHERE b < '1' ORDER BY id
+----
+2
+3
+4
+5
+
+query I
+SELECT id FROM vals WHERE b >= '1' ORDER BY id
+----
+6
+7
+
+query I
+SELECT id FROM vals WHERE b IN ('1', NULL) ORDER BY id
+----
+
+query I
+SELECT id FROM vals WHERE b = '01' ORDER BY id
+----
+4
+
+query I
+SELECT id FROM vals WHERE b < '01' ORDER BY id
+----
+2
+3
+5
+
+query I
+SELECT id FROM vals WHERE b >= '01' ORDER BY id
+----
+4
+6
+7
+
+query I
+SELECT id FROM vals WHERE b IN ('01', NULL) ORDER BY id
+----
+4
+
+query I
+SELECT id FROM vals WHERE b = 1 ORDER BY id
+----
+3
+
+query I
+SELECT id FROM vals WHERE b < 1 ORDER BY id
+----
+2
+
+query I
+SELECT id FROM vals WHERE b >= 1 ORDER BY id
+----
+3
+4
+5
+6
+7
+
+query I
+SELECT id FROM vals WHERE b IN (1, NULL) ORDER BY id
+----
+3
+
+query I
+SELECT id FROM vals WHERE b = 2.5 ORDER BY id
+----
+5
+
+query I
+SELECT id FROM vals WHERE b < 2.5 ORDER BY id
+----
+2
+3
+
+query I
+SELECT id FROM vals WHERE b >= 2.5 ORDER BY id
+----
+4
+5
+6
+7
+
+query I
+SELECT id FROM vals WHERE b IN (2.5, NULL) ORDER BY id
+----
+5
+
+query I
+SELECT id FROM vals WHERE b = X'31' ORDER BY id
+----
+7
+
+query I
+SELECT id FROM vals WHERE b < X'31' ORDER BY id
+----
+2
+3
+4
+5
+6
+
+query I
+SELECT id FROM vals WHERE b >= X'31' ORDER BY id
+----
+7
+
+query I
+SELECT id FROM vals WHERE b IN (X'31', NULL) ORDER BY id
+----
+7
+
+query I
+SELECT id FROM vals WHERE b = NULL ORDER BY id
+----
+
+query I
+SELECT id FROM vals WHERE b < NULL ORDER BY id
+----
+
+query I
+SELECT id FROM vals WHERE b >= NULL ORDER BY id
+----
+
+query I
+SELECT id FROM vals WHERE b IN (NULL, NULL) ORDER BY id
+----
+
+query IT
+SELECT id,typeof(b) FROM vals ORDER BY b,id
+----
+14 values hashing to 747424079a66ebc26643c23d27da3ac1
+
+query TI rowsort
+SELECT typeof(b),count(*) FROM vals GROUP BY typeof(b)
+----
+10 values hashing to 69127c2cd219062aef477bf052f874f3
+
+query I
+SELECT id FROM vals WHERE b BETWEEN '0' AND '9' ORDER BY id
+----
+4
+
+query I
+SELECT id FROM vals WHERE s = '1' ORDER BY id
+----
+3
+
+query I
+SELECT id FROM vals WHERE s < '1' ORDER BY id
+----
+2
+4
+
+query I
+SELECT id FROM vals WHERE s >= '1' ORDER BY id
+----
+3
+5
+6
+7
+
+query I
+SELECT id FROM vals WHERE s IN ('1', NULL) ORDER BY id
+----
+3
+
+query I
+SELECT id FROM vals WHERE s = '01' ORDER BY id
+----
+4
+
+query I
+SELECT id FROM vals WHERE s < '01' ORDER BY id
+----
+2
+
+query I
+SELECT id FROM vals WHERE s >= '01' ORDER BY id
+----
+3
+4
+5
+6
+7
+
+query I
+SELECT id FROM vals WHERE s IN ('01', NULL) ORDER BY id
+----
+4
+
+query I
+SELECT id FROM vals WHERE s = 1 ORDER BY id
+----
+3
+
+query I
+SELECT id FROM vals WHERE s < 1 ORDER BY id
+----
+2
+4
+
+query I
+SELECT id FROM vals WHERE s >= 1 ORDER BY id
+----
+3
+5
+6
+7
+
+query I
+SELECT id FROM vals WHERE s IN (1, NULL) ORDER BY id
+----
+3
+
+query I
+SELECT id FROM vals WHERE s = 2.5 ORDER BY id
+----
+5
+
+query I
+SELECT id FROM vals WHERE s < 2.5 ORDER BY id
+----
+2
+3
+4
+
+query I
+SELECT id FROM vals WHERE s >= 2.5 ORDER BY id
+----
+5
+6
+7
+
+query I
+SELECT id FROM vals WHERE s IN (2.5, NULL) ORDER BY id
+----
+5
+
+query I
+SELECT id FROM vals WHERE s = X'31' ORDER BY id
+----
+7
+
+query I
+SELECT id FROM vals WHERE s < X'31' ORDER BY id
+----
+2
+3
+4
+5
+6
+
+query I
+SELECT id FROM vals WHERE s >= X'31' ORDER BY id
+----
+7
+
+query I
+SELECT id FROM vals WHERE s IN (X'31', NULL) ORDER BY id
+----
+7
+
+query I
+SELECT id FROM vals WHERE s = NULL ORDER BY id
+----
+
+query I
+SELECT id FROM vals WHERE s < NULL ORDER BY id
+----
+
+query I
+SELECT id FROM vals WHERE s >= NULL ORDER BY id
+----
+
+query I
+SELECT id FROM vals WHERE s IN (NULL, NULL) ORDER BY id
+----
+
+query IT
+SELECT id,typeof(s) FROM vals ORDER BY s,id
+----
+14 values hashing to d4ab0f934ddafd4daa94a8f6e7525ef7
+
+query TI rowsort
+SELECT typeof(s),count(*) FROM vals GROUP BY typeof(s)
+----
+blob
+1
+null
+1
+text
+5
+
+query I
+SELECT id FROM vals WHERE s BETWEEN '0' AND '9' ORDER BY id
+----
+2
+3
+4
+5
+
+query TT
+SELECT typeof(CAST(NULL AS TEXT)),CAST(NULL AS TEXT)
+----
+null
+NULL
+
+query TT
+SELECT typeof(CAST(NULL AS INTEGER)),CAST(NULL AS INTEGER)
+----
+null
+NULL
+
+query TT
+SELECT typeof(CAST(NULL AS NUMERIC)),CAST(NULL AS NUMERIC)
+----
+null
+NULL
+
+query TT
+SELECT typeof(CAST(NULL AS REAL)),CAST(NULL AS REAL)
+----
+null
+NULL
+
+query TT
+SELECT typeof(CAST(1 AS TEXT)),CAST(1 AS TEXT)
+----
+text
+1
+
+query TT
+SELECT typeof(CAST(1 AS INTEGER)),CAST(1 AS INTEGER)
+----
+integer
+1
+
+query TT
+SELECT typeof(CAST(1 AS NUMERIC)),CAST(1 AS NUMERIC)
+----
+integer
+1
+
+query TT
+SELECT typeof(CAST(1 AS REAL)),CAST(1 AS REAL)
+----
+real
+1.0
+
+query TT
+SELECT typeof(CAST(2.5 AS TEXT)),CAST(2.5 AS TEXT)
+----
+text
+2.5
+
+query TT
+SELECT typeof(CAST(2.5 AS INTEGER)),CAST(2.5 AS INTEGER)
+----
+integer
+2
+
+query TT
+SELECT typeof(CAST(2.5 AS NUMERIC)),CAST(2.5 AS NUMERIC)
+----
+real
+2.5
+
+query TT
+SELECT typeof(CAST(2.5 AS REAL)),CAST(2.5 AS REAL)
+----
+real
+2.5
+
+query TT
+SELECT typeof(CAST('001' AS TEXT)),CAST('001' AS TEXT)
+----
+text
+001
+
+query TT
+SELECT typeof(CAST('001' AS INTEGER)),CAST('001' AS INTEGER)
+----
+integer
+1
+
+query TT
+SELECT typeof(CAST('001' AS NUMERIC)),CAST('001' AS NUMERIC)
+----
+integer
+1
+
+query TT
+SELECT typeof(CAST('001' AS REAL)),CAST('001' AS REAL)
+----
+real
+1.0
+
+query TT
+SELECT typeof(CAST('1.0e2' AS TEXT)),CAST('1.0e2' AS TEXT)
+----
+text
+1.0e2
+
+query TT
+SELECT typeof(CAST('1.0e2' AS INTEGER)),CAST('1.0e2' AS INTEGER)
+----
+integer
+1
+
+query TT
+SELECT typeof(CAST('1.0e2' AS NUMERIC)),CAST('1.0e2' AS NUMERIC)
+----
+integer
+100
+
+query TT
+SELECT typeof(CAST('1.0e2' AS REAL)),CAST('1.0e2' AS REAL)
+----
+real
+100.0
+
+query TT
+SELECT typeof(CAST('12abc' AS TEXT)),CAST('12abc' AS TEXT)
+----
+text
+12abc
+
+query TT
+SELECT typeof(CAST('12abc' AS INTEGER)),CAST('12abc' AS INTEGER)
+----
+integer
+12
+
+query TT
+SELECT typeof(CAST('12abc' AS NUMERIC)),CAST('12abc' AS NUMERIC)
+----
+integer
+12
+
+query TT
+SELECT typeof(CAST('12abc' AS REAL)),CAST('12abc' AS REAL)
+----
+real
+12.0
+
+query TT
+SELECT typeof(CAST(X'31' AS TEXT)),CAST(X'31' AS TEXT)
+----
+text
+1
+
+query TT
+SELECT typeof(CAST(X'31' AS INTEGER)),CAST(X'31' AS INTEGER)
+----
+integer
+1
+
+query TT
+SELECT typeof(CAST(X'31' AS NUMERIC)),CAST(X'31' AS NUMERIC)
+----
+integer
+1
+
+query TT
+SELECT typeof(CAST(X'31' AS REAL)),CAST(X'31' AS REAL)
+----
+real
+1.0
+
+query T valuesort
+SELECT '1' UNION SELECT 1 UNION SELECT NULL
+----
+1
+1
+NULL
+
+query I rowsort pair
+SELECT 1 UNION SELECT 2
+----
+1
+2
+
+query I rowsort pair
+SELECT 2 UNION SELECT 1
+----
+1
+2

@@ -476,3 +476,76 @@ fn exhaustive_autovacuum_full_and_dirty_spill_crash_boundaries() {
         );
     }
 }
+
+#[test]
+#[ignore = "Exhaustive directory-loss commit and next-transaction crash verification"]
+fn exhaustive_directory_durability() {
+    use sqlite_sim::fault_runner::{FaultRunConfig, discover_boundaries, run_fault_scenario};
+    let oracle = resolve_sqlite3_bin().is_file();
+    for (journal, sync) in [("DELETE", "FULL"), ("DELETE", "EXTRA"), ("WAL", "FULL")] {
+        let ops = [
+            sql_op("CREATE TABLE durable(id INTEGER PRIMARY KEY, v TEXT)"),
+            sql_op(&format!("PRAGMA journal_mode={journal}")),
+            sql_op(&format!("PRAGMA synchronous={sync}")),
+            SimOp::Begin,
+            sql_op("INSERT INTO durable VALUES(1,'acknowledged')"),
+            SimOp::Commit,
+            SimOp::Begin,
+            sql_op("INSERT INTO durable VALUES(2,'next')"),
+            SimOp::Commit,
+        ];
+        for step in [5, 8] {
+            let events = discover_boundaries(&ops, Some(step), default_ps()).unwrap();
+            let final_op = if journal == "WAL" {
+                FaultOp::WalSync
+            } else {
+                FaultOp::JournalDirSync
+            };
+            if step == 5 && journal == "WAL" {
+                assert!(events.iter().any(|b| b.op == FaultOp::WalDirSync));
+            }
+            let barrier = events
+                .iter()
+                .rfind(|b| b.op == final_op)
+                .expect("missing commit barrier");
+            let sweep = run_fault_sweep(
+                &ops,
+                Some(step),
+                true,
+                TornWritePolicy::DropUnsynced,
+                default_ps(),
+                oracle,
+            );
+            println!(
+                "{journal}+{sync} step={step} cases={} live_unusable={}",
+                sweep.cases_run,
+                sweep.live_handle_findings.len()
+            );
+            assert_eq!(sweep.cases_run, events.len() * 4);
+            assert_eq!(sweep.failures.len(), 0, "{:?}", sweep.failures);
+            assert_eq!(
+                sweep.live_handle_findings.len(),
+                0,
+                "{:?}",
+                sweep.live_handle_findings
+            );
+            // WAL recovery normally admits either snapshot. After its last sync only
+            // the post-commit snapshot is legal. The next sweep also requires row 1.
+            let cfg = FaultRunConfig {
+                spec: FaultSpec {
+                    op: final_op,
+                    target_occurrence: barrier.step_occurrence,
+                    mode: FaultMode::PowerLossCrash,
+                    position: FaultPosition::After,
+                    phase: FaultPhase::Normal,
+                    torn_policy: TornWritePolicy::DropUnsynced,
+                    recovery_spec: None,
+                },
+                step_filter: Some(step),
+                page_size: default_ps(),
+                external_sqlite_check: oracle,
+            };
+            assert!(run_fault_scenario(&ops, &cfg).unwrap().committed_post_tx);
+        }
+    }
+}

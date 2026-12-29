@@ -43,7 +43,9 @@ jobs:
       - name: Setup pinned SQLite 3.54.1 oracle
         uses: ./.github/actions/setup-sqlite
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - run: cargo test --locked --workspace
+      - run: cargo test --locked --offline --workspace
+        env:
+          SQLITE_RS_REQUIRE_ORACLE: "1"
       - run: cargo run --locked --release -p sqlite-rs-core --example basic_usage
       - run: cargo build --locked --release --bin sqlite-rs
       - name: Verify release binary and fresh install

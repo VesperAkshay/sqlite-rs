@@ -9,9 +9,8 @@
 //!    method returned `Ok(...)` (e.g. an OS `write`, `sync`, or `unlink`).
 //! 2. **Simulator durable state (`FileBufferModel::durable`)**: The deterministic
 //!    crash-image state modeled by `FaultController`. Completed `sync()` calls
-//!    commit prior `volatile` writes into `durable`; completed `remove()` marks
-//!    the rollback journal absent (`durable = None`). Unsynced writes remain
-//!    `volatile` until `sync()` completes.
+//!    persist bytes. Directory sync independently persists names, including
+//!    unlinks. `DropUnsynced` restores the last synced name and inode.
 //! 3. **Physical filesystem durability**: Real OS and filesystem guarantees
 //!    (for example, parent-directory `fsync` after `unlink` or hardware write
 //!    reordering on power loss). **N3.2 enforces a deterministic simulator
@@ -53,8 +52,7 @@ pub enum FaultOp {
     StoreTruncatePages,
     /// `WritablePageStore::sync`
     StoreSync,
-    /// `WritablePageStore::sync_parent_dir` (tracks call invocation/ordering; does not
-    /// simulate dropped kernel directory entries in `FileBufferModel`).
+    /// `WritablePageStore::sync_parent_dir`.
     StoreDirSync,
     /// `JournalStore::create_with_header`
     JournalCreate,
@@ -64,8 +62,7 @@ pub enum FaultOp {
     JournalWriteAtStart,
     /// `JournalStore::sync`
     JournalSync,
-    /// `JournalStore::sync_dir` (tracks call invocation/ordering; does not simulate
-    /// dropped kernel directory entries in `FileBufferModel`).
+    /// `JournalStore::sync_dir`.
     JournalDirSync,
     /// `JournalStore::remove`
     JournalRemove,
@@ -77,8 +74,7 @@ pub enum FaultOp {
     WalWriteFrames,
     /// `WalStore::sync`
     WalSync,
-    /// `WalStore::sync_dir` (tracks call invocation/ordering; does not simulate
-    /// dropped kernel directory entries in `FileBufferModel`).
+    /// `WalStore::sync_dir`.
     WalDirSync,
     /// `WalStore::truncate`
     WalTruncate,
@@ -453,10 +449,40 @@ enum CommitProtocolStage {
     RecoveryPlayback,
 }
 
+// A removed inode survives in the last durable directory until the next
+// directory sync. A subsequent create with the same name is a different inode.
+#[derive(Debug, Clone)]
+enum Entry {
+    Missing,
+    Linked,
+    Removed(Vec<u8>),
+}
+impl Entry {
+    fn persisted(exists: bool) -> Self {
+        if exists { Self::Linked } else { Self::Missing }
+    }
+    fn unlink(&mut self, bytes: &mut Option<Vec<u8>>) {
+        let old = bytes.take();
+        if matches!(self, Self::Linked) {
+            *self = Self::Removed(old.unwrap_or_default());
+        }
+    }
+    fn restore(&self, bytes: Option<Vec<u8>>) -> Option<Vec<u8>> {
+        match self {
+            Self::Missing => None,
+            Self::Linked => Some(bytes.unwrap_or_default()),
+            Self::Removed(old) => Some(old.clone()),
+        }
+    }
+}
+
 /// Unified byte-oriented model separating unsynced `volatile` writes from `durable`
 /// synchronized state for both the database file and its rollback journal.
 #[derive(Debug, Clone)]
 pub struct FileBufferModel {
+    db_linked: bool,
+    journal_name: Entry,
+    wal_name: Entry,
     durable_db: Vec<u8>,
     volatile_db: Vec<u8>,
     durable_journal: Option<Vec<u8>>,
@@ -484,6 +510,9 @@ impl FileBufferModel {
         initial_wal: Option<Vec<u8>>,
     ) -> Self {
         Self {
+            db_linked: !initial_db.is_empty(),
+            journal_name: Entry::persisted(initial_journal.is_some()),
+            wal_name: Entry::persisted(initial_wal.is_some()),
             durable_db: initial_db.clone(),
             volatile_db: initial_db,
             durable_journal: initial_journal.clone(),
@@ -617,13 +646,22 @@ impl FileBufferModel {
         self.unsynced_wal.push(op);
     }
 
+    fn sync_db_dir(&mut self) {
+        self.db_linked = true;
+    }
+    fn sync_journal_dir(&mut self) {
+        self.journal_name = Entry::persisted(self.volatile_journal.is_some());
+    }
+    fn sync_wal_dir(&mut self) {
+        self.wal_name = Entry::persisted(self.volatile_wal.is_some());
+    }
     fn sync_wal(&mut self) {
         self.durable_wal.clone_from(&self.volatile_wal);
         self.unsynced_wal.clear();
     }
 
     fn remove_wal(&mut self) {
-        self.durable_wal = None;
+        self.wal_name.unlink(&mut self.durable_wal);
         self.volatile_wal = None;
         self.unsynced_wal.clear();
     }
@@ -656,7 +694,7 @@ impl FileBufferModel {
     }
 
     fn remove_journal(&mut self) {
-        self.durable_journal = None;
+        self.journal_name.unlink(&mut self.durable_journal);
         self.volatile_journal = None;
         self.unsynced_journal.clear();
         if self.stage == CommitProtocolStage::DbSyncedAfterJournal {
@@ -697,7 +735,13 @@ impl FileBufferModel {
         let mut wal = self.durable_wal.clone();
 
         match policy {
-            TornWritePolicy::DropUnsynced => {}
+            TornWritePolicy::DropUnsynced => {
+                if !self.db_linked {
+                    db.clear();
+                }
+                journal = self.journal_name.restore(journal);
+                wal = self.wal_name.restore(wal);
+            }
             TornWritePolicy::DurablePlusSubset { mask } => {
                 // Interleave unsynced journal, WAL, and DB writes with deterministic bitmask selection.
                 let mut combined: Vec<&PendingWrite> = Vec::with_capacity(
@@ -767,6 +811,7 @@ impl FileBufferModel {
             journal.as_deref().is_some_and(journal_has_nonzero_records);
 
         CrashImage {
+            db_present: self.db_linked || !matches!(policy, TornWritePolicy::DropUnsynced),
             db_bytes: db,
             journal_bytes: journal,
             wal_bytes: wal,
@@ -786,7 +831,10 @@ fn journal_has_nonzero_records(bytes: &[u8]) -> bool {
 
 /// Constructed durable state upon a simulated crash or after transient I/O failure.
 #[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct CrashImage {
+    /// Whether the database name survives the crash, independent of its length.
+    pub db_present: bool,
     /// Database bytes present in the crash image.
     pub db_bytes: Vec<u8>,
     /// Journal bytes present in the crash image (`None` if unlinked/never synced).
@@ -797,7 +845,7 @@ pub struct CrashImage {
     pub journal_durably_present: bool,
     /// True when `journal_bytes` decodes a header with `record_count > 0`.
     pub hot_journal_present_with_records: bool,
-    /// True when `JournalStore::remove` executed and cleared the durable journal.
+    /// True when `JournalStore::remove` completed. An unsynced unlink may still be lost.
     pub journal_remove_completed: bool,
 }
 
@@ -813,7 +861,11 @@ impl CrashImage {
         let wal_path = dir.join("crash.db-wal");
         let _ = std::fs::remove_file(&journal_path);
         let _ = std::fs::remove_file(&wal_path);
-        std::fs::write(&db_path, &self.db_bytes)?;
+        if self.db_present {
+            std::fs::write(&db_path, &self.db_bytes)?;
+        } else if db_path.exists() {
+            std::fs::remove_file(&db_path)?;
+        }
         if let Some(ref jbytes) = self.journal_bytes {
             std::fs::write(&journal_path, jbytes)?;
         }
@@ -1449,7 +1501,7 @@ impl<S: WritablePageStore> WritablePageStore for FaultInjectingStore<S> {
         let res = self.inner.sync_parent_dir();
         if res.is_ok() {
             self.lock_ctrl()
-                .finish_after_op(FaultOp::StoreDirSync, occ, |_| {})
+                .finish_after_op(FaultOp::StoreDirSync, occ, FileBufferModel::sync_db_dir)
                 .map_err(StorageError::Io)?;
         }
         res
@@ -1584,7 +1636,11 @@ impl<J: JournalStore> JournalStore for FaultInjectingJournal<J> {
         let res = self.inner.sync_dir();
         if res.is_ok() {
             self.lock_ctrl()
-                .finish_after_op(FaultOp::JournalDirSync, occ, |_| {})
+                .finish_after_op(
+                    FaultOp::JournalDirSync,
+                    occ,
+                    FileBufferModel::sync_journal_dir,
+                )
                 .map_err(JournalError::Io)?;
         }
         res
@@ -1863,7 +1919,7 @@ impl<W: WalStore> WalStore for FaultInjectingWal<W> {
         let res = self.inner.sync_dir();
         if res.is_ok() {
             self.lock_ctrl()
-                .finish_after_op(FaultOp::WalDirSync, occ, |_| {})
+                .finish_after_op(FaultOp::WalDirSync, occ, FileBufferModel::sync_wal_dir)
                 .map_err(WalError::Io)?;
         }
         res
@@ -1902,5 +1958,46 @@ impl<W: WalStore> WalStore for FaultInjectingWal<W> {
 
     fn write_raw_at(&mut self, offset: u64, bytes: &[u8]) -> Result<(), WalError> {
         self.inner.write_raw_at(offset, bytes)
+    }
+}
+
+#[cfg(test)]
+mod directory_tests {
+    use super::*;
+    #[test]
+    fn file_sync_cannot_persist_a_name() {
+        let mut m = FileBufferModel::new(vec![], None);
+        m.record_db_write(PendingWrite::DbWrite {
+            offset: 0,
+            data: vec![1],
+        });
+        m.record_journal_write(PendingWrite::JournalCreate { header: vec![2] });
+        m.record_wal_write(PendingWrite::WalWriteAt {
+            offset: 0,
+            data: vec![3],
+        });
+        m.sync_db();
+        m.sync_journal();
+        m.sync_wal();
+        let crash = |m: &FileBufferModel| m.build_crash_image(TornWritePolicy::DropUnsynced, None);
+        let lost = crash(&m);
+        assert!(!lost.db_present && lost.journal_bytes.is_none() && lost.wal_bytes.is_none());
+        m.sync_db_dir();
+        m.sync_journal_dir();
+        m.sync_wal_dir();
+        let saved = crash(&m);
+        assert_eq!(saved.db_bytes, [1]);
+        assert_eq!(saved.journal_bytes, Some(vec![2]));
+        assert_eq!(saved.wal_bytes, Some(vec![3]));
+        m.remove_journal();
+        m.remove_wal();
+        m.record_journal_write(PendingWrite::JournalCreate { header: vec![4] });
+        m.sync_journal();
+        assert_eq!(crash(&m).journal_bytes, Some(vec![2]));
+        assert_eq!(crash(&m).wal_bytes, Some(vec![3]));
+        m.sync_journal_dir();
+        m.sync_wal_dir();
+        assert_eq!(crash(&m).journal_bytes, Some(vec![4]));
+        assert!(crash(&m).wal_bytes.is_none());
     }
 }

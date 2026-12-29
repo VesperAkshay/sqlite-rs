@@ -4,6 +4,12 @@ All notable changes to `sqlite-rs` are documented in this file.
 
 ## [Unreleased]
 
+### Durability and compatibility
+
+- DELETE + FULL now requests a directory sync after unlinking the rollback journal, matching EXTRA. This adds one directory sync to ordinary FULL commits on Unix. It protects against an unsynced deletion restoring an old journal after power loss.
+- Added SQLite 3.54.1 SQL logic tests in DELETE and WAL, application round trips, malformed image checks, directory-entry crash simulation and transaction-aware trace reduction.
+- Added [stability guidance](docs/stability.md) and per-library API compatibility checks against crates.io.
+
 ### Rust extensions
 
 - Register connection-local scalar and aggregate functions with borrowed arguments. Exact arity takes priority over a variadic registration. Mark stable scalar functions with `FunctionFlags::DETERMINISTIC` to use them in generated columns and expression or partial indexes.
