@@ -2186,15 +2186,23 @@ fn resolve_table_ref(
             let qualifier = alias
                 .or_else(|| name.clone())
                 .unwrap_or_else(|| format!("__values_{subquery_idx}"));
+            let mut tables = None;
             let names: Vec<String> = if let Some(ref n) = name {
-                let f = crate::execution::tvf::lookup(n)
-                    .ok_or_else(|| PlanError::TableNotFound(n.clone()))?;
-                if !f.accepts(rows[0].len()) {
+                let argc = rows[0].len();
+                let (accepted, columns) = if let Some(f) = crate::execution::tvf::lookup(n) {
+                    (f.accepts(argc), f.columns())
+                } else {
+                    let f = crate::execution::tvf::custom(n)
+                        .ok_or_else(|| PlanError::TableNotFound(n.clone()))?;
+                    tables = Some(catalog.tables().into());
+                    (f.accepts(argc), f.columns())
+                };
+                if !accepted {
                     return Err(PlanError::InvalidQuery(format!(
                         "wrong number of arguments to {n}()"
                     )));
                 }
-                f.columns().iter().map(|s| (*s).into()).collect()
+                columns.iter().map(|s| (*s).into()).collect()
             } else {
                 (1..=rows[0].len()).map(|i| format!("column{i}")).collect()
             };
@@ -2215,6 +2223,7 @@ fn resolve_table_ref(
                 Vec::new(),
                 qualifier,
                 TableSource::Rows(crate::execution::tvf::Source {
+                    tables,
                     name,
                     rows,
                     data: None,
@@ -2243,6 +2252,7 @@ fn resolve_table_ref(
                     vec![],
                     qualifier,
                     TableSource::Rows(crate::execution::tvf::Source {
+                        tables: None,
                         name: None,
                         rows: vec![],
                         data: Some(input.rows.clone()),

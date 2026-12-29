@@ -44,6 +44,7 @@ struct Entry {
 #[derive(Clone, Default)]
 pub(crate) struct Extensions {
     functions: Vec<Entry>,
+    pub(crate) tables: Vec<(String, Arc<dyn crate::TableValuedFn>)>,
     collations: Vec<(String, Arc<sqlite_types::CustomCollation>)>,
     pub(crate) hooks: Hooks,
 }
@@ -68,6 +69,48 @@ impl<S: LockableStore + WritablePageStore, J: JournalStore> Database<S, J> {
     fn extensions_mut(&mut self) -> &mut Extensions {
         self.schema.bump_generation();
         &mut self.runtime.callbacks_mut().extensions
+    }
+    /// Install or replace a connection-local table function. JSON names are reserved.
+    /// # Errors
+    /// Invalid names, empty or duplicate output columns.
+    pub fn create_table_valued_function(
+        &mut self,
+        name: &str,
+        tvf: impl crate::TableValuedFn + 'static,
+    ) -> Result<(), Error> {
+        let cols = tvf.columns();
+        if cols.is_empty()
+            || cols.iter().enumerate().any(|(i, n)| {
+                n.is_empty()
+                    || n.contains('\0')
+                    || cols[..i].iter().any(|s| s.eq_ignore_ascii_case(n))
+            })
+        {
+            return Err(Error::Execution("invalid table function columns".into()));
+        }
+        self.remove_table_valued_function(name)?;
+        self.extensions_mut()
+            .tables
+            .push((name.into(), Arc::new(tvf)));
+        Ok(())
+    }
+    /// Forget a table function and invalidate prepared plans.
+    /// # Errors
+    /// Invalid or reserved name.
+    pub fn remove_table_valued_function(&mut self, name: &str) -> Result<(), Error> {
+        if name.is_empty()
+            || name.len() > 255
+            || name.contains('\0')
+            || crate::execution::tvf::lookup(name).is_some()
+        {
+            return Err(Error::Execution(
+                "invalid or reserved table function name".into(),
+            ));
+        }
+        self.extensions_mut()
+            .tables
+            .retain(|(n, _)| !n.eq_ignore_ascii_case(name));
+        Ok(())
     }
     /// Register a scalar callback. An exact arity takes precedence over -1.
     /// # Errors

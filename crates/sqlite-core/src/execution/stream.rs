@@ -348,9 +348,12 @@ macro_rules! build_stream_body {
             PhysicalOperator::SubqueryScan { input, .. } => {
                 $recurse(input, $ctx, $outer, batch_cap)
             }
-            PhysicalOperator::Rows(src) => {
-                Ok(Box::new(FunctionStream(src.open(&[], &[], $ctx.params)?)))
-            }
+            PhysicalOperator::Rows(src) => Ok(Box::new(FunctionStream(src.open(
+                $ctx,
+                &[],
+                &[],
+                $ctx.params,
+            )?))),
             PhysicalOperator::CteScan { cte_name, .. } => {
                 let rows = $ctx
                     .ctes
@@ -986,6 +989,7 @@ impl<R: QueryReader> RowStream<R> for NestedLoopJoinStream<'_, R> {
                 };
                 if let Some(src) = &self.function {
                     self.cursor = Some(src.open(
+                        ctx,
                         &self.joined_cols[..self.joined_cols.len() - self.right_col_count],
                         &lrow,
                         ctx.params,

@@ -15,6 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # Add sqlite-rs-vec after its first stable release provides a baseline.
         package: [sqlite-rs-types, sqlite-rs-storage, sqlite-rs-journal, sqlite-rs-pager, sqlite-rs-core]
     name: API / ${{ matrix.package }}
     steps:

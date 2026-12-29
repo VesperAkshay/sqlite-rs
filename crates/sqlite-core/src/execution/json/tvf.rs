@@ -3,17 +3,17 @@
 use super::{Doc, Result, Value, parse::header, path::path, quoted};
 use crate::execution::{
     expression::value_to_text_cow,
-    tvf::{Cursor, TableValuedFn},
+    tvf::{Builtin, Cursor},
 };
 struct JsonScan {
     recursive: bool,
 }
-pub(crate) static FUNCTIONS: &[&dyn TableValuedFn] = &[
+pub(crate) static FUNCTIONS: &[&dyn Builtin] = &[
     &JsonScan { recursive: false },
     &JsonScan { recursive: true },
 ];
 
-impl TableValuedFn for JsonScan {
+impl Builtin for JsonScan {
     fn name(&self) -> &'static str {
         if self.recursive {
             "json_tree"

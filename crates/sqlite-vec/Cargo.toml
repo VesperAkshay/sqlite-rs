@@ -1,0 +1,21 @@
+[package]
+name = "sqlite-rs-vec"
+description = "Safe Rust vector distances and exact top-k SQL search for sqlite-rs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
+keywords = ["sqlite", "vector", "search", "embedding"]
+categories = ["database", "science"]
+
+[lib]
+name = "sqlite_vec"
+
+[dependencies]
+sqlite-core.workspace = true
+
+[lints]
+workspace = true

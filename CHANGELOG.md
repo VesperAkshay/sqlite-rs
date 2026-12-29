@@ -4,6 +4,15 @@ All notable changes to `sqlite-rs` are documented in this file.
 
 ## [Unreleased]
 
+- Register connection-local table functions through `TableValuedFn`. A read-only
+  `TvfContext` streams rowid tables and performs point lookups in the caller's
+  transaction, including pending writes. Registration changes invalidate plans.
+- Add the optional [sqlite-rs-vec](crates/sqlite-vec) workspace crate for
+  finite f32 vectors, signed 8-bit and binary quantization, deterministic SQL
+  distances, filtered exact top-k search and compressed candidate reranking.
+  See [vector storage and search](docs/vector-format.md) for the wire format
+  and query examples.
+
 ## [0.12.0] - 2026-12-29
 
 Extend SQL with Rust functions and collations, observe transaction changes, and transfer data directly from the shell.
