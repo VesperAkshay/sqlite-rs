@@ -80,6 +80,22 @@ jobs:
     needs: release-artifacts
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+      - name: Extract the tagged release notes
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          version = os.environ["GITHUB_REF_NAME"].removeprefix("v")
+          changelog = Path("CHANGELOG.md").read_text(encoding="utf-8")
+          heading = f"## [{version}]"
+          section = next(part for part in changelog.split("\n## ") if ("## " + part).startswith(heading + " - "))
+          notes = section.split("\n", 1)[1].strip()
+          if not notes:
+              raise SystemExit("Empty release notes")
+          root = f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/blob/{os.environ['GITHUB_REF_NAME']}/"
+          Path("release-notes.md").write_text(notes.replace("](docs/", "](" + root + "docs/") + "\n", encoding="utf-8")
+          PY
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
@@ -90,4 +106,5 @@ jobs:
           cat *.sha256 > SHA256SUMS.txt
       - uses: softprops/action-gh-release@v2
         with:
+          body_path: release-notes.md
           files: artifacts/*

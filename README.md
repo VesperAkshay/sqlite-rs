@@ -9,7 +9,7 @@
 
 **sqlite-rs is an embedded SQL database built from scratch in Rust.** It reads and writes UTF-8 SQLite Format 3 files, runs SQL in your process, and handles transactions and crash recovery without linking to `libsqlite3`. The entire workspace uses `#![forbid(unsafe_code)]` and has zero third-party crate dependencies.
 
-Use it to **embed a local database** in a Rust app, **inspect a database offline** from the command line, or **study how a SQL engine works** from parser to disk. Start with the [Rust library](#rust-api) or [download the CLI](https://github.com/VesperAkshay/sqlite-rs/releases/tag/v0.11.0) for Windows x86-64, Linux x86-64 or Apple Silicon macOS.
+Use it to **embed a local database** in a Rust app, **inspect a database offline** from the command line, or **study how a SQL engine works** from parser to disk. Start with the [Rust library](#rust-api) or [download the CLI](https://github.com/VesperAkshay/sqlite-rs/releases/tag/v0.12.0) for Windows x86-64, Linux x86-64 or Apple Silicon macOS.
 
 > [!IMPORTANT]
 > **Close upstream SQLite connections before opening the same file with sqlite-rs, and vice versa.** The engines use different locking protocols. Multiple sqlite-rs processes can share a database in DELETE or WAL mode. See [compatibility and limits](#compatibility-and-limits) before using an existing file.
@@ -20,10 +20,10 @@ Use it to **embed a local database** in a Rust app, **inspect a database offline
 
 ### CLI
 
-Install with Cargo (Rust 1.89 or newer) or use a [prebuilt binary](https://github.com/VesperAkshay/sqlite-rs/releases/tag/v0.11.0). This example creates a temporary database, inserts two readings and returns their average.
+Install with Cargo (Rust 1.89 or newer) or use a [prebuilt binary](https://github.com/VesperAkshay/sqlite-rs/releases/tag/v0.12.0). This example creates a temporary database, inserts two readings and returns their average.
 
 ```sh
-cargo install sqlite-rs-cli --version 0.11.0 --locked
+cargo install --git https://github.com/VesperAkshay/sqlite-rs --tag v0.12.0 --locked sqlite-rs-cli
 sqlite-rs :memory: "CREATE TABLE readings(value INTEGER); INSERT INTO readings VALUES (18), (24); SELECT avg(value) AS mean FROM readings;"
 ```
 
@@ -32,7 +32,7 @@ Use `sqlite-rs app.db` for an interactive session that persists changes. To chec
 ### Rust API
 
 ```sh
-cargo add sqlite-rs-core@0.11.0
+cargo add sqlite-rs-core --git https://github.com/VesperAkshay/sqlite-rs --tag v0.12.0
 ```
 
 Import the library as `sqlite_core`. Bind values with `params!` and read a typed result with `query_row`.
@@ -55,7 +55,7 @@ fn main() -> Result<(), EngineError> {
 }
 ```
 
-For a file-backed example with prepared statements and transactions, see [basic_usage.rs](crates/sqlite-core/examples/basic_usage.rs). The [API quickstart](crates/sqlite-core/examples/api_quickstart.rs) demonstrates savepoints and rollback. Browse the [public API](https://docs.rs/sqlite-rs-core/0.11.0/sqlite_core/) for configuration options.
+For a file-backed example with prepared statements and transactions, see [basic_usage.rs](crates/sqlite-core/examples/basic_usage.rs). The [API quickstart](crates/sqlite-core/examples/api_quickstart.rs) demonstrates savepoints and rollback. Run `cargo doc --no-deps -p sqlite-rs-core --open` in the tagged workspace for the v0.12.0 API.
 
 ### Borrow values in a prepared query
 
@@ -110,7 +110,19 @@ drop runs during unwinding and cannot run on process abort.
 
 ## Release progress
 
-**v0.11.0 adds JSON queries, multi-file SQL and incremental data access.** An application can unpack events, join them with an attached catalog and export a compact database for another machine.
+**v0.12.0 adds Rust callbacks and shell data transfers.** Register scalar and aggregate functions with `create_scalar_function` and `create_aggregate_function`. Use `create_collation` for domain-specific sorting. An update hook observes individual row changes, a commit hook can veto a write, and a rollback hook signals a full rollback.
+
+The [shell](docs/cli-reference.md) can now import a CSV, back up a live WAL database and export SQL for another SQLite client. For example, run these commands in `sqlite-rs app.db` with a CSV that includes a header.
+
+```text
+.import --csv readings.csv readings
+.backup snapshot.db
+.dump readings
+```
+
+The [stability guide](docs/stability.md) explains the stronger Unix directory sync behavior and API compatibility checks.
+
+**v0.11.0 added JSON queries, multi-file SQL and incremental data access.** An application can unpack events, join them with an attached catalog and export a compact database for another machine.
 
 - **Query JSON and JSON5.** Use `json_each` to turn an array into rows or `json_tree` to walk nested documents. The text JSON1 functions support extraction, edits and aggregation.
 - **Work across files.** Create `TEMP` tables and attach other databases with `ATTACH`. Native rollback-journal files share a super-journal for atomic multi-file commits. WAL commits are atomic per file.
@@ -157,12 +169,13 @@ fn main() -> Result<(), Error> {
 | [v0.9](https://github.com/VesperAkshay/sqlite-rs/releases/tag/v0.9.0) | Install six published crates, use more SQLite syntax and run prepared reads and writes with less overhead. |
 | [v0.10](benchmarks/baseline-v0.10.0.md) | Borrow covering reads, run on WebAssembly hosts and configure storage, locking and execution limits. |
 | [v0.11](benchmarks/baseline-v0.11.0.md) | Query JSON, join attached databases, back up live data and patch large values in place. |
+| [v0.12](benchmarks/baseline-v0.12.0.md) | Extend SQL from Rust, observe or veto writes, and move data with `.import`, `.backup` and `.dump`. |
 
 The [changelog](CHANGELOG.md) records the correctness fixes behind these releases, including handling of `INTEGER PRIMARY KEY DESC`, directory syncs on Unix and SQLite-compatible floating-point text.
 
 ### From v0.10 to v0.11
 
-The [paired Windows comparison](benchmarks/baseline-v0.11.0.md) covers 47 combinations of workload and durability settings. The new release had lower medians in 32 of them. In WAL + NORMAL, elapsed time changed by **-0.4%** for owned reads in a transaction, **+6.7%** for indexed updates and **-12.6%** for index creation. Negative values mean faster execution. The report includes ranges and every index creation pair.
+The [paired Windows comparison](benchmarks/baseline-v0.11.0.md) covers 47 combinations of workload and durability settings. v0.11.0 had lower medians in 32 of them. In WAL + NORMAL, elapsed time changed by **-0.4%** for owned reads in a transaction, **+6.7%** for indexed updates and **-12.6%** for index creation. Negative values mean faster execution. The report includes ranges and every index creation pair.
 
 ### From v0.9 to v0.10
 
@@ -180,6 +193,10 @@ These are separate Windows x86-64 runs with WAL and `synchronous=NORMAL`. The ch
 </details>
 
 ## Performance
+
+The [v0.12.0 release comparison](benchmarks/baseline-v0.12.0.md) measures 16 workloads with callbacks disabled against v0.11.0 on Windows. Across six alternating WAL + NORMAL pairs, 200 autocommit lookups took 1.1% less time, 1,000 lookups in a transaction took 0.3% more, and 2,000 prepared inserts without indexes took 4.4% more. These are median paired changes.
+
+### Historical v0.11.0 comparison with SQLite 3.54.1
 
 **Borrowing rows reduced elapsed time by 26% in the covering-index benchmark.** In WAL + NORMAL, 1,000 indexed reads inside one transaction took **0.5705 ms** with lending callbacks and **0.7745 ms** with owned results. The same owned workload took 0.7775 ms in a fresh v0.10.0 run. Each query returned two rows.
 
@@ -213,8 +230,8 @@ All ten synthetic TPC-H queries at scale factor 0.01 matched SQLite. Q1 took 0.3
 | Memory use | Streaming rows and a configurable `max_operator_memory` budget for operators that can spill to disk, including sorts, hash joins and grouping. |
 
 - **File sharing.** sqlite-rs uses whole-file and sidecar locks. Upstream SQLite uses a different locking scheme. Use one engine at a time, even for read-only inspection.
-- **Durability.** `FULL` is the default. Unix builds sync parent directories on creation. The development branch also syncs rollback journal deletion in `FULL` and `EXTRA` modes. Windows builds rely on file-handle flushes. See the [storage details](docs/storage-format.md).
-- **Porting an application.** UTF-16 databases are rejected. The SQLite C ABI is outside the project scope. Binary JSONB remains unsupported. Rust user-defined functions are available on the development branch. Check the [SQL compatibility matrix](docs/compatibility-matrix.md) against your schema and queries.
+- **Durability.** `FULL` is the default. Unix builds sync parent directories on creation. Starting in v0.12.0, Unix builds also sync rollback journal deletion in `FULL` and `EXTRA` modes. Windows builds rely on file-handle flushes. See the [storage details](docs/storage-format.md).
+- **Porting an application.** UTF-16 databases are rejected. The SQLite C ABI is outside the project scope. Binary JSONB remains unsupported. Register required Rust functions and collations before using a schema that depends on them. Check the [SQL compatibility matrix](docs/compatibility-matrix.md) against your schema and queries.
 
 ## Verification
 
@@ -222,7 +239,9 @@ The test harness runs the same generated SQL against sqlite-rs and a pinned SQLi
 
 <img src="./assets/sim-crash-loop.svg" alt="sqlite-sim generates a workload, injects failures, reopens the database and checks integrity and transaction outcomes." width="100%" />
 
-The [v0.11.0 engine CI run](https://github.com/VesperAkshay/sqlite-rs/actions/runs/51752224503) passed all six jobs, including tests on Windows, macOS and Linux, the Rust 1.89 check, WebAssembly compilation, and differential and fault testing against SQLite 3.54.1.
+The [v0.12.0 engine CI run](https://github.com/VesperAkshay/sqlite-rs/actions/runs/52468857788) passed all six jobs, including tests on Windows, macOS and Linux, the Rust 1.89 check, WebAssembly compilation, and differential and fault testing against SQLite 3.54.1.
+
+The SQL logic runner verifies 359 queries on fresh DELETE and WAL databases and compares them with SQLite 3.54.1. The [API compatibility jobs](https://github.com/VesperAkshay/sqlite-rs/actions/runs/52468857764) cover all five libraries.
 
 The [full workflow](.github/workflows/full-differential.yml) runs weekly, on demand and when a versioned benchmark baseline changes on `main`. For local oracle tests, put `sqlite3` on your `PATH` or set `SQLITE3_BIN`.
 
@@ -275,7 +294,7 @@ SQLite CLI on `PATH` or configured through `SQLITE3_BIN`.
 
 ## Roadmap
 
-The development branch adds Rust functions, collations, transaction hooks, shell transfers, and broader SQL and recovery checks. See the [compatibility matrix](docs/compatibility-matrix.md) for the SQL supported today.
+The current focus is compatibility with more application schemas and recovery scenarios. See the [compatibility matrix](docs/compatibility-matrix.md) for the SQL supported today.
 
 ## Documentation
 

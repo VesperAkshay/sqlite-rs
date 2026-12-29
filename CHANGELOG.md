@@ -4,6 +4,16 @@ All notable changes to `sqlite-rs` are documented in this file.
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-29
+
+Extend SQL with Rust functions and collations, observe transaction changes, and transfer data directly from the shell.
+
+### Upgrading from 0.11
+
+- Register the functions and collations required by your schema on every connection. Use the same ordering when opening indexed data. Custom aggregate window functions are unsupported.
+- Callers constructing CLI settings with struct literals should initialize `CliArgs::commands` and `CliConfig::separator` or use `..Default::default()`. Exhaustive matches on the low-level `Collation` enum need a `Custom` arm.
+- Download a platform archive and check its SHA-256 against `SHA256SUMS.txt`. To build the CLI from this tag, run `cargo install --git https://github.com/VesperAkshay/sqlite-rs --tag v0.12.0 --locked sqlite-rs-cli`.
+
 ### Durability and compatibility
 
 - DELETE + FULL now requests a directory sync after unlinking the rollback journal, matching EXTRA. This adds one directory sync to ordinary FULL commits on Unix. It protects against an unsynced deletion restoring an old journal after power loss.
