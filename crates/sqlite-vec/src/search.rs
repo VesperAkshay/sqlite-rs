@@ -72,6 +72,14 @@ fn score(a: &[u8], b: &[u8], m: Metric) -> Result<f64, Error> {
     }
     dense(a)?.score(dense(b)?, m)
 }
+use sqlite_core::ValueRef;
+fn vector(value: ValueRef<'_>) -> Result<Option<&[u8]>, Error> {
+    match value {
+        ValueRef::Blob(b) => Ok(Some(b)),
+        ValueRef::Null => Ok(None),
+        _ => Err(invalid("expected vector BLOB column")),
+    }
+}
 pub(crate) struct Search(pub bool);
 impl TableValuedFn for Search {
     fn columns(&self) -> &'static [&'static str] {
@@ -139,31 +147,30 @@ impl TableValuedFn for Search {
         };
         score(probe, probe, m)?;
         let mut heap = BinaryHeap::new();
-        ctx.scan(table, |id, row| {
+        let mut columns = vec![scan_col];
+        if let Some((i, _)) = &predicate {
+            columns.push(*i);
+        }
+        ctx.scan_projected(table, &columns, |id, row| {
             if predicate
                 .as_ref()
-                .is_some_and(|(i, v)| row.get(*i) != Some(v))
+                .is_some_and(|(_, v)| row[1] != v.as_ref())
             {
                 return Ok(());
             }
-            match row.get(scan_col) {
-                Some(Value::Null) => (),
-                Some(Value::Blob(b)) => offer(&mut heap, capacity, Hit(score(b, probe, m)?, id)),
-                _ => return Err(invalid("expected vector BLOB column")),
+            if let Some(bytes) = vector(row[0])? {
+                offer(&mut heap, capacity, Hit(score(bytes, probe, m)?, id));
             }
             Ok(())
         })?;
         if self.0 {
             for Hit(_, id) in std::mem::take(&mut heap) {
-                if let Some(row) = ctx.lookup(table, id)? {
-                    match row.get(col) {
-                        Some(Value::Blob(b)) => {
-                            offer(&mut heap, k, Hit(score(b, query, Metric::Cosine)?, id));
-                        }
-                        Some(Value::Null) => (),
-                        _ => return Err(invalid("expected rerank BLOB")),
+                ctx.lookup_projected(table, id, &[col], |_, row| {
+                    if let Some(bytes) = vector(row[0])? {
+                        offer(&mut heap, k, Hit(score(bytes, query, Metric::Cosine)?, id));
                     }
-                }
+                    Ok(())
+                })?;
             }
         }
         Ok(Box::new(heap.into_sorted_vec().into_iter().map(

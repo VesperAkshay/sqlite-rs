@@ -9,6 +9,7 @@ members = [
     "crates/sqlite-cli",
     "crates/sqlite-sim",
     "crates/sqlite-vec",
+    "crates/sqlite-fts",
 ]
 
 [workspace.package]
@@ -21,6 +22,7 @@ homepage = "https://github.com/VesperAkshay/sqlite-rs#readme"
 keywords = ["sqlite", "database", "sql", "btree", "embedded"]
 
 [workspace.dependencies]
+sqlite-vec = { package = "sqlite-rs-vec", version = "0.13.0-dev", path = "crates/sqlite-vec" }
 sqlite-types = { package = "sqlite-rs-types", version = "0.13.0-dev", path = "crates/sqlite-types" }
 sqlite-storage = { package = "sqlite-rs-storage", version = "0.13.0-dev", path = "crates/sqlite-storage" }
 sqlite-journal = { package = "sqlite-rs-journal", version = "0.13.0-dev", path = "crates/sqlite-journal" }

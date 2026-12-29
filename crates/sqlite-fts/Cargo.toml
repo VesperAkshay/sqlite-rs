@@ -1,0 +1,24 @@
+[package]
+name = "sqlite-rs-fts"
+description = "Native BM25 and hybrid reciprocal rank fusion for sqlite-rs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
+keywords = ["sqlite", "vector", "search", "bm25"]
+categories = ["database", "science"]
+
+[lib]
+name = "sqlite_fts"
+
+[dependencies]
+sqlite-core.workspace = true
+
+[dev-dependencies]
+sqlite-vec.workspace = true
+
+[lints]
+workspace = true

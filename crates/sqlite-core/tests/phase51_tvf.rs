@@ -62,3 +62,60 @@ fn snapshot() -> Result<(), Error> {
     ));
     Ok(())
 }
+
+struct Probe;
+impl TableValuedFn for Probe {
+    fn columns(&self) -> &'static [&'static str] {
+        &["id", "term"]
+    }
+    fn accepts(&self, n: usize) -> bool {
+        n == 1
+    }
+    fn open(&self, ctx: &mut TvfContext<'_>, args: &[Value]) -> Result<TvfCursor, Error> {
+        let mut hits = vec![];
+        let mut visit = |row: &[Value]| {
+            hits.push(Ok(vec![row[1].clone(), row[0].clone()]));
+            Ok(())
+        };
+        if args[0] == I(1) {
+            ctx.scan_index_eq("idx", &[Value::Text("rust".into())], &mut visit)?;
+        } else if args[0] == I(2) {
+            ctx.scan_index_prefix("idx", "ru", &mut visit)?;
+        } else {
+            let term = ctx.column_index("docs", "term")?;
+            ctx.scan_projected("docs", &[0, term], |_, r| {
+                hits.push(Ok(r.iter().map(|v| (*v).to_owned()).collect()));
+                Ok(())
+            })?;
+        }
+        Ok(Box::new(hits.into_iter()))
+    }
+}
+#[test]
+fn projection_and_index() -> Result<(), Error> {
+    let mut db = Database::open_in_memory()?;
+    db.create_table_valued_function("probe", Probe)?;
+    db.execute(
+        "CREATE TABLE docs(id INTEGER PRIMARY KEY, big BLOB, n INTEGER GENERATED ALWAYS AS(length(big)) VIRTUAL, term TEXT);
+ CREATE INDEX idx ON docs(term,id);
+ INSERT INTO docs(id,big,term) VALUES(1,zeroblob(16000),'rust'),(2,NULL,'z')",
+    )?;
+    let results = db.execute(
+        "BEGIN;INSERT INTO docs(id,big,term) VALUES(3,NULL,'ruby');
+ SELECT * FROM probe(2);ROLLBACK",
+    )?;
+    assert!(results.iter().any(|r|matches!(r,sqlite_core::ExecutionResult::Query(q) if q.rows.len()==2 && q.rows[0][0]==I(3))));
+    assert_eq!(
+        db.query("SELECT * FROM probe(1)")?.rows,
+        db.query("SELECT * FROM probe(2)")?.rows
+    );
+    db.set_limits(Limits {
+        max_row_bytes: 32,
+        ..Limits::default()
+    });
+    assert_eq!(
+        db.query("SELECT * FROM probe(0)")?.rows[0],
+        [I(1), Value::Text("rust".into())]
+    );
+    Ok(())
+}

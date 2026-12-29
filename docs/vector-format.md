@@ -64,7 +64,9 @@ column names are literal catalog lookups. No argument is executed as SQL.
 Search skips NULL vectors, visits each qualifying vector once and returns
 `(rowid, distance)` in ascending distance and rowid order. A max-heap keeps
 at most K hits. Selection costs O(N log K) plus distance computation.
-A single scan decodes complete records, including other BLOBs on each row.
+The scan borrows the vector and optional filter field from each record.
+Reranking projects the full vector only for shortlisted rowids. The pager may
+still read overflow pages. Requesting virtual fields requires row evaluation.
 
 ## Snapshot and reranking
 

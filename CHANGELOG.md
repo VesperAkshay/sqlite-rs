@@ -4,6 +4,12 @@ All notable changes to `sqlite-rs` are documented in this file.
 
 ## [Unreleased]
 
+- Search text with [sqlite-rs-fts](crates/sqlite-fts). Standard SQLite triggers
+  track edits, and BM25 sees pending rows in the current transaction.
+  Combine text and vector ranks with [reciprocal rank fusion](docs/search-and-hybrid.md).
+- Project borrowed columns or seek index keys from `TvfContext`. Vector scans
+  and reranking skip decoding unrelated fields.
+
 - Register connection-local table functions through `TableValuedFn`. A read-only
   `TvfContext` streams rowid tables and performs point lookups in the caller's
   transaction, including pending writes. Registration changes invalidate plans.

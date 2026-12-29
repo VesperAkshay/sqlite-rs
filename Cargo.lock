@@ -20,6 +20,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "sqlite-rs-fts"
+version = "0.13.0-dev"
+dependencies = [
+ "sqlite-rs-core",
+ "sqlite-rs-vec",
+]
+
+[[package]]
 name = "sqlite-rs-journal"
 version = "0.13.0-dev"
 dependencies = [

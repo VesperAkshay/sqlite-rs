@@ -2194,7 +2194,10 @@ fn resolve_table_ref(
                 } else {
                     let f = crate::execution::tvf::custom(n)
                         .ok_or_else(|| PlanError::TableNotFound(n.clone()))?;
-                    tables = Some(catalog.tables().into());
+                    tables = Some(std::sync::Arc::new(crate::execution::tvf::SnapshotSchema {
+                        tables: catalog.tables().to_vec(),
+                        indexes: catalog.indexes().to_vec(),
+                    }));
                     (f.accepts(argc), f.columns())
                 };
                 if !accepted {
