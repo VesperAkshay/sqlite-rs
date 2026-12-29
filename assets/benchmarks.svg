@@ -1,57 +1,52 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 462" width="1120" height="462" role="img" aria-labelledby="title desc">
-  <title id="title">sqlite-rs v0.11.0 · WAL + NORMAL</title>
-  <desc id="desc">Elapsed time relative to the SQLite 3.54.1 C API on Windows. Shorter bars are faster. The dashed line marks equal times.</desc>
-  <g font-family="Arial, sans-serif" font-size="17" fill="#fafafa">
-  <rect width="1120" height="462" fill="#101013" rx="16"/>
-  <rect x="36" y="30" width="6" height="26" rx="3" fill="#fa6948"/>
-  <text x="56" y="51" font-size="24" font-weight="bold">sqlite-rs v0.11.0</text>
-  <text x="1082" y="49" text-anchor="end" font-family="Consolas, monospace" font-weight="bold">WAL + NORMAL  /  normal locking  /  Windows x86-64</text>
-  <text x="36" y="85" font-size="15" fill="#b4b4bd">Elapsed time relative to the SQLite 3.54.1 C API · Lower is faster</text>
-  <text x="1082" y="85" text-anchor="end" font-size="15" fill="#b4b4bd">Median of six runs</text>
-  <path stroke="#36363f" d="M36 105H1084 M36 412H1084 M340 126V401 M500 126V401 M660 126V401 M820 126V401 M980 126V401"/>
-  <g text-anchor="middle">
-    <text x="420" y="128" font-size="15" fill="#b4b4bd">1× parity</text>
-    <text x="500" y="128" font-size="15" fill="#b4b4bd">2×</text>
-    <text x="660" y="128" font-size="15" fill="#b4b4bd">4×</text>
-    <text x="820" y="128" font-size="15" fill="#b4b4bd">6×</text>
-    <text x="980" y="128" font-size="15" fill="#b4b4bd">8×</text>
-  </g>
-  <g transform="translate(0 156)">
-    <text x="36" y="6">GROUP BY</text>
-    <rect x="340" y="-8" width="51.6" height="16" rx="4" fill="#53cfac"/>
-    <text x="1082" y="6" text-anchor="end" font-family="Consolas, monospace" font-weight="bold">0.64×</text>
-  </g>
-  <g transform="translate(0 194)">
-    <text x="36" y="6">Insert 2,000 rows · no indexes</text>
-    <rect x="340" y="-8" width="57.4" height="16" rx="4" fill="#53cfac"/>
-    <text x="1082" y="6" text-anchor="end" font-family="Consolas, monospace" font-weight="bold">0.72×</text>
-  </g>
-  <g transform="translate(0 232)">
-    <text x="36" y="6">Point reads · lending</text>
-    <rect x="340" y="-8" width="95.1" height="16" rx="4" fill="#f66a47"/>
-    <text x="1082" y="6" text-anchor="end" font-family="Consolas, monospace" font-weight="bold">1.19×</text>
-  </g>
-  <g transform="translate(0 270)">
-    <text x="36" y="6">Point reads · owned</text>
-    <rect x="340" y="-8" width="129.1" height="16" rx="4" fill="#f66a47"/>
-    <text x="1082" y="6" text-anchor="end" font-family="Consolas, monospace" font-weight="bold">1.61×</text>
-  </g>
-  <g transform="translate(0 308)">
-    <text x="36" y="6">Indexed join</text>
-    <rect x="340" y="-8" width="480.0" height="16" rx="4" fill="#f66a47"/>
-    <text x="1082" y="6" text-anchor="end" font-family="Consolas, monospace" font-weight="bold">6.00×</text>
-  </g>
-  <g transform="translate(0 346)">
-    <text x="36" y="6">Update 500 rows · indexed</text>
-    <rect x="340" y="-8" width="216.4" height="16" rx="4" fill="#f66a47"/>
-    <text x="1082" y="6" text-anchor="end" font-family="Consolas, monospace" font-weight="bold">2.70×</text>
-  </g>
-  <g transform="translate(0 384)">
-    <text x="36" y="6">Point reads · autocommit</text>
-    <rect x="340" y="-8" width="398.9" height="16" rx="4" fill="#f66a47"/>
-    <text x="1082" y="6" text-anchor="end" font-family="Consolas, monospace" font-weight="bold">4.99×</text>
-  </g>
-  <path d="M420 137V401" stroke="#eeeef0" stroke-dasharray="4 4"/>
-  <text x="36" y="443" font-size="15" fill="#b4b4bd">1,000 reads in one transaction · 0.7745 ms owned · 0.5705 ms lending · 0.4800 ms SQLite C API. Autocommit uses 200 reads.</text>
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="550" viewBox="0 0 1120 550" role="img" aria-labelledby="title desc">
+  <title id="title">sqlite-rs v0.12.0 versus v0.11.0</title>
+  <desc id="desc">Median paired changes in elapsed time on Windows. Left of zero is faster. Selected workloads range from 2.3% faster index creation to 4.4% slower unindexed inserts.</desc>
+  <rect width="1120" height="550" rx="16" fill="#101013"/>
+  <g font-family="Arial, sans-serif" font-size="18" fill="#fafafa">
+    <rect x="36" y="30" width="6" height="26" rx="3" fill="#fa6948"/>
+    <text x="56" y="52" font-size="26" font-weight="bold">sqlite-rs v0.12.0 vs v0.11.0</text>
+    <text x="1080" y="50" text-anchor="end" font-weight="bold">WAL + NORMAL  /  Windows x86-64</text>
+    <text x="36" y="88" fill="#c2c2cb">Change in elapsed time across six alternating pairs · No callbacks registered</text>
+    <text x="36" y="130" fill="#b4b4bd" font-size="16">SELECTED WORKLOADS</text>
+    <text x="1080" y="130" fill="#b4b4bd" text-anchor="end" font-size="16">CHANGE</text>
+    <path d="M350 145V493" stroke="#34343e"/>
+    <text x="350" y="130" font-size="16" text-anchor="middle" fill="#c2c2cb">-5%</text>
+    <path d="M500 145V493" stroke="#34343e"/>
+    <text x="500" y="130" font-size="16" text-anchor="middle" fill="#c2c2cb">-2.5%</text>
+    <path d="M650 145V493" stroke="#aaaab5"/>
+    <text x="650" y="130" font-size="16" text-anchor="middle" fill="#c2c2cb">0%</text>
+    <path d="M800 145V493" stroke="#34343e"/>
+    <text x="800" y="130" font-size="16" text-anchor="middle" fill="#c2c2cb">2.5%</text>
+    <path d="M950 145V493" stroke="#34343e"/>
+    <text x="950" y="130" font-size="16" text-anchor="middle" fill="#c2c2cb">5%</text>
+    <text x="36" y="171">Create index · 2,000 rows</text>
+    <rect x="512" y="157" width="138" height="16" rx="3" fill="#68dbc3"/>
+    <text x="1080" y="171" text-anchor="end" font-weight="bold" fill="#68dbc3">-2.3%</text>
+    <text x="36" y="209">Prepared batch · 2,000 inserts</text>
+    <rect x="536" y="195" width="114" height="16" rx="3" fill="#68dbc3"/>
+    <text x="1080" y="209" text-anchor="end" font-weight="bold" fill="#68dbc3">-1.9%</text>
+    <text x="36" y="247">Indexed updates · 500 rows</text>
+    <rect x="536" y="233" width="114" height="16" rx="3" fill="#68dbc3"/>
+    <text x="1080" y="247" text-anchor="end" font-weight="bold" fill="#68dbc3">-1.9%</text>
+    <text x="36" y="285">Autocommit lookups · 200</text>
+    <rect x="584" y="271" width="66" height="16" rx="3" fill="#68dbc3"/>
+    <text x="1080" y="285" text-anchor="end" font-weight="bold" fill="#68dbc3">-1.1%</text>
+    <text x="36" y="323">Indexed range scan</text>
+    <rect x="620" y="309" width="30" height="16" rx="3" fill="#68dbc3"/>
+    <text x="1080" y="323" text-anchor="end" font-weight="bold" fill="#68dbc3">-0.5%</text>
+    <text x="36" y="361">In-transaction lookups · 1,000</text>
+    <rect x="650" y="347" width="18" height="16" rx="3" fill="#ff936f"/>
+    <text x="1080" y="361" text-anchor="end" font-weight="bold" fill="#ff936f">+0.3%</text>
+    <text x="36" y="399">Indexed deletes · 500 rows</text>
+    <rect x="650" y="385" width="96" height="16" rx="3" fill="#ff936f"/>
+    <text x="1080" y="399" text-anchor="end" font-weight="bold" fill="#ff936f">+1.6%</text>
+    <text x="36" y="437">Truncate checkpoint</text>
+    <rect x="650" y="423" width="138" height="16" rx="3" fill="#ff936f"/>
+    <text x="1080" y="437" text-anchor="end" font-weight="bold" fill="#ff936f">+2.3%</text>
+    <text x="36" y="475">Unindexed inserts · 2,000</text>
+    <rect x="650" y="461" width="264" height="16" rx="3" fill="#ff936f"/>
+    <text x="1080" y="475" text-anchor="end" font-weight="bold" fill="#ff936f">+4.4%</text>
+    <text x="350" y="525" fill="#68dbc3" font-size="16">← Less time</text>
+    <text x="950" y="525" text-anchor="end" fill="#ff936f" font-size="16">More time →</text>
   </g>
 </svg>

@@ -23,7 +23,7 @@ Use it to **embed a local database** in a Rust app, **inspect a database offline
 Install with Cargo (Rust 1.89 or newer) or use a [prebuilt binary](https://github.com/VesperAkshay/sqlite-rs/releases/tag/v0.12.0). This example creates a temporary database, inserts two readings and returns their average.
 
 ```sh
-cargo install --git https://github.com/VesperAkshay/sqlite-rs --tag v0.12.0 --locked sqlite-rs-cli
+cargo install sqlite-rs-cli --version 0.12.0 --locked
 sqlite-rs :memory: "CREATE TABLE readings(value INTEGER); INSERT INTO readings VALUES (18), (24); SELECT avg(value) AS mean FROM readings;"
 ```
 
@@ -32,7 +32,7 @@ Use `sqlite-rs app.db` for an interactive session that persists changes. To chec
 ### Rust API
 
 ```sh
-cargo add sqlite-rs-core --git https://github.com/VesperAkshay/sqlite-rs --tag v0.12.0
+cargo add sqlite-rs-core@0.12.0
 ```
 
 Import the library as `sqlite_core`. Bind values with `params!` and read a typed result with `query_row`.
@@ -55,7 +55,7 @@ fn main() -> Result<(), EngineError> {
 }
 ```
 
-For a file-backed example with prepared statements and transactions, see [basic_usage.rs](crates/sqlite-core/examples/basic_usage.rs). The [API quickstart](crates/sqlite-core/examples/api_quickstart.rs) demonstrates savepoints and rollback. Run `cargo doc --no-deps -p sqlite-rs-core --open` in the tagged workspace for the v0.12.0 API.
+For a file-backed example with prepared statements and transactions, see [basic_usage.rs](crates/sqlite-core/examples/basic_usage.rs). The [API quickstart](crates/sqlite-core/examples/api_quickstart.rs) demonstrates savepoints and rollback. Browse the [v0.12.0 API reference](https://docs.rs/sqlite-rs-core/0.12.0/sqlite_core/) for configuration options.
 
 ### Borrow values in a prepared query
 
@@ -196,11 +196,13 @@ These are separate Windows x86-64 runs with WAL and `synchronous=NORMAL`. The ch
 
 The [v0.12.0 release comparison](benchmarks/baseline-v0.12.0.md) measures 16 workloads with callbacks disabled against v0.11.0 on Windows. Across six alternating WAL + NORMAL pairs, 200 autocommit lookups took 1.1% less time, 1,000 lookups in a transaction took 0.3% more, and 2,000 prepared inserts without indexes took 4.4% more. These are median paired changes.
 
+<img src="./assets/benchmarks.svg" alt="v0.12.0 versus v0.11.0 in WAL + NORMAL. Index creation took 2.3% less time, indexed updates took 1.9% less and unindexed inserts took 4.4% more." width="100%" />
+
 ### Historical v0.11.0 comparison with SQLite 3.54.1
 
 **Borrowing rows reduced elapsed time by 26% in the covering-index benchmark.** In WAL + NORMAL, 1,000 indexed reads inside one transaction took **0.5705 ms** with lending callbacks and **0.7745 ms** with owned results. The same owned workload took 0.7775 ms in a fresh v0.10.0 run. Each query returned two rows.
 
-<img src="./assets/benchmarks.svg" alt="WAL + NORMAL with normal locking. Lending point reads took 1.19 times the SQLite C API time and owned reads took 1.61 times." width="100%" />
+<img src="./assets/benchmarks-v0.11.0.svg" alt="WAL + NORMAL with normal locking. Lending point reads took 1.19 times the SQLite C API time and owned reads took 1.61 times." width="100%" />
 
 Each ratio divides **sqlite-rs elapsed time by SQLite 3.54.1 C API time**. Below 1× means sqlite-rs finished sooner. The table uses six rounds on Windows x86-64 with normal locking and owned query results.
 
@@ -221,12 +223,13 @@ All ten synthetic TPC-H queries at scale factor 0.01 matched SQLite. Q1 took 0.3
 
 ## Compatibility and limits
 
-| Area | Available in v0.11 |
+| Area | Available in v0.12 |
 |---|---|
 | Storage | UTF-8 Format 3 files, in-memory databases, rowid and `WITHOUT ROWID` tables, incremental BLOB I/O, online backup, `VACUUM INTO`, `VACUUM` and auto-vacuum. |
 | Transactions | Rollback journals (`DELETE`), write-ahead logging (`WAL`), snapshot reads, savepoints and `synchronous` modes `OFF`, `NORMAL`, `FULL` and `EXTRA`. |
 | Schemas and writes | Temporary and attached schemas, foreign keys, triggers, views, `STRICT` tables, generated columns, partial and expression indexes, `UPSERT`, `UPDATE FROM` and `RETURNING`. |
 | Queries | Text JSON1 with JSON5 input, CTEs, subqueries, compound queries, window functions, aggregate `FILTER`, outer joins and date/time functions. |
+| Rust extensions | Scalar and aggregate functions, custom collations, update hooks, commit vetoes and rollback notifications. |
 | Memory use | Streaming rows and a configurable `max_operator_memory` budget for operators that can spill to disk, including sorts, hash joins and grouping. |
 
 - **File sharing.** sqlite-rs uses whole-file and sidecar locks. Upstream SQLite uses a different locking scheme. Use one engine at a time, even for read-only inspection.
@@ -239,9 +242,11 @@ The test harness runs the same generated SQL against sqlite-rs and a pinned SQLi
 
 <img src="./assets/sim-crash-loop.svg" alt="sqlite-sim generates a workload, injects failures, reopens the database and checks integrity and transaction outcomes." width="100%" />
 
-The [v0.12.0 engine CI run](https://github.com/VesperAkshay/sqlite-rs/actions/runs/52468857788) passed all six jobs, including tests on Windows, macOS and Linux, the Rust 1.89 check, WebAssembly compilation, and differential and fault testing against SQLite 3.54.1.
+The [v0.12.0 engine CI run](https://github.com/VesperAkshay/sqlite-rs/actions/runs/52473594507) passed all six jobs, including tests on Windows, macOS and Linux, the Rust 1.89 check, WebAssembly compilation, and differential and fault testing against SQLite 3.54.1.
 
-The SQL logic runner verifies 359 queries on fresh DELETE and WAL databases and compares them with SQLite 3.54.1. The [API compatibility jobs](https://github.com/VesperAkshay/sqlite-rs/actions/runs/52468857764) cover all five libraries.
+The SQL logic runner verifies 359 queries on fresh DELETE and WAL databases and compares them with SQLite 3.54.1. The [API compatibility jobs](https://github.com/VesperAkshay/sqlite-rs/actions/runs/52473594449) cover all five libraries.
+
+The [v0.12.0 full sweep](https://github.com/VesperAkshay/sqlite-rs/actions/runs/52473594564) passed 150,000 differential steps and the four-profile fault sweep.
 
 The [full workflow](.github/workflows/full-differential.yml) runs weekly, on demand and when a versioned benchmark baseline changes on `main`. For local oracle tests, put `sqlite3` on your `PATH` or set `SQLITE3_BIN`.
 
